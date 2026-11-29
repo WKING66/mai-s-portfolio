@@ -451,7 +451,7 @@ public class DocumentServiceImpl implements DocumentService {
                     .set(DocumentDO::getVisibilityLevel, visibility)
                     .set(DocumentDO::getAiIndexEnabled, enabled));
         }
-        if (published != DocumentPublishStatus.UNPUBLISHED.code() && (changed || options.purgeVectorPayload())) {
+        if (changed || options.purgeVectorPayload()) {
             var mode = Integer.valueOf(KnowledgeBuildMode.OFF_PEAK.code()).equals(options.indexBuildMode())
                     ? KnowledgeBuildMode.OFF_PEAK : KnowledgeBuildMode.IMMEDIATE;
             knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id, mode, options.purgeVectorPayload(), changed);

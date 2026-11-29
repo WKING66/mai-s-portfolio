@@ -1,8 +1,5 @@
 package dev.amai.portfolio.portfolio.service.impl;
 
-import dev.amai.portfolio.knowledge.api.KnowledgeBuildMode;
-import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
-import dev.amai.portfolio.knowledge.api.KnowledgeSyncRegistrar;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetResourceData;
@@ -36,17 +33,14 @@ public class SiteProfileServiceImpl implements SiteProfileService {
     private static final Logger LOG = LoggerFactory.getLogger(SiteProfileServiceImpl.class);
     private static final Pattern GITHUB_PROFILE_PATH = Pattern.compile("/[A-Za-z0-9-]+/?");
     private final SiteConfigMapper siteConfigMapper;
-    private final KnowledgeSyncRegistrar knowledgeSyncRegistrar;
     private final TaxonomyQueryService taxonomyQueryService;
     private final AssetQueryService assetQueryService;
 
     public SiteProfileServiceImpl(
             SiteConfigMapper siteConfigMapper,
             TaxonomyQueryService taxonomyQueryService,
-            AssetQueryService assetQueryService,
-            KnowledgeSyncRegistrar knowledgeSyncRegistrar) {
+            AssetQueryService assetQueryService) {
         this.siteConfigMapper = siteConfigMapper;
-        this.knowledgeSyncRegistrar = knowledgeSyncRegistrar;
         this.taxonomyQueryService = taxonomyQueryService;
         this.assetQueryService = assetQueryService;
     }
@@ -87,12 +81,7 @@ public class SiteProfileServiceImpl implements SiteProfileService {
             throw new ApiException(ApiErrorCode.DATA_CONFLICT, WebMessageConstants.DATA_CONFLICT);
         }
         LOG.info("Site profile updated, profileId={}", existing.getId());
-        var updated = siteConfigMapper.selectById(existing.getId());
-        if (!ProfileKnowledgeSourceImpl.projection(existing).equals(ProfileKnowledgeSourceImpl.projection(updated))) {
-            knowledgeSyncRegistrar.register(KnowledgeSourceType.PROFILE, existing.getId(),
-                    KnowledgeBuildMode.IMMEDIATE, false, false);
-        }
-        return toVo(updated);
+        return toVo(siteConfigMapper.selectById(existing.getId()));
     }
 
     /** 网站资料是单例业务事实；缺失或重复都不应默默选取任意一条。 */

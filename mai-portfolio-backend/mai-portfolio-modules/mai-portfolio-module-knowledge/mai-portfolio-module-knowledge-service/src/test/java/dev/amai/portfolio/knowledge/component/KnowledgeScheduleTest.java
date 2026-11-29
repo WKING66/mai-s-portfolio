@@ -1,4 +1,4 @@
-package dev.amai.portfolio.knowledge.service;
+package dev.amai.portfolio.knowledge.component;
 
 import static org.assertj.core.api.Assertions.assertThat;
 

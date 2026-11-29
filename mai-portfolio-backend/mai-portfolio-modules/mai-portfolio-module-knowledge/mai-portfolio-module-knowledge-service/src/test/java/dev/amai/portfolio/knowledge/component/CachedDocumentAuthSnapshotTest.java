@@ -1,4 +1,4 @@
-package dev.amai.portfolio.knowledge.service;
+package dev.amai.portfolio.knowledge.component;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
@@ -7,10 +7,9 @@ import dev.amai.portfolio.blog.api.BlogKnowledgeSource;
 import dev.amai.portfolio.document.api.DocumentKnowledgeSource;
 import dev.amai.portfolio.knowledge.api.KnowledgeSourceChanged;
 import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
+import dev.amai.portfolio.knowledge.entity.domain.KnowledgeSyncQueueDO;
 import dev.amai.portfolio.knowledge.mapper.KnowledgeQueueMapper;
-import dev.amai.portfolio.portfolio.api.ProfileKnowledgeSource;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -24,7 +23,6 @@ class CachedDocumentAuthSnapshotTest {
     void aLateSnapshotCannotRestoreRevokedAuthorization() throws Exception {
         var documents = mock(DocumentKnowledgeSource.class);
         var blogs = mock(BlogKnowledgeSource.class);
-        var profiles = mock(ProfileKnowledgeSource.class);
         var queue = mock(KnowledgeQueueMapper.class);
         var transactions = mock(PlatformTransactionManager.class);
         when(transactions.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
@@ -32,10 +30,17 @@ class CachedDocumentAuthSnapshotTest {
         when(documents.formalSnapshot(List.of(42L))).thenReturn(List.of(formal));
         when(documents.accessSnapshot()).thenReturn(List.of(new DocumentKnowledgeSource.Access(42, 1, 1, true)),
                 List.of(new DocumentKnowledgeSource.Access(42, 2, 1, true)));
-        var before = new KnowledgeQueueMapper.Row(1, 1, 42, 1, KnowledgeProjections.document(formal, null).hash(), 1, 1, 3,
-                Instant.EPOCH, null, null, 1, null);
-        var after = new KnowledgeQueueMapper.Row(1, 1, 42, 2, null, 2, 1, 0,
-                Instant.EPOCH, null, null, 0, null);
+        var before = new KnowledgeSyncQueueDO();
+        before.setSourceType(1);
+        before.setSourceId(42L);
+        before.setChangeSeq(1L);
+        before.setAction(1);
+        before.setProjectionHash(KnowledgeProjections.document(formal, null).hash());
+        var after = new KnowledgeSyncQueueDO();
+        after.setSourceType(1);
+        after.setSourceId(42L);
+        after.setChangeSeq(2L);
+        after.setAction(2);
         var loading = new CountDownLatch(1);
         var finish = new CountDownLatch(1);
         when(blogs.metadataSnapshot()).thenAnswer(call -> {
@@ -43,8 +48,8 @@ class CachedDocumentAuthSnapshotTest {
             assertThat(finish.await(10, TimeUnit.SECONDS)).isTrue();
             return List.of();
         }).thenReturn(List.of());
-        when(queue.all()).thenReturn(List.of(before)).thenReturn(List.of(after));
-        var cache = new CachedDocumentAuthSnapshot(queue, documents, blogs, profiles, transactions, Duration.ofHours(12));
+        when(queue.selectList(null)).thenReturn(List.of(before)).thenReturn(List.of(after));
+        var cache = new CachedDocumentAuthSnapshot(queue, documents, blogs, transactions, Duration.ofHours(12));
         var candidates = List.of(new CachedDocumentAuthSnapshot.Candidate(1, 42, 1));
         try (var worker = Executors.newSingleThreadExecutor()) {
             var first = worker.submit(() -> cache.validate(candidates).getFirst());

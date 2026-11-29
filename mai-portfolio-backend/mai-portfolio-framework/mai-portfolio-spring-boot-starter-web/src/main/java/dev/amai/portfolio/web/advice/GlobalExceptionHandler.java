@@ -1,9 +1,11 @@
 package dev.amai.portfolio.web.advice;
 
 import dev.amai.portfolio.common.R;
+import dev.amai.portfolio.web.InternalApi;
 import dev.amai.portfolio.web.WebMessageConstants;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.Comparator;
 import java.util.List;
 import org.slf4j.Logger;
@@ -21,12 +23,15 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+/** 将 MVC 绑定错误、业务拒绝和未知异常转换为统一 API 响应。 */
 @RestControllerAdvice
 @Order(Ordered.LOWEST_PRECEDENCE)
 public class GlobalExceptionHandler {
@@ -43,7 +48,11 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
-    ResponseEntity<R<Void>> handleValidation(MethodArgumentNotValidException exception) {
+    ResponseEntity<R<Void>> handleValidation(
+            MethodArgumentNotValidException exception, HttpServletRequest request) {
+        if (isInternalRequest(request)) {
+            return invalidInternalRequest();
+        }
         return validationFailure(
                 exception.getBindingResult().getFieldErrors().stream()
                         .map(field -> field.getField() + ": " + (field.isBindingFailure()
@@ -51,12 +60,16 @@ public class GlobalExceptionHandler {
                         .toList());
     }
 
-    /** MVC 原生方法校验处理 query/path 约束；只将输入约束转换为 422。 */
+    /** MVC 原生方法校验处理 query/path 约束；输入约束沿用对应接口的状态码。 */
     @ExceptionHandler(HandlerMethodValidationException.class)
-    ResponseEntity<R<Void>> handleMethodValidation(HandlerMethodValidationException exception) {
+    ResponseEntity<R<Void>> handleMethodValidation(
+            HandlerMethodValidationException exception, HttpServletRequest request) {
         if (exception.isForReturnValue()) {
             // 返回值违反契约是服务端问题，不能伪装成用户输入错误。
             return handleUnexpected(exception);
+        }
+        if (isInternalRequest(request)) {
+            return invalidInternalRequest();
         }
         return validationFailure(
                 exception.getParameterValidationResults().stream()
@@ -87,7 +100,10 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    ResponseEntity<R<Void>> handleMalformedBody(HttpMessageNotReadableException exception) {
+    ResponseEntity<R<Void>> handleMalformedBody(HttpServletRequest request) {
+        if (isInternalRequest(request)) {
+            return invalidInternalRequest();
+        }
         return ResponseEntity.badRequest()
                 .body(
                         R.failure(
@@ -100,7 +116,10 @@ public class GlobalExceptionHandler {
         MissingServletRequestParameterException.class,
         MissingServletRequestPartException.class
     })
-    ResponseEntity<R<Void>> handleMissingRequestField(Exception exception) {
+    ResponseEntity<R<Void>> handleMissingRequestField(HttpServletRequest request) {
+        if (isInternalRequest(request)) {
+            return invalidInternalRequest();
+        }
         return ResponseEntity.badRequest()
                 .body(
                         R.failure(
@@ -133,7 +152,10 @@ public class GlobalExceptionHandler {
     /** 参数绑定在 Controller 调用之前发生，不应被未知系统异常兜底误报为 500。 */
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
     ResponseEntity<R<Void>> handleMalformedParameter(
-            MethodArgumentTypeMismatchException exception) {
+            MethodArgumentTypeMismatchException exception, HttpServletRequest request) {
+        if (isInternalRequest(request)) {
+            return invalidInternalRequest();
+        }
         return ResponseEntity.badRequest()
                 .body(
                         R.failure(
@@ -172,8 +194,9 @@ public class GlobalExceptionHandler {
                                 List.of()));
     }
 
+    /** 隐藏内部故障细节，保留服务端日志和 HTTP 500。 */
     @ExceptionHandler(Exception.class)
-    ResponseEntity<R<Void>> handleUnexpected(Exception exception) {
+    public ResponseEntity<R<Void>> handleUnexpected(Exception exception) {
         // 完整堆栈只写服务端日志；响应不暴露 SQL、路径或第三方服务的内部细节。
         LOG.error("Unexpected API error", exception);
         return ResponseEntity.internalServerError()
@@ -182,5 +205,21 @@ public class GlobalExceptionHandler {
                                 ApiErrorCode.INTERNAL_ERROR.name(),
                                 WebMessageConstants.SERVICE_UNAVAILABLE,
                                 List.of()));
+    }
+
+    /**
+     * 判断本次请求匹配的控制器是否使用内部接口契约。
+     *
+     * @param request 当前 MVC 请求
+     * @return 请求已匹配到带内部接口标记的控制器时返回 true
+     */
+    public static boolean isInternalRequest(HttpServletRequest request) {
+        return request.getAttribute(HandlerMapping.BEST_MATCHING_HANDLER_ATTRIBUTE) instanceof HandlerMethod handler
+                && handler.getBeanType().isAnnotationPresent(InternalApi.class);
+    }
+
+    private ResponseEntity<R<Void>> invalidInternalRequest() {
+        return ResponseEntity.badRequest()
+                .body(R.failure(ApiErrorCode.INVALID_REQUEST.name(), "Invalid knowledge request", List.of()));
     }
 }

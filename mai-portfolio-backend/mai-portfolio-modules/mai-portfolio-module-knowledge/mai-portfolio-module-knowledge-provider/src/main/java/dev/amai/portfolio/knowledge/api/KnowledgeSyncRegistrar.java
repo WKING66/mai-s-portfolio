@@ -1,6 +1,9 @@
 package dev.amai.portfolio.knowledge.api;
 
-/** 调用方在来源写事务中持有主行锁。 */
+/**
+ * 知识源写入侧的同步登记入口。调用方在来源写事务中持有主行锁，
+ * 使源记录变更与索引目标一同提交或回滚。
+ */
 public interface KnowledgeSyncRegistrar {
     /**
      * 登记知识源变更对应的索引同步目标。

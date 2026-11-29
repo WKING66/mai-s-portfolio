@@ -68,7 +68,8 @@ class BootContextSmokeTest extends AuthKeyTestSupport {
                         .content("{\"items\":[]}"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value("UNAUTHORIZED"))
-                .andExpect(jsonPath("$.retryable").value(false));
+                .andExpect(jsonPath("$.message").isString())
+                .andExpect(jsonPath("$.details").isEmpty());
     }
 
     @Test

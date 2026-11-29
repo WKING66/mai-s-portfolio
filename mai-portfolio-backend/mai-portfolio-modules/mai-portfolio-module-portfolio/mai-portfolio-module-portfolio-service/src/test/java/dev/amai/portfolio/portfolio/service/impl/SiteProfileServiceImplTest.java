@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import dev.amai.portfolio.portfolio.entity.domain.SiteConfigDO;
 import dev.amai.portfolio.portfolio.mapper.SiteConfigMapper;
-import dev.amai.portfolio.knowledge.api.KnowledgeSyncRegistrar;
 import dev.amai.portfolio.asset.api.*;
 import dev.amai.portfolio.system.api.TaxonomyQueryService;
 import java.util.*;
@@ -26,8 +25,7 @@ class SiteProfileServiceImplTest {
             AssetUsage.IMAGE, null, "image.png", "image/png", 12L, "https://oss.test/avatar", expiry)));
         when(assets.findReady(20L, AssetType.DOCUMENT)).thenReturn(Optional.of(new AssetResourceData(20L, AssetType.DOCUMENT,
             AssetUsage.ATTACHMENT, null, "resume.pdf", "application/pdf", 12L, "https://oss.test/resume", expiry)));
-        var result = new SiteProfileServiceImpl(mapper, taxonomy, assets,
-                mock(KnowledgeSyncRegistrar.class)).profile();
+        var result = new SiteProfileServiceImpl(mapper, taxonomy, assets).profile();
         assertThat(result.displayName()).isEqualTo("site author");
         assertThat(result.avatarUrl()).isEqualTo("https://oss.test/avatar");
         assertThat(result.resumeUrl()).isEqualTo("https://oss.test/resume");

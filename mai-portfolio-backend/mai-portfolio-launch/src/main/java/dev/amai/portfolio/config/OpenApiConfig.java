@@ -1,6 +1,8 @@
 package dev.amai.portfolio.config;
 
+import dev.amai.portfolio.knowledge.controller.KnowledgeController;
 import dev.amai.portfolio.system.api.AuthConstants;
+import dev.amai.portfolio.web.InternalApi;
 import io.swagger.v3.oas.annotations.OpenAPIDefinition;
 import io.swagger.v3.oas.annotations.enums.SecuritySchemeIn;
 import io.swagger.v3.oas.annotations.enums.SecuritySchemeType;
@@ -10,10 +12,12 @@ import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.media.StringSchema;
 import io.swagger.v3.oas.models.parameters.Parameter;
+import org.springdoc.core.filters.OpenApiMethodFilter;
+import org.springdoc.core.models.GroupedOpenApi;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-/** 仅定义本项目名称、版本、会话 Cookie 和 CSRF 元数据；通用文档能力由 framework 提供。 */
+/** 配置项目 OpenAPI 元数据、公开文档和内部服务文档。 */
 @Configuration
 @OpenAPIDefinition(
         info = @Info(
@@ -27,6 +31,8 @@ import org.springframework.context.annotation.Configuration;
         paramName = AuthConstants.SESSION_COOKIE_NAME,
         description = "由通用登录接口设置的 HttpOnly Cookie；不需要也不能在请求体中传递。")
 public class OpenApiConfig {
+    private static final String INTERNAL_PATHS = "/internal/**";
+
     /** 仅声明本项目 CSRF 头元数据；通用错误文档由 framework OpenAPI starter 自动装配。 */
     @Bean
     OpenAPI projectApiMetadata() {
@@ -37,5 +43,34 @@ public class OpenApiConfig {
                         .required(true)
                         .description("从登录响应或会话查询结果的 csrfToken 获取")
                         .schema(new StringSchema())));
+    }
+
+    /** 保留默认文档路径，供现有集成读取公开 API。 */
+    @Bean
+    OpenApiMethodFilter defaultPublicApiMethodFilter() {
+        return method -> !method.getDeclaringClass().isAnnotationPresent(InternalApi.class);
+    }
+
+    /** 为 Swagger UI 提供公开分组，排除内部服务路径。 */
+    @Bean
+    GroupedOpenApi publicApi() {
+        return GroupedOpenApi.builder()
+                .group("public")
+                .pathsToExclude(INTERNAL_PATHS)
+                .build();
+    }
+
+    /** 仅收录内部路径，并在该分组中声明 AI 服务使用的 Bearer 凭据。 */
+    @Bean
+    GroupedOpenApi internalApi() {
+        return GroupedOpenApi.builder()
+                .group("internal")
+                .pathsToMatch(INTERNAL_PATHS)
+                .addOpenApiCustomizer(api -> api.getComponents().addSecuritySchemes(KnowledgeController.BEARER_SCHEME,
+                        new io.swagger.v3.oas.models.security.SecurityScheme()
+                                .type(io.swagger.v3.oas.models.security.SecurityScheme.Type.HTTP)
+                                .scheme("bearer")
+                                .description("使用环境配置中的 AI 服务共享令牌")))
+                .build();
     }
 }

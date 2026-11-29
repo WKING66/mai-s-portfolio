@@ -1,5 +1,6 @@
 package dev.amai.portfolio.datasource;
 
+import dev.amai.portfolio.web.advice.GlobalExceptionHandler;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -12,7 +13,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 public class DatasourceAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(DataAccessExceptionHandler.class)
-    DataAccessExceptionHandler dataAccessExceptionHandler() {
-        return new DataAccessExceptionHandler();
+    DataAccessExceptionHandler dataAccessExceptionHandler(GlobalExceptionHandler globalExceptionHandler) {
+        return new DataAccessExceptionHandler(globalExceptionHandler);
     }
 }

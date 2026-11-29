@@ -16,6 +16,11 @@ public record R<T>(
     public static final String SUCCESS_CODE = "OK";
 
     public static <T> R<T> success(T data) {
+        return ok(data);
+    }
+
+    /** 使用统一响应信封包装成功数据。 */
+    public static <T> R<T> ok(T data) {
         return new R<>(SUCCESS_CODE, ResponseMessageConstants.SUCCESS, data, List.of());
     }
 

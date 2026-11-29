@@ -8,6 +8,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import dev.amai.portfolio.system.api.AuthConstants;
 
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import dev.amai.portfolio.agent.mapper.AgentSiteSettingsMapper;
 import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
@@ -251,6 +252,64 @@ class OpenApiContractTest extends AuthKeyTestSupport {
                 .isEqualTo(AuthConstants.CSRF_HEADER_NAME);
         assertThat(paths.has("/api/v1/blogs/{id}/images/{assetId}")).isFalse();
     }
+
+    @Test
+    void separatesInternalKnowledgeOperationsFromBothPublicDocuments() throws Exception {
+        var defaultPublic = readSpec("/v3/api-docs");
+        var groupedPublic = readSpec("/v3/api-docs/public");
+        for (var spec : List.of(defaultPublic, groupedPublic)) {
+            assertThat(spec.path("paths").propertyNames()).noneMatch(path -> path.startsWith("/internal/"));
+            assertThat(spec.path("paths").has("/api/v1/profile")).isTrue();
+            assertThat(spec.path("components").path("schemas").has("ClaimInput")).isFalse();
+        }
+        assertThat(groupedPublic.path("paths").propertyNames())
+                .containsExactlyInAnyOrderElementsOf(defaultPublic.path("paths").propertyNames());
+
+        var internal = readSpec("/v3/api-docs/internal");
+        var paths = internal.path("paths");
+        String prefix = "/internal/v1/knowledge";
+        assertThat(paths.propertyNames()).containsExactlyInAnyOrder(
+                prefix + "/sync/claims",
+                prefix + "/sync/claims/{queueId}/projection",
+                prefix + "/sync/claims/{queueId}/renew",
+                prefix + "/sync/claims/{queueId}/complete",
+                prefix + "/sync/claims/{queueId}/fail",
+                prefix + "/auth/validate",
+                prefix + "/sync/retry",
+                prefix + "/sync/backfill",
+                prefix + "/sync/reconcile");
+        var scheme = internal.path("components").path("securitySchemes").path("knowledgeBearer");
+        assertThat(scheme.path("scheme").asText()).isEqualTo("bearer");
+        var claim = paths.path(prefix + "/sync/claims").path("post");
+        assertThat(claim.path("security").get(0).has("knowledgeBearer")).isTrue();
+        assertThat(responseRef(claim, "200")).isEqualTo("#/components/schemas/RClaims");
+        assertThat(internal.at("/components/schemas/RClaims/properties/data/$ref").asText())
+                .isEqualTo("#/components/schemas/Claims");
+        assertThat(internal.at("/components/schemas/ClaimInput/properties/sourceTypes/description").asText())
+                .contains("文档");
+        for (String code : List.of("400", "401", "500", "503")) {
+            assertThat(responseRef(claim, code)).as(code).isEqualTo("#/components/schemas/R");
+        }
+        var projection = paths.path(prefix + "/sync/claims/{queueId}/projection").path("get");
+        assertThat(responseRef(projection, "409")).isEqualTo("#/components/schemas/R");
+        assertThat(responseRef(paths.path(prefix + "/sync/retry").path("post"), "404"))
+                .isEqualTo("#/components/schemas/R");
+    }
+
+    private JsonNode readSpec(String path) throws Exception {
+        return json.readTree(mvc.perform(get(path))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray());
+    }
+
+    private String responseRef(JsonNode operation, String code) {
+        return operation.path("responses").path(code)
+                .at("/content/application~1json/schema/$ref")
+                .asText();
+    }
+
     private JsonNode resolveParameter(JsonNode spec, JsonNode parameter) {
         String reference = parameter.path("$ref").asText();
         return reference.isEmpty() ? parameter : spec.at(reference.substring(1));

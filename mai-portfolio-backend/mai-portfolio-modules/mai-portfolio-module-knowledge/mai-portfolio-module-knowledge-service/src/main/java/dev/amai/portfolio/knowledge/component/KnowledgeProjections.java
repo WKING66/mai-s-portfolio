@@ -1,9 +1,7 @@
-package dev.amai.portfolio.knowledge.service;
+package dev.amai.portfolio.knowledge.component;
 
 import dev.amai.portfolio.blog.api.BlogKnowledgeSource;
 import dev.amai.portfolio.document.api.DocumentKnowledgeSource;
-import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
-import dev.amai.portfolio.portfolio.api.ProfileKnowledgeSource;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -17,6 +15,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
+/** 读取可索引的来源字段并生成稳定的 SHA-256 投影指纹，用于同步与引用授权。 */
 @Component
 public class KnowledgeProjections {
     private static final Comparator<String> UTF8_ORDER = (left, right) ->
@@ -26,33 +25,52 @@ public class KnowledgeProjections {
     private static final Pattern SIGNED_PARAM = Pattern.compile(
             "(?i)(?:^|&(?:amp;)?)(?:x-oss-signature|ossaccesskeyid|x-amz-signature|signature)=[^&]");
 
+    /**
+     * 提供给索引执行方的稳定投影。
+     *
+     * @param hash 规范化投影的 SHA-256 摘要
+     * @param fields 脱敏后的索引字段
+     */
     public record Projection(
             byte[] hash,
 
             Map<String, Object> fields) {
+        /**
+         * 以十六进制表示投影指纹。
+         *
+         * @return 小写十六进制 SHA-256 字符串
+         */
         public String hex() {
             return HexFormat.of().formatHex(hash);
         }
     }
 
     private final DocumentKnowledgeSource documentKnowledgeSource;
-    private final BlogKnowledgeSource blogKnowledgeSource;
-    private final ProfileKnowledgeSource profileKnowledgeSource;
 
-    public KnowledgeProjections(DocumentKnowledgeSource documentKnowledgeSource, BlogKnowledgeSource blogKnowledgeSource,
-                                ProfileKnowledgeSource profileKnowledgeSource) {
+    private final BlogKnowledgeSource blogKnowledgeSource;
+
+    /**
+     * 装配文档和博客发布元数据读取接口。
+     *
+     * @param documentKnowledgeSource 文档授权状态及正式正文来源
+     * @param blogKnowledgeSource 博客公开引用元数据来源
+     */
+    public KnowledgeProjections(DocumentKnowledgeSource documentKnowledgeSource, BlogKnowledgeSource blogKnowledgeSource) {
         this.documentKnowledgeSource = documentKnowledgeSource;
         this.blogKnowledgeSource = blogKnowledgeSource;
-        this.profileKnowledgeSource = profileKnowledgeSource;
     }
 
-    public Projection read(KnowledgeSourceType type, long id) {
-        if (type == KnowledgeSourceType.DOCUMENT) {
-            var access = documentKnowledgeSource.access(id);
-            return access == null || !access.indexable() ? null
-                    : document(documentKnowledgeSource.formal(id), blogKnowledgeSource.metadata(id));
-        }
-        return profile(profileKnowledgeSource.profile(id));
+    /**
+     * 读取索引投影。文档须符合当前索引资格并有完整的正式正文。
+     *
+     * @param id 文档 ID
+     * @return 当前可索引投影，来源不存在或无法构建投影时为空
+     */
+    public Projection read(long id) {
+        // 先验证文档索引资格，再读取正式正文和博客发布元数据。
+        var access = documentKnowledgeSource.access(id);
+        return access == null || !access.indexable() ? null
+                : document(documentKnowledgeSource.formal(id), blogKnowledgeSource.metadata(id));
     }
 
     static Projection document(DocumentKnowledgeSource.Formal formal, BlogKnowledgeSource.Metadata blog) {
@@ -64,6 +82,7 @@ public class KnowledgeProjections {
         add(fields, "title", formal.title());
         add(fields, "summary", formal.summary());
         add(fields, "markdown", formal.markdown());
+        // 按 UTF-8 字节序去重排序标签，使指纹不受底层查询顺序影响。
         fields.put("tags", formal.tags().stream()
                 .map(KnowledgeProjections::stableText)
                 .distinct()
@@ -76,25 +95,6 @@ public class KnowledgeProjections {
             }
         }
         return new Projection(hash(fields), Map.copyOf(fields));
-    }
-
-    static Projection profile(ProfileKnowledgeSource.Profile profile) {
-        if (profile == null) {
-            return null;
-        }
-        Map<String, Object> fields = new TreeMap<>(UTF8_ORDER);
-        addProfile(fields, "displayName", profile.displayName());
-        addProfile(fields, "email", profile.email());
-        addProfile(fields, "githubUrl", profile.githubUrl());
-        addProfile(fields, "headline", profile.headline());
-        addProfile(fields, "intro", profile.intro());
-        return new Projection(hash(fields), Map.copyOf(fields));
-    }
-
-    private static void addProfile(Map<String, Object> fields, String key, String value) {
-        if (value != null && !value.isBlank()) {
-            add(fields, key, value);
-        }
     }
 
     private static void add(Map<String, Object> fields, String key, String value) {
@@ -218,6 +218,7 @@ public class KnowledgeProjections {
     }
 
     static byte[] hash(Map<String, Object> fields) {
+        // 对稳定的 JSON 字段顺序与编码计算摘要，使同一投影得到相同指纹。
         try {
             return MessageDigest.getInstance("SHA-256").digest(canonical(fields).getBytes(StandardCharsets.UTF_8));
         } catch (NoSuchAlgorithmException failure) {

@@ -1,7 +1,9 @@
 package dev.amai.portfolio.knowledge.api;
 
+/** 队列和内部接口使用的知识源类型。来源 ID 在各自的类型内唯一。 */
 public enum KnowledgeSourceType {
-    DOCUMENT(1), PROFILE(2);
+    /** 文档的正式正文及其发布元数据。 */
+    DOCUMENT(1);
 
     private final int code;
 
@@ -9,6 +11,11 @@ public enum KnowledgeSourceType {
         this.code = code;
     }
 
+    /**
+     * 返回存储和内部接口使用的稳定编码。
+     *
+     * @return 当前枚举项的编码
+     */
     public int code() {
         return code;
     }

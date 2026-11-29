@@ -63,7 +63,8 @@ springdoc:
     enabled: true
   swagger-ui:
     enabled: true
-  paths-to-exclude: /internal/**
+    url: /v3/api-docs
+    urls-primary-name: public
 
 site-guide:
   ai-base-url: ${SITE_GUIDE_AI_BASE_URL:http://127.0.0.1:9344}
@@ -76,7 +77,7 @@ knowledge:
     start: ${KNOWLEDGE_OFF_PEAK_START:02:00}
     end: ${KNOWLEDGE_OFF_PEAK_END:05:00}
   auth:
-    cache-ttl: ${KNOWLEDGE_AUTH_CACHE_TTL:PT12H}
+    cache-ttl: ${KNOWLEDGE_AUTH_CACHE_TTL:PT60S}
 
 portfolio:
   media:
