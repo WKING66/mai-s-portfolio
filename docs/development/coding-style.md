@@ -54,7 +54,7 @@ public record ExampleRequest(
 
 ### 渐进式 `record` 替换
 
-- 新增 DTO、VO、Request、Response 强制使用 `record`。
+- 新增 DTO、VO、Request、Response 强制使用 `record`。例外：必须继承 `common.PageRequest` 的分页请求（如 `ContentListRequest`）保留普通类，因为 `record` 不能继承基类，改为组合会改变现有平铺的查询参数契约，同时仍须遵守分页复用与不复制分页字段的规则。
 - 因需求修改旧 DTO 时，若不依赖 Setter 或无参构造，顺手改为 `record`。
 - 废弃的旧 DTO 直接删除，不保留兼容副本。
 
