@@ -9,7 +9,7 @@
 ## 开发前必读
 
 - [意图对齐、执行边界与沟通交付规范](docs/development/agent-collaboration.md) — 问题对齐、关键选择确认、自主推进边界、最小结果验证、范围重对齐与可独立阅读的沟通交付要求。
-- [Git 协作与分级验证规范](docs/development/git-workflow.md) — 分支准备、提交与 PR 交付、独立子 Agent 自审、发布及 V0–V3 分级验证。
+- [Git 协作与分级验证规范](docs/development/git-workflow.md) — 分支准备、提交与 PR 交付、每个功能 PR 一次异构独立审查、发布及 V0–V3 分级验证。
 - [后端编码规范](docs/development/coding-style.md) — 后端代码组织、Java 排版、中文业务注释与持久化；修改后端前完整阅读，交付前对照差异。
 - [前端编码规范](docs/development/frontend-coding-style.md) — Nuxt 分层、编辑会话、交互性能与测试；修改前端前完整阅读，交付前对照差异。
 
