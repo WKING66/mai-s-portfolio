@@ -52,6 +52,12 @@ public record ExampleRequest(
 
 上述排版是强制标准，包括未加注解的字段和单字段 record。不得把多个字段压回同一行，也不得用切换为普通 Bean 来规避 record 排版。
 
+### 渐进式 `record` 替换
+
+- 新增 DTO、VO、Request、Response 强制使用 `record`。
+- 因需求修改旧 DTO 时，若不依赖 Setter 或无参构造，顺手改为 `record`。
+- 废弃的旧 DTO 直接删除，不保留兼容副本。
+
 ## 依赖与变量命名
 
 - 所有 Service/Mapper 类型的字段、构造器参数和局部引用使用明确的 xxxService/xxxMapper：blogService、documentMapper、userAccountMapper。禁止用 blogs、versions、mapper 等集合式或泛称表示依赖。
@@ -110,7 +116,7 @@ public void publishBlog(Long blogId) {
 
 涉及数据库、OSS、Redis、缓存、上传或凭据失效时，说明实际事务边界、锁的持有与释放条件、外部副作用及失败后的真实补偿。数据库回滚无法撤销 OSS 写入。存在补偿时写明执行方与触发条件，注释与现有实现一致。
 
-重要公共方法使用 JavaDoc 说明职责、关键参数约束、返回语义和主要失败边界。注释使用草稿、正式正文、发布、下架等当前业务术语，实现改变时同步更新。避免把测试编号、空泛的「幂等处理」或显而易见的赋值当作业务解释。
+所有跨模块接口与核心组件使用中文 JavaDoc 说明职责、契约前置条件（调用方必须满足的条件）、参数与返回值语义，并附简短示例；主要失败边界一并写明。注释使用草稿、正式正文、发布、下架等当前业务术语，实现改变时同步更新。避免把测试编号、空泛的「幂等处理」或显而易见的赋值当作业务解释。
 
 ### 结构与审核
 
