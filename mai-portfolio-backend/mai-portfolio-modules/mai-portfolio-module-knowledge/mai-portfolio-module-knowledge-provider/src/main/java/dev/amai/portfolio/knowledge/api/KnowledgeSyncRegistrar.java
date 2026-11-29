@@ -2,5 +2,16 @@ package dev.amai.portfolio.knowledge.api;
 
 /** 调用方在来源写事务中持有主行锁。 */
 public interface KnowledgeSyncRegistrar {
+    /**
+     * 登记知识源变更对应的索引同步目标。
+     * 调用方必须在已有的源记录写事务（{@code MANDATORY}）中持有源记录行锁直至事务结束
+     * 使目标投影快照和队列状态与本次源记录变更保持一致。
+     *
+     * @param source 知识源类型
+     * @param id 源记录 ID
+     * @param mode 构建任务的调度模式
+     * @param purge 是否要求彻底清除向量数据
+     * @param changed 源记录是否发生变更
+     */
     void register(KnowledgeSourceType source, long id, KnowledgeBuildMode mode, boolean purge, boolean changed);
 }
