@@ -476,7 +476,7 @@ def test_store_reuses_concurrently_committed_build_in_another_space(isolated_sto
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
 
-def test_atomic_activation_races_and_reconcile(isolated_store) -> None:
+def test_atomic_activation_races(isolated_store) -> None:
     async def scenario() -> None:
         space = ModelRouting.embedding_space(CANDIDATE)
         chunks = [
@@ -501,7 +501,6 @@ def test_atomic_activation_races_and_reconcile(isolated_store) -> None:
             )
             with pytest.raises(StaleSequenceError):
                 await store.apply(claim(3, source_id=44), space, chunks)
-            assert (await store.reconcile_source(claim(4, action=2, source_id=44), False)).matches
             assert await store.apply(claim(5, source_id=44), space, chunks) == 2
             async with store.engine.begin() as session:
                 # 第二个块写入失败，状态指针和同语句首块都必须回滚。
@@ -512,20 +511,10 @@ def test_atomic_activation_races_and_reconcile(isolated_store) -> None:
                 """), {"digest": chunks[1].chunk.content_hash, "space": space.space_key})
             with pytest.raises(IntegrityError):
                 await store.apply(claim(6, source_id=44), space, chunks)
-            assert (await store.reconcile_source(claim(5, source_id=44), True)).matches
             async with store.engine.begin() as session:
                 assert await session.scalar(text("""
                     SELECT count(*) FROM knowledge_chunk WHERE source_id=44 AND change_seq=6
                 """)) == 1
-                await session.execute(text("""
-                    UPDATE knowledge_chunk SET chunk_text=NULL, embedding=NULL, cleared_at=now()
-                    WHERE source_id=44 AND change_seq=5 AND ordinal=1
-                """))
-            result = await store.reconcile_source(claim(5, source_id=44), True)
-            assert result.quarantined and result.local_seq == 5 and not result.matches
-            assert await store.retrieve(query=EmbeddingResult(space.vector([1, 0]), space)) == []
-            with pytest.raises(KnowledgeValidationError):
-                await store.apply(claim(5, source_id=44), space, chunks)
 
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 

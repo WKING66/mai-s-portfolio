@@ -1,4 +1,4 @@
-"""在 PostgreSQL 中保存知识版本与向量，提供幂等写入、候选检索和来源对账。"""
+"""在 PostgreSQL 中保存知识版本与向量，提供幂等写入和候选检索。"""
 
 from dataclasses import dataclass
 from typing import cast as type_cast
@@ -15,10 +15,8 @@ from sqlalchemy import (
     any_,
     cast,
     column,
-    false,
     func,
     literal,
-    null,
     select,
     update,
 )
@@ -55,16 +53,6 @@ class Evidence:
     source: SourceVersion
     ordinal: int
     text: str
-
-
-@dataclass(frozen=True, slots=True)
-class Reconciliation:
-    """记录本地与 Java 的来源水位、状态是否匹配及本次是否隔离了损坏载荷。"""
-
-    local_seq: int | None
-    java_seq: int
-    matches: bool
-    quarantined: bool
 
 
 def _source_match(
@@ -354,69 +342,3 @@ class KnowledgeStore:
             Evidence(SourceVersion(source_type=s, source_id=i, change_seq=v), ordinal, type_cast(str, content))
             for s, i, v, ordinal, content in rows
         ]
-
-    async def reconcile_source(self, authoritative: SourceVersion, active: bool) -> Reconciliation:
-        """依据 Java 的权威版本和活动状态对账，必要时原子隔离损坏载荷。
-
-        返回本地水位、Java 水位、匹配结果和隔离标记。来源不存在时本地水位为 None，
-        单纯水位或活动状态不匹配时只返回差异，数据库错误向上抛出并回滚事务。
-        """
-        state_source = _source_match(KnowledgeSourceState, authoritative)
-        chunk_source = _source_match(KnowledgeChunk, authoritative)
-        async with self.engine.begin() as connection:
-            # 1. 孤块先按其最高序号补停用状态，再锁定来源行，与同步使用同一锁顺序。
-            orphan = (
-                select(
-                    literal(authoritative.source_type, SmallInteger), literal(authoritative.source_id, BigInteger),
-                    func.max(KnowledgeChunk.change_seq), false(), null(), literal(0),
-                )
-                .where(*chunk_source)
-                .having(func.count() > 0)
-            )
-            inserted = await connection.scalar(
-                insert(KnowledgeSourceState)
-                .from_select([
-                    KnowledgeSourceState.source_type, KnowledgeSourceState.source_id,
-                    KnowledgeSourceState.change_seq, KnowledgeSourceState.is_active,
-                    KnowledgeSourceState.space_key, KnowledgeSourceState.chunk_count,
-                ], orphan)
-                .on_conflict_do_nothing(
-                    index_elements=[KnowledgeSourceState.source_type, KnowledgeSourceState.source_id]
-                )
-                .returning(KnowledgeSourceState.change_seq)
-            )
-            current = (await connection.execute(
-                select(
-                    KnowledgeSourceState.change_seq, KnowledgeSourceState.is_active,
-                    KnowledgeSourceState.chunk_count, KnowledgeSourceState.space_key,
-                )
-                .where(*state_source)
-                .with_for_update()
-            )).one_or_none()
-            if current is None:
-                return Reconciliation(None, authoritative.change_seq, False, False)
-
-            # 2. 核对当前代的顺序、数量和空间，并检查是否有超出水位的载荷。
-            rows = (await connection.execute(
-                select(KnowledgeChunk.change_seq, KnowledgeChunk.ordinal, KnowledgeChunk.space_key)
-                .where(*chunk_source, KnowledgeChunk.cleared_at.is_(None))
-                .order_by(KnowledgeChunk.ordinal)
-            )).all()
-            live = [(row.ordinal, row.space_key) for row in rows if row.change_seq == current.change_seq]
-            corrupt = (
-                inserted is not None
-                or any(row.change_seq > current.change_seq for row in rows)
-                or live != [(ordinal, current.space_key) for ordinal in range(current.chunk_count)]
-            )
-            if corrupt:
-                # 3. 保留已见的最高水位并清空载荷，防止旧任务重放重新暴露内容。
-                watermark = max([current.change_seq, *(row.change_seq for row in rows)])
-                await connection.execute(
-                    update(KnowledgeSourceState)
-                    .where(*state_source)
-                    .values(change_seq=watermark, is_active=False, space_key=None, chunk_count=0)
-                )
-                await self._clear(connection, authoritative, 0)
-                return Reconciliation(watermark, authoritative.change_seq, False, True)
-            matches = current.change_seq == authoritative.change_seq and current.is_active == active
-            return Reconciliation(current.change_seq, authoritative.change_seq, matches, False)
