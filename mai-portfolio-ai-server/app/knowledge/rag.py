@@ -1,3 +1,5 @@
+"""为聊天选择知识检索路径，返回经 Java 复核授权的来源切块。"""
+
 import asyncio
 import logging
 import re
@@ -12,25 +14,17 @@ from app.knowledge.store import Evidence, KnowledgeStore
 from app.provider.model_routing import Candidate, ModelRouting
 
 logger = logging.getLogger(__name__)
-QuestionRoute = Literal["direct", "profile", "semantic"]
+QuestionRoute = Literal["direct", "semantic"]
 
 
 def route_question(question: str) -> QuestionRoute:
+    """根据问题文本选择直接回答或文档语义检索。"""
     normalized = re.sub(r"[\s?!？！。,.，]+", " ", question.casefold()).strip()
     if normalized in {
         "你好", "您好", "嗨", "谢谢", "在吗", "你是谁", "你是什么模型", "介绍一下你自己",
         "hi", "hello", "hey", "thanks", "who are you", "what model are you",
     }:
         return "direct"
-    if re.search(
-        r"(?:站长|作者|博主)(?:的)?(?:是谁|个人简介|简介|自我介绍|个人介绍|邮箱|联系方式|怎么联系|联系|github)"
-        r"|(?:站长|作者|博主).{0,4}(?:是谁|简介|邮箱|联系方式|怎么联系|github)"
-        r"|(?:介绍(?:一下|下)?|怎么联系|联系)(?:一下|下)?(?:站长|作者|博主)"
-        r"|(?:who is (?:the )?(?:owner|author)(?! of\b)|contact (?:the )?(?:owner|author)\b)"
-        r"|(?:owner|author)(?:'s)? (?:profile|bio|email|github)",
-        normalized,
-    ):
-        return "profile"
     return "semantic"
 
 
@@ -38,10 +32,14 @@ async def retrieve_knowledge(
     store: KnowledgeStore, routing: ModelRouting, candidates: list[Candidate],
     route: QuestionRoute, question: str,
 ) -> list[Evidence]:
-    if route == "profile":
-        return await store.retrieve(profile=True)
+    """按 route 从 store 获取本地候选，语义检索使用 question 与模型候选。
+
+    语义检索需要与活动文档兼容的向量空间，无匹配时返回空列表。
+    模型或数据库异常向上抛出。返回的候选须经 Java 授权后才能使用。
+    """
     if route == "direct" or not candidates:
         return []
+    # 只调用能与当前活动切块比较距离的模型，避免跨向量空间检索。
     live = await store.live_spaces()
     matched = [
         candidate for candidate, space in routing.embedding_options(candidates) if space.space_key in live
@@ -53,18 +51,26 @@ async def retrieve_knowledge(
 
 @dataclass(frozen=True, slots=True)
 class VerifiedEvidence:
+    """通过版本及公开授权复核的切块，附 Java 确认的标题与可选 slug。"""
+
     evidence: Evidence
     title: str
     slug: str | None
 
 
 async def validate_knowledge(client: KnowledgeClient, candidates: list[Evidence]) -> list[VerifiedEvidence]:
+    """批量核验本地候选的当前版本和权限，保持通过复核的原检索顺序。
+
+    候选须落在 Java 批量授权上限内。缺失、重复、拒绝、版本过期或缺标题的结果均被丢弃，
+    客户端异常向上抛出，由调用方丢弃本轮所有候选。
+    """
     if not candidates:
         return []
     sources = {item.source.key: item.source for item in candidates}
     authorized: dict[tuple[int, int, int], Authorization] = {}
     seen: set[tuple[int, int, int]] = set()
     for item in await client.validate(list(sources.values())):
+        # 同一版本的重复响应视为歧义，即使其中一条明确许可也丢弃。
         if item.key in seen:
             authorized.pop(item.key, None)
         elif item.authorized and item.current_change_seq == item.change_seq and item.title:
@@ -79,6 +85,7 @@ async def validate_knowledge(client: KnowledgeClient, candidates: list[Evidence]
 
 
 def log_stage(request_id: UUID | None, stage: str, started: float, outcome: str) -> None:
+    """用单调时钟起点记录请求的阶段、耗时和结果分类，无返回值。"""
     logger.info(
         "knowledge_stage requestId=%s stage=%s elapsedMs=%.1f outcome=%s",
         request_id, stage, (monotonic() - started) * 1000, outcome,
@@ -87,6 +94,8 @@ def log_stage(request_id: UUID | None, stage: str, started: float, outcome: str)
 
 @dataclass(frozen=True, slots=True)
 class KnowledgeRag:
+    """编排聊天知识检索和授权复核，故障时让聊天继续走原回答路径。"""
+
     store: KnowledgeStore
     client: KnowledgeClient
     candidates: Callable[[], Awaitable[list[Candidate]]]
@@ -94,6 +103,11 @@ class KnowledgeRag:
     async def evidence(
         self, routing: ModelRouting, question: str, request_id: UUID | None,
     ) -> list[VerifiedEvidence]:
+        """对 question 获取可进入模型上下文的授权证据，request_id 用于关联阶段日志。
+
+        检索超时、检索或授权失败时返回空列表，任务取消向上抛出。
+        """
+        # 1. 先选路，再在两秒预算内获取本地候选。仅语义检索需要读取模型配置。
         route = route_question(question)
         started = monotonic()
         try:
@@ -106,6 +120,7 @@ class KnowledgeRag:
         log_stage(request_id, "retrieve", started, "found" if retrieved else "empty")
         if not retrieved:
             return []
+        # 2. Java 复核当前来源可见性和变更序号，通过后才将切块交给聊天侧。
         started = monotonic()
         try:
             verified = await validate_knowledge(self.client, retrieved)

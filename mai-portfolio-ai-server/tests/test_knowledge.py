@@ -9,12 +9,13 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
 from psycopg import Connection, sql
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
@@ -50,16 +51,131 @@ def future_lease(seconds: int = 120) -> str:
 
 
 def claim(
-    seq: int, projection: dict[str, object] | None = None, *,
-    action: int = 1, source_type: int = 1, source_id: int = 42,
+    seq: int, projection: dict[str, object] | None = None, *, action: int = 1, source_id: int = 42,
 ) -> Claim:
     return Claim.model_validate({
-        "queueId": seq, "sourceType": source_type, "sourceId": source_id, "changeSeq": seq,
+        "queueId": seq, "sourceType": 1, "sourceId": source_id, "changeSeq": seq,
         "action": action, "buildMode": 1, "leaseToken": str(uuid4()),
         "leaseUntil": future_lease(), "attemptCount": 1,
         "projectionHash": projection_hash(projection) if projection is not None else None,
         "projection": projection,
     })
+
+
+def java_response(
+    data: dict[str, object] | None, *, status: int = 200, code: str = "OK", message: str = "成功",
+) -> httpx.Response:
+    return httpx.Response(status, json={"code": code, "message": message, "data": data, "details": []})
+
+
+@pytest.mark.parametrize(("envelope", "error_field"), [
+    ({"code": "UNAVAILABLE", "message": "Unavailable", "data": {"claims": []}, "details": []}, "code"),
+    ({"code": "OK", "message": "成功", "details": []}, "data"),
+    ({"code": "OK", "message": "成功", "data": None, "details": []}, "data"),
+    ({"code": "OK", "message": "成功", "data": {}, "details": []}, "claims"),
+    ({"code": "OK", "data": {"claims": [], "nextDueAt": "2026-11-29T12:00:00"}}, "nextDueAt"),
+])
+def test_claim_rejects_invalid_java_response(envelope: dict[str, object], error_field: str) -> None:
+    async def scenario() -> None:
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=envelope))
+        async with httpx.AsyncClient(transport=transport) as backend:
+            client = KnowledgeClient(backend, "http://java", TOKEN)
+            with pytest.raises(ValidationError) as rejected:
+                await client.claim("test-worker")
+            assert rejected.value.errors()[0]["loc"] == (error_field,)
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+def test_claim_rejects_legacy_source_type() -> None:
+    async def scenario() -> None:
+        work = claim(1, document("body")).model_dump(mode="json")
+        response = java_response({"claims": [{**work, "sourceType": 2}]})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as backend:
+            client = KnowledgeClient(backend, "http://java", TOKEN)
+            with pytest.raises(ValidationError) as rejected:
+                await client.claim("test-worker")
+            assert rejected.value.errors()[0]["loc"] == ("claims", 0, "sourceType")
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+@pytest.mark.parametrize("status", [401, 403, 409, 429, 503])
+def test_knowledge_client_preserves_http_status_errors(status: int) -> None:
+    async def scenario() -> None:
+        response = java_response(None, status=status, code="REJECTED", message="Rejected")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as backend:
+            client = KnowledgeClient(backend, "http://java", TOKEN)
+            with pytest.raises(httpx.HTTPStatusError) as rejected:
+                await client.renew(claim(1))
+            assert rejected.value.response.status_code == status
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+@pytest.mark.parametrize(("status", "next_due_in", "expected_delay"), [
+    pytest.param(401, None, None, id="unauthorized"),
+    pytest.param(403, None, None, id="forbidden"),
+    pytest.param(400, None, 2, id="bad-request-retries"),
+    pytest.param(503, None, 2, id="unavailable-retries"),
+    pytest.param(200, None, 2, id="no-due-time"),
+    pytest.param(200, -10, 2, id="overdue"),
+    pytest.param(200, 10, 10, id="upcoming"),
+    pytest.param(200, 120, 30, id="capped"),
+])
+def test_worker_poll_wait_and_auth_failure(
+    status: int, next_due_in: int | None, expected_delay: float | None,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        requests: list[str] = []
+        delays: list[float] = []
+
+        def java(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.path)
+            response_status = status if len(requests) == 1 else 401
+            if response_status != 200:
+                return java_response(None, status=response_status, code="REJECTED")
+            data: dict[str, object] = {"claims": []}
+            if next_due_in is not None:
+                data["nextDueAt"] = future_lease(next_due_in)
+            return java_response(data)
+
+        async def sleep(delay: float) -> None:
+            assert not delays, "Worker kept polling after the authentication rejection."
+            delays.append(delay)
+
+        async def candidates() -> list[Candidate]:
+            raise AssertionError("An empty poll cannot start a build.")
+
+        monkeypatch.setattr(worker_module, "asyncio", SimpleNamespace(sleep=sleep))
+        engine = create_database("postgresql://unused@localhost/unused", "knowledge_poll_test")
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(java)) as backend:
+                worker = KnowledgeWorker(
+                    KnowledgeClient(backend, "http://java", TOKEN), KnowledgeStore(engine),
+                    ModelRouting(backend), candidates, lambda: 0, threshold=4, poll_seconds=2,
+                )
+                await worker.run()
+        finally:
+            await engine.dispose()
+
+        path = "/internal/v1/knowledge/sync/claims"
+        if expected_delay is None:
+            assert requests == [path]
+            assert delays == []
+        else:
+            assert requests == [path, path]
+            assert delays == [pytest.approx(expected_delay, abs=0.25)]
+        auth_status = status if expected_delay is None else 401
+        assert [record.message for record in caplog.records if record.levelno == logging.ERROR] == [
+            f"knowledge_sync_auth_failed status={auth_status}",
+        ]
+        assert [record.message for record in caplog.records if record.levelno == logging.WARNING] == (
+            [f"knowledge_sync_poll_failed status={status}"] if status in (400, 503) else []
+        )
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
 
 @pytest.fixture
@@ -111,8 +227,8 @@ def test_canonical_projection_and_chunks() -> None:
     assert projection_hash(wire) == hashlib.sha256(reference.encode()).hexdigest()
     with pytest.raises(KnowledgeValidationError):
         projection_hash({"numeric": {"weight": 1.0}})
-    original = projection_chunks(1, 42, document("甲\r\n\r\n乙\n\n丙"))
-    reordered = projection_chunks(1, 42, document("丙\n\n乙\n\n乙\n\n甲"))
+    original = projection_chunks(42, document("甲\r\n\r\n乙\n\n丙"))
+    reordered = projection_chunks(42, document("丙\n\n乙\n\n乙\n\n甲"))
     assert [chunk.ordinal for chunk in reordered] == list(range(4))
     assert original[1].text == "标题\n\n乙"
     assert [chunk.content_hash for chunk in reordered] == [
@@ -195,8 +311,8 @@ def test_reuse_retention_revocation_and_collision(isolated_store) -> None:
             operation = request.url.path.rsplit("/", 1)[-1]
             callbacks.append((operation, json.loads(request.content)))
             if operation == "fail":
-                return httpx.Response(200, json={"status": "terminal", "attemptCount": 1})
-            return httpx.Response(200, json={"status": "completed", "alreadyApplied": False})
+                return java_response({"status": "terminal", "attemptCount": 1})
+            return java_response({"status": "completed", "alreadyApplied": False})
 
         async def candidates() -> list[Candidate]:
             return [current]
@@ -276,7 +392,7 @@ def test_worker_reclaims_committed_build_without_routing(isolated_store, route_c
             completions.append(json.loads(request.content))
             if len(completions) == 1:
                 raise httpx.ConnectError("Completion callback unavailable.")
-            return httpx.Response(200, json={"status": "completed", "alreadyApplied": False})
+            return java_response({"status": "completed", "alreadyApplied": False})
 
         async with isolated_store() as store, httpx.AsyncClient(
             transport=httpx.MockTransport(lambda request: embed_response(request, batches)),
@@ -345,7 +461,7 @@ def test_store_reuses_concurrently_committed_build_in_another_space(isolated_sto
     async def scenario() -> None:
         projection = document("a\n\nb")
         work = claim(1, projection)
-        chunks = projection_chunks(work.source_type, work.source_id, projection)
+        chunks = projection_chunks(work.source_id, projection)
         first = ModelRouting.embedding_space(CANDIDATE)
         second = ModelRouting.embedding_space(replace(CANDIDATE, model_revision=3))
         async with isolated_store() as store:
@@ -365,7 +481,7 @@ def test_atomic_activation_races_and_reconcile(isolated_store) -> None:
         space = ModelRouting.embedding_space(CANDIDATE)
         chunks = [
             PreparedChunk(chunk, space.vector([1, 0]))
-            for chunk in projection_chunks(1, 42, document("a\n\nb"))
+            for chunk in projection_chunks(42, document("a\n\nb"))
         ]
         async with isolated_store() as store:
             first = claim(1, source_id=44)
@@ -420,8 +536,8 @@ def test_worker_renews_while_waiting_and_withdrawal_bypasses_load(isolated_store
     monkeypatch.setattr(worker_module, "YIELD_INTERVAL", 0.01)
 
     async def scenario() -> None:
-        work = claim(1, {"displayName": "Owner", "intro": "Public profile"}, source_type=2, source_id=48)
-        withdrawal = claim(2, action=3, source_type=2, source_id=48)
+        work = claim(1, document("公开文档"))
+        withdrawal = claim(2, action=3)
         batches: list[list[str]] = []
         renewed = asyncio.Event()
         active = 4
@@ -432,15 +548,15 @@ def test_worker_renews_while_waiting_and_withdrawal_bypasses_load(isolated_store
             op = request.url.path.rsplit("/", 1)[-1]
             operations.append(op)
             if op == "claims":
-                assert body == {"workerId": "test-worker", "limit": 1, "sourceTypes": [1, 2]}
-                return httpx.Response(200, json={"claims": [work.model_dump(mode="json")]})
-            assert body["sourceType"] == 2 and body["sourceId"] == 48
+                assert body == {"workerId": "test-worker", "limit": 1, "sourceTypes": [1]}
+                return java_response({"claims": [work.model_dump(mode="json")]})
+            assert body["sourceType"] == 1 and body["sourceId"] == 42
             if op == "renew":
                 expected = {1: work, 2: withdrawal}[body["changeSeq"]]
                 assert body["leaseToken"] == str(expected.lease_token)
                 renewed.set()
-                return httpx.Response(200, json={"leaseUntil": future_lease()})
-            return httpx.Response(200, json={"status": "completed", "alreadyApplied": False})
+                return java_response({"leaseUntil": future_lease()})
+            return java_response({"status": "completed", "alreadyApplied": False})
 
         async def candidates() -> list[Candidate]:
             return [CANDIDATE]
@@ -450,7 +566,7 @@ def test_worker_renews_while_waiting_and_withdrawal_bypasses_load(isolated_store
         ) as provider, httpx.AsyncClient(transport=httpx.MockTransport(java)) as backend:
             client = KnowledgeClient(backend, "http://java", TOKEN)
             received = await client.claim("test-worker")
-            assert received == work
+            assert received.claims == [work]
             worker = KnowledgeWorker(
                 client, store, ModelRouting(provider), candidates, lambda: active,
                 threshold=4, poll_seconds=1,
@@ -460,23 +576,24 @@ def test_worker_renews_while_waiting_and_withdrawal_bypasses_load(isolated_store
             assert batches == [] and not task.done()
             active = 0
             await asyncio.wait_for(task, 1)
-            assert batches == [["Owner\n\nPublic profile"]]
+            assert batches == [["标题\n\n公开文档"]]
             active = 4
             await asyncio.wait_for(worker.handle(withdrawal), 1)
             assert operations.count("complete") == 2
-            assert await store.retrieve(profile=True) == []
+            space = ModelRouting.embedding_space(CANDIDATE)
+            assert await store.retrieve(query=EmbeddingResult(space.vector([1, 0]), space)) == []
 
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
 
 def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.LogCaptureFixture) -> None:
     assert route_question("你是谁？") == "direct"
-    assert route_question("介绍一下站长") == "profile"
-    assert route_question("站长的邮箱是什么") == "profile"
+    assert route_question("介绍一下站长") == "semantic"
+    assert route_question("站长的邮箱是什么") == "semantic"
     assert route_question("作者介绍的 PostgreSQL 索引怎么做的") == "semantic"
     assert route_question("博主在博客里介绍过 Docker 吗") == "semantic"
     assert route_question("who is the author of this PostgreSQL article?") == "semantic"
-    assert route_question("who is the author?") == "profile"
+    assert route_question("who is the author?") == "semantic"
     assert route_question("站内项目的数据库设计") == "semantic"
     caplog.set_level(logging.INFO, logger="app.knowledge.rag")
 
@@ -521,12 +638,12 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             if mode == "retry" and seen == 1:
                 raise httpx.ConnectError("transient")
             item = items[0]
-            assert item["sourceId"] == (52 if mode == "profile" else 50)
-            return httpx.Response(200, json={"items": [{
+            assert item["sourceType"] == 1 and item["sourceId"] == 50
+            return java_response({"items": [{
                 **item, "authorized": mode != "withdrawn",
                 "currentChangeSeq": 2 if mode in {"withdrawn", "stale"} else 1,
                 "title": "确认标题", "slug": "verified-slug",
-            }]})
+            }]}, code="UNAVAILABLE" if mode == "invalid-envelope" else "OK")
 
         async with isolated_store() as store, httpx.AsyncClient(
             transport=httpx.MockTransport(provider),
@@ -534,16 +651,28 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             async def candidates() -> list[Candidate]:
                 return [CANDIDATE]
 
-            async def add(source_id, source_type, data, embedding_space, vector):
+            async def add(source_id, data, embedding_space, vector):
                 await store.apply(
-                    claim(1, source_type=source_type, source_id=source_id), embedding_space,
+                    claim(1, source_id=source_id), embedding_space,
                     [PreparedChunk(chunk, embedding_space.vector(vector)) for chunk in
-                     projection_chunks(source_type, source_id, data)],
+                     projection_chunks(source_id, data)],
                 )
 
-            await add(50, 1, {"documentId": 50, "title": "Doc", "markdown": "verified-body", "tags": []}, space, [1, 0])
-            await add(51, 1, {"documentId": 51, "title": "Other", "markdown": "wrong-space", "tags": []}, other, [1, 0, 0])
-            await add(52, 2, {"displayName": "Owner", "intro": "profile-body"}, other, [1, 0, 0])
+            await add(50, {"documentId": 50, "title": "Doc", "markdown": "verified-body", "tags": []}, space, [1, 0])
+            await add(51, {"documentId": 51, "title": "Other", "markdown": "wrong-space", "tags": []}, other, [1, 0, 0])
+            async with store.engine.begin() as connection:
+                await connection.execute(text("""
+                    INSERT INTO knowledge_source_state
+                      (source_type, source_id, change_seq, is_active, space_key, chunk_count)
+                    SELECT 2, source_id, change_seq, is_active, space_key, chunk_count
+                    FROM knowledge_source_state WHERE source_type=1 AND source_id=50
+                """))
+                await connection.execute(text("""
+                    INSERT INTO knowledge_chunk
+                      (source_type, source_id, change_seq, ordinal, content_hash, space_key, chunk_text, embedding)
+                    SELECT 2, source_id, change_seq, ordinal, content_hash, space_key, chunk_text, embedding
+                    FROM knowledge_chunk WHERE source_type=1 AND source_id=50
+                """))
             routing = ModelRouting(model_http)
             rag = KnowledgeRag(store, KnowledgeClient(java_http, "http://java", TOKEN), candidates)
             chat_candidate = replace(CANDIDATE, model_id=10, model_key="chat", config={})
@@ -561,19 +690,20 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             assert events == ["embed", "validate", "validate", "generate"]
             assert all(value in prompts[-1] for value in ("verified-body", "确认标题", "verified-slug"))
             assert "wrong-space" not in prompts[-1]
-            for mode in ("timeout", "withdrawn", "stale"):
+            for mode in ("timeout", "withdrawn", "stale", "invalid-envelope"):
                 events.clear()
                 await run("继续说一下数据库设计")
                 assert events == ["embed", "validate", "generate"]
                 assert "verified-body" not in prompts[-1]
-            mode = "profile"
+            mode = "authorized"
             events.clear()
             await run("介绍一下站长")
-            assert events == ["validate", "generate"] and "profile-body" in prompts[-1]
+            assert events == ["embed", "validate", "generate"] and "verified-body" in prompts[-1]
             events.clear()
             await run("你是谁？")
             assert events == ["generate"]
             await store.apply(claim(2, action=3, source_id=50))
+            assert await store.live_spaces() == {other.space_key}
             events.clear()
             await run("数据库设计")
             assert events == ["generate"]
@@ -607,16 +737,16 @@ def test_worker_stale_sequence_409_and_renew_retry(isolated_store, monkeypatch) 
             if op == "renew":
                 renew_calls += 1
                 if renew_401:
-                    return httpx.Response(401, json={"code": "UNAUTHORIZED", "message": "bad token"})
+                    return java_response(None, status=401, code="UNAUTHORIZED", message="bad token")
                 if renew_calls == 1:
                     raise httpx.ConnectError("transient renew error")
                 renew_ok.set()
-                return httpx.Response(200, json={"leaseUntil": future_lease()})
+                return java_response({"leaseUntil": future_lease()})
             if op in {"complete", "fail"} and complete_409:
-                return httpx.Response(409, json={"code": "LEASE_EXPIRED_OR_SUPERSEDED", "message": "stale"})
+                return java_response(None, status=409, code="LEASE_EXPIRED_OR_SUPERSEDED", message="stale")
             if op == "fail":
-                return httpx.Response(200, json={"status": "retryScheduled", "attemptCount": 1})
-            return httpx.Response(200, json={"status": "completed", "alreadyApplied": False})
+                return java_response({"status": "retryScheduled", "attemptCount": 1})
+            return java_response({"status": "completed", "alreadyApplied": False})
 
         async def candidates() -> list[Candidate]:
             return [CANDIDATE]
