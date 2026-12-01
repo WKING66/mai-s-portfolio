@@ -57,11 +57,16 @@ public class OpenApiConfig {
     /** 默认文档与内部文档共用 AI 服务的 Bearer 认证方案。 */
     @Bean
     OpenApiCustomizer knowledgeBearerDocumentation() {
-        return api -> api.getComponents().addSecuritySchemes(KnowledgeController.BEARER_SCHEME,
-                new io.swagger.v3.oas.models.security.SecurityScheme()
-                        .type(io.swagger.v3.oas.models.security.SecurityScheme.Type.HTTP)
-                        .scheme("bearer")
-                        .description("使用环境配置中的 AI 服务共享令牌"));
+        return api -> {
+            if (api.getComponents() == null) {
+                api.setComponents(new Components());
+            }
+            api.getComponents().addSecuritySchemes(KnowledgeController.BEARER_SCHEME,
+                    new io.swagger.v3.oas.models.security.SecurityScheme()
+                            .type(io.swagger.v3.oas.models.security.SecurityScheme.Type.HTTP)
+                            .scheme("bearer")
+                            .description("使用环境配置中的 AI 服务共享令牌"));
+        };
     }
 
     /** 仅收录内部路径，并在该分组中声明 AI 服务使用的 Bearer 凭据。 */

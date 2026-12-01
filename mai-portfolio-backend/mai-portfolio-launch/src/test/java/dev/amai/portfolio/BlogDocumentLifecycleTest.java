@@ -328,7 +328,9 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         var claim = sync.claim(1).claims().getFirst();
         mvc.perform(completeRequest(claim, 0))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
+                .andExpect(jsonPath("$.message")
+                        .value("A build must report a positive chunk count; a cleanup must report zero"));
         mvc.perform(completeRequest(claim, 1))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.alreadyApplied").value(false));
@@ -338,7 +340,11 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
         transition(published, BlogAction.UNPUBLISH);
         var withdrawal = sync.claim(1).claims().getFirst();
-        mvc.perform(completeRequest(withdrawal, 1)).andExpect(status().isBadRequest());
+        mvc.perform(completeRequest(withdrawal, 1))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
+                .andExpect(jsonPath("$.message")
+                        .value("A build must report a positive chunk count; a cleanup must report zero"));
         jdbc.update("UPDATE knowledge_source_sync_queue SET lease_until = now() - interval '1 second' WHERE id = ?",
                 withdrawal.queueId());
         mvc.perform(completeRequest(withdrawal, 0))

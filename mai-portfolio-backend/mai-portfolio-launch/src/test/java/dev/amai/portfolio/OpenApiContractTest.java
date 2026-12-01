@@ -261,6 +261,7 @@ class OpenApiContractTest extends AuthKeyTestSupport {
         assertThat(publicPaths.propertyNames()).noneMatch(path -> path.startsWith("/internal/"));
         assertThat(publicPaths.has("/api/v1/profile")).isTrue();
         assertThat(groupedPublic.path("components").path("schemas").has("ClaimInput")).isFalse();
+        assertThat(groupedPublic.path("components").path("securitySchemes").has("knowledgeBearer")).isFalse();
 
         var internal = readSpec("/v3/api-docs/internal");
         var paths = internal.path("paths");
