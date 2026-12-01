@@ -32,7 +32,9 @@ class RegistrationRedisFlowTest extends AuthKeyTestSupport {
         String prefix = "mai-portfolio:registration-test:" + UUID.randomUUID();
         String name = "reg_" + UUID.randomUUID().toString().replace("-", "");
         String password = "test-registration-password-2026";
-        try (var first = start(prefix); var second = start(prefix)) {
+        try (var sessionState = SaTokenTestState.capture();
+                var first = start(prefix);
+                var second = start(prefix)) {
             UserAccountMapper accounts = first.getBean(UserAccountMapper.class);
             String cookie = null;
             String csrf = null;
@@ -56,7 +58,9 @@ class RegistrationRedisFlowTest extends AuthKeyTestSupport {
 
                 String invalid = "{\"username\":\"visitor\",\"encryptedPassword\":\"invalid-base64\"}";
                 assertThat(send(first, "/api/v1/auth/register", "POST", invalid, null, null).statusCode()).isEqualTo(400);
-                // 注册窗口为 3 次，跨实例的第 4 次被拒绝；不能连带锁住登录。
+                assertThat(send(second, "/api/v1/auth/register", "POST", invalid, null, null).statusCode()).isEqualTo(400);
+                assertThat(send(first, "/api/v1/auth/register", "POST", invalid, null, null).statusCode()).isEqualTo(400);
+                // 注册第 6 次跨实例触发限流，登录仍有独立额度。
                 var limitedRegistration = send(second, "/api/v1/auth/register", "POST", body, null, null);
                 assertThat(limitedRegistration.statusCode()).isEqualTo(429);
                 assertThat(json.readTree(limitedRegistration.body()).path("code").asText()).isEqualTo("RATE_LIMITED");
@@ -93,8 +97,6 @@ class RegistrationRedisFlowTest extends AuthKeyTestSupport {
                 "--spring.autoconfigure.exclude=", "--portfolio.bootstrap.enabled=false",
                 "--spring.flyway.enabled=false", "--portfolio.media.storage=local",
                 "--portfolio.security.rsa-private-key=" + privateKeyLocation(),
-                "--portfolio.security.max-login-attempts-per-client=5",
-                "--portfolio.security.max-registration-attempts-per-client=3",
                 "--portfolio.redis.key-prefix=" + prefix, "--sa-token.cookie.secure=false",
                 "--logging.file.name=" + System.getProperty("java.io.tmpdir") + "/mai-portfolio-tests/registration.log");
     }

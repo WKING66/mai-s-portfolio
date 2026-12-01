@@ -29,7 +29,9 @@ class RedisAuthFlowTest extends AuthKeyTestSupport {
     @Test
     void fixedKeyLoginAndRedisSessionWorkAcrossTwoInstances() throws Exception {
         String prefix = "mai-portfolio:auth-test:" + UUID.randomUUID();
-        try (var first = start(prefix); var second = start(prefix)) {
+        try (var sessionState = SaTokenTestState.capture();
+                var first = start(prefix);
+                var second = start(prefix)) {
             try {
                 assertThat(first.getBean(CredentialManager.class))
                     .isNotSameAs(second.getBean(CredentialManager.class));
@@ -78,7 +80,6 @@ class RedisAuthFlowTest extends AuthKeyTestSupport {
                 "--spring.autoconfigure.exclude=", "--portfolio.bootstrap.enabled=false",
                 "--spring.flyway.enabled=false", "--portfolio.media.storage=local",
                 "--portfolio.security.rsa-private-key=" + privateKeyLocation(),
-                "--portfolio.security.max-login-attempts-per-client=5",
                 "--portfolio.redis.key-prefix=" + prefix, "--sa-token.cookie.secure=true",
                 "--logging.file.name=" + System.getProperty("java.io.tmpdir") + "/mai-portfolio-tests/auth.log");
     }
