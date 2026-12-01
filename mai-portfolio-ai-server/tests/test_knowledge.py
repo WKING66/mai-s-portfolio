@@ -686,7 +686,8 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
 
             await run("站内项目的数据库设计", ["verified-slug"])
             assert events == ["embed", "validate", "validate", "generate"]
-            assert all(value in prompts[-1] for value in ("verified-body", "确认标题", "verified-slug"))
+            assert all(value in prompts[-1] for value in ("verified-body", "确认标题", '"citation": "[1]"'))
+            assert "verified-slug" not in prompts[-1]
             assert "wrong-space" not in prompts[-1]
             for mode in ("timeout", "withdrawn", "stale", "invalid-envelope"):
                 events.clear()
@@ -713,7 +714,11 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                     "documentId": source_id, "title": "Doc", "markdown": markdown, "tags": [],
                 }, space, [1, 0])
             await run("数据库设计", ["z-first", "a-second"])
-            assert "短文-65" in prompts[-1] and "private-slug" not in prompts[-1]
+            records = [json.loads(line) for line in prompts[-1].splitlines() if line.startswith("{")]
+            assert [record["citation"] for record in records[:3]] == ["[1]", "[1]", "[2]"]
+            assert records[-1]["text"].endswith("短文-65")
+            assert records[-1]["citation"] == "仅背景参考（不可输出编号或链接）"
+            assert "private-slug" not in prompts[-1]
             assert str(request_id) in caplog.text
             assert all(f"stage={stage}" in caplog.text for stage in ("retrieve", "validate", "generate"))
             assert "verified-body" not in caplog.text

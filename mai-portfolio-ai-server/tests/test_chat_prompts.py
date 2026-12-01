@@ -15,6 +15,9 @@ from pydantic import SecretStr, ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.routes.model_catalog import router
+from app.knowledge.client import SourceVersion
+from app.knowledge.rag import VerifiedEvidence
+from app.knowledge.store import Evidence
 from app.provider.model_routing import Candidate, ModelRouting
 from app.service.prompt_catalog import (
     PromptConfig,
@@ -34,7 +37,7 @@ from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, chat_messages
     " \t",
 ])
 def test_persona_only_adds_expression_preferences(persona: str) -> None:
-    messages = chat_messages({
+    messages, sources = chat_messages({
         "execution_id": 1,
         "question": "你是不是某某模型？",
         "history": [
@@ -54,6 +57,42 @@ def test_persona_only_adds_expression_preferences(persona: str) -> None:
         assert "表达偏好\n" not in system
     assert [message.type for message in messages] == ["system", "human", "ai", "human"]
     assert messages[-1].text == "你是不是某某模型？"
+    assert sources == []
+
+
+def test_citations_follow_kept_public_sources_and_reuse_numbers_for_chunks() -> None:
+    def verified(source_id: int, ordinal: int, text: str, slug: str | None) -> VerifiedEvidence:
+        source = SourceVersion(source_type=1, source_id=source_id, change_seq=1)
+        return VerifiedEvidence(Evidence(source, ordinal, text), f"文档 {source_id}", slug)
+
+    messages, sources = chat_messages({
+        "execution_id": 1,
+        "question": "站长如何做数据库设计？",
+        "history": [HistoryEntry(role="assistant", text="上一轮答案 [9]")],
+        "persona": "",
+    }, [
+        verified(10, 0, "裁" * 6000, "cut-by-budget"),
+        verified(11, 0, "公开资料一", "z-first"),
+        verified(12, 0, "L2 背景", None),
+        verified(13, 0, "公开资料二", "a-second"),
+        verified(11, 1, "公开资料一的后续片段", "z-first"),
+        verified(14, 0, "空 Slug 资料", " "),
+    ])
+
+    prompt = messages[0].text
+    rows = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
+    background = "仅背景参考（不可输出编号或链接）"
+    assert sources == ["z-first", "a-second"]
+    assert [(row["text"], row["citation"]) for row in rows] == [
+        ("公开资料一", "[1]"),
+        ("L2 背景", background),
+        ("公开资料二", "[2]"),
+        ("公开资料一的后续片段", "[1]"),
+        ("空 Slug 资料", background),
+    ]
+    assert "只使用本轮资料给出的编号，不编造编号，不输出资料的原始链接或 slug" in prompt
+    assert all(slug not in prompt for slug in (*sources, "cut-by-budget"))
+    assert "[9]" not in prompt
 
 
 def test_public_model_question_reaches_model_unchanged() -> None:
