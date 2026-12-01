@@ -89,7 +89,7 @@ class KnowledgeProjectionsTest {
     }
 
     private static Object projectMarkdown(String markdown) {
-        var formal = new Formal(1L, "标题", null, markdown, List.of());
-        return KnowledgeProjections.document(formal, null).fields().get("markdown");
+        Formal formalContent = new Formal(1L, "标题", null, markdown, List.of());
+        return KnowledgeProjections.document(formalContent, null).fields().get("markdown");
     }
 }

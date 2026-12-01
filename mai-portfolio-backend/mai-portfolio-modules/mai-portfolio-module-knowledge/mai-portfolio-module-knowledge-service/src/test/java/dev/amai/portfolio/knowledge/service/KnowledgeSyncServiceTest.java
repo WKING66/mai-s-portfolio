@@ -30,67 +30,67 @@ import org.springframework.transaction.PlatformTransactionManager;
 class KnowledgeSyncServiceTest {
     @Test
     void claimTruncatesTimestampToMicrosAndStopsIfSameRowReappears() {
-        var mapper = mock(KnowledgeQueueMapper.class);
-        var projections = mock(KnowledgeProjections.class);
-        var schedule = mock(KnowledgeSchedule.class);
-        var events = mock(ApplicationEventPublisher.class);
-        var docs = mock(DocumentKnowledgeSource.class);
-        when(docs.sourceType()).thenReturn(KnowledgeSourceType.DOCUMENT);
-        var txManager = mock(PlatformTransactionManager.class);
-        var service = new KnowledgeSyncService(mapper, projections, schedule, events, docs, txManager);
+        KnowledgeQueueMapper knowledgeQueueMapper = mock(KnowledgeQueueMapper.class);
+        KnowledgeProjections knowledgeProjections = mock(KnowledgeProjections.class);
+        KnowledgeSchedule knowledgeSchedule = mock(KnowledgeSchedule.class);
+        ApplicationEventPublisher eventPublisher = mock(ApplicationEventPublisher.class);
+        DocumentKnowledgeSource documentKnowledgeSource = mock(DocumentKnowledgeSource.class);
+        when(documentKnowledgeSource.sourceType()).thenReturn(KnowledgeSourceType.DOCUMENT);
+        PlatformTransactionManager transactionManager = mock(PlatformTransactionManager.class);
+        KnowledgeSyncService knowledgeSyncService = new KnowledgeSyncService(knowledgeQueueMapper, knowledgeProjections, knowledgeSchedule, eventPublisher, documentKnowledgeSource, transactionManager);
 
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), "test"),
                 KnowledgeSyncQueueDO.class);
-        var row = new KnowledgeSyncQueueDO();
-        row.setId(10L);
-        row.setSourceType(KnowledgeSourceType.DOCUMENT.code());
-        row.setSourceId(1L);
-        row.setChangeSeq(1L);
-        row.setProjectionHash(new byte[] {1});
-        row.setAction(KnowledgeSyncAction.BUILD.code());
-        row.setBuildMode(KnowledgeBuildMode.OFF_PEAK.code());
-        row.setStatus(KnowledgeSyncStatus.PENDING.code());
-        row.setDueAt(Instant.EPOCH);
-        row.setAttemptCount(0);
-        when(mapper.expired(any(), anyInt())).thenReturn(List.of());
-        when(mapper.due(any(), anyInt(), anyInt())).thenReturn(List.of(row));
-        when(schedule.due(any(), eq(KnowledgeBuildMode.OFF_PEAK.code())))
+        KnowledgeSyncQueueDO expiredQueueRow = new KnowledgeSyncQueueDO();
+        expiredQueueRow.setId(10L);
+        expiredQueueRow.setSourceType(KnowledgeSourceType.DOCUMENT.code());
+        expiredQueueRow.setSourceId(1L);
+        expiredQueueRow.setChangeSeq(1L);
+        expiredQueueRow.setProjectionHash(new byte[] {1});
+        expiredQueueRow.setAction(KnowledgeSyncAction.BUILD.code());
+        expiredQueueRow.setBuildMode(KnowledgeBuildMode.OFF_PEAK.code());
+        expiredQueueRow.setStatus(KnowledgeSyncStatus.PENDING.code());
+        expiredQueueRow.setDueAt(Instant.EPOCH);
+        expiredQueueRow.setAttemptCount(0);
+        when(knowledgeQueueMapper.expired(any(), anyInt())).thenReturn(List.of());
+        when(knowledgeQueueMapper.due(any(), anyInt(), anyInt())).thenReturn(List.of(expiredQueueRow));
+        when(knowledgeSchedule.due(any(), eq(KnowledgeBuildMode.OFF_PEAK.code())))
                 .thenAnswer(inv -> inv.getArgument(0, Instant.class).plusSeconds(60));
 
-        var claims = service.claim(1);
+        KnowledgeSyncService.Claims claimBatch = knowledgeSyncService.claim(1);
 
-        assertThat(claims.claims()).isEmpty();
-        var nowCaptor = ArgumentCaptor.forClass(Instant.class);
-        verify(mapper).expired(nowCaptor.capture(), eq(1));
+        assertThat(claimBatch.claims()).isEmpty();
+        ArgumentCaptor<Instant> nowCaptor = ArgumentCaptor.forClass(Instant.class);
+        verify(knowledgeQueueMapper).expired(nowCaptor.capture(), eq(1));
         assertThat(nowCaptor.getValue().getNano() % 1_000).isZero();
-        verify(mapper, times(2)).due(eq(nowCaptor.getValue()), eq(1), eq(1));
-        var updateCaptor = ArgumentCaptor.<LambdaUpdateWrapper<KnowledgeSyncQueueDO>>captor();
-        verify(mapper).update(updateCaptor.capture());
-        var update = updateCaptor.getValue();
-        assertThat(update.getSqlSet()).contains("due_at=");
-        assertThat(update.getSqlSegment()).contains("id =");
-        assertThat(update.getParamNameValuePairs().values())
+        verify(knowledgeQueueMapper, times(2)).due(eq(nowCaptor.getValue()), eq(1), eq(1));
+        ArgumentCaptor<LambdaUpdateWrapper<KnowledgeSyncQueueDO>> updateCaptor = ArgumentCaptor.<LambdaUpdateWrapper<KnowledgeSyncQueueDO>>captor();
+        verify(knowledgeQueueMapper).update(updateCaptor.capture());
+        LambdaUpdateWrapper<KnowledgeSyncQueueDO> queueUpdate = updateCaptor.getValue();
+        assertThat(queueUpdate.getSqlSet()).contains("due_at=");
+        assertThat(queueUpdate.getSqlSegment()).contains("id =");
+        assertThat(queueUpdate.getParamNameValuePairs().values())
                 .contains(10L, nowCaptor.getValue().plusSeconds(60));
     }
 
     @Test
     void completeAcknowledgesMatchingCompletedTargetWithNoLiveLease() {
-        var knowledgeQueueMapper = mock(KnowledgeQueueMapper.class);
-        var service = new KnowledgeSyncService(knowledgeQueueMapper, mock(KnowledgeProjections.class),
+        KnowledgeQueueMapper knowledgeQueueMapper = mock(KnowledgeQueueMapper.class);
+        KnowledgeSyncService knowledgeSyncService = new KnowledgeSyncService(knowledgeQueueMapper, mock(KnowledgeProjections.class),
                 mock(KnowledgeSchedule.class), mock(ApplicationEventPublisher.class), mock(DocumentKnowledgeSource.class),
                 mock(PlatformTransactionManager.class));
-        var row = new KnowledgeSyncQueueDO();
-        row.setSourceType(1);
-        row.setSourceId(11L);
-        row.setChangeSeq(3L);
-        row.setAction(KnowledgeSyncAction.BUILD.code());
-        row.setStatus(KnowledgeSyncStatus.COMPLETED.code());
-        when(knowledgeQueueMapper.lockLease(10L)).thenReturn(row);
-        var lease = new KnowledgeSyncService.Lease(1, 11L, 3L, UUID.randomUUID());
+        KnowledgeSyncQueueDO completedQueueRow = new KnowledgeSyncQueueDO();
+        completedQueueRow.setSourceType(1);
+        completedQueueRow.setSourceId(11L);
+        completedQueueRow.setChangeSeq(3L);
+        completedQueueRow.setAction(KnowledgeSyncAction.BUILD.code());
+        completedQueueRow.setStatus(KnowledgeSyncStatus.COMPLETED.code());
+        when(knowledgeQueueMapper.lockLease(10L)).thenReturn(completedQueueRow);
+        KnowledgeSyncService.Lease lease = new KnowledgeSyncService.Lease(1, 11L, 3L, UUID.randomUUID());
 
-        assertThat(service.complete(10L, lease, 1)).isTrue();
+        assertThat(knowledgeSyncService.complete(10L, lease, 1)).isTrue();
 
-        assertThatThrownBy(() -> service.complete(10L,
+        assertThatThrownBy(() -> knowledgeSyncService.complete(10L,
                 new KnowledgeSyncService.Lease(1, 11L, 2L, lease.leaseToken()), 1))
                 .isInstanceOfSatisfying(LeaseExpiredException.class,
                         error -> assertThat(error.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
@@ -99,21 +99,21 @@ class KnowledgeSyncServiceTest {
 
     @Test
     void completeRejectsExpiredUnfinishedLease() {
-        var knowledgeQueueMapper = mock(KnowledgeQueueMapper.class);
-        var service = new KnowledgeSyncService(knowledgeQueueMapper, mock(KnowledgeProjections.class),
+        KnowledgeQueueMapper knowledgeQueueMapper = mock(KnowledgeQueueMapper.class);
+        KnowledgeSyncService knowledgeSyncService = new KnowledgeSyncService(knowledgeQueueMapper, mock(KnowledgeProjections.class),
                 mock(KnowledgeSchedule.class), mock(ApplicationEventPublisher.class), mock(DocumentKnowledgeSource.class),
                 mock(PlatformTransactionManager.class));
-        var lease = new KnowledgeSyncService.Lease(1, 11L, 3L, UUID.randomUUID());
-        var row = new KnowledgeSyncQueueDO();
-        row.setSourceType(1);
-        row.setSourceId(11L);
-        row.setChangeSeq(3L);
-        row.setStatus(KnowledgeSyncStatus.LEASED.code());
-        row.setLeaseToken(lease.leaseToken());
-        row.setLeaseUntil(Instant.EPOCH);
-        when(knowledgeQueueMapper.lockLease(10L)).thenReturn(row);
+        KnowledgeSyncService.Lease lease = new KnowledgeSyncService.Lease(1, 11L, 3L, UUID.randomUUID());
+        KnowledgeSyncQueueDO leasedQueueRow = new KnowledgeSyncQueueDO();
+        leasedQueueRow.setSourceType(1);
+        leasedQueueRow.setSourceId(11L);
+        leasedQueueRow.setChangeSeq(3L);
+        leasedQueueRow.setStatus(KnowledgeSyncStatus.LEASED.code());
+        leasedQueueRow.setLeaseToken(lease.leaseToken());
+        leasedQueueRow.setLeaseUntil(Instant.EPOCH);
+        when(knowledgeQueueMapper.lockLease(10L)).thenReturn(leasedQueueRow);
 
-        assertThatThrownBy(() -> service.complete(10L, lease, null))
+        assertThatThrownBy(() -> knowledgeSyncService.complete(10L, lease, null))
                 .isInstanceOfSatisfying(LeaseExpiredException.class,
                         error -> assertThat(error.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
         verify(knowledgeQueueMapper, never()).update(any());

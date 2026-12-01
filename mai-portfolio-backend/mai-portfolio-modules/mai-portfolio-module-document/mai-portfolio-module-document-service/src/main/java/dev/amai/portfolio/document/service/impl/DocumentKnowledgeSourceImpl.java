@@ -11,6 +11,7 @@ import dev.amai.portfolio.document.mapper.DocumentContentTagMapper;
 import dev.amai.portfolio.document.mapper.DocumentMapper;
 import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 
@@ -45,8 +46,8 @@ public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
 
     @Override
     public Access access(long id) {
-        var document = documentMapper.selectById(id);
-        return document == null ? null : access(document);
+        DocumentDO documentIdentity = documentMapper.selectById(id);
+        return documentIdentity == null ? null : access(documentIdentity);
     }
 
     @Override
@@ -80,40 +81,40 @@ public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
             return List.of();
         }
         // 1. 批量读取所需文档的正式槽位，工作草稿不参与索引。
-        var contents = documentContentMapper.selectList(Wrappers.<DocumentContentDO>lambdaQuery()
+        List<DocumentContentDO> formalContents = documentContentMapper.selectList(Wrappers.<DocumentContentDO>lambdaQuery()
                 .select(DocumentContentDO::getId, DocumentContentDO::getDocumentId, DocumentContentDO::getTitle,
                         DocumentContentDO::getSummary, DocumentContentDO::getContent)
                 .in(DocumentContentDO::getDocumentId, ids)
                 .eq(DocumentContentDO::getStage, ContentStage.PUBLISHED.code()));
-        if (contents.isEmpty()) {
+        if (formalContents.isEmpty()) {
             return List.of();
         }
         // 2. 按正式内容 ID 批量读取标签，避免读入草稿标签。
-        var contentIds = contents.stream()
+        List<Long> formalContentIds = formalContents.stream()
                 .map(DocumentContentDO::getId)
                 .toList();
-        var tags = documentContentTagMapper.selectList(Wrappers.<DocumentContentTagDO>lambdaQuery()
+        Map<Long, List<String>> tagNamesByContentId = documentContentTagMapper.selectList(Wrappers.<DocumentContentTagDO>lambdaQuery()
                 .select(DocumentContentTagDO::getContentId, DocumentContentTagDO::getName)
-                .in(DocumentContentTagDO::getContentId, contentIds))
+                .in(DocumentContentTagDO::getContentId, formalContentIds))
                 .stream()
                 .collect(Collectors.groupingBy(DocumentContentTagDO::getContentId,
                         Collectors.mapping(DocumentContentTagDO::getName, Collectors.toList())));
         // 3. 将标签装配到对应的正式正文。
-        return contents.stream()
+        return formalContents.stream()
                 .map(content -> new Formal(content.getDocumentId(), content.getTitle(), content.getSummary(),
-                        content.getContent(), tags.getOrDefault(content.getId(), List.of())))
+                        content.getContent(), tagNamesByContentId.getOrDefault(content.getId(), List.of())))
                 .toList();
     }
 
     @Override
     public Formal formal(long id) {
-        var content = documentContentMapper.selectOne(Wrappers.<DocumentContentDO>lambdaQuery()
+        DocumentContentDO formalContent = documentContentMapper.selectOne(Wrappers.<DocumentContentDO>lambdaQuery()
                 .eq(DocumentContentDO::getDocumentId, id)
                 .eq(DocumentContentDO::getStage, ContentStage.PUBLISHED.code()));
-        return content == null ? null : new Formal(id, content.getTitle(), content.getSummary(),
-                content.getContent(), documentContentTagMapper.selectList(Wrappers.<DocumentContentTagDO>lambdaQuery()
+        return formalContent == null ? null : new Formal(id, formalContent.getTitle(), formalContent.getSummary(),
+                formalContent.getContent(), documentContentTagMapper.selectList(Wrappers.<DocumentContentTagDO>lambdaQuery()
                         .select(DocumentContentTagDO::getName)
-                        .eq(DocumentContentTagDO::getContentId, content.getId()))
+                        .eq(DocumentContentTagDO::getContentId, formalContent.getId()))
                         .stream()
                         .map(DocumentContentTagDO::getName)
                         .toList());

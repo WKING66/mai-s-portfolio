@@ -24,7 +24,7 @@ class SchemaContractTest extends AuthKeyTestSupport {
             SELECT tablename FROM pg_tables
             WHERE schemaname = current_schema() AND tablename <> 'flyway_schema_history'
             """, String.class);
-        var expectedTables = List.of(
+        List<String> expectedTables = List.of(
             "user_account", "user_profile", "site_config", "project", "project_link", "tag", "media_asset",
             "project_tag", "project_media", "document", "document_content", "blog_post",
             "document_resource", "document_content_tag", "document_import_task",

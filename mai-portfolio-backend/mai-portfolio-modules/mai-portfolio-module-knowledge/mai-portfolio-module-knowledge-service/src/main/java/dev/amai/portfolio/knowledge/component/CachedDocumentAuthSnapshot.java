@@ -146,38 +146,39 @@ public class CachedDocumentAuthSnapshot {
      * @return 按候选顺序返回的授权判定
      */
     public List<Decision> validate(List<Candidate> candidates) {
-        var entries = snapshot().entries();
+        Map<SourceKey, Entry> snapshotEntries = snapshot().entries();
         return candidates.stream()
-                .map(item -> decision(item, entries))
+                .map(item -> decision(item, snapshotEntries))
                 .toList();
     }
 
     private Decision decision(Candidate item, Map<SourceKey, Entry> entries) {
-        var entry = entries.get(new SourceKey(item.sourceType(), item.sourceId()));
-        var access = entry == null ? null : entry.access();
-        var seq = entry == null ? null : entry.seq();
-        boolean authorized = access != null && access.permitted() && seq != null && seq == item.changeSeq();
-        return new Decision(item.sourceType(), item.sourceId(), item.changeSeq(), authorized, seq,
-                authorized ? access.title() : null, authorized ? access.slug() : null,
-                access == null ? null : access.visibilityLevel().code());
+        Entry sourceEntry = entries.get(new SourceKey(item.sourceType(), item.sourceId()));
+        Access citationAccess = sourceEntry == null ? null : sourceEntry.access();
+        Long currentChangeSeq = sourceEntry == null ? null : sourceEntry.seq();
+        boolean authorized = citationAccess != null && citationAccess.permitted()
+                && currentChangeSeq != null && currentChangeSeq == item.changeSeq();
+        return new Decision(item.sourceType(), item.sourceId(), item.changeSeq(), authorized, currentChangeSeq,
+                authorized ? citationAccess.title() : null, authorized ? citationAccess.slug() : null,
+                citationAccess == null ? null : citationAccess.visibilityLevel().code());
     }
 
     private Snapshot snapshot() {
         while (true) {
-            var local = cached;
-            if (local != null && local.expiresAt().isAfter(Instant.now())) {
-                return local;
+            Snapshot cachedSnapshot = cached;
+            if (cachedSnapshot != null && cachedSnapshot.expiresAt().isAfter(Instant.now())) {
+                return cachedSnapshot;
             }
             long observed = revision;
             Instant started = Instant.now();
-            var loaded = transaction.execute(status -> load(started));
+            Snapshot loadedSnapshot = transaction.execute(status -> load(started));
             synchronized (lock) {
                 // 旧查询可能在下架提交后才结束。只有同一代快照可以回填。
                 if (observed == revision) {
                     if (!ttl.isZero()) {
-                        cached = loaded;
+                        cached = loadedSnapshot;
                     }
-                    return loaded;
+                    return loadedSnapshot;
                 }
             }
         }
@@ -185,7 +186,7 @@ public class CachedDocumentAuthSnapshot {
 
     private Snapshot load(Instant started) {
         // 1. 在同一只读事务中读取队列、来源授权状态及引用元数据。
-        var knowledgeQueue = knowledgeQueueMapper.selectList(null);
+        List<KnowledgeSyncQueueDO> queueRows = knowledgeQueueMapper.selectList(null);
 
         Map<Long, DocumentKnowledgeSource.Access> documentKnowledgeAccessMap = documentKnowledgeSource
                 .accessSnapshot()
@@ -197,35 +198,35 @@ public class CachedDocumentAuthSnapshot {
                 .stream()
                 .collect(Collectors.toMap(BlogKnowledgeSource.Metadata::documentId, Function.identity()));
         // 2. 仅加载有构建目标且仍符合索引资格的文档正式正文。
-        var formalIds = knowledgeQueue.stream()
+        List<Long> formalDocumentIds = queueRows.stream()
                 .filter(row -> {
-                    var access = documentKnowledgeAccessMap.get(row.getSourceId());
+                    DocumentKnowledgeSource.Access documentAccess = documentKnowledgeAccessMap.get(row.getSourceId());
                     return row.getSourceType() == DOCUMENT.code() && row.getAction() == KnowledgeSyncAction.BUILD.code()
-                            && access != null && access.indexable();
+                            && documentAccess != null && documentAccess.indexable();
                 })
                 .map(KnowledgeSyncQueueDO::getSourceId)
                 .toList();
 
-        Map<Long, DocumentKnowledgeSource.Formal> formalMap = documentKnowledgeSource.formalSnapshot(formalIds)
+        Map<Long, DocumentKnowledgeSource.Formal> formalMap = documentKnowledgeSource.formalSnapshot(formalDocumentIds)
                 .stream()
                 .collect(Collectors.toMap(DocumentKnowledgeSource.Formal::id, Function.identity()));
 
         // 3. 核对当前投影与登记指纹，只缓存权限和引用元数据。
         Map<SourceKey, Entry> entries = new HashMap<>();
-        for (var row : knowledgeQueue) {
-            var key = new SourceKey(row.getSourceType(), row.getSourceId());
-            Access access = null;
-            var document = documentKnowledgeAccessMap.get(row.getSourceId());
-            var formal = formalMap.get(row.getSourceId());
-            var blog = blogKnowledgeMetadataMap.get(row.getSourceId());
-            if (document != null) {
-                var projection = KnowledgeProjections.document(formal, blog);
-                boolean permitted = matches(row, projection);
-                access = new Access(permitted, permitted ? formal.title() : null,
-                        permitted && blog != null ? blog.slug() : null,
-                        DocumentVisibilityLevel.fromCode(document.visibilityLevel()));
+        for (KnowledgeSyncQueueDO queueRow : queueRows) {
+            SourceKey sourceKey = new SourceKey(queueRow.getSourceType(), queueRow.getSourceId());
+            Access citationAccess = null;
+            DocumentKnowledgeSource.Access documentAccess = documentKnowledgeAccessMap.get(queueRow.getSourceId());
+            DocumentKnowledgeSource.Formal formalContent = formalMap.get(queueRow.getSourceId());
+            BlogKnowledgeSource.Metadata blogMetadata = blogKnowledgeMetadataMap.get(queueRow.getSourceId());
+            if (documentAccess != null) {
+                KnowledgeProjections.Projection documentProjection = KnowledgeProjections.document(formalContent, blogMetadata);
+                boolean permitted = matches(queueRow, documentProjection);
+                citationAccess = new Access(permitted, permitted ? formalContent.title() : null,
+                        permitted && blogMetadata != null ? blogMetadata.slug() : null,
+                        DocumentVisibilityLevel.fromCode(documentAccess.visibilityLevel()));
             }
-            entries.put(key, new Entry(access, row.getChangeSeq()));
+            entries.put(sourceKey, new Entry(citationAccess, queueRow.getChangeSeq()));
         }
         return new Snapshot(Map.copyOf(entries), started.plus(ttl));
     }

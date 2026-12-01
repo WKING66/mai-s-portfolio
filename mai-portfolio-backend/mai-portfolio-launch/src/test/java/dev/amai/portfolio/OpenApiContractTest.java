@@ -255,23 +255,23 @@ class OpenApiContractTest extends AuthKeyTestSupport {
 
     @Test
     void scopesGroupedKnowledgeOperationsAndIncludesThemInTheDefaultDocument() throws Exception {
-        var defaultSpec = readSpec("/v3/api-docs");
-        var groupedPublic = readSpec("/v3/api-docs/public");
-        var publicPaths = groupedPublic.path("paths");
+        JsonNode defaultSpec = readSpec("/v3/api-docs");
+        JsonNode publicSpec = readSpec("/v3/api-docs/public");
+        JsonNode publicPaths = publicSpec.path("paths");
         assertThat(publicPaths.propertyNames()).noneMatch(path -> path.startsWith("/internal/"));
         assertThat(publicPaths.has("/api/v1/profile")).isTrue();
-        assertThat(groupedPublic.path("components").path("schemas").has("ClaimInput")).isFalse();
-        assertThat(groupedPublic.path("components").path("securitySchemes").has("knowledgeBearer")).isFalse();
+        assertThat(publicSpec.path("components").path("schemas").has("ClaimInput")).isFalse();
+        assertThat(publicSpec.path("components").path("securitySchemes").has("knowledgeBearer")).isFalse();
 
-        var internal = readSpec("/v3/api-docs/internal");
-        var paths = internal.path("paths");
+        JsonNode internalSpec = readSpec("/v3/api-docs/internal");
+        JsonNode internalPaths = internalSpec.path("paths");
         String prefix = "/internal/v1/knowledge";
         assertThat(defaultSpec.path("paths").propertyNames())
                 .containsAll(publicPaths.propertyNames())
-                .containsAll(paths.propertyNames());
+                .containsAll(internalPaths.propertyNames());
         assertThat(defaultSpec.at("/components/securitySchemes/knowledgeBearer/scheme").asText())
                 .isEqualTo("bearer");
-        assertThat(paths.propertyNames()).containsExactlyInAnyOrder(
+        assertThat(internalPaths.propertyNames()).containsExactlyInAnyOrder(
                 prefix + "/sync/claims",
                 prefix + "/sync/claims/{queueId}/projection",
                 prefix + "/sync/claims/{queueId}/renew",
@@ -281,21 +281,21 @@ class OpenApiContractTest extends AuthKeyTestSupport {
                 prefix + "/sync/retry",
                 prefix + "/sync/backfill",
                 prefix + "/sync/reconcile");
-        var scheme = internal.path("components").path("securitySchemes").path("knowledgeBearer");
-        assertThat(scheme.path("scheme").asText()).isEqualTo("bearer");
-        var claim = paths.path(prefix + "/sync/claims").path("post");
-        assertThat(claim.path("security").get(0).has("knowledgeBearer")).isTrue();
-        assertThat(responseRef(claim, "200")).isEqualTo("#/components/schemas/RClaims");
-        assertThat(internal.at("/components/schemas/RClaims/properties/data/$ref").asText())
+        JsonNode knowledgeBearerScheme = internalSpec.path("components").path("securitySchemes").path("knowledgeBearer");
+        assertThat(knowledgeBearerScheme.path("scheme").asText()).isEqualTo("bearer");
+        JsonNode claimOperation = internalPaths.path(prefix + "/sync/claims").path("post");
+        assertThat(claimOperation.path("security").get(0).has("knowledgeBearer")).isTrue();
+        assertThat(responseRef(claimOperation, "200")).isEqualTo("#/components/schemas/RClaims");
+        assertThat(internalSpec.at("/components/schemas/RClaims/properties/data/$ref").asText())
                 .isEqualTo("#/components/schemas/Claims");
-        assertThat(internal.at("/components/schemas/ClaimInput/properties/sourceTypes/description").asText())
+        assertThat(internalSpec.at("/components/schemas/ClaimInput/properties/sourceTypes/description").asText())
                 .contains("文档");
         for (String code : List.of("400", "401", "500", "503")) {
-            assertThat(responseRef(claim, code)).as(code).isEqualTo("#/components/schemas/R");
+            assertThat(responseRef(claimOperation, code)).as(code).isEqualTo("#/components/schemas/R");
         }
-        var projection = paths.path(prefix + "/sync/claims/{queueId}/projection").path("get");
-        assertThat(responseRef(projection, "409")).isEqualTo("#/components/schemas/R");
-        assertThat(responseRef(paths.path(prefix + "/sync/retry").path("post"), "404"))
+        JsonNode projectionOperation = internalPaths.path(prefix + "/sync/claims/{queueId}/projection").path("get");
+        assertThat(responseRef(projectionOperation, "409")).isEqualTo("#/components/schemas/R");
+        assertThat(responseRef(internalPaths.path(prefix + "/sync/retry").path("post"), "404"))
                 .isEqualTo("#/components/schemas/R");
     }
 

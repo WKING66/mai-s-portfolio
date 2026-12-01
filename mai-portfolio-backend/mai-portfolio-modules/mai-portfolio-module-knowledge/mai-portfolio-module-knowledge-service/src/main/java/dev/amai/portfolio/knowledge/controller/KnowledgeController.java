@@ -236,14 +236,14 @@ public class KnowledgeController {
             @RequestBody
             ClaimInput input) {
         int limit = input.limit() == null ? 1 : input.limit();
-        var claims = input.sourceTypes() == null ? knowledgeSyncService.claim(limit)
+        KnowledgeSyncService.Claims claimBatch = input.sourceTypes() == null ? knowledgeSyncService.claim(limit)
                 : knowledgeSyncService.claim(limit, input.sourceTypes().getFirst());
         if (log.isDebugEnabled()) {
             String workerId = input.workerId().substring(0, Math.min(input.workerId().length(), 128))
                     .replaceAll("[\\p{Cntrl}\\p{Zl}\\p{Zp}]", "_");
-            log.debug("知识同步领取 workerId={}，任务数={}", workerId, claims.claims().size());
+            log.debug("知识同步领取 workerId={}，任务数={}", workerId, claimBatch.claims().size());
         }
-        return R.ok(claims);
+        return R.ok(claimBatch);
     }
 
     @Operation(summary = "读取租约对应的知识投影", description = "租约有效且目标未变化时返回投影")

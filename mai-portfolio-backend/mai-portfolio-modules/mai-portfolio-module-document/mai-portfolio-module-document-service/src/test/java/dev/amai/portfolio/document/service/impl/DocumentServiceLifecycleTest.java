@@ -98,11 +98,11 @@ class DocumentServiceLifecycleTest {
         var draft = content(11, "DRAFT");
         when(documentContentMapper.selectOne(any())).thenReturn(draft, content(10, "PUBLISHED"));
 
-        var identity = identity();
-        identity.setPublishStatus(1);
-        identity.setVisibilityLevel(1);
-        identity.setAiIndexEnabled(true);
-        when(documentMapper.selectOne(any())).thenReturn(identity);
+        DocumentDO documentIdentity = identity();
+        documentIdentity.setPublishStatus(1);
+        documentIdentity.setVisibilityLevel(1);
+        documentIdentity.setAiIndexEnabled(true);
+        when(documentMapper.selectOne(any())).thenReturn(documentIdentity);
 
         documentService.publish(7);
 

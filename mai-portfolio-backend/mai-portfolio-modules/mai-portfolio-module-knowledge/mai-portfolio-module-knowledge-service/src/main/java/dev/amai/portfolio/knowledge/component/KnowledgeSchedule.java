@@ -2,6 +2,7 @@ package dev.amai.portfolio.knowledge.component;
 
 import dev.amai.portfolio.knowledge.api.KnowledgeBuildMode;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.concurrent.ThreadLocalRandom;
@@ -37,14 +38,14 @@ public class KnowledgeSchedule {
         if (mode != KnowledgeBuildMode.OFF_PEAK.code()) {
             return now;
         }
-        var date = now.atZone(zone).toLocalDate();
+        LocalDate currentLocalDate = now.atZone(zone).toLocalDate();
         // 同时检查前一天开始的跨午夜窗口，按 Instant 比较窗口边界。
         for (int day = -1; day <= 2; day++) {
-            var windowDate = date.plusDays(day);
-            var from = windowDate.atTime(start).atZone(zone).toInstant();
-            var until = windowDate.plusDays(start.isAfter(end) ? 1 : 0).atTime(end).atZone(zone).toInstant();
-            if (from.isBefore(until) && now.isBefore(until)) {
-                return now.isBefore(from) ? from : now;
+            LocalDate windowDate = currentLocalDate.plusDays(day);
+            Instant windowStart = windowDate.atTime(start).atZone(zone).toInstant();
+            Instant windowEnd = windowDate.plusDays(start.isAfter(end) ? 1 : 0).atTime(end).atZone(zone).toInstant();
+            if (windowStart.isBefore(windowEnd) && now.isBefore(windowEnd)) {
+                return now.isBefore(windowStart) ? windowStart : now;
             }
         }
         throw new IllegalStateException("No knowledge indexing window found");

@@ -1,5 +1,6 @@
 package dev.amai.portfolio.blog.service.impl;
 
+import dev.amai.portfolio.blog.entity.dto.PublishedBlogData;
 import dev.amai.portfolio.document.api.DocumentPublicationOptions;
 import dev.amai.portfolio.document.enums.DocumentPublishStatus;
 import dev.amai.portfolio.document.enums.DocumentVisibilityLevel;
@@ -163,13 +164,14 @@ public class BlogServiceImpl implements BlogService {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public BlogVo publicArticle(String slug) {
         // 先在三表关联中定位上架的正式正文；不能为了少查一次而取草稿，也不把长正文与每张图片重复 JOIN。
-        var article = blogPostMapper.selectPublishedArticle(slug, DocumentPublishStatus.PUBLISHED.code(), ContentStage.PUBLISHED.code());
-        if (article == null) {
+        PublishedBlogData publishedArticle = blogPostMapper.selectPublishedArticle(
+                slug, DocumentPublishStatus.PUBLISHED.code(), ContentStage.PUBLISHED.code());
+        if (publishedArticle == null) {
             // 下架、没有正式正文或 slug 不存在均不提供公开文章；原有 OSS 地址不由这里撤销。
             throw missing();
         }
-        var document = documentService.readPublished(article.getDocument());
-        return project(article.getBlog(), document, false);
+        Document publishedDocument = documentService.readPublished(publishedArticle.getDocument());
+        return project(publishedArticle.getBlog(), publishedDocument, false);
     }
 
     /** 新建保留原有完整输入，创建一份草稿；重复请求找回同一文章，不重复上传资源。 */
@@ -277,9 +279,9 @@ public class BlogServiceImpl implements BlogService {
                 boolean draftChanged = !Objects.equals(StrUtil.emptyToNull(current.title()), title)
                         || !Objects.equals(StrUtil.emptyToNull(current.summary()), summary) || !sameTags;
                 int download = request.allowDownload() ? VISITOR_DOWNLOAD_ENABLED : VISITOR_DOWNLOAD_DISABLED;
-                var options = request.publicationOptions(false);
-                boolean publicationChanged = (options.visibilityLevel() != null || options.aiIndexEnabled() != null)
-                        && documentService.changePublication(blog.getDocumentId(), null, options);
+                DocumentPublicationOptions publicationOptions = request.publicationOptions(false);
+                boolean publicationChanged = (publicationOptions.visibilityLevel() != null || publicationOptions.aiIndexEnabled() != null)
+                        && documentService.changePublication(blog.getDocumentId(), null, publicationOptions);
                 if (!draftChanged && !slugChanged && blog.getAllowVisitorDownload() == download
                         && !publicationChanged) {
                     return new SavedDraft(blog, current);
@@ -469,9 +471,9 @@ public class BlogServiceImpl implements BlogService {
     @Override
     public BlogVo transition(long id, BlogRevisionRequest request, BlogAction action) {
         var initial = required(id);
-        var options = request.publicationOptions(action == BlogAction.UNPUBLISH);
-        String command = options.equals(new DocumentPublicationOptions(null, null, null, false))
-                ? action.name() : action.name() + options;
+        DocumentPublicationOptions publicationOptions = request.publicationOptions(action == BlogAction.UNPUBLISH);
+        String command = publicationOptions.equals(new DocumentPublicationOptions(null, null, null, false))
+                ? action.name() : action.name() + publicationOptions;
         String actionHash = sha256(command.getBytes(StandardCharsets.UTF_8));
         transactionTemplate.executeWithoutResult(status -> {
             // 1. 同一身份锁和修订保护所有状态动作，重试不重复改变正文。
@@ -492,14 +494,14 @@ public class BlogServiceImpl implements BlogService {
                     blog.setPublishedAt(now());
                     blog.setUpdatedAt(now());
                     blogPostMapper.updateById(blog);
-                    documentService.publish(blog.getDocumentId(), options);
+                    documentService.publish(blog.getDocumentId(), publicationOptions);
                 }
                 case UNPUBLISH -> {
                     // 下架只关闭公开入口，正文和正在编辑的草稿都保留，已签发的静态资源地址不要求立即失效。
                     if (blog.getPublishStatus() != DocumentPublishStatus.PUBLISHED.code()) {
                         throw invalid("文章当前未上架");
                     }
-                    documentService.changePublication(blog.getDocumentId(), DocumentPublishStatus.OFFLINE, options);
+                    documentService.changePublication(blog.getDocumentId(), DocumentPublishStatus.OFFLINE, publicationOptions);
                 }
                 case RESTORE -> {
                     // 恢复的是最近正式正文：即使同时有草稿，也不能把未发布修改提前展示给访客。
@@ -507,7 +509,7 @@ public class BlogServiceImpl implements BlogService {
                         throw invalid("只有已下架且存在正式正文的文章才能恢复");
                     }
                     validatePublish(blog, documentService.read(blog.getDocumentId(), false));
-                    documentService.changePublication(blog.getDocumentId(), DocumentPublishStatus.PUBLISHED, options);
+                    documentService.changePublication(blog.getDocumentId(), DocumentPublishStatus.PUBLISHED, publicationOptions);
                 }
                 case DISCARD_DRAFT -> {
                     // 只丢弃正在编辑的副本；正式正文及其上架状态保持原样。
@@ -602,11 +604,11 @@ public class BlogServiceImpl implements BlogService {
     }
 
     private BlogPostDO required(long id) {
-        var blog = blogPostMapper.selectWithPublication(id);
-        if (blog == null) {
+        BlogPostDO blogPost = blogPostMapper.selectWithPublication(id);
+        if (blogPost == null) {
             throw missing();
         }
-        return blog;
+        return blogPost;
     }
 
     private BlogPostDO blogByDocument(long documentId) {
@@ -695,9 +697,9 @@ public class BlogServiceImpl implements BlogService {
         addFingerprintField(digest, request.summary());
         addFingerprintField(digest, Boolean.toString(request.allowDownload()));
         request.tagIds().forEach(id -> addFingerprintField(digest, id.toString()));
-        var options = request.publicationOptions(false);
-        if (options.visibilityLevel() != null || options.aiIndexEnabled() != null || options.indexBuildMode() != null) {
-            addFingerprintField(digest, options.toString());
+        DocumentPublicationOptions publicationOptions = request.publicationOptions(false);
+        if (publicationOptions.visibilityLevel() != null || publicationOptions.aiIndexEnabled() != null || publicationOptions.indexBuildMode() != null) {
+            addFingerprintField(digest, publicationOptions.toString());
         }
         return HexFormat.of().formatHex(digest.digest());
     }

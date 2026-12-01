@@ -1,5 +1,6 @@
 package dev.amai.portfolio.portfolio.service.impl;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetResourceData;
@@ -86,11 +87,11 @@ public class SiteProfileServiceImpl implements SiteProfileService {
 
     /** 网站资料是单例业务事实；缺失或重复都不应默默选取任意一条。 */
     private SiteConfigDO siteProfile(boolean lock) {
-        var query = Wrappers.<SiteConfigDO>lambdaQuery();
+        LambdaQueryWrapper<SiteConfigDO> siteConfigQuery = Wrappers.<SiteConfigDO>lambdaQuery();
         if (lock) {
-            query.last("FOR UPDATE");
+            siteConfigQuery.last("FOR UPDATE");
         }
-        List<SiteConfigDO> profiles = siteConfigMapper.selectList(query);
+        List<SiteConfigDO> profiles = siteConfigMapper.selectList(siteConfigQuery);
         if (profiles.size() != 1) {
             throw new IllegalStateException(PortfolioMessageConstants.PROFILE_NOT_INITIALIZED);
         }

@@ -54,8 +54,8 @@ public class KnowledgeProjections {
      */
     public Projection read(long id) {
         // 先验证文档索引资格，再读取正式正文和博客发布元数据。
-        var access = documentKnowledgeSource.access(id);
-        return access == null || !access.indexable() ? null
+        DocumentKnowledgeSource.Access documentAccess = documentKnowledgeSource.access(id);
+        return documentAccess == null || !documentAccess.indexable() ? null
                 : document(documentKnowledgeSource.formal(id), blogKnowledgeSource.metadata(id));
     }
 
@@ -91,16 +91,16 @@ public class KnowledgeProjections {
 
     private static String stableText(String text) {
         // 正式正文通常使用资源占位符。外部 Markdown 也可能粘贴签名链接，投影中移除该链接。
-        var urls = URL_START.matcher(text);
-        var params = SIGNED_PARAM.matcher(text);
+        Matcher urlMatcher = URL_START.matcher(text);
+        Matcher signatureMatcher = SIGNED_PARAM.matcher(text);
         StringBuilder result = null;
         int copied = 0;
         int searchFrom = 0;
-        while (searchFrom < text.length() && urls.find(searchFrom)) {
-            int start = urls.start();
-            int bodyStart = urls.end();
+        while (searchFrom < text.length() && urlMatcher.find(searchFrom)) {
+            int start = urlMatcher.start();
+            int bodyStart = urlMatcher.end();
             int end = scanUrlEnd(text, start, bodyStart);
-            if (hasSignedQuery(text, bodyStart, end, params)) {
+            if (hasSignedQuery(text, bodyStart, end, signatureMatcher)) {
                 if (result == null) {
                     result = new StringBuilder(text.length());
                 }
@@ -213,30 +213,30 @@ public class KnowledgeProjections {
     }
 
     static String canonical(Map<String, Object> fields) {
-        var json = new StringBuilder();
-        append(json, fields);
-        return json.toString();
+        StringBuilder canonicalJson = new StringBuilder();
+        append(canonicalJson, fields);
+        return canonicalJson.toString();
     }
 
     private static void append(StringBuilder json, Object value) {
         switch (value) {
             case Map<?, ?> fields -> {
-                var ordered = new TreeMap<String, Object>(UTF8_ORDER);
+                TreeMap<String, Object> orderedFields = new TreeMap<String, Object>(UTF8_ORDER);
                 fields.forEach((key, field) -> {
                     if (field != null) {
-                        ordered.put((String) key, field);
+                        orderedFields.put((String) key, field);
                     }
                 });
                 json.append('{');
                 boolean first = true;
-                for (var entry : ordered.entrySet()) {
+                for (Map.Entry<String, Object> projectionField : orderedFields.entrySet()) {
                     if (!first) {
                         json.append(',');
                     }
                     first = false;
-                    quote(json, entry.getKey());
+                    quote(json, projectionField.getKey());
                     json.append(':');
-                    append(json, entry.getValue());
+                    append(json, projectionField.getValue());
                 }
                 json.append('}');
             }

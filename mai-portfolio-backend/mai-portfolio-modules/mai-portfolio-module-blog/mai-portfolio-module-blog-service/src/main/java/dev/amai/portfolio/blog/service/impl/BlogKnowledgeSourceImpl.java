@@ -19,8 +19,8 @@ public class BlogKnowledgeSourceImpl implements BlogKnowledgeSource {
 
     @Override
     public Metadata metadata(long documentId) {
-        var row = blogPostMapper.selectOne(Wrappers.<BlogPostDO>lambdaQuery().eq(BlogPostDO::getDocumentId, documentId));
-        return row == null ? null : metadata(row);
+        BlogPostDO blogPost = blogPostMapper.selectOne(Wrappers.<BlogPostDO>lambdaQuery().eq(BlogPostDO::getDocumentId, documentId));
+        return blogPost == null ? null : metadata(blogPost);
     }
 
     @Override

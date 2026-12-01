@@ -3,12 +3,14 @@ package dev.amai.portfolio.knowledge.service;
 import static dev.amai.portfolio.knowledge.api.KnowledgeSyncAction.*;
 import static dev.amai.portfolio.knowledge.api.KnowledgeSyncStatus.*;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.document.api.DocumentKnowledgeSource;
 import dev.amai.portfolio.knowledge.api.KnowledgeBuildMode;
 import dev.amai.portfolio.knowledge.api.KnowledgeSourceChanged;
 import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
+import dev.amai.portfolio.knowledge.api.KnowledgeSyncAction;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncError;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncRegistrar;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncStatus;
@@ -201,17 +203,18 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     public void register(KnowledgeSourceType source, long id, KnowledgeBuildMode mode, boolean purge, boolean changed) {
         // 1. 读取当前队列记录并确定目标。源不可索引时，保留物理删除或彻底清除要求（PURGE），
         // 避免后续普通下架或失去索引资格时将彻底清除降级为撤回（WITHDRAW）。
-        var current = knowledgeQueueMapper.lockSource(source.code(), id);
-        var target = target(source, id, mode.code(), purge || isPurge(current));
+        KnowledgeSyncQueueDO currentQueueRow = knowledgeQueueMapper.lockSource(source.code(), id);
+        KnowledgeQueueTarget queueTarget = target(source, id, mode.code(), purge || isPurge(currentQueueRow));
         // 2. 从未入队且当前不可索引的源（如未授权文档或草稿）没有索引可撤回或清理。
-        if (current == null && target.action() != BUILD.code()) {
+        if (currentQueueRow == null && queueTarget.action() != BUILD.code()) {
             return;
         }
         // 3. 同类撤回或清除动作复用现有任务，避免递增 change_seq 导致重复清理向量。
-        if (current != null && current.getAction() != BUILD.code() && target.action() == current.getAction()) {
+        if (currentQueueRow != null && currentQueueRow.getAction() != BUILD.code()
+                && queueTarget.action() == currentQueueRow.getAction()) {
             // 文档可能在清除任务完成之后才永久删除，此时可移除已完成的队列行。
-            if (purge && isCompletedPurge(current) && knowledgeSource.access(id) == null) {
-                removePurgedQueueRow(source, current);
+            if (purge && isCompletedPurge(currentQueueRow) && knowledgeSource.access(id) == null) {
+                removePurgedQueueRow(source, currentQueueRow);
                 return;
             }
             // 源记录有变更时仍发布 KnowledgeSourceChanged，提交后使授权快照缓存失效，供下次读取时刷新。
@@ -221,8 +224,8 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             return;
         }
         // 4. 源记录或同步目标有变更时，在同一事务中写入队列并发布变更事件。
-        if (changed || differs(current, target)) {
-            persist(source, target, false);
+        if (changed || differs(currentQueueRow, queueTarget)) {
+            persist(source, queueTarget, false);
         }
     }
 
@@ -249,41 +252,44 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     public Claims claim(int limit, int sourceType) {
         // 1. 先回收已过期租约，保留失败次数并安排重试或终止。
         // 对齐 PostgreSQL timestamptz 微秒精度，避免 pgJDBC 亚微秒进位导致重排后重复命中。
-        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
-        for (var row : knowledgeQueueMapper.expired(now, sourceType)) {
-            fail(row, now, KnowledgeSyncError.LEASE_TIMEOUT.code(), false, false);
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        for (KnowledgeSyncQueueDO expiredQueueRow : knowledgeQueueMapper.expired(now, sourceType)) {
+            fail(expiredQueueRow, now, KnowledgeSyncError.LEASE_TIMEOUT.code(), false, false);
         }
         // 2. 锁定到期目标，校验调度窗口和正式正文指纹后再发出租约。
         List<Claim> result = new ArrayList<>();
         Set<Long> seen = new HashSet<>();
         outer:
         while (result.size() < limit) {
-            var batch = knowledgeQueueMapper.due(now, sourceType, limit - result.size());
-            if (batch.isEmpty()) {
+            List<KnowledgeSyncQueueDO> dueQueueRows = knowledgeQueueMapper.due(now, sourceType, limit - result.size());
+            if (dueQueueRows.isEmpty()) {
                 break;
             }
-            for (var row : batch) {
-                if (!seen.add(row.getId())) {
+            for (KnowledgeSyncQueueDO dueQueueRow : dueQueueRows) {
+                if (!seen.add(dueQueueRow.getId())) {
                     break outer;
                 }
                 // 已过离峰窗口的任务保留原目标和尝试次数，下次窗口再领取。
-                var due = schedule.due(now, row.getBuildMode());
-                if (due.isAfter(now)) {
-                    update(row.getId(), row.getStatus(), due, null, null, row.getAttemptCount(), row.getLastError());
+                Instant dueAt = schedule.due(now, dueQueueRow.getBuildMode());
+                if (dueAt.isAfter(now)) {
+                    update(dueQueueRow.getId(), dueQueueRow.getStatus(), dueAt, null, null,
+                            dueQueueRow.getAttemptCount(), dueQueueRow.getLastError());
                     continue;
                 }
-                var projection = readMatching(row);
-                if (row.getAction() == BUILD.code() && projection == null) {
-                    fail(row, now, KnowledgeSyncError.PROJECTION.code(), true, false);
+                KnowledgeProjections.Projection sourceProjection = readMatching(dueQueueRow);
+                if (dueQueueRow.getAction() == BUILD.code() && sourceProjection == null) {
+                    fail(dueQueueRow, now, KnowledgeSyncError.PROJECTION.code(), true, false);
                     continue;
                 }
-                var until = now.plusSeconds(LEASE_SECONDS);
-                var token = UUID.randomUUID();
-                int attempts = row.getAttemptCount() + 1;
-                update(row.getId(), LEASED.code(), row.getDueAt(), token, until, attempts, row.getLastError());
-                result.add(new Claim(row.getId(), row.getSourceType(), row.getSourceId(), row.getChangeSeq(), row.getAction(),
-                        row.getBuildMode(), projection == null ? null : projection.hex(), token.toString(), until,
-                        attempts, projection == null ? null : projection.fields()));
+                Instant leaseUntil = now.plusSeconds(LEASE_SECONDS);
+                UUID leaseToken = UUID.randomUUID();
+                int attempts = dueQueueRow.getAttemptCount() + 1;
+                update(dueQueueRow.getId(), LEASED.code(), dueQueueRow.getDueAt(), leaseToken, leaseUntil,
+                        attempts, dueQueueRow.getLastError());
+                result.add(new Claim(dueQueueRow.getId(), dueQueueRow.getSourceType(), dueQueueRow.getSourceId(),
+                        dueQueueRow.getChangeSeq(), dueQueueRow.getAction(), dueQueueRow.getBuildMode(),
+                        sourceProjection == null ? null : sourceProjection.hex(), leaseToken.toString(), leaseUntil,
+                        attempts, sourceProjection == null ? null : sourceProjection.fields()));
             }
         }
         // 3. 返回本次领取结果和下一次可能推进任务的时间。
@@ -303,14 +309,15 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     @Transactional
     public ProjectionResponse projection(long id, long seq, UUID token) {
         // 1. 获取队列行锁并核对租约身份。
-        var row = requireLease(id, seq, token);
+        KnowledgeSyncQueueDO leasedQueueRow = requireLease(id, seq, token);
         // 2. 构建必须读取与领取时指纹一致的正式投影，匹配失败时使本次读取失败。
-        var projection = readMatching(row);
-        if (row.getAction() == BUILD.code() && projection == null) {
+        KnowledgeProjections.Projection sourceProjection = readMatching(leasedQueueRow);
+        if (leasedQueueRow.getAction() == BUILD.code() && sourceProjection == null) {
             throw new LeaseExpiredException();
         }
-        return new ProjectionResponse(row.getSourceType(), row.getSourceId(), row.getChangeSeq(),
-                projection == null ? null : projection.hex(), projection == null ? null : projection.fields());
+        return new ProjectionResponse(leasedQueueRow.getSourceType(), leasedQueueRow.getSourceId(),
+                leasedQueueRow.getChangeSeq(),
+                sourceProjection == null ? null : sourceProjection.hex(), sourceProjection == null ? null : sourceProjection.fields());
     }
 
     /**
@@ -323,10 +330,11 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      */
     @Transactional
     public Instant renew(long id, Lease lease) {
-        var row = requireLease(id, lease);
-        var until = Instant.now().plusSeconds(LEASE_SECONDS);
-        updateLeased(row, LEASED, row.getDueAt(), row.getLeaseToken(), until, row.getLastError());
-        return until;
+        KnowledgeSyncQueueDO leasedQueueRow = requireLease(id, lease);
+        Instant renewedUntil = Instant.now().plusSeconds(LEASE_SECONDS);
+        updateLeased(leasedQueueRow, LEASED, leasedQueueRow.getDueAt(), leasedQueueRow.getLeaseToken(),
+                renewedUntil, leasedQueueRow.getLastError());
+        return renewedUntil;
     }
 
     /**
@@ -343,23 +351,23 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     @Transactional
     public boolean complete(long id, Lease lease, Integer chunkCount) {
         // 1. 锁住队列行。已完成的同一目标只需要核对来源身份和序号，租约已随首次确认清除。
-        var row = knowledgeQueueMapper.lockLease(id);
-        requireLeaseSource(row, lease);
-        boolean alreadyApplied = row.getStatus() == COMPLETED.code() && row.getChangeSeq() == lease.changeSeq();
+        KnowledgeSyncQueueDO queueRow = knowledgeQueueMapper.lockLease(id);
+        requireLeaseSource(queueRow, lease);
+        boolean alreadyApplied = queueRow.getStatus() == COMPLETED.code() && queueRow.getChangeSeq() == lease.changeSeq();
         if (!alreadyApplied) {
-            requireLease(row, lease.changeSeq(), lease.leaseToken());
+            requireLease(queueRow, lease.changeSeq(), lease.leaseToken());
         }
         // 2. Java 不执行分块，按动作校验执行方回报：构建产生分块，撤回和彻底清除不产生分块。
-        if (chunkCount != null && (row.getAction() == BUILD.code() ? chunkCount <= 0 : chunkCount != 0)) {
+        if (chunkCount != null && (queueRow.getAction() == BUILD.code() ? chunkCount <= 0 : chunkCount != 0)) {
             throw new InvalidChunkCountException();
         }
         if (alreadyApplied) {
             return true;
         }
         // 3. 完成当前目标。队列行锁已取得，读取文档时不再反向请求文档行锁。
-        updateLeased(row, COMPLETED, row.getDueAt(), null, null, null);
-        if (isPurge(row) && knowledgeSource.access(row.getSourceId()) == null) {
-            removePurgedQueueRow(knowledgeSource.sourceType(), row);
+        updateLeased(queueRow, COMPLETED, queueRow.getDueAt(), null, null, null);
+        if (isPurge(queueRow) && knowledgeSource.access(queueRow.getSourceId()) == null) {
+            removePurgedQueueRow(knowledgeSource.sourceType(), queueRow);
         }
         return false;
     }
@@ -385,12 +393,12 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         boolean terminal = permanent || error == KnowledgeSyncError.PROJECTION.code()
                 || row.getAttemptCount() >= MAX_ATTEMPTS;
         Instant due = terminal ? row.getDueAt() : schedule.retry(now, row.getAttemptCount(), row.getBuildMode());
-        var status = terminal ? TERMINAL : RETRY;
+        KnowledgeSyncStatus failureStatus = terminal ? TERMINAL : RETRY;
         // 执行方回报要核对写入时的租约期限；回收流程处理的正是过期租约。
         if (workerReport) {
-            updateLeased(row, status, due, null, null, error);
+            updateLeased(row, failureStatus, due, null, null, error);
         } else {
-            update(row.getId(), status.code(), due, null, null, row.getAttemptCount(), error);
+            update(row.getId(), failureStatus.code(), due, null, null, row.getAttemptCount(), error);
         }
         return new Failure(terminal ? "terminal" : "retryScheduled", row.getAttemptCount(), terminal ? null : due);
     }
@@ -398,14 +406,15 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     private void updateLeased(KnowledgeSyncQueueDO row, KnowledgeSyncStatus status, Instant dueAt,
             UUID token, Instant until, Integer error) {
         // 拿锁到实际更新之间也可能过期，由 PostgreSQL 在写入时再校验租约期限。
-        var update = queueUpdate(row.getId(), status.code(), dueAt, token, until, error)
+        LambdaUpdateWrapper<KnowledgeSyncQueueDO> leasedUpdate =
+                queueUpdate(row.getId(), status.code(), dueAt, token, until, error)
                 .eq(KnowledgeSyncQueueDO::getSourceType, row.getSourceType())
                 .eq(KnowledgeSyncQueueDO::getSourceId, row.getSourceId())
                 .eq(KnowledgeSyncQueueDO::getChangeSeq, row.getChangeSeq())
                 .eq(KnowledgeSyncQueueDO::getLeaseToken, row.getLeaseToken())
                 .eq(KnowledgeSyncQueueDO::getStatus, LEASED.code())
                 .apply("lease_until > clock_timestamp()");
-        if (knowledgeQueueMapper.update(update) != 1) {
+        if (knowledgeQueueMapper.update(leasedUpdate) != 1) {
             throw new LeaseExpiredException();
         }
     }
@@ -422,24 +431,24 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     @Transactional
     public Retry retry(long id) {
         // 1. 与来源写入采用相同的锁顺序，避免并发重试读到不一致的目标。
-        var type = knowledgeSource.sourceType();
+        KnowledgeSourceType sourceType = knowledgeSource.sourceType();
         knowledgeSource.lock(id);
-        var row = knowledgeQueueMapper.lockSource(type.code(), id);
-        if (row == null) {
+        KnowledgeSyncQueueDO queueRow = knowledgeQueueMapper.lockSource(sourceType.code(), id);
+        if (queueRow == null) {
             throw new SourceNotQueuedException();
         }
         // 2. 重新计算目标，来源已变化时用新序号替换旧任务。
-        var target = target(type, id, row.getBuildMode(), isPurge(row));
-        if (differs(row, target)) {
-            persist(type, target, false);
-            return new Retry(row.getChangeSeq() + 1, PENDING.code(), target.dueAt());
+        KnowledgeQueueTarget queueTarget = target(sourceType, id, queueRow.getBuildMode(), isPurge(queueRow));
+        if (differs(queueRow, queueTarget)) {
+            persist(sourceType, queueTarget, false);
+            return new Retry(queueRow.getChangeSeq() + 1, PENDING.code(), queueTarget.dueAt());
         }
         // 3. 同一目标只有终止后才可重试，重置尝试次数并保留序号。
-        if (row.getStatus() != TERMINAL.code()) {
+        if (queueRow.getStatus() != TERMINAL.code()) {
             throw new SourceNotTerminalException();
         }
-        update(row.getId(), PENDING.code(), target.dueAt(), null, null, 0, null);
-        return new Retry(row.getChangeSeq(), PENDING.code(), target.dueAt());
+        update(queueRow.getId(), PENDING.code(), queueTarget.dueAt(), null, null, 0, null);
+        return new Retry(queueRow.getChangeSeq(), PENDING.code(), queueTarget.dueAt());
     }
 
     /**
@@ -452,25 +461,25 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      */
     public Backfill backfill(List<Integer> sourceTypes, boolean dryRun) {
         // 1. 仅枚举所选类型的候选来源。
-        var type = knowledgeSource.sourceType();
-        if (sourceTypes != null && !sourceTypes.contains(type.code())) {
+        KnowledgeSourceType sourceType = knowledgeSource.sourceType();
+        if (sourceTypes != null && !sourceTypes.contains(sourceType.code())) {
             return new Backfill(0, 0, 0);
         }
-        var ids = knowledgeSource.sourceIds();
+        List<Long> sourceIds = knowledgeSource.sourceIds();
         int enqueued = 0;
-        for (long id : ids) {
+        for (long id : sourceIds) {
             // 2. 逐条在来源锁内检查资格，正常补录仅插入缺失任务。
             if (Boolean.TRUE.equals(transaction.execute(status -> {
-                if (!knowledgeSource.lock(id) || bySource(type.code(), id) != null) {
+                if (!knowledgeSource.lock(id) || bySource(sourceType.code(), id) != null) {
                     return false;
                 }
-                var target = target(type, id, KnowledgeBuildMode.IMMEDIATE.code(), false);
-                return target.action() == BUILD.code() && (dryRun || persist(type, target, true));
+                KnowledgeQueueTarget queueTarget = target(sourceType, id, KnowledgeBuildMode.IMMEDIATE.code(), false);
+                return queueTarget.action() == BUILD.code() && (dryRun || persist(sourceType, queueTarget, true));
             }))) {
                 enqueued++;
             }
         }
-        return new Backfill(ids.size(), enqueued, ids.size() - enqueued);
+        return new Backfill(sourceIds.size(), enqueued, sourceIds.size() - enqueued);
     }
 
     /**
@@ -483,41 +492,41 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      */
     public Reconcile reconcile(List<Integer> sourceTypes, List<Long> requestedIds) {
         // 1. 只核对所选类型。全量对账包含队列中的旧来源，以发现已删除的记录。
-        var type = knowledgeSource.sourceType();
-        if (sourceTypes != null && !sourceTypes.contains(type.code())) {
+        KnowledgeSourceType sourceType = knowledgeSource.sourceType();
+        if (sourceTypes != null && !sourceTypes.contains(sourceType.code())) {
             return new Reconcile(0, 0, 0);
         }
-        var ids = new TreeSet<Long>();
+        TreeSet<Long> reconciliationIds = new TreeSet<Long>();
         if (requestedIds == null) {
-            ids.addAll(knowledgeSource.sourceIds());
+            reconciliationIds.addAll(knowledgeSource.sourceIds());
             knowledgeQueueMapper.selectList(Wrappers.<KnowledgeSyncQueueDO>lambdaQuery()
                     .select(KnowledgeSyncQueueDO::getSourceId)
-                    .eq(KnowledgeSyncQueueDO::getSourceType, type.code()))
+                    .eq(KnowledgeSyncQueueDO::getSourceType, sourceType.code()))
                     .stream()
                     .map(KnowledgeSyncQueueDO::getSourceId)
-                    .forEach(ids::add);
+                    .forEach(reconciliationIds::add);
         } else {
-            ids.addAll(requestedIds);
+            reconciliationIds.addAll(requestedIds);
         }
 
         int repaired = 0;
-        for (long id : ids) {
+        for (long id : reconciliationIds) {
             // 2. 按来源行、队列行取锁后计算目标，仅在目标不一致时写入。
             if (Boolean.TRUE.equals(transaction.execute(status -> {
                 boolean exists = knowledgeSource.lock(id);
-                var row = knowledgeQueueMapper.lockSource(type.code(), id);
-                if (!exists && isCompletedPurge(row)) {
-                    removePurgedQueueRow(type, row);
+                KnowledgeSyncQueueDO queueRow = knowledgeQueueMapper.lockSource(sourceType.code(), id);
+                if (!exists && isCompletedPurge(queueRow)) {
+                    removePurgedQueueRow(sourceType, queueRow);
                     return true;
                 }
-                int mode = row == null ? KnowledgeBuildMode.IMMEDIATE.code() : row.getBuildMode();
-                var target = target(type, id, mode, isPurge(row) || !exists);
-                return differs(row, target) && persist(type, target, false);
+                int mode = queueRow == null ? KnowledgeBuildMode.IMMEDIATE.code() : queueRow.getBuildMode();
+                KnowledgeQueueTarget queueTarget = target(sourceType, id, mode, isPurge(queueRow) || !exists);
+                return differs(queueRow, queueTarget) && persist(sourceType, queueTarget, false);
             }))) {
                 repaired++;
             }
         }
-        return new Reconcile(ids.size(), repaired, repaired);
+        return new Reconcile(reconciliationIds.size(), repaired, repaired);
     }
 
     private KnowledgeSyncQueueDO bySource(int type, long id) {
@@ -528,13 +537,13 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
 
     private Instant nextDue(int sourceType) {
         // 同一查询同时考虑待领任务和未回收租约，两个候选时间使用同一个语句快照。
-        var query = Wrappers.<KnowledgeSyncQueueDO>query()
+        LambdaQueryWrapper<KnowledgeSyncQueueDO> nextDueQuery = Wrappers.<KnowledgeSyncQueueDO>query()
                 .select("MIN(CASE WHEN status = " + LEASED.code() + " THEN lease_until ELSE due_at END) AS due_at")
                 .lambda()
                 .in(KnowledgeSyncQueueDO::getStatus, PENDING.code(), LEASED.code(), RETRY.code())
                 .eq(KnowledgeSyncQueueDO::getSourceType, sourceType);
-        var row = knowledgeQueueMapper.selectOne(query);
-        return row == null ? null : row.getDueAt();
+        KnowledgeSyncQueueDO nextDueRow = knowledgeQueueMapper.selectOne(nextDueQuery);
+        return nextDueRow == null ? null : nextDueRow.getDueAt();
     }
 
     private void update(long id, int status, Instant dueAt, UUID token, Instant until, int attempts, Integer error) {
@@ -556,11 +565,11 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     }
 
     private KnowledgeQueueTarget target(KnowledgeSourceType type, long id, int mode, boolean purge) {
-        var projection = projections.read(id);
-        var action = projection != null ? BUILD : purge ? PURGE : WITHDRAW;
-        int buildMode = action == BUILD ? mode : KnowledgeBuildMode.IMMEDIATE.code();
-        return new KnowledgeQueueTarget(type.code(), id, projection == null ? null : projection.hash(),
-                action.code(), buildMode, schedule.due(Instant.now(), buildMode));
+        KnowledgeProjections.Projection sourceProjection = projections.read(id);
+        KnowledgeSyncAction syncAction = sourceProjection != null ? BUILD : purge ? PURGE : WITHDRAW;
+        int buildMode = syncAction == BUILD ? mode : KnowledgeBuildMode.IMMEDIATE.code();
+        return new KnowledgeQueueTarget(type.code(), id, sourceProjection == null ? null : sourceProjection.hash(),
+                syncAction.code(), buildMode, schedule.due(Instant.now(), buildMode));
     }
 
     private boolean persist(KnowledgeSourceType type, KnowledgeQueueTarget target, boolean insertOnly) {
@@ -590,9 +599,9 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     }
 
     private KnowledgeSyncQueueDO requireLease(long id, Lease lease) {
-        var row = requireLease(id, lease.changeSeq(), lease.leaseToken());
-        requireLeaseSource(row, lease);
-        return row;
+        KnowledgeSyncQueueDO leasedQueueRow = requireLease(id, lease.changeSeq(), lease.leaseToken());
+        requireLeaseSource(leasedQueueRow, lease);
+        return leasedQueueRow;
     }
 
     private void requireLeaseSource(KnowledgeSyncQueueDO row, Lease lease) {
@@ -618,7 +627,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         if (row.getAction() != BUILD.code()) {
             return null;
         }
-        var projection = projections.read(row.getSourceId());
-        return projection != null && Arrays.equals(projection.hash(), row.getProjectionHash()) ? projection : null;
+        KnowledgeProjections.Projection sourceProjection = projections.read(row.getSourceId());
+        return sourceProjection != null && Arrays.equals(sourceProjection.hash(), row.getProjectionHash()) ? sourceProjection : null;
     }
 }

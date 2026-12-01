@@ -10,8 +10,8 @@ class KnowledgeScheduleTest {
 
     @Test
     void missedWindowAndRetryCrossingWindowEndMoveToNextStart() {
-        var nextStart = Instant.parse("2026-11-28T18:00:00Z");
-        var finalSeconds = Instant.parse("2026-11-27T20:59:55Z");
+        Instant nextStart = Instant.parse("2026-11-28T18:00:00Z");
+        Instant finalSeconds = Instant.parse("2026-11-27T20:59:55Z");
         assertThat(schedule.due(finalSeconds, 2)).isEqualTo(finalSeconds);
         assertThat(schedule.retry(finalSeconds, 1, 2)).isEqualTo(nextStart);
         assertThat(schedule.due(finalSeconds.plusSeconds(5), 2)).isEqualTo(nextStart);

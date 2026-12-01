@@ -29,6 +29,13 @@ import dev.amai.portfolio.knowledge.component.CachedDocumentAuthSnapshot;
 import dev.amai.portfolio.knowledge.exception.LeaseExpiredException;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
 import dev.amai.portfolio.security.context.AccountContext;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
+import org.flywaydb.core.Flyway;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import dev.amai.portfolio.storage.*;
@@ -199,8 +206,8 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
     @Test
     void backfillAndReconcileFilterSourcesAndRecoverLegacyAndDriftedProjections() throws Exception {
-        var draft = create("sync-legacy", "Legacy", "# Legacy", false);
-        long id = documentId(draft);
+        BlogVo draftBlog = create("sync-legacy", "Legacy", "# Legacy", false);
+        long id = documentId(draftBlog);
         jdbc.update("UPDATE document_content SET stage = 1 WHERE document_id = ?", id);
         jdbc.update("UPDATE document SET publish_status = 1 WHERE id = ?", id);
 
@@ -279,11 +286,11 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
         String projectionPath = "/internal/v1/knowledge/sync/claims/1/projection";
-        for (var request : List.of(
+        for (MockHttpServletRequestBuilder invalidRequest : List.of(
                 get(projectionPath),
                 get(projectionPath).param("changeSeq", "1").param("leaseToken", "invalid"),
                 post("/internal/v1/knowledge/sync/claims").contentType("application/json").content("{"))) {
-            mvc.perform(request.header("Authorization", "Bearer integration-knowledge-token"))
+            mvc.perform(invalidRequest.header("Authorization", "Bearer integration-knowledge-token"))
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
                     .andExpect(jsonPath("$.message").value("Invalid knowledge request"));
@@ -316,38 +323,38 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
     @Test
     void completeHttpAcknowledgesReplayAndRejectsExpiredUnfinishedLease() throws Exception {
-        var published = transition(create("complete-http", "Formal", "# Body", false), BlogAction.PUBLISH);
+        BlogVo publishedBlog = transition(create("complete-http", "Formal", "# Body", false), BlogAction.PUBLISH);
         mvc.perform(post("/internal/v1/knowledge/sync/retry")
                         .contentType("application/json")
                         .header("Authorization", "Bearer integration-knowledge-token")
-                        .content("{\"sourceType\":1,\"sourceId\":%d}".formatted(published.documentId())))
+                        .content("{\"sourceType\":1,\"sourceId\":%d}".formatted(publishedBlog.documentId())))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("SOURCE_NOT_TERMINAL"))
                 .andExpect(jsonPath("$.message").value("Knowledge source is not terminal"));
 
-        var claim = sync.claim(1).claims().getFirst();
-        mvc.perform(completeRequest(claim, 0))
+        KnowledgeSyncService.Claim buildClaim = sync.claim(1).claims().getFirst();
+        mvc.perform(completeRequest(buildClaim, 0))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
                 .andExpect(jsonPath("$.message")
                         .value("A build must report a positive chunk count; a cleanup must report zero"));
-        mvc.perform(completeRequest(claim, 1))
+        mvc.perform(completeRequest(buildClaim, 1))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.alreadyApplied").value(false));
-        mvc.perform(completeRequest(claim, 1))
+        mvc.perform(completeRequest(buildClaim, 1))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.alreadyApplied").value(true));
 
-        transition(published, BlogAction.UNPUBLISH);
-        var withdrawal = sync.claim(1).claims().getFirst();
-        mvc.perform(completeRequest(withdrawal, 1))
+        transition(publishedBlog, BlogAction.UNPUBLISH);
+        KnowledgeSyncService.Claim withdrawalClaim = sync.claim(1).claims().getFirst();
+        mvc.perform(completeRequest(withdrawalClaim, 1))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
                 .andExpect(jsonPath("$.message")
                         .value("A build must report a positive chunk count; a cleanup must report zero"));
         jdbc.update("UPDATE knowledge_source_sync_queue SET lease_until = now() - interval '1 second' WHERE id = ?",
-                withdrawal.queueId());
-        mvc.perform(completeRequest(withdrawal, 0))
+                withdrawalClaim.queueId());
+        mvc.perform(completeRequest(withdrawalClaim, 0))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("LEASE_EXPIRED_OR_SUPERSEDED"));
     }
@@ -365,86 +372,86 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
     @Test
     void syncTracksPublicationAuthorizationAndCommittedSequence() {
-        var draft = create("sync-state", "First", "# First", true);
-        long id = documentId(draft);
+        BlogVo draftBlog = create("sync-state", "First", "# First", true);
+        long id = documentId(draftBlog);
         assertThat(publication(id)).isZero();
         assertThat(sequence(id)).isNull();
-        var command = new BlogRevisionRequest(draft.revision(), requestId());
-        var published = blogs.transition(draft.id(), command, BlogAction.PUBLISH);
+        BlogRevisionRequest publishRequest = new BlogRevisionRequest(draftBlog.revision(), requestId());
+        BlogVo publishedBlog = blogs.transition(draftBlog.id(), publishRequest, BlogAction.PUBLISH);
         assertThat(publication(id)).isEqualTo(1);
         assertThat(sequence(id)).isEqualTo(1);
-        blogs.transition(draft.id(), command, BlogAction.PUBLISH);
+        blogs.transition(draftBlog.id(), publishRequest, BlogAction.PUBLISH);
         assertThat(sequence(id)).isEqualTo(1);
 
-        var edited = edit(published, "sync-state", "Second", "# Second", true);
+        BlogVo editedBlogDraft = edit(publishedBlog, "sync-state", "Second", "# Second", true);
         assertThat(sequence(id)).isEqualTo(1);
         assertThat(decision(id, 1).authorized()).isTrue();
         assertThat(decision(id, 1).slug()).isEqualTo("sync-state");
-        var leased = sync.claim(1).claims().getFirst();
-        assertThat(leased.projection()).containsEntry("markdown", "# First");
-        assertThat(leased.projectionHash()).hasSize(64);
-        var republished = transition(edited, BlogAction.PUBLISH);
+        KnowledgeSyncService.Claim leasedBuildClaim = sync.claim(1).claims().getFirst();
+        assertThat(leasedBuildClaim.projection()).containsEntry("markdown", "# First");
+        assertThat(leasedBuildClaim.projectionHash()).hasSize(64);
+        BlogVo republishedBlog = transition(editedBlogDraft, BlogAction.PUBLISH);
         assertThat(sequence(id)).isEqualTo(2);
         assertThat(decision(id, 1).authorized()).isFalse();
         assertThat(decision(id, 2).title()).isEqualTo("Second");
 
-        var offline = blogs.transition(republished.id(), new BlogRevisionRequest(republished.revision(),
+        BlogVo unpublishedBlog = blogs.transition(republishedBlog.id(), new BlogRevisionRequest(republishedBlog.revision(),
                 requestId(), null, null, 2, true), BlogAction.UNPUBLISH);
         assertThat(publication(id)).isEqualTo(2);
         assertThat(decision(id, 2).authorized()).isFalse();
-        var withdrawal = sync.claim(1).claims().getFirst();
-        assertThat(withdrawal.action()).isEqualTo(3);
-        assertThat(withdrawal.buildMode()).isEqualTo(1);
-        assertThat(withdrawal.projection()).isNull();
+        KnowledgeSyncService.Claim withdrawalClaim = sync.claim(1).claims().getFirst();
+        assertThat(withdrawalClaim.action()).isEqualTo(3);
+        assertThat(withdrawalClaim.buildMode()).isEqualTo(1);
+        assertThat(withdrawalClaim.projection()).isNull();
 
-        var restored = blogs.transition(offline.id(), new BlogRevisionRequest(offline.revision(),
+        BlogVo restoredBlog = blogs.transition(unpublishedBlog.id(), new BlogRevisionRequest(unpublishedBlog.revision(),
                 requestId(), 2, true, null, null), BlogAction.RESTORE);
         assertThat(blogs.list(new ContentListRequest("PUBLIC", 1, 12, null)).getItems()).isEmpty();
         assertThatThrownBy(() -> blogs.publicArticle("sync-state")).isInstanceOf(ApiException.class);
-        assertThatThrownBy(() -> blogs.exportDocument(restored.id(), "PUBLIC")).isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> blogs.exportDocument(restoredBlog.id(), "PUBLIC")).isInstanceOf(ApiException.class);
         assertThat(decision(id, 4).authorized()).isTrue();
-        var privatePost = blogs.saveProperties(restored.id(), new BlogPropertiesRequest(restored.revision(),
+        BlogVo privateBlog = blogs.saveProperties(restoredBlog.id(), new BlogPropertiesRequest(restoredBlog.revision(),
                 requestId(), "Second", "summary", "sync-state", List.of(), true, 3, true, null, null));
         assertThat(decision(id, 5).authorized()).isFalse();
-        var unchanged = blogs.saveProperties(privatePost.id(), new BlogPropertiesRequest(privatePost.revision(),
+        BlogVo unchangedPrivateBlog = blogs.saveProperties(privateBlog.id(), new BlogPropertiesRequest(privateBlog.revision(),
                 requestId(), "Second", "summary", "sync-state", List.of(), true, 3, true, null, null));
-        assertThat(unchanged.revision()).isEqualTo(privatePost.revision());
+        assertThat(unchangedPrivateBlog.revision()).isEqualTo(privateBlog.revision());
         assertThat(sequence(id)).isEqualTo(5);
     }
 
     @Test
     void deleteOfflineEnqueuesPurgeAndUnauthorizedPublishNeverEnqueues() {
-        var neverIndexed = create("private-only", "Private", "# Private", false);
-        long privateDocId = documentId(neverIndexed);
-        var publishedPrivate = blogs.transition(neverIndexed.id(), new BlogRevisionRequest(neverIndexed.revision(),
+        BlogVo unindexedDraft = create("private-only", "Private", "# Private", false);
+        long privateDocId = documentId(unindexedDraft);
+        BlogVo publishedPrivateBlog = blogs.transition(unindexedDraft.id(), new BlogRevisionRequest(unindexedDraft.revision(),
                 requestId(), 3, true, null, null), BlogAction.PUBLISH);
         assertThat(sequence(privateDocId)).isNull();
-        var offlinePrivate = transition(publishedPrivate, BlogAction.UNPUBLISH);
+        BlogVo unpublishedPrivateBlog = transition(publishedPrivateBlog, BlogAction.UNPUBLISH);
         assertThat(sequence(privateDocId)).isNull();
-        blogs.delete(offlinePrivate.id(), new BlogRevisionRequest(offlinePrivate.revision(), requestId()));
+        blogs.delete(unpublishedPrivateBlog.id(), new BlogRevisionRequest(unpublishedPrivateBlog.revision(), requestId()));
         assertThat(sequence(privateDocId)).isNull();
 
-        var normal = transition(create("delete-purge", "DeleteMe", "# Body", false), BlogAction.PUBLISH);
-        long normalDocId = documentId(normal);
+        BlogVo publishedPublicBlog = transition(create("delete-purge", "DeleteMe", "# Body", false), BlogAction.PUBLISH);
+        long normalDocId = documentId(publishedPublicBlog);
         assertThat(sequence(normalDocId)).isEqualTo(1);
-        var offlineNormal = transition(normal, BlogAction.UNPUBLISH);
+        BlogVo unpublishedPublicBlog = transition(publishedPublicBlog, BlogAction.UNPUBLISH);
         assertThat(sequence(normalDocId)).isEqualTo(2);
         assertThat(jdbc.queryForObject(
                 "SELECT action FROM knowledge_source_sync_queue WHERE source_type=1 AND source_id=?",
                 Integer.class, normalDocId)).isEqualTo(2);
         // 已下架状态下调整 L2/AI 开关仍未授权，不应重复推进 withdraw 序号。
-        var stillOffline = blogs.saveProperties(offlineNormal.id(), new BlogPropertiesRequest(offlineNormal.revision(),
-                requestId(), offlineNormal.title(), offlineNormal.summary(), "delete-purge", List.of(), false, 2, false, null, null));
+        BlogVo unchangedUnpublishedBlog = blogs.saveProperties(unpublishedPublicBlog.id(), new BlogPropertiesRequest(unpublishedPublicBlog.revision(),
+                requestId(), unpublishedPublicBlog.title(), unpublishedPublicBlog.summary(), "delete-purge", List.of(), false, 2, false, null, null));
         assertThat(sequence(normalDocId)).isEqualTo(2);
-        blogs.delete(stillOffline.id(), new BlogRevisionRequest(stillOffline.revision(), requestId()));
+        blogs.delete(unchangedUnpublishedBlog.id(), new BlogRevisionRequest(unchangedUnpublishedBlog.revision(), requestId()));
         assertThat(sequence(normalDocId)).isEqualTo(3);
         assertThat(jdbc.queryForObject(
                 "SELECT action FROM knowledge_source_sync_queue WHERE source_type=1 AND source_id=?",
                 Integer.class, normalDocId)).isEqualTo(3);
         assertThat(decision(normalDocId, 3).authorized()).isFalse();
-        var purge = sync.claim(1).claims().getFirst();
-        assertThat(purge.action()).isEqualTo(KnowledgeSyncAction.PURGE.code());
-        assertThat(sync.complete(purge.queueId(), lease(purge), 0)).isFalse();
+        KnowledgeSyncService.Claim purgeClaim = sync.claim(1).claims().getFirst();
+        assertThat(purgeClaim.action()).isEqualTo(KnowledgeSyncAction.PURGE.code());
+        assertThat(sync.complete(purgeClaim.queueId(), lease(purgeClaim), 0)).isFalse();
         assertThat(sequence(normalDocId)).isNull();
         assertThat(sync.reconcile(null, List.of(normalDocId)).repaired()).isZero();
         assertThat(sequence(normalDocId)).isNull();
@@ -452,8 +459,8 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
     @Test
     void unpublishedDocumentWithdrawsItsPreviouslyPublishedIndex() {
-        var published = transition(create("withdraw-unpublished", "Formal", "# Body", false), BlogAction.PUBLISH);
-        long id = documentId(published);
+        BlogVo publishedBlog = transition(create("withdraw-unpublished", "Formal", "# Body", false), BlogAction.PUBLISH);
+        long id = documentId(publishedBlog);
         assertThat(decision(id, 1).authorized()).isTrue();
 
         new TransactionTemplate(transactions).executeWithoutResult(status ->
@@ -461,44 +468,44 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                         new DocumentPublicationOptions(null, null, null, false)));
 
         assertThat(decision(id, 1).authorized()).isFalse();
-        var withdrawal = sync.claim(1).claims().getFirst();
-        assertThat(withdrawal.sourceId()).isEqualTo(id);
-        assertThat(withdrawal.action()).isEqualTo(KnowledgeSyncAction.WITHDRAW.code());
-        assertThat(withdrawal.changeSeq()).isEqualTo(2);
+        KnowledgeSyncService.Claim withdrawalClaim = sync.claim(1).claims().getFirst();
+        assertThat(withdrawalClaim.sourceId()).isEqualTo(id);
+        assertThat(withdrawalClaim.action()).isEqualTo(KnowledgeSyncAction.WITHDRAW.code());
+        assertThat(withdrawalClaim.changeSeq()).isEqualTo(2);
     }
 
     @Test
     void completedPurgePreservesSequenceUntilTheDocumentIsPermanentlyDeleted() {
-        var published = transition(create("reversible-purge", "Formal", "# Body", false), BlogAction.PUBLISH);
-        long id = documentId(published);
-        var offline = blogs.transition(published.id(), new BlogRevisionRequest(published.revision(), requestId(),
+        BlogVo publishedBlog = transition(create("reversible-purge", "Formal", "# Body", false), BlogAction.PUBLISH);
+        long id = documentId(publishedBlog);
+        BlogVo unpublishedBlog = blogs.transition(publishedBlog.id(), new BlogRevisionRequest(publishedBlog.revision(), requestId(),
                 null, null, null, true), BlogAction.UNPUBLISH);
-        var purge = sync.claim(1).claims().getFirst();
-        assertThat(purge.action()).isEqualTo(KnowledgeSyncAction.PURGE.code());
-        sync.complete(purge.queueId(), lease(purge), 0);
-        assertThat(sync.complete(purge.queueId(), lease(purge), 0)).isTrue();
-        assertThat(sequence(id)).isEqualTo(purge.changeSeq());
+        KnowledgeSyncService.Claim purgeClaim = sync.claim(1).claims().getFirst();
+        assertThat(purgeClaim.action()).isEqualTo(KnowledgeSyncAction.PURGE.code());
+        sync.complete(purgeClaim.queueId(), lease(purgeClaim), 0);
+        assertThat(sync.complete(purgeClaim.queueId(), lease(purgeClaim), 0)).isTrue();
+        assertThat(sequence(id)).isEqualTo(purgeClaim.changeSeq());
         assertThat(sync.reconcile(null, List.of(id)).repaired()).isZero();
 
-        var restored = transition(offline, BlogAction.RESTORE);
-        var build = sync.claim(1).claims().getFirst();
-        assertThat(build.action()).isEqualTo(KnowledgeSyncAction.BUILD.code());
-        assertThat(build.changeSeq()).isGreaterThan(purge.changeSeq());
+        BlogVo restoredBlog = transition(unpublishedBlog, BlogAction.RESTORE);
+        KnowledgeSyncService.Claim buildClaim = sync.claim(1).claims().getFirst();
+        assertThat(buildClaim.action()).isEqualTo(KnowledgeSyncAction.BUILD.code());
+        assertThat(buildClaim.changeSeq()).isGreaterThan(purgeClaim.changeSeq());
 
-        var offlineAgain = blogs.transition(restored.id(), new BlogRevisionRequest(restored.revision(), requestId(),
+        BlogVo unpublishedAgainBlog = blogs.transition(restoredBlog.id(), new BlogRevisionRequest(restoredBlog.revision(), requestId(),
                 null, null, null, true), BlogAction.UNPUBLISH);
-        var finalPurge = sync.claim(1).claims().getFirst();
-        sync.complete(finalPurge.queueId(), lease(finalPurge), 0);
-        blogs.delete(offlineAgain.id(), new BlogRevisionRequest(offlineAgain.revision(), requestId()));
+        KnowledgeSyncService.Claim finalPurgeClaim = sync.claim(1).claims().getFirst();
+        sync.complete(finalPurgeClaim.queueId(), lease(finalPurgeClaim), 0);
+        blogs.delete(unpublishedAgainBlog.id(), new BlogRevisionRequest(unpublishedAgainBlog.revision(), requestId()));
         assertThat(sequence(id)).isNull();
     }
 
     @Test
     void claimLimitOneDoesNotStarveReadyTaskBehindInvalidOrSkippedRow() {
-        var first = transition(create("claim-skip-1", "Skip1", "# Body1", false), BlogAction.PUBLISH);
-        var second = transition(create("claim-skip-2", "Skip2", "# Body2", false), BlogAction.PUBLISH);
-        long firstDocId = documentId(first);
-        long secondDocId = documentId(second);
+        BlogVo firstPublishedBlog = transition(create("claim-skip-1", "Skip1", "# Body1", false), BlogAction.PUBLISH);
+        BlogVo secondPublishedBlog = transition(create("claim-skip-2", "Skip2", "# Body2", false), BlogAction.PUBLISH);
+        long firstDocId = documentId(firstPublishedBlog);
+        long secondDocId = documentId(secondPublishedBlog);
         // 让先到期的任务指纹失配（将被标终态），验证 limit=1 仍能当次领到后面的就绪任务。
         jdbc.update("""
                 UPDATE knowledge_source_sync_queue
@@ -510,9 +517,9 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                 SET due_at = now() - interval '5 seconds'
                 WHERE source_type = 1 AND source_id = ?
                 """, secondDocId);
-        var claims = sync.claim(1).claims();
-        assertThat(claims).hasSize(1);
-        assertThat(claims.getFirst().sourceId()).isEqualTo(secondDocId);
+        List<KnowledgeSyncService.Claim> queuedClaims = sync.claim(1).claims();
+        assertThat(queuedClaims).hasSize(1);
+        assertThat(queuedClaims.getFirst().sourceId()).isEqualTo(secondDocId);
         assertThat(jdbc.queryForObject(
                 "SELECT status FROM knowledge_source_sync_queue WHERE source_type=1 AND source_id=?",
                 Integer.class, firstDocId)).isEqualTo(4);
@@ -520,11 +527,11 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
     @Test
     void rollbackOfPublishedStateRollsBackQueueAndPreservesCachedAuthorization() {
-        var published = transition(create("sync-rollback", "Formal", "# Formal", true), BlogAction.PUBLISH);
-        long id = documentId(published);
+        BlogVo publishedBlog = transition(create("sync-rollback", "Formal", "# Formal", true), BlogAction.PUBLISH);
+        long id = documentId(publishedBlog);
         assertThat(decision(id, 1).authorized()).isTrue();
         new TransactionTemplate(transactions).executeWithoutResult(status -> {
-            blogs.transition(published.id(), new BlogRevisionRequest(published.revision(), requestId()),
+            blogs.transition(publishedBlog.id(), new BlogRevisionRequest(publishedBlog.revision(), requestId()),
                     BlogAction.UNPUBLISH);
             assertThat(sequence(id)).isEqualTo(2);
             status.setRollbackOnly();
@@ -537,20 +544,22 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
     @Test
     void concurrentFormalAuthorizationChangesEachAdvanceSequence() throws Exception {
-        var published = transition(create("sync-concurrent", "Formal", "# Formal", false), BlogAction.PUBLISH);
-        long id = documentId(published);
-        var template = new TransactionTemplate(transactions);
-        try (var executor = java.util.concurrent.Executors.newFixedThreadPool(2)) {
-            var start = new java.util.concurrent.CountDownLatch(1);
-            var writes = java.util.stream.IntStream.of(2, 3).mapToObj(level -> executor.submit(() -> {
-                assertThat(start.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-                template.executeWithoutResult(status -> documents.changePublication(id, null,
-                        new dev.amai.portfolio.document.api.DocumentPublicationOptions(level, null, null, false)));
-                return level;
-            })).toList();
-            start.countDown();
-            for (var write : writes) {
-                write.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        BlogVo publishedBlog = transition(create("sync-concurrent", "Formal", "# Formal", false), BlogAction.PUBLISH);
+        long id = documentId(publishedBlog);
+        TransactionTemplate publicationTransaction = new TransactionTemplate(transactions);
+        try (ExecutorService publicationExecutor = Executors.newFixedThreadPool(2)) {
+            CountDownLatch publicationStart = new CountDownLatch(1);
+            List<Future<Integer>> publicationWrites = IntStream.of(2, 3)
+                    .mapToObj(level -> publicationExecutor.submit(() -> {
+                        assertThat(publicationStart.await(10, TimeUnit.SECONDS)).isTrue();
+                        publicationTransaction.executeWithoutResult(status -> documents.changePublication(id, null,
+                                new DocumentPublicationOptions(level, null, null, false)));
+                        return level;
+                    }))
+                    .toList();
+            publicationStart.countDown();
+            for (Future<Integer> publicationWrite : publicationWrites) {
+                publicationWrite.get(10, TimeUnit.SECONDS);
             }
         }
         assertThat(sequence(id)).isEqualTo(3);
@@ -593,10 +602,10 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThat(jdbc.update(insertQueue, 1)).isEqualTo(1);
         assertThat(jdbc.update(insertQueue, 2)).isEqualTo(1);
 
-        var latest = org.flywaydb.core.Flyway.configure().dataSource(dataSource)
+        Flyway latestMigration = Flyway.configure().dataSource(dataSource)
                 .schemas(schema).locations("classpath:db/postgresql").load();
-        latest.migrate();
-        latest.validate();
+        latestMigration.migrate();
+        latestMigration.validate();
         assertThat(jdbc.queryForList("SELECT source_type FROM " + schema + ".knowledge_source_sync_queue",
                 Integer.class)).containsExactly(1);
         assertThatThrownBy(() -> jdbc.update(insertQueue, 2))
@@ -605,36 +614,36 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
     @Test
     void expiredTokenIsRejectedAndFifthFailureIsTerminal() {
-        var published = transition(create("sync-leases", "Formal", "# Formal", true), BlogAction.PUBLISH);
-        long id = documentId(published);
-        var batch = sync.claim(1);
-        var claim = batch.claims().getFirst();
-        assertThat(batch.nextDueAt()).isEqualTo(claim.leaseUntil());
+        BlogVo publishedBlog = transition(create("sync-leases", "Formal", "# Formal", true), BlogAction.PUBLISH);
+        long id = documentId(publishedBlog);
+        KnowledgeSyncService.Claims initialBatch = sync.claim(1);
+        KnowledgeSyncService.Claim initialClaim = initialBatch.claims().getFirst();
+        assertThat(initialBatch.nextDueAt()).isEqualTo(initialClaim.leaseUntil());
         jdbc.update("UPDATE knowledge_source_sync_queue SET lease_until = now() - interval '1 second' WHERE id = ?",
-                claim.queueId());
-        var expired = lease(claim);
-        assertThatThrownBy(() -> sync.renew(claim.queueId(), expired))
+                initialClaim.queueId());
+        KnowledgeSyncService.Lease expiredLease = lease(initialClaim);
+        assertThatThrownBy(() -> sync.renew(initialClaim.queueId(), expiredLease))
                 .isInstanceOfSatisfying(LeaseExpiredException.class, e -> assertThat(e.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
-        assertThatThrownBy(() -> sync.complete(claim.queueId(), expired, null))
+        assertThatThrownBy(() -> sync.complete(initialClaim.queueId(), expiredLease, null))
                 .isInstanceOfSatisfying(LeaseExpiredException.class, e -> assertThat(e.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
         assertThat(sync.claim(1).claims()).isEmpty();
         for (int attempt = 2; attempt <= 5; attempt++) {
             jdbc.update("UPDATE knowledge_source_sync_queue SET due_at = now() - interval '1 second' WHERE id = ?",
-                    claim.queueId());
-            var next = sync.claim(1).claims().getFirst();
-            assertThat(next.attemptCount()).isEqualTo(attempt);
-            assertThat(next.leaseToken()).isNotEqualTo(claim.leaseToken());
-            assertThat(sync.fail(next.queueId(), lease(next), 1, false).status())
+                    initialClaim.queueId());
+            KnowledgeSyncService.Claim replacementClaim = sync.claim(1).claims().getFirst();
+            assertThat(replacementClaim.attemptCount()).isEqualTo(attempt);
+            assertThat(replacementClaim.leaseToken()).isNotEqualTo(initialClaim.leaseToken());
+            assertThat(sync.fail(replacementClaim.queueId(), lease(replacementClaim), 1, false).status())
                     .isEqualTo(attempt == 5 ? "terminal" : "retryScheduled");
         }
         assertThat(sync.claim(1).claims()).isEmpty();
         assertThat(sync.retry(id).changeSeq()).isEqualTo(1);
-        var retried = sync.claim(1).claims().getFirst();
-        assertThat(retried.attemptCount()).isEqualTo(1);
-        sync.complete(retried.queueId(), lease(retried), null);
-        var finished = sync.claim(1);
-        assertThat(finished.claims()).isEmpty();
-        assertThat(finished.nextDueAt()).isNull();
+        KnowledgeSyncService.Claim retriedClaim = sync.claim(1).claims().getFirst();
+        assertThat(retriedClaim.attemptCount()).isEqualTo(1);
+        sync.complete(retriedClaim.queueId(), lease(retriedClaim), null);
+        KnowledgeSyncService.Claims finalBatch = sync.claim(1);
+        assertThat(finalBatch.claims()).isEmpty();
+        assertThat(finalBatch.nextDueAt()).isNull();
     }
 
     private KnowledgeSyncService.Lease lease(KnowledgeSyncService.Claim claim) {

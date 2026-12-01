@@ -272,20 +272,20 @@ public class DocumentServiceImpl implements DocumentService {
     @Transactional(propagation = Propagation.MANDATORY)
     public boolean beginWrite(long id, long revision, String requestId, String requestHash) {
         // 1. 保存和发布必须围绕同一篇文档依次完成，避免用旧草稿覆盖刚发布的正文；事务结束才释放锁。
-        var identity = locked(id);
-        if (identity == null) {
+        DocumentDO documentIdentity = locked(id);
+        if (documentIdentity == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "文档不存在");
         }
         // 2. 上次操作成功但响应丢失时，原请求只读取结果，不再修改草稿、发布正文或推进修订。
         // 此前准备阶段新上传但未绑定的文件仍由调用方清理，这里不承诺阻止准备阶段的上传。
-        if (Objects.equals(identity.getLastRequestId(), requestId)) {
-            if (!Objects.equals(identity.getLastRequestHash(), requestHash)) {
+        if (Objects.equals(documentIdentity.getLastRequestId(), requestId)) {
+            if (!Objects.equals(documentIdentity.getLastRequestHash(), requestHash)) {
                 // 修改后的内容是一次新保存，不能冒用已成功请求的标识，否则会把新内容误当作已经保存。
                 throw new ApiException(ApiErrorCode.REQUEST_ID_CONFLICT, "请求标识已用于不同内容，请生成新的 requestId");
             }
             return false;
         }
-        if (identity.getRevision() != revision) {
+        if (documentIdentity.getRevision() != revision) {
             // 其他保存或状态操作已经生效；请先重新读取并核对本地修改，不能直接覆盖当前文章。
             throw new ApiException(ApiErrorCode.DOCUMENT_REVISION_CONFLICT, "文档已被修改，请重新读取后操作");
         }
@@ -429,8 +429,8 @@ public class DocumentServiceImpl implements DocumentService {
 
     private boolean changePublication(long id, DocumentPublishStatus status, DocumentPublicationOptions options,
                                       boolean promoteDraft) {
-        var identity = locked(id);
-        if (identity == null) {
+        DocumentDO documentIdentity = locked(id);
+        if (documentIdentity == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "文档不存在");
         }
         if (promoteDraft) {
@@ -439,11 +439,11 @@ public class DocumentServiceImpl implements DocumentService {
                 && slot(id, ContentStage.PUBLISHED) == null) {
             throw conflict("没有可上架或下架的正式正文");
         }
-        int published = status == null ? identity.getPublishStatus() : status.code();
-        int visibility = options.visibilityLevel() == null ? identity.getVisibilityLevel() : options.visibilityLevel();
-        boolean enabled = options.aiIndexEnabled() == null ? identity.getAiIndexEnabled() : options.aiIndexEnabled();
-        boolean changed = promoteDraft || published != identity.getPublishStatus()
-                || visibility != identity.getVisibilityLevel() || enabled != identity.getAiIndexEnabled();
+        int published = status == null ? documentIdentity.getPublishStatus() : status.code();
+        int visibility = options.visibilityLevel() == null ? documentIdentity.getVisibilityLevel() : options.visibilityLevel();
+        boolean enabled = options.aiIndexEnabled() == null ? documentIdentity.getAiIndexEnabled() : options.aiIndexEnabled();
+        boolean changed = promoteDraft || published != documentIdentity.getPublishStatus()
+                || visibility != documentIdentity.getVisibilityLevel() || enabled != documentIdentity.getAiIndexEnabled();
         if (changed) {
             documentMapper.update(null, Wrappers.<DocumentDO>lambdaUpdate()
                     .eq(DocumentDO::getId, id)
@@ -452,9 +452,9 @@ public class DocumentServiceImpl implements DocumentService {
                     .set(DocumentDO::getAiIndexEnabled, enabled));
         }
         if (changed || options.purgeVectorPayload()) {
-            var mode = Integer.valueOf(KnowledgeBuildMode.OFF_PEAK.code()).equals(options.indexBuildMode())
+            KnowledgeBuildMode buildMode = Integer.valueOf(KnowledgeBuildMode.OFF_PEAK.code()).equals(options.indexBuildMode())
                     ? KnowledgeBuildMode.OFF_PEAK : KnowledgeBuildMode.IMMEDIATE;
-            knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id, mode, options.purgeVectorPayload(), changed);
+            knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id, buildMode, options.purgeVectorPayload(), changed);
         }
         return changed;
     }
