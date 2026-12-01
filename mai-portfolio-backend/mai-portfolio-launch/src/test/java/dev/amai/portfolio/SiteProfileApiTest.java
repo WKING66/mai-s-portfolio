@@ -139,6 +139,7 @@ class SiteProfileApiTest extends AuthKeyTestSupport {
     private OwnerSession login() throws Exception {
         String body = LoginTestClient.encryptedLoginBody(json, "owner", System.getenv("OWNER_PASSWORD"));
         var response = mvc.perform(post("/api/v1/auth/session")
+                .with(LoginTestClient.newClientAddress())
                 .header("Origin", ALLOWED_ORIGIN)
                 .contentType(MediaType.APPLICATION_JSON).content(body))
             .andExpect(status().isOk()).andReturn().getResponse();

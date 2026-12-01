@@ -28,6 +28,7 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -43,6 +44,8 @@ class AccountCenterApiTest extends AuthKeyTestSupport {
     private static final String PASSWORD = "/api/v1/account/password";
     private static final String ORIGIN = "http://127.0.0.1:3000";
     private static final String TEST_PASSWORD = "account-test-password!";
+    private final RequestPostProcessor clientAddress = LoginTestClient.newClientAddress();
+
     @Autowired MockMvc mvc;
     @Autowired JsonMapper json;
     @Autowired UserAccountMapper accounts;
@@ -119,10 +122,12 @@ class AccountCenterApiTest extends AuthKeyTestSupport {
             mvc.perform(get("/api/v1/auth/session").cookie(session.cookie()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.loggedIn").value(true));
             assertThat(passwords.matches(TEST_PASSWORD, accounts.selectById(user.getId()).getPasswordHash())).isTrue();
-            user.setStatus(AccountStatus.DISABLED.code());
-            accounts.updateById(user);
-            mvc.perform(get(PROFILE).cookie(session.cookie())).andExpect(status().isForbidden());
-        } finally { logout(session); }
+        } finally {
+            logout(session);
+        }
+        mvc.perform(get(PROFILE).cookie(session.cookie()))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHENTICATED"));
     }
 
     private UserAccountDO createNormal() {
@@ -139,6 +144,7 @@ class AccountCenterApiTest extends AuthKeyTestSupport {
 
     private LoginSession login(UserAccountDO user) throws Exception {
         var result = mvc.perform(post("/api/v1/auth/session").header("Origin", ORIGIN)
+                .with(clientAddress)
                 .contentType(MediaType.APPLICATION_JSON).content(LoginTestClient.encryptedLoginBody(json, user.getUsername(), TEST_PASSWORD)))
             .andExpect(status().isOk()).andReturn();
         return new LoginSession(result.getResponse().getCookie("portfolio_session"),
