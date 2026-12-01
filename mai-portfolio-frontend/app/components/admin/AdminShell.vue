@@ -44,6 +44,15 @@ const activePage = computed(() => {
   if (route.path === ADMIN_PATHS.projects || route.path.startsWith(ADMIN_PATHS.projects + '/')) {
     return ADMIN_PATHS.projects
   }
+  if (
+    route.path === ADMIN_PATHS.agentSettings ||
+    route.path.startsWith(ADMIN_PATHS.agentSettings + '/')
+  ) {
+    return ADMIN_PATHS.agentSettings
+  }
+  if (route.path === ADMIN_PATHS.knowledge || route.path.startsWith(ADMIN_PATHS.knowledge + '/')) {
+    return ADMIN_PATHS.knowledge
+  }
   return null
 })
 </script>

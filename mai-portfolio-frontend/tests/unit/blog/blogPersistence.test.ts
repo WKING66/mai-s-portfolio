@@ -228,4 +228,29 @@ describe('正文与文章属性独立保存（受控 API，不冒充真实联调
     await session.transition('restore')
     expect(api.transition.mock.calls[0]).toEqual(api.transition.mock.calls[1])
   })
+  it('仅修改 AI 知识库策略字段时也发起属性保存，不被基础属性一致短路吞掉', async () => {
+    const { api, session } = setup()
+    await session.saveProperties({
+      title: '标题',
+      slug: 'test',
+      summary: '',
+      tagIds: [],
+      allowDownload: true,
+      remoteRightsConfirmed: false,
+      visibilityLevel: 3,
+      aiIndexEnabled: false,
+      indexBuildMode: 2,
+      purgeVectorPayload: true,
+    })
+    expect(api.saveProperties).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({
+        revision: 1,
+        visibilityLevel: 3,
+        aiIndexEnabled: false,
+        indexBuildMode: 2,
+        purgeVectorPayload: true,
+      }),
+    )
+  })
 })

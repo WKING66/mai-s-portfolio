@@ -1,4 +1,5 @@
 import type { JSONContent } from '@tiptap/core'
+import type { KnowledgeBuildModeCode, KnowledgeVisibilityCode } from '../../../api/knowledgeAdmin'
 import type { createCanvasResources } from './canvasResources'
 
 export interface CanvasSaveAdapter<T> {
@@ -11,6 +12,10 @@ export interface CanvasMetadata {
   allowDownload: boolean
   remoteRightsConfirmed: boolean
   tagIds?: number[]
+  visibilityLevel?: KnowledgeVisibilityCode
+  aiIndexEnabled?: boolean
+  indexBuildMode?: KnowledgeBuildModeCode
+  purgeVectorPayload?: boolean
 }
 export interface CanvasSaveSnapshot {
   document: JSONContent

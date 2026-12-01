@@ -2,6 +2,7 @@ import { clearNuxtData, useNuxtApp } from '#app'
 import { useAuthState } from '../composables/useAuthState'
 import { ApiRequestError } from './request'
 import { AUTH_ACCESS } from '../constants/auth'
+import type { KnowledgeBuildModeCode, KnowledgeVisibilityCode } from './knowledgeAdmin'
 import {
   BLOG_DOWNLOAD_URL_RELEASE_DELAY_MS,
   BLOG_PAGE_SIZE,
@@ -96,6 +97,14 @@ export interface BlogPropertiesInput {
   summary: string
   tagIds: number[]
   allowDownload: boolean
+  /** 可见等级数值编码（1=L1，2=L2，3=L3）；省略时后端保留当前等级。 */
+  visibilityLevel?: KnowledgeVisibilityCode
+  /** 是否允许 AI 检索本文；省略时后端保留当前开关。 */
+  aiIndexEnabled?: boolean
+  /** 本次构建调度时机编码（1=立即，2=离峰）；仅作用于本次同步登记或调整。 */
+  indexBuildMode?: KnowledgeBuildModeCode
+  /** 本次失去索引资格时是否彻底清理向量数据。 */
+  purgeVectorPayload?: boolean
 }
 /** path 是相对所选 Markdown 正文的资源路径，由选择界面明确提供。 */
 export interface BlogImportResource {

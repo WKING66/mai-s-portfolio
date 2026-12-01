@@ -118,6 +118,25 @@ export function createBlogPersistence(
       tagIds: Array.from(metadata.tagIds ?? []),
     }
   }
+  function knowledgeOptions(metadata: CanvasMetadata) {
+    const options: Pick<
+      BlogPropertiesInput,
+      'visibilityLevel' | 'aiIndexEnabled' | 'indexBuildMode' | 'purgeVectorPayload'
+    > = {}
+    if (metadata.visibilityLevel !== undefined) {
+      options.visibilityLevel = metadata.visibilityLevel
+    }
+    if (metadata.aiIndexEnabled !== undefined) {
+      options.aiIndexEnabled = metadata.aiIndexEnabled
+    }
+    if (metadata.indexBuildMode !== undefined) {
+      options.indexBuildMode = metadata.indexBuildMode
+    }
+    if (metadata.purgeVectorPayload !== undefined) {
+      options.purgeVectorPayload = metadata.purgeVectorPayload
+    }
+    return options
+  }
   return {
     post,
     busy,
@@ -181,6 +200,8 @@ export function createBlogPersistence(
     },
     saveProperties(metadata: CanvasMetadata) {
       const properties = fields(metadata)
+      const knowledge = knowledgeOptions(metadata)
+      const hasKnowledgeOptions = Object.keys(knowledge).length > 0
       return serial(async () => {
         const issue =
           properties.slug !== (post.value?.slug ?? '') ? blogSlugIssue(properties.slug) : ''
@@ -193,7 +214,8 @@ export function createBlogPersistence(
         ) {
           throw new Error('标题或摘要超出长度限制，请修改后保存。')
         }
-        const fingerprint = JSON.stringify(['properties', properties])
+        const payloadProperties = { ...properties, ...knowledge }
+        const fingerprint = JSON.stringify(['properties', payloadProperties])
         try {
           if (await confirmPending(fingerprint)) {
             return
@@ -201,6 +223,7 @@ export function createBlogPersistence(
           if (post.value) {
             const current = post.value
             if (
+              !hasKnowledgeOptions &&
               properties.title === current.title &&
               properties.summary === current.summary &&
               properties.slug === (current.slug ?? '') &&
@@ -214,7 +237,11 @@ export function createBlogPersistence(
               kind: 'properties',
               id: current.id,
               fingerprint,
-              body: { ...properties, revision: current.revision!, requestId: crypto.randomUUID() },
+              body: {
+                ...payloadProperties,
+                revision: current.revision!,
+                requestId: crypto.randomUUID(),
+              },
             }
           } else {
             pending = {

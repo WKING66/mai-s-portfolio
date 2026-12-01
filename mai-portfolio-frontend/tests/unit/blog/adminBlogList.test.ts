@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Blog, BlogPage } from '../../../app/api/blogs'
 import { useAdminBlogList } from '../../../app/composables/useAdminBlogList'
-import { validateBlogProperties, sameBlogProperties } from '../../../app/utils/blog/properties'
+import {
+  buildBlogPropertiesSubmission,
+  sameBlogProperties,
+  validateBlogProperties,
+} from '../../../app/utils/blog/properties'
 const api = vi.hoisted(() => ({
   list: vi.fn(),
   get: vi.fn(),
@@ -134,6 +138,47 @@ describe('shared article property rules', () => {
       validateBlogProperties({ ...properties, summary: 'a'.repeat(2001) }, properties.slug)[0]
         ?.name,
     ).toBe('summary')
+  })
+  it('detects knowledge policy diffs and builds single-shot scheduling and purge fields accurately', () => {
+    const baseline = {
+      ...properties,
+      visibilityLevel: 1 as const,
+      aiIndexEnabled: true,
+      indexBuildMode: 1 as const,
+      purgeVectorPayload: false,
+    }
+    expect(sameBlogProperties(baseline, { ...baseline, visibilityLevel: 2 })).toBe(false)
+    expect(sameBlogProperties(baseline, { ...baseline, purgeVectorPayload: true })).toBe(false)
+
+    const onlyTitleChanged = buildBlogPropertiesSubmission(
+      { ...baseline, title: '新标题' },
+      baseline,
+      true,
+    )
+    expect(onlyTitleChanged.visibilityLevel).toBe(1)
+    expect(onlyTitleChanged.aiIndexEnabled).toBe(true)
+    expect(onlyTitleChanged.indexBuildMode).toBeUndefined()
+    expect(onlyTitleChanged.purgeVectorPayload).toBeUndefined()
+
+    const revokedWithPurge = buildBlogPropertiesSubmission(
+      { ...baseline, visibilityLevel: 3, indexBuildMode: 2, purgeVectorPayload: true },
+      baseline,
+      true,
+    )
+    expect(revokedWithPurge).toMatchObject({
+      visibilityLevel: 3,
+      aiIndexEnabled: true,
+      indexBuildMode: 2,
+      purgeVectorPayload: true,
+    })
+
+    const withoutKnowledge = buildBlogPropertiesSubmission(
+      { ...baseline, visibilityLevel: 3, purgeVectorPayload: true },
+      baseline,
+      false,
+    )
+    expect(withoutKnowledge.visibilityLevel).toBeUndefined()
+    expect(withoutKnowledge.purgeVectorPayload).toBeUndefined()
   })
 })
 
