@@ -18,7 +18,7 @@ class SiteProfileServiceImplTest {
         var row = new SiteConfigDO();
         row.setId(1L); row.setDisplayName("site author"); row.setAvatarMediaId(19L); row.setResumeMediaId(20L);
         row.setUpdatedAt(LocalDateTime.of(2026, 10, 7, 0, 0));
-        when(mapper.selectList(null)).thenReturn(List.of(row));
+        when(mapper.selectList(any())).thenReturn(List.of(row));
         when(taxonomy.featuredTechTags()).thenReturn(List.of());
         Instant expiry = Instant.parse("2030-01-01T00:00:00Z");
         when(assets.findReady(19L, AssetType.IMAGE)).thenReturn(Optional.of(new AssetResourceData(19L, AssetType.IMAGE,

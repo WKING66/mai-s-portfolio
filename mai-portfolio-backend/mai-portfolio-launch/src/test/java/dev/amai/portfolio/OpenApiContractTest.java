@@ -8,8 +8,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import dev.amai.portfolio.system.api.AuthConstants;
 
+import java.util.List;
 import org.junit.jupiter.api.Test;
+import dev.amai.portfolio.agent.mapper.AgentSiteSettingsMapper;
+import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.core.env.Environment;
@@ -32,6 +36,7 @@ import tools.jackson.databind.json.JsonMapper;
             "portfolio.media.storage=local"
         })
 @AutoConfigureMockMvc
+@MockitoBean(types = {AgentSiteSettingsMapper.class, AgentTurnMapper.class})
 @ActiveProfiles("dev")
 class OpenApiContractTest extends AuthKeyTestSupport {
     @org.springframework.test.context.bean.override.mockito.MockitoBean
@@ -247,6 +252,67 @@ class OpenApiContractTest extends AuthKeyTestSupport {
                 .isEqualTo(AuthConstants.CSRF_HEADER_NAME);
         assertThat(paths.has("/api/v1/blogs/{id}/images/{assetId}")).isFalse();
     }
+
+    @Test
+    void scopesGroupedKnowledgeOperationsAndIncludesThemInTheDefaultDocument() throws Exception {
+        JsonNode defaultSpec = readSpec("/v3/api-docs");
+        JsonNode publicSpec = readSpec("/v3/api-docs/public");
+        JsonNode publicPaths = publicSpec.path("paths");
+        assertThat(publicPaths.propertyNames()).noneMatch(path -> path.startsWith("/internal/"));
+        assertThat(publicPaths.has("/api/v1/profile")).isTrue();
+        assertThat(publicSpec.path("components").path("schemas").has("ClaimInput")).isFalse();
+        assertThat(publicSpec.path("components").path("securitySchemes").has("knowledgeBearer")).isFalse();
+
+        JsonNode internalSpec = readSpec("/v3/api-docs/internal");
+        JsonNode internalPaths = internalSpec.path("paths");
+        String prefix = "/internal/v1/knowledge";
+        assertThat(defaultSpec.path("paths").propertyNames())
+                .containsAll(publicPaths.propertyNames())
+                .containsAll(internalPaths.propertyNames());
+        assertThat(defaultSpec.at("/components/securitySchemes/knowledgeBearer/scheme").asText())
+                .isEqualTo("bearer");
+        assertThat(internalPaths.propertyNames()).containsExactlyInAnyOrder(
+                prefix + "/sync/claims",
+                prefix + "/sync/claims/{queueId}/projection",
+                prefix + "/sync/claims/{queueId}/renew",
+                prefix + "/sync/claims/{queueId}/complete",
+                prefix + "/sync/claims/{queueId}/fail",
+                prefix + "/auth/validate",
+                prefix + "/sync/retry",
+                prefix + "/sync/backfill",
+                prefix + "/sync/reconcile");
+        JsonNode knowledgeBearerScheme = internalSpec.path("components").path("securitySchemes").path("knowledgeBearer");
+        assertThat(knowledgeBearerScheme.path("scheme").asText()).isEqualTo("bearer");
+        JsonNode claimOperation = internalPaths.path(prefix + "/sync/claims").path("post");
+        assertThat(claimOperation.path("security").get(0).has("knowledgeBearer")).isTrue();
+        assertThat(responseRef(claimOperation, "200")).isEqualTo("#/components/schemas/RClaims");
+        assertThat(internalSpec.at("/components/schemas/RClaims/properties/data/$ref").asText())
+                .isEqualTo("#/components/schemas/Claims");
+        assertThat(internalSpec.at("/components/schemas/ClaimInput/properties/sourceTypes/description").asText())
+                .contains("文档");
+        for (String code : List.of("400", "401", "500", "503")) {
+            assertThat(responseRef(claimOperation, code)).as(code).isEqualTo("#/components/schemas/R");
+        }
+        JsonNode projectionOperation = internalPaths.path(prefix + "/sync/claims/{queueId}/projection").path("get");
+        assertThat(responseRef(projectionOperation, "409")).isEqualTo("#/components/schemas/R");
+        assertThat(responseRef(internalPaths.path(prefix + "/sync/retry").path("post"), "404"))
+                .isEqualTo("#/components/schemas/R");
+    }
+
+    private JsonNode readSpec(String path) throws Exception {
+        return json.readTree(mvc.perform(get(path))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray());
+    }
+
+    private String responseRef(JsonNode operation, String code) {
+        return operation.path("responses").path(code)
+                .at("/content/application~1json/schema/$ref")
+                .asText();
+    }
+
     private JsonNode resolveParameter(JsonNode spec, JsonNode parameter) {
         String reference = parameter.path("$ref").asText();
         return reference.isEmpty() ? parameter : spec.at(reference.substring(1));

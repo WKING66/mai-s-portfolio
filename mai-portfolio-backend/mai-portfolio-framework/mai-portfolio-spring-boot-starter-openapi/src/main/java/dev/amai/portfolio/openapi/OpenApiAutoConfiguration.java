@@ -7,7 +7,7 @@ import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.media.Content;
 import io.swagger.v3.oas.models.media.MediaType;
 import io.swagger.v3.oas.models.media.Schema;
-import org.springdoc.core.customizers.OpenApiCustomizer;
+import org.springdoc.core.customizers.GlobalOpenApiCustomizer;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
@@ -21,7 +21,7 @@ public class OpenApiAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(name = "sharedApiDocumentation")
-    OpenApiCustomizer sharedApiDocumentation() {
+    GlobalOpenApiCustomizer sharedApiDocumentation() {
         return api -> {
             if (api.getComponents() == null) {
                 api.setComponents(new Components());

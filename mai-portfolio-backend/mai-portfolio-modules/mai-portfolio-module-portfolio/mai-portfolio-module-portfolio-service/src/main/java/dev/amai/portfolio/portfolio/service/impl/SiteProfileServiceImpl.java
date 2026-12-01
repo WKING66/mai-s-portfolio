@@ -1,5 +1,6 @@
 package dev.amai.portfolio.portfolio.service.impl;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetResourceData;
@@ -47,7 +48,7 @@ public class SiteProfileServiceImpl implements SiteProfileService {
 
     @Override
     public SiteProfileVo profile() {
-        return toVo(siteProfile());
+        return toVo(siteProfile(false));
     }
 
     @Override
@@ -59,7 +60,7 @@ public class SiteProfileServiceImpl implements SiteProfileService {
         validateGithubProfile(githubUrl);
 
         // 2. 读取单例资料并核对并发令牌，避免覆盖另一位编辑者刚保存的内容。
-        SiteConfigDO existing = siteProfile();
+        SiteConfigDO existing = siteProfile(true);
         if (!existing.getUpdatedAt().equals(request.updatedAt())) {
             throw new ApiException(ApiErrorCode.DATA_CONFLICT, WebMessageConstants.DATA_CONFLICT);
         }
@@ -85,8 +86,12 @@ public class SiteProfileServiceImpl implements SiteProfileService {
     }
 
     /** 网站资料是单例业务事实；缺失或重复都不应默默选取任意一条。 */
-    private SiteConfigDO siteProfile() {
-        List<SiteConfigDO> profiles = siteConfigMapper.selectList(null);
+    private SiteConfigDO siteProfile(boolean lock) {
+        LambdaQueryWrapper<SiteConfigDO> siteConfigQuery = Wrappers.<SiteConfigDO>lambdaQuery();
+        if (lock) {
+            siteConfigQuery.last("FOR UPDATE");
+        }
+        List<SiteConfigDO> profiles = siteConfigMapper.selectList(siteConfigQuery);
         if (profiles.size() != 1) {
             throw new IllegalStateException(PortfolioMessageConstants.PROFILE_NOT_INITIALIZED);
         }

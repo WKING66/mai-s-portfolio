@@ -21,6 +21,10 @@
             <artifactId>mai-portfolio-module-system-provider</artifactId>
         </dependency>
         <dependency>
+            <groupId>dev.amai</groupId>
+            <artifactId>mai-portfolio-module-knowledge-provider</artifactId>
+        </dependency>
+        <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
             <optional>true</optional>
