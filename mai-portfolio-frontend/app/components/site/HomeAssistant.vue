@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
+import AssistantTurnAnswer from './AssistantTurnAnswer.vue'
+import { useAssistantCitations } from '../../composables/useAssistantCitations'
 import { useSiteAssistant } from '../../composables/useSiteAssistant'
+import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
 import {
   ASSISTANT_QUESTION_LIMIT,
   ASSISTANT_QUOTE_LIMIT,
@@ -9,6 +12,62 @@ import {
 } from '../../utils/site/assistantQuestion'
 
 defineProps<{ name: string }>()
+const nuxtApp = useNuxtApp()
+
+function collectCachedPublicBlogTitles(): Record<string, string> {
+  const titles: Record<string, string> = {}
+  const cacheSources = [nuxtApp.payload?.data, nuxtApp.static?.data]
+  for (const bucket of cacheSources) {
+    if (!bucket) {
+      continue
+    }
+    for (const [cacheKey, value] of Object.entries(bucket)) {
+      if (!cacheKey.startsWith(BLOG_PUBLIC_CACHE_PREFIX) || !value || typeof value !== 'object') {
+        continue
+      }
+      const data = (value as { data?: unknown }).data
+      if (!data || typeof data !== 'object') {
+        continue
+      }
+      const items = (data as { items?: unknown }).items
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (!item || typeof item !== 'object') {
+            continue
+          }
+          const slug =
+            typeof (item as { slug?: unknown }).slug === 'string'
+              ? (item as { slug: string }).slug.trim()
+              : ''
+          const title =
+            typeof (item as { title?: unknown }).title === 'string'
+              ? (item as { title: string }).title.trim()
+              : ''
+          if (slug && title) {
+            titles[slug] = title
+          }
+        }
+        continue
+      }
+      const slug =
+        typeof (data as { slug?: unknown }).slug === 'string'
+          ? (data as { slug: string }).slug.trim()
+          : ''
+      const title =
+        typeof (data as { title?: unknown }).title === 'string'
+          ? (data as { title: string }).title.trim()
+          : ''
+      if (slug && title) {
+        titles[slug] = title
+      }
+    }
+  }
+  return titles
+}
+
+const { titles: citationTitles, ensureTitles: ensureCitationTitles } = useAssistantCitations(
+  collectCachedPublicBlogTitles(),
+)
 const {
   enabled,
   turns,
@@ -164,12 +223,31 @@ async function submit(question: string, source?: 'draft' | 'home') {
     }
   })
 }
-watch([() => latest.value?.text, () => progress.value?.phases.length], async () => {
-  await nextTick()
-  if (follow.value) {
-    jumpToLatest()
-  }
-})
+const citationSlugKey = computed(() =>
+  [...new Set(turns.value.flatMap((turn) => turn.sources ?? []))].join('\0'),
+)
+watch(
+  citationSlugKey,
+  (joined) => {
+    if (joined) {
+      void ensureCitationTitles(joined.split('\0'))
+    }
+  },
+  { immediate: true },
+)
+watch(
+  [
+    () => latest.value?.text,
+    () => latest.value?.sources?.length,
+    () => progress.value?.phases.length,
+  ],
+  async () => {
+    await nextTick()
+    if (follow.value) {
+      jumpToLatest()
+    }
+  },
+)
 function startConversation() {
   void manage(newConversation)
   quote.value = undefined
@@ -452,18 +530,19 @@ onBeforeUnmount(() => {
                 :finished-phases="finishedProgress.get(turn)"
                 :status="turn.status"
               />
-              <p class="stream-content">
-                {{ turn.text
-                }}<span
-                  v-if="
+              <AssistantTurnAnswer
+                :text="turn.text"
+                :sources="turn.sources ?? []"
+                :titles="citationTitles"
+                :streaming="
+                  Boolean(
                     progress?.requestId === turn.requestId &&
                     progress.phases.includes('output') &&
-                    turn.text
-                  "
-                  class="stream-caret"
-                  aria-hidden="true"
-                />
-              </p>
+                    turn.text,
+                  )
+                "
+                @navigate="close"
+              />
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
                 已停止生成，已输出内容保留。
               </p>
@@ -821,29 +900,6 @@ onBeforeUnmount(() => {
   font-size: 10px;
   color: var(--site-accent);
 }
-.stream-content {
-  white-space: pre-wrap;
-  line-height: 1.9;
-  margin: 12px 0;
-}
-.stream-caret {
-  display: inline-block;
-  width: 2px;
-  height: 1em;
-  margin-left: 3px;
-  vertical-align: -0.1em;
-  background: var(--site-accent);
-  animation: caret-blink 1s steps(2) infinite;
-}
-.assistant-source {
-  display: block;
-  padding: 10px 12px;
-  border: 1px solid var(--site-line);
-  border-radius: 7px;
-  margin-top: 9px;
-  font-size: 12px;
-  background: var(--site-surface);
-}
 .assistant-bottom {
   padding: 16px 24px 20px;
   border-top: 1px solid var(--site-line);
@@ -967,11 +1023,6 @@ onBeforeUnmount(() => {
   to {
     opacity: 1;
     transform: translateX(0);
-  }
-}
-@keyframes caret-blink {
-  50% {
-    opacity: 0;
   }
 }
 @media (max-width: 800px) {

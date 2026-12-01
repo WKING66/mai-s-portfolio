@@ -77,6 +77,7 @@ const oldTurn = {
   executionId: '27',
   question: '旧问题',
   text: '旧回复',
+  sources: [] as string[],
   status: 'completed',
 } as const
 const cleared = {
@@ -622,5 +623,96 @@ describe('聊天短时繁忙', () => {
     await chat.send('问题')
     expect(api.submit).toHaveBeenCalledTimes(1)
     expect(chat.turns.value[0]?.status).toBe('failed')
+  })
+})
+
+describe('回答来源状态流转', () => {
+  it('流式快照、终态与历史旧记录均保持 sources 一致且缺省兜底空数组', async () => {
+    values.set(ANONYMOUS_CONVERSATION_KEY, '12')
+    api.read.mockResolvedValueOnce({
+      turns: [
+        {
+          requestId: 'legacy-1',
+          executionId: '10',
+          question: '历史旧问题',
+          text: '历史无 sources 字段',
+          status: 'completed',
+        },
+        {
+          requestId: 'hist-2',
+          executionId: '11',
+          question: '带来源历史问题',
+          text: '参考架构设计 [1]。',
+          sources: ['arch-guide'],
+          status: 'completed',
+        },
+      ],
+    })
+    const chat = setup()
+    await lifecycle.mount?.()
+
+    expect(chat.turns.value[0]?.sources).toEqual([])
+    expect(chat.turns.value[1]?.sources).toEqual(['arch-guide'])
+
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'snapshot',
+        value: {
+          requestId: body.requestId,
+          executionId: '30',
+          status: 'running',
+          text: '正在回答 [1]',
+          sources: ['arch-guide'],
+        },
+      })
+      expect(chat.latest.value?.sources).toEqual(['arch-guide'])
+      receive({
+        kind: 'delta',
+        value: { offset: '正在回答 [1]'.length, text: ' 和 [2]。' },
+      })
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: body.requestId,
+          executionId: '30',
+          status: 'completed',
+          text: '正在回答 [1] 和 [2]。',
+          sources: ['arch-guide', 'rag-notes'],
+        },
+      })
+    })
+    await chat.send('新问题')
+    expect(chat.latest.value?.sources).toEqual(['arch-guide', 'rag-notes'])
+  })
+
+  it('停止生成时保留停止快照返回的来源列表', async () => {
+    let finishSubmit!: () => void
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'accepted',
+        value: { requestId: body.requestId, executionId: '31', status: 'accepted' },
+      })
+      await new Promise<void>((resolve) => {
+        finishSubmit = resolve
+      })
+    })
+    api.stop.mockResolvedValueOnce({
+      requestId: 'ignored',
+      executionId: '31',
+      status: 'interrupted',
+      text: '已输出片段 [1]',
+      sources: ['arch-guide'],
+    })
+    const chat = setup()
+    await lifecycle.mount?.()
+
+    const sending = chat.send('中断测试')
+    await vi.waitFor(() => expect(chat.canStop.value).toBe(true))
+    await chat.stop()
+    finishSubmit()
+    await sending
+
+    expect(chat.latest.value?.status).toBe('interrupted')
+    expect(chat.latest.value?.sources).toEqual(['arch-guide'])
   })
 })

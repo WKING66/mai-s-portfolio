@@ -24,8 +24,13 @@ const {
     },
   },
 )
-if (blogError.value?.statusCode === 404) {
-  throw createError({ statusCode: 404, statusMessage: '文章不存在或未公开', fatal: true })
+if (blogError.value?.statusCode === 404 || blogError.value?.statusCode === 403) {
+  throw createError({
+    statusCode: blogError.value.statusCode,
+    statusMessage:
+      blogError.value.statusCode === 403 ? '你没有访问此文章的权限' : '文章不存在或未公开',
+    fatal: true,
+  })
 }
 const blogPost = computed(() => blogResponse.value?.data)
 const feedback = useFeedback()

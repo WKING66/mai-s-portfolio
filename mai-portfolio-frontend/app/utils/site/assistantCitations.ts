@@ -1,0 +1,138 @@
+/** 回答正文中的文本或有效来源脚注片段。 */
+export type AnswerSegment =
+  { kind: 'text'; text: string } | { kind: 'citation'; index: number; slug: string; label: string }
+
+/** 底部来源列表中的单条展示项，顺序与正文 [1]、[2] 脚注一一对应。 */
+export interface ResolvedCitation {
+  index: number
+  displayIndex: string
+  slug: string
+  href: string
+  title: string
+  typeLabel: string
+}
+
+const CITATION_PATTERN = /\[([1-9]\d*)\]/g
+const DEFAULT_CITATION_TYPE_LABEL = '博客'
+const EMPTY_FALLBACK_TITLE = '站内文章'
+
+/**
+ * 在输入边界规范化后端返回的来源 Slug 列表。
+ * 忽略非法或空白项并按首次出现顺序去重，旧记录缺省时返回空数组。
+ */
+export function normalizeCitationSources(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      continue
+    }
+    const slug = item.trim()
+    if (slug && !seen.has(slug)) {
+      seen.add(slug)
+      result.push(slug)
+    }
+  }
+  return result
+}
+
+/** 根据已核验授权的 L1 文档 Slug 组装站内博客路由路径。 */
+export function buildCitationHref(slug: string): string {
+  return '/blog/' + encodeURIComponent(slug.trim())
+}
+
+/** 格式化来源行两位序号（如 01、02）。 */
+export function formatCitationIndex(index: number): string {
+  return String(index).padStart(2, '0')
+}
+
+/**
+ * 文章标题未缓存或历史来源已撤回时的平滑降级标题。
+ * 不暴露接口状态或技术字段名，保留可读 Slug 方便辨认原文章。
+ */
+export function formatCitationFallbackTitle(slug: string): string {
+  const trimmed = slug.trim()
+  if (!trimmed) {
+    return EMPTY_FALLBACK_TITLE
+  }
+  try {
+    const decoded = decodeURIComponent(trimmed).trim()
+    return decoded || trimmed
+  } catch {
+    return trimmed
+  }
+}
+
+/**
+ * 将回答正文拆分为普通文本与有效脚注引用片段。
+ * 仅将匹配 1..sources.length 的 [N] 识别为可交互脚注，超出范围或无来源时保持纯文本。
+ */
+export function parseAnswerCitationSegments(
+  text: string,
+  sources: readonly string[],
+): AnswerSegment[] {
+  if (!text) {
+    return []
+  }
+  if (!sources.length) {
+    return [{ kind: 'text', text }]
+  }
+  const segments: AnswerSegment[] = []
+  let textStart = 0
+
+  function pushText(end: number) {
+    if (end <= textStart) {
+      return
+    }
+    const chunk = text.slice(textStart, end)
+    const previous = segments.at(-1)
+    if (previous?.kind === 'text') {
+      previous.text += chunk
+    } else {
+      segments.push({ kind: 'text', text: chunk })
+    }
+  }
+
+  CITATION_PATTERN.lastIndex = 0
+  let match = CITATION_PATTERN.exec(text)
+  while (match) {
+    const index = Number(match[1])
+    const slug = Number.isSafeInteger(index) && index >= 1 ? sources[index - 1] : undefined
+    if (slug) {
+      pushText(match.index)
+      segments.push({
+        kind: 'citation',
+        index,
+        slug,
+        label: match[0],
+      })
+      textStart = match.index + match[0].length
+    }
+    match = CITATION_PATTERN.exec(text)
+  }
+
+  pushText(text.length)
+  return segments
+}
+
+/** 结合已解析标题缓存组装有序来源展示项；缺失标题平滑降级为 Slug。 */
+export function resolveCitationItems(
+  sources: readonly string[],
+  titleMap: Readonly<Record<string, string>>,
+): ResolvedCitation[] {
+  return sources.map((slug, offset) => {
+    const index = offset + 1
+    const resolvedTitle = titleMap[slug]?.trim()
+    return {
+      index,
+      displayIndex: formatCitationIndex(index),
+      slug,
+      href: buildCitationHref(slug),
+      title: resolvedTitle || formatCitationFallbackTitle(slug),
+      typeLabel: DEFAULT_CITATION_TYPE_LABEL,
+    }
+  })
+}

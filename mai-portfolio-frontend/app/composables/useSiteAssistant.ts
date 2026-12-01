@@ -75,10 +75,18 @@ export function useSiteAssistant() {
     }
   }
 
+  function normalizeTurn(turn: SavedTurn): SavedTurn {
+    return {
+      ...turn,
+      sources: turn.sources ?? [],
+    }
+  }
+
   function apply(turn: SavedTurn, snapshot: ChatSnapshot) {
     turn.executionId = snapshot.executionId
     turn.status = snapshot.status
     turn.text = snapshot.text
+    turn.sources = snapshot.sources ?? []
     remember()
   }
 
@@ -229,7 +237,7 @@ export function useSiteAssistant() {
         return
       }
       conversationId.value = target
-      turns.value = result.turns
+      turns.value = result.turns.map(normalizeTurn)
       remember()
       const pending = turns.value.find((turn) => active(turn.status))
       if (pending) {
@@ -277,6 +285,7 @@ export function useSiteAssistant() {
       executionId: null,
       question: text,
       text: '',
+      sources: [],
       status: 'pending',
     })
     const turn = turns.value.at(-1)!
@@ -351,7 +360,7 @@ export function useSiteAssistant() {
       if (owner !== generation || id !== conversationId.value) {
         return false
       }
-      turns.value = result.turns
+      turns.value = result.turns.map(normalizeTurn)
       error.value = ''
       // Ignore history requests started before the clear response.
       historySequence++
