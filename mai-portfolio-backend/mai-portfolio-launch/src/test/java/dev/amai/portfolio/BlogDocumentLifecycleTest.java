@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -25,10 +26,13 @@ import dev.amai.portfolio.document.api.DocumentService;
 import dev.amai.portfolio.document.enums.DocumentPublishStatus;
 import dev.amai.portfolio.document.enums.ResourceStatus;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncAction;
+import dev.amai.portfolio.knowledge.api.KnowledgeSyncError;
 import dev.amai.portfolio.knowledge.component.CachedDocumentAuthSnapshot;
 import dev.amai.portfolio.knowledge.exception.LeaseExpiredException;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
 import dev.amai.portfolio.security.context.AccountContext;
+import dev.amai.portfolio.security.password.PasswordHasher;
+import jakarta.servlet.http.Cookie;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,6 +44,8 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import dev.amai.portfolio.storage.*;
 import dev.amai.portfolio.system.api.*;
+import dev.amai.portfolio.system.enums.AccountStatus;
+import dev.amai.portfolio.system.enums.AccountType;
 import dev.amai.portfolio.web.exception.*;
 
 import org.junit.jupiter.api.*;
@@ -52,6 +58,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.awt.image.BufferedImage;
 import java.io.*;
@@ -67,6 +74,7 @@ import javax.imageio.ImageIO;
         properties = {
             "spring.profiles.active=test",
             "site-guide.ai-server-token=integration-knowledge-token",
+            "site-guide.ai-base-url=http://127.0.0.1:1",
             "spring.datasource.druid.url=${BLOG_TEST_JDBC_URL}",
             "spring.datasource.druid.username=${BLOG_TEST_JDBC_USERNAME:postgres}",
             "spring.datasource.druid.password=${BLOG_TEST_JDBC_PASSWORD:}",
@@ -98,6 +106,8 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     @Autowired KnowledgeSyncService sync;
     @Autowired CachedDocumentAuthSnapshot authorization;
     @Autowired PlatformTransactionManager transactions;
+    @Autowired PasswordHasher passwords;
+    @Autowired JsonMapper json;
     private final Map<String, byte[]> objects = new HashMap<>();
     private long account;
     private MockedStatic<AccountContext> identity;
@@ -203,6 +213,143 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
 
 
+
+    @Test
+    void ownerKnowledgeApiFiltersAndMutatesTheActualQueue() throws Exception {
+        BlogVo published = transition(create("vector-100-percent", "Embedding status", "# Formal", false),
+                BlogAction.PUBLISH);
+        long id = documentId(published);
+        KnowledgeSyncService.Claim claim = sync.claim(1).claims().getFirst();
+        sync.fail(claim.queueId(), lease(claim), KnowledgeSyncError.PROJECTION.code(), true);
+        long legacyId = documentId(create("legacy-backfill", "Legacy status", "# Formal", false));
+        jdbc.update("UPDATE document_content SET stage = 1 WHERE document_id = ?", legacyId);
+        jdbc.update("UPDATE document SET publish_status = 1 WHERE id = ?", legacyId);
+        identity.close();
+        identity = null;
+
+        String path = "/api/v1/admin/knowledge";
+        mvc.perform(get(path + "/documents"))
+                .andExpect(status().isUnauthorized());
+        String password = "knowledge-tests-only-password";
+        String hash = passwords.encode(password);
+        jdbc.update("UPDATE user_account SET username = 'knowledge-owner', password_hash = ?, status = ? WHERE id = ?",
+                hash, AccountStatus.ENABLED.code(), account);
+        jdbc.update("""
+                INSERT INTO user_account(username, type, password_hash, status, created_at, updated_at)
+                VALUES ('knowledge-visitor', ?, ?, ?, now(), now())
+                """, AccountType.NORMAL.code(), hash, AccountStatus.ENABLED.code());
+        AdminSession visitor = loginForKnowledge("knowledge-visitor", password);
+        mvc.perform(get(path + "/overview").cookie(visitor.cookie()))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(path + "/documents/{id}/retry", id).cookie(visitor.cookie())
+                        .header(AuthConstants.CSRF_HEADER_NAME, visitor.csrf()))
+                .andExpect(status().isForbidden());
+
+        AdminSession owner = loginForKnowledge("knowledge-owner", password);
+        mvc.perform(get(path + "/documents").cookie(owner.cookie()).param("keyword", "PERCENT")
+                        .param("indexStatus", "FAILED").param("visibilityLevel", "L1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(1))
+                .andExpect(jsonPath("$.data.items[0].id").value(id))
+                .andExpect(jsonPath("$.data.items[0].blogId").value(published.id()))
+                .andExpect(jsonPath("$.data.items[0].failureReason").value("PROJECTION"));
+        mvc.perform(get(path + "/documents").cookie(owner.cookie()).param("keyword", "%"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(0));
+        mvc.perform(get(path + "/overview").cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.documents.syncedDocuments").value(0))
+                .andExpect(jsonPath("$.data.queueCounts.TERMINAL").value(1))
+                .andExpect(jsonPath("$.data.queueCounts.LEASED").value(0));
+        mvc.perform(post(path + "/documents/{id}/retry", id).cookie(owner.cookie()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("CSRF_INVALID"));
+        mvc.perform(post(path + "/documents/{id}/retry", id).cookie(owner.cookie())
+                        .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.changeSeq").value(claim.changeSeq()));
+
+        String visibilityBody = """
+                {"revision":%d,"requestId":"%s","visibilityLevel":"L2"}
+                """.formatted(published.revision(), requestId());
+        for (int submission = 0; submission < 2; submission++) {
+            mvc.perform(patch(path + "/documents/{id}/visibility", id).cookie(owner.cookie())
+                            .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf())
+                            .contentType("application/json").content(visibilityBody))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.revision").value(published.revision() + 1));
+        }
+        mvc.perform(get(path + "/documents/{id}", id).cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.visibilityLevel").value("L2"))
+                .andExpect(jsonPath("$.data.status").value("PUBLISHED"));
+        jdbc.update("UPDATE document_content SET title = 'Changed projection' WHERE document_id = ?", id);
+        mvc.perform(post(path + "/sync/reconcile").cookie(owner.cookie())
+                        .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf()).contentType("application/json")
+                        .content("{\"documentIds\":[%d],\"dryRun\":true}".formatted(id)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.mismatched").value(1))
+                .andExpect(jsonPath("$.data.repaired").value(0));
+        assertThat(sequence(id)).isEqualTo(claim.changeSeq() + 1);
+        mvc.perform(post(path + "/sync/reconcile").cookie(owner.cookie())
+                        .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf()).contentType("application/json")
+                        .content("{\"documentIds\":[%d]}".formatted(id)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.checked").value(1))
+                .andExpect(jsonPath("$.data.repaired").value(1));
+        assertThat(sequence(id)).isEqualTo(claim.changeSeq() + 2);
+
+        for (boolean dryRun : List.of(true, false)) {
+            mvc.perform(post(path + "/sync/backfill").cookie(owner.cookie())
+                            .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf()).contentType("application/json")
+                            .content("{\"documentIds\":[%d,%d],\"dryRun\":%s}".formatted(legacyId, id, dryRun)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.scanned").value(2))
+                    .andExpect(jsonPath("$.data.enqueued").value(1))
+                    .andExpect(jsonPath("$.data.skipped").value(1));
+            if (dryRun) {
+                assertThat(sequence(legacyId)).isNull();
+            }
+        }
+        assertThat(sequence(legacyId)).isEqualTo(1);
+    }
+
+    @Test
+    void blogPropertiesCanRescheduleAPendingBuildAndRequestPurgeWhenDisabled() {
+        BlogVo published = transition(create("knowledge-options", "Settings", "# Formal", false), BlogAction.PUBLISH);
+        long id = documentId(published);
+        BlogVo rescheduled = blogs.saveProperties(published.id(), new BlogPropertiesRequest(published.revision(),
+                requestId(), published.title(), published.summary(), published.slug(), List.of(), false,
+                null, null, 2, null));
+        assertThat(rescheduled.revision()).isEqualTo(published.revision() + 1);
+        assertThat(sequence(id)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT build_mode FROM knowledge_source_sync_queue WHERE source_id = ?",
+                Integer.class, id)).isEqualTo(2);
+        blogs.saveProperties(rescheduled.id(), new BlogPropertiesRequest(rescheduled.revision(),
+                requestId(), rescheduled.title(), rescheduled.summary(), rescheduled.slug(), List.of(), false,
+                null, false, null, true));
+        KnowledgeSyncService.Claim purge = sync.claim(1).claims().getFirst();
+        assertThat(purge.action()).isEqualTo(KnowledgeSyncAction.PURGE.code());
+        assertThat(purge.buildMode()).isEqualTo(1);
+        assertThat(decision(id, 1).authorized()).isFalse();
+    }
+
+    private AdminSession loginForKnowledge(String username, String password) throws Exception {
+        var response = mvc.perform(post(AuthConstants.AUTH_SESSION_PATH).with(LoginTestClient.newClientAddress())
+                        .header("Origin", "https://test.example")
+                        .contentType("application/json")
+                        .content(LoginTestClient.encryptedLoginBody(json, username, password)))
+                .andExpect(status().isOk())
+                .andReturn().getResponse();
+        Cookie cookie = response.getCookie(AuthConstants.SESSION_COOKIE_NAME);
+        assertThat(cookie).isNotNull();
+        return new AdminSession(cookie, json.readTree(response.getContentAsString()).at("/data/csrfToken").asText());
+    }
+
+    private record AdminSession(
+            Cookie cookie,
+
+            String csrf) {}
 
     @Test
     void backfillAndReconcileFilterSourcesAndRecoverLegacyAndDriftedProjections() throws Exception {

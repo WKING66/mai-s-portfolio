@@ -200,14 +200,18 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      */
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
-    public void register(KnowledgeSourceType source, long id, KnowledgeBuildMode mode, boolean purge, boolean changed) {
+    public boolean register(KnowledgeSourceType source, long id, KnowledgeBuildMode mode, boolean purge, boolean changed) {
         // 1. 读取当前队列记录并确定目标。源不可索引时，保留物理删除或彻底清除要求（PURGE），
         // 避免后续普通下架或失去索引资格时将彻底清除降级为撤回（WITHDRAW）。
         KnowledgeSyncQueueDO currentQueueRow = knowledgeQueueMapper.lockSource(source.code(), id);
-        KnowledgeQueueTarget queueTarget = target(source, id, mode.code(), purge || isPurge(currentQueueRow));
+        int buildMode = mode == null ? KnowledgeBuildMode.IMMEDIATE.code() : mode.code();
+        KnowledgeQueueTarget queueTarget = target(source, id, buildMode, purge || isPurge(currentQueueRow));
+        if (purge && !changed && mode == null && queueTarget.action() == BUILD.code()) {
+            return false;
+        }
         // 2. 从未入队且当前不可索引的源（如未授权文档或草稿）没有索引可撤回或清理。
         if (currentQueueRow == null && queueTarget.action() != BUILD.code()) {
-            return;
+            return false;
         }
         // 3. 同类撤回或清除动作复用现有任务，避免递增 change_seq 导致重复清理向量。
         if (currentQueueRow != null && currentQueueRow.getAction() != BUILD.code()
@@ -215,18 +219,28 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             // 文档可能在清除任务完成之后才永久删除，此时可移除已完成的队列行。
             if (purge && isCompletedPurge(currentQueueRow) && knowledgeSource.access(id) == null) {
                 removePurgedQueueRow(source, currentQueueRow);
-                return;
+                return true;
             }
             // 源记录有变更时仍发布 KnowledgeSourceChanged，提交后使授权快照缓存失效，供下次读取时刷新。
             if (changed) {
                 events.publishEvent(new KnowledgeSourceChanged(source, id));
             }
-            return;
+            return false;
         }
         // 4. 源记录或同步目标有变更时，在同一事务中写入队列并发布变更事件。
         if (changed || differs(currentQueueRow, queueTarget)) {
-            persist(source, queueTarget, false);
+            return persist(source, queueTarget, false);
         }
+        // 单独调整调度时只改尚未领取的构建。已领取任务、失败退避和已提交版本保留原状态。
+        if (mode != null && currentQueueRow.getStatus() == PENDING.code()
+                && currentQueueRow.getBuildMode() != buildMode) {
+            return knowledgeQueueMapper.update(Wrappers.<KnowledgeSyncQueueDO>lambdaUpdate()
+                    .eq(KnowledgeSyncQueueDO::getId, currentQueueRow.getId())
+                    .set(KnowledgeSyncQueueDO::getBuildMode, buildMode)
+                    .set(KnowledgeSyncQueueDO::getDueAt, queueTarget.dueAt())
+                    .setSql("updated_at = now()")) == 1;
+        }
+        return false;
     }
 
     /**
@@ -460,12 +474,25 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      * @return 扫描、入队和跳过的计数
      */
     public Backfill backfill(List<Integer> sourceTypes, boolean dryRun) {
+        return backfill(sourceTypes, null, dryRun);
+    }
+
+    /**
+     * 按指定文档或全部来源检查可补录任务。重复 ID 只检查一次，失效 ID 计为跳过。
+     *
+     * @param sourceTypes 来源类型筛选，空引用使用默认类型
+     * @param requestedIds 指定文档 ID，空引用查找所有来源
+     * @param dryRun 是否只返回可补录数量
+     * @return 实际扫描、补录及跳过的文档数，例如一篇合法的缺失来源返回 (1, 1, 0)
+     */
+    public Backfill backfill(List<Integer> sourceTypes, List<Long> requestedIds, boolean dryRun) {
         // 1. 仅枚举所选类型的候选来源。
         KnowledgeSourceType sourceType = knowledgeSource.sourceType();
         if (sourceTypes != null && !sourceTypes.contains(sourceType.code())) {
             return new Backfill(0, 0, 0);
         }
-        List<Long> sourceIds = knowledgeSource.sourceIds();
+        List<Long> sourceIds = requestedIds == null ? knowledgeSource.sourceIds()
+                : List.copyOf(new TreeSet<>(requestedIds));
         int enqueued = 0;
         for (long id : sourceIds) {
             // 2. 逐条在来源锁内检查资格，正常补录仅插入缺失任务。
@@ -491,6 +518,18 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      * @return 已检查和已修复的数量
      */
     public Reconcile reconcile(List<Integer> sourceTypes, List<Long> requestedIds) {
+        return reconcile(sourceTypes, requestedIds, false);
+    }
+
+    /**
+     * 检测投影及队列目标差异。预演沿用写入时的锁与判断，但不登记任务或发布事件。
+     *
+     * @param sourceTypes 来源类型筛选，空引用使用默认类型
+     * @param requestedIds 指定文档 ID，空引用扫描现有及已入队的来源
+     * @param dryRun 是否禁止修复写入
+     * @return 实际检查和差异数量，预演的 repaired 固定为 0
+     */
+    public Reconcile reconcile(List<Integer> sourceTypes, List<Long> requestedIds, boolean dryRun) {
         // 1. 只核对所选类型。全量对账包含队列中的旧来源，以发现已删除的记录。
         KnowledgeSourceType sourceType = knowledgeSource.sourceType();
         if (sourceTypes != null && !sourceTypes.contains(sourceType.code())) {
@@ -509,24 +548,26 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             reconciliationIds.addAll(requestedIds);
         }
 
-        int repaired = 0;
+        int mismatched = 0;
         for (long id : reconciliationIds) {
             // 2. 按来源行、队列行取锁后计算目标，仅在目标不一致时写入。
             if (Boolean.TRUE.equals(transaction.execute(status -> {
                 boolean exists = knowledgeSource.lock(id);
                 KnowledgeSyncQueueDO queueRow = knowledgeQueueMapper.lockSource(sourceType.code(), id);
                 if (!exists && isCompletedPurge(queueRow)) {
-                    removePurgedQueueRow(sourceType, queueRow);
+                    if (!dryRun) {
+                        removePurgedQueueRow(sourceType, queueRow);
+                    }
                     return true;
                 }
                 int mode = queueRow == null ? KnowledgeBuildMode.IMMEDIATE.code() : queueRow.getBuildMode();
                 KnowledgeQueueTarget queueTarget = target(sourceType, id, mode, isPurge(queueRow) || !exists);
-                return differs(queueRow, queueTarget) && persist(sourceType, queueTarget, false);
+                return differs(queueRow, queueTarget) && (dryRun || persist(sourceType, queueTarget, false));
             }))) {
-                repaired++;
+                mismatched++;
             }
         }
-        return new Reconcile(reconciliationIds.size(), repaired, repaired);
+        return new Reconcile(reconciliationIds.size(), mismatched, dryRun ? 0 : mismatched);
     }
 
     private KnowledgeSyncQueueDO bySource(int type, long id) {

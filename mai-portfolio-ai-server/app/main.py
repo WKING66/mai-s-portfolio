@@ -17,6 +17,7 @@ from app.config import Settings
 from app.contracts.model_catalog import RouteType
 from app.contracts.wire import ExecutionRejected
 from app.knowledge.client import KnowledgeClient
+from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.rag import KnowledgeRag
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import KnowledgeWorker
@@ -115,17 +116,20 @@ def create_app(settings: Settings) -> FastAPI:
                     await executions.recover()
                     app.state.executions = executions
                     app.state.sessions = sessions
+                    app.state.knowledge_overview = None
                     knowledge_task = None
-                    if settings.java_base_url and (
-                        settings.knowledge_rag_enabled or settings.knowledge_sync_enabled
-                    ):
-                        if current >= "0013":
+                    if current >= "0013":
+                        store = KnowledgeStore(engine)
+                        rag_client = None
+                        if settings.java_base_url and (
+                            settings.knowledge_rag_enabled or settings.knowledge_sync_enabled
+                        ):
                             client = KnowledgeClient(
                                 java_http, str(settings.java_base_url),
                                 settings.ai_server_token.get_secret_value(),
                             )
-                            store = KnowledgeStore(engine)
                             if settings.knowledge_rag_enabled:
+                                rag_client = client
                                 knowledge = KnowledgeRag(store, client, embedding_candidates)
                             if settings.knowledge_sync_enabled:
                                 worker = KnowledgeWorker(
@@ -135,8 +139,11 @@ def create_app(settings: Settings) -> FastAPI:
                                     poll_seconds=settings.knowledge_sync_poll_seconds,
                                 )
                                 knowledge_task = asyncio.create_task(worker.run())
-                        else:
-                            logger.warning("Knowledge features require migration 0013.")
+                        app.state.knowledge_overview = KnowledgeOverviewReader(
+                            store, routing, embedding_candidates, rag_client,
+                        )
+                    elif settings.knowledge_rag_enabled or settings.knowledge_sync_enabled:
+                        logger.warning("Knowledge features require migration 0013.")
                     monitor = asyncio.create_task(
                         monitor_worker(connection, executions, knowledge_task)
                     )

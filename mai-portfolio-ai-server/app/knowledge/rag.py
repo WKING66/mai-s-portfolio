@@ -9,7 +9,7 @@ from time import monotonic
 from typing import Literal
 from uuid import UUID
 
-from app.knowledge.client import Authorization, KnowledgeClient
+from app.knowledge.client import Authorization, KnowledgeClient, SourceVersion
 from app.knowledge.store import Evidence, KnowledgeStore
 from app.provider.model_routing import Candidate, ModelRouting
 
@@ -67,21 +67,30 @@ async def validate_knowledge(client: KnowledgeClient, candidates: list[Evidence]
     if not candidates:
         return []
     sources = {item.source.key: item.source for item in candidates}
-    authorized: dict[tuple[int, int, int], Authorization] = {}
-    seen: set[tuple[int, int, int]] = set()
-    for item in await client.validate(list(sources.values())):
-        # 同一版本的重复响应视为歧义，即使其中一条明确许可也丢弃。
-        if item.key in seen:
-            authorized.pop(item.key, None)
-        elif item.authorized and item.current_change_seq == item.change_seq and item.title:
-            authorized[item.key] = item
-        seen.add(item.key)
+    authorized = await authorized_versions(client, list(sources.values()))
     verified = []
     for item in candidates:
         auth = authorized.get(item.source.key)
         if auth is not None and auth.title is not None:
             verified.append(VerifiedEvidence(item, auth.title, auth.slug))
     return verified
+
+
+async def authorized_versions(
+    client: KnowledgeClient, versions: list[SourceVersion],
+) -> dict[tuple[int, int, int], Authorization]:
+    """只接收本次请求的、唯一且当前仍获准进入 RAG 的文档版本。"""
+    requested = {version.key for version in versions}
+    authorized: dict[tuple[int, int, int], Authorization] = {}
+    seen: set[tuple[int, int, int]] = set()
+    for item in await client.validate(versions):
+        # 同一版本的重复响应视为歧义，即使其中一条明确许可也丢弃。
+        if item.key in seen:
+            authorized.pop(item.key, None)
+        elif item.key in requested and item.authorized and item.current_change_seq == item.change_seq and item.title:
+            authorized[item.key] = item
+        seen.add(item.key)
+    return authorized
 
 
 def log_stage(request_id: UUID | None, stage: str, started: float, outcome: str) -> None:

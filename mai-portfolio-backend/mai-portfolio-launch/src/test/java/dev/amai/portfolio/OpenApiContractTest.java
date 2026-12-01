@@ -47,6 +47,27 @@ class OpenApiContractTest extends AuthKeyTestSupport {
     @Autowired Environment environment;
 
     @Test
+    void documentsOwnerKnowledgeOperationsAndBlogIndexOptions() throws Exception {
+        byte[] body = mvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        JsonNode spec = json.readTree(body);
+        JsonNode paths = spec.path("paths");
+        String prefix = "/api/v1/admin/knowledge";
+        for (String route : List.of("/overview", "/documents", "/documents/{id}", "/vector-space")) {
+            assertThat(paths.path(prefix + route).at("/get/security/0").has("userSession")).isTrue();
+        }
+        JsonNode visibility = paths.path(prefix + "/documents/{id}/visibility").path("patch");
+        assertThat(visibility.at("/security/0").has("userSession")).isTrue();
+        assertThat(visibility.path("parameters").toString()).contains(AuthConstants.OPENAPI_CSRF_PARAMETER_REF);
+        JsonNode properties = spec.at("/components/schemas/BlogPropertiesRequest/properties");
+        assertThat(properties.has("visibilityLevel")).isTrue();
+        assertThat(properties.has("aiIndexEnabled")).isTrue();
+        assertThat(properties.has("indexBuildMode")).isTrue();
+        assertThat(properties.has("purgeVectorPayload")).isTrue();
+    }
+
+    @Test
     void exposesKnife4jUiWithTheExistingOpenApiSource() throws Exception {
         mvc.perform(get("/doc.html"))
                 .andExpect(status().isOk())

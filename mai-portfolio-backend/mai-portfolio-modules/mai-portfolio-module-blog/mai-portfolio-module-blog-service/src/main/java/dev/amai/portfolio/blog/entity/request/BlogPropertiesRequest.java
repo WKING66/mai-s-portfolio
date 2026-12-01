@@ -53,20 +53,20 @@ public record BlogPropertiesRequest(
         //是否启用 AI 索引，省略时保留当前开关
         Boolean aiIndexEnabled,
 
-        //构建调度模式编码
+        //本次构建调度模式编码，1 为立即，2 为离峰
         @Min(1)
         @Max(2)
         Integer indexBuildMode,
 
-        //失去索引资格时是否彻底清除向量数据
+        //本次失去索引资格时是否彻底清除向量数据
         Boolean purgeVectorPayload) {
     public BlogPropertiesRequest(Long revision, String requestId, String title, String summary, String slug,
                                  List<Long> tagIds, Boolean allowDownload) {
         this(revision, requestId, title, summary, slug, tagIds, allowDownload, null, null, null, null);
     }
 
-    public DocumentPublicationOptions publicationOptions(boolean allowPurge) {
+    public DocumentPublicationOptions publicationOptions() {
         return new DocumentPublicationOptions(visibilityLevel, aiIndexEnabled, indexBuildMode,
-                allowPurge && Boolean.TRUE.equals(purgeVectorPayload));
+                Boolean.TRUE.equals(purgeVectorPayload));
     }
 }

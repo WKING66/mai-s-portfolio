@@ -279,8 +279,8 @@ public class BlogServiceImpl implements BlogService {
                 boolean draftChanged = !Objects.equals(StrUtil.emptyToNull(current.title()), title)
                         || !Objects.equals(StrUtil.emptyToNull(current.summary()), summary) || !sameTags;
                 int download = request.allowDownload() ? VISITOR_DOWNLOAD_ENABLED : VISITOR_DOWNLOAD_DISABLED;
-                DocumentPublicationOptions publicationOptions = request.publicationOptions(false);
-                boolean publicationChanged = (publicationOptions.visibilityLevel() != null || publicationOptions.aiIndexEnabled() != null)
+                DocumentPublicationOptions publicationOptions = request.publicationOptions();
+                boolean publicationChanged = publicationOptions.hasChanges()
                         && documentService.changePublication(blog.getDocumentId(), null, publicationOptions);
                 if (!draftChanged && !slugChanged && blog.getAllowVisitorDownload() == download
                         && !publicationChanged) {
@@ -697,8 +697,8 @@ public class BlogServiceImpl implements BlogService {
         addFingerprintField(digest, request.summary());
         addFingerprintField(digest, Boolean.toString(request.allowDownload()));
         request.tagIds().forEach(id -> addFingerprintField(digest, id.toString()));
-        DocumentPublicationOptions publicationOptions = request.publicationOptions(false);
-        if (publicationOptions.visibilityLevel() != null || publicationOptions.aiIndexEnabled() != null || publicationOptions.indexBuildMode() != null) {
+        DocumentPublicationOptions publicationOptions = request.publicationOptions();
+        if (publicationOptions.hasChanges()) {
             addFingerprintField(digest, publicationOptions.toString());
         }
         return HexFormat.of().formatHex(digest.digest());
