@@ -185,31 +185,39 @@ public class CachedDocumentAuthSnapshot {
 
     private Snapshot load(Instant started) {
         // 1. 在同一只读事务中读取队列、来源授权状态及引用元数据。
-        var rows = knowledgeQueueMapper.selectList(null);
-        var documentsById = documentKnowledgeSource.accessSnapshot().stream()
+        var knowledgeQueue = knowledgeQueueMapper.selectList(null);
+
+        Map<Long, DocumentKnowledgeSource.Access> documentKnowledgeAccessMap = documentKnowledgeSource
+                .accessSnapshot()
+                .stream()
                 .collect(Collectors.toMap(DocumentKnowledgeSource.Access::id, Function.identity()));
-        var blogsById = blogKnowledgeSource.metadataSnapshot().stream()
+
+        Map<Long, BlogKnowledgeSource.Metadata> blogKnowledgeMetadataMap = blogKnowledgeSource
+                .metadataSnapshot()
+                .stream()
                 .collect(Collectors.toMap(BlogKnowledgeSource.Metadata::documentId, Function.identity()));
         // 2. 仅加载有构建目标且仍符合索引资格的文档正式正文。
-        var formalIds = rows.stream()
+        var formalIds = knowledgeQueue.stream()
                 .filter(row -> {
-                    var access = documentsById.get(row.getSourceId());
+                    var access = documentKnowledgeAccessMap.get(row.getSourceId());
                     return row.getSourceType() == DOCUMENT.code() && row.getAction() == KnowledgeSyncAction.BUILD.code()
                             && access != null && access.indexable();
                 })
                 .map(KnowledgeSyncQueueDO::getSourceId)
                 .toList();
-        var formalById = documentKnowledgeSource.formalSnapshot(formalIds).stream()
+
+        Map<Long, DocumentKnowledgeSource.Formal> formalMap = documentKnowledgeSource.formalSnapshot(formalIds)
+                .stream()
                 .collect(Collectors.toMap(DocumentKnowledgeSource.Formal::id, Function.identity()));
 
         // 3. 核对当前投影与登记指纹，只缓存权限和引用元数据。
         Map<SourceKey, Entry> entries = new HashMap<>();
-        for (var row : rows) {
+        for (var row : knowledgeQueue) {
             var key = new SourceKey(row.getSourceType(), row.getSourceId());
             Access access = null;
-            var document = documentsById.get(row.getSourceId());
-            var formal = formalById.get(row.getSourceId());
-            var blog = blogsById.get(row.getSourceId());
+            var document = documentKnowledgeAccessMap.get(row.getSourceId());
+            var formal = formalMap.get(row.getSourceId());
+            var blog = blogKnowledgeMetadataMap.get(row.getSourceId());
             if (document != null) {
                 var projection = KnowledgeProjections.document(formal, blog);
                 boolean permitted = matches(row, projection);
