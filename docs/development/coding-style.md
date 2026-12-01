@@ -66,6 +66,13 @@ public record ExampleRequest(
 - 已封装的对象按抽象职责命名，例如 objectStorage；不能为了规范把存储抽象叫 ossClient。client、manager、handler、obj、data、temp 等只在极小且含义明确的上下文使用。
 - 重命名同时核对构造器、Lombok 生成注入、Qualifier/Resource、按名称装配、反射及测试引用。公开 DTO/VO 字段、JSON 属性、Bean 名称和第三方 API 名称不能作为普通变量随意重命名。
 
+### 局部变量类型声明（var 使用规约）
+
+1. **允许使用的场景**。仅当初始化表达式是类型写完整的 `new` 表达式、具体类型一眼可辨的工厂方法（如 `Instant.now()`、`Duration.ofSeconds(...)`），或声明的是 `for` 循环变量、`try-with-resources` 资源时，才允许使用 `var`。涉及泛型集合或嵌套类型时优先显式声明。
+2. **必须显式声明的场景**。使用 `Collectors.toMap`、`Collectors.groupingBy`、`Optional` 调用链或 Stream 终端操作（如 `.toList()`）获取结果时，必须写出类型。方法返回泛型或嵌套泛型（如 `selectList`、`Map.get`），以及调用组件、Mapper 或 Service 获取集合或复杂对象时，也必须写出类型。本条优先于第 1 条。
+3. **变量名体现业务语义**。使用 `var` 的局部变量（含 `for` 循环变量）和同时整理的局部变量都应让读者识别其用途与实际类型。禁用 `document`、`access`、`formal`、`blog`、`data`、`item`、`res` 等指代不清的泛称，按实际职责命名，例如 `documentAccess`、`formalContent`、`blogMetadata`。
+4. **禁止搭配的写法**。禁止将 `var` 与初始化表达式中的 `null` 字面量或省略类型参数的菱形构造（如 `new ArrayList<>()`、`new HashMap<>()`）并用。
+
 ## 对象转换与输入校验
 
 - 每个业务 service 模块的转换接口放在自身 convert 包，使用 MapStruct 的 org.mapstruct.Mapper；数据库 Mapper 继续放在 mapper 包，使用 org.apache.ibatis.annotations.Mapper，不混用两者职责。
