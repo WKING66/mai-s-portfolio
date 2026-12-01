@@ -621,6 +621,14 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             assert request.extensions["timeout"]["connect"] == 1.0
             assert request.extensions["timeout"]["read"] == 1.5
             items = json.loads(request.content)["items"]
+            if mode == "ordered":
+                slugs = {61: "z-first", 62: "a-second", 63: " ", 64: None, 65: "private-slug"}
+                assert {item["sourceId"] for item in items} == set(slugs)
+                return java_response({"items": [{
+                    **item, "authorized": True, "currentChangeSeq": item["changeSeq"],
+                    "title": "授权文档", "slug": slugs[item["sourceId"]],
+                    "visibilityLevel": 2 if item["sourceId"] == 65 else 1,
+                } for item in reversed(items)]})
             assert len(items) == 1
             if mode == "timeout":
                 raise httpx.ReadTimeout("never log this original error")
@@ -631,7 +639,7 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             return java_response({"items": [{
                 **item, "authorized": mode != "withdrawn",
                 "currentChangeSeq": 2 if mode in {"withdrawn", "stale"} else 1,
-                "title": "确认标题", "slug": "verified-slug",
+                "title": "确认标题", "slug": "verified-slug", "visibilityLevel": 1,
             }]}, code="UNAVAILABLE" if mode == "invalid-envelope" else "OK")
 
         async with isolated_store() as store, httpx.AsyncClient(
@@ -667,35 +675,45 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             chat_candidate = replace(CANDIDATE, model_id=10, model_key="chat", config={})
             from app.workflow.chat_graph import HistoryEntry
 
-            async def run(question: str) -> None:
+            async def run(question: str, expected_sources: list[str]) -> None:
                 configured = ConfiguredChat(routing, [chat_candidate], knowledge=rag)
                 state = ChatState(
                     execution_id=2, request_id=request_id, question=question, persona="",
                     history=[HistoryEntry(role="assistant", text="旧消息中的来源卡")],
                 )
                 assert [piece async for piece in configured.stream(state)] == ["回答"]
+                assert configured.sources == expected_sources
 
-            await run("站内项目的数据库设计")
+            await run("站内项目的数据库设计", ["verified-slug"])
             assert events == ["embed", "validate", "validate", "generate"]
             assert all(value in prompts[-1] for value in ("verified-body", "确认标题", "verified-slug"))
             assert "wrong-space" not in prompts[-1]
             for mode in ("timeout", "withdrawn", "stale", "invalid-envelope"):
                 events.clear()
-                await run("继续说一下数据库设计")
+                await run("继续说一下数据库设计", [])
                 assert events == ["embed", "validate", "generate"]
                 assert "verified-body" not in prompts[-1]
             mode = "authorized"
             events.clear()
-            await run("介绍一下站长")
+            await run("介绍一下站长", ["verified-slug"])
             assert events == ["embed", "validate", "generate"] and "verified-body" in prompts[-1]
             events.clear()
-            await run("你是谁？")
+            await run("你是谁？", [])
             assert events == ["generate"]
             await store.apply(claim(2, action=3, source_id=50))
             assert await store.live_spaces() == {other.space_key}
             events.clear()
-            await run("数据库设计")
+            await run("数据库设计", [])
             assert events == ["generate"]
+
+            mode = "ordered"
+            for source_id in (61, 62, 63, 64, 65):
+                markdown = "第一段\n\n第二段" if source_id == 61 else f"短文-{source_id}"
+                await add(source_id, {
+                    "documentId": source_id, "title": "Doc", "markdown": markdown, "tags": [],
+                }, space, [1, 0])
+            await run("数据库设计", ["z-first", "a-second"])
+            assert "短文-65" in prompts[-1] and "private-slug" not in prompts[-1]
             assert str(request_id) in caplog.text
             assert all(f"stage={stage}" in caplog.text for stage in ("retrieve", "validate", "generate"))
             assert "verified-body" not in caplog.text

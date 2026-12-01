@@ -93,6 +93,7 @@ class ConfiguredChat:
         self.routing = routing
         self.candidates = candidates
         self.knowledge = knowledge
+        self.sources: list[str] = []
         self.diagnostics = ExecutionDiagnostics()
         self.input_tokens: int | None = None
         self.output_tokens: int | None = None
@@ -115,6 +116,8 @@ class ConfiguredChat:
         request_id = state.get("request_id")
         if self.knowledge is not None:
             evidence = await self.knowledge.evidence(self.routing, state["question"], request_id)
+        # 只记录本轮通过 Java 授权的来源，按检索顺序保留每个文档的首次命中。
+        self.sources = list(dict.fromkeys(item.slug for item in evidence if item.slug and item.slug.strip()))
         started = monotonic()
         outcome = "interrupted"
         try:

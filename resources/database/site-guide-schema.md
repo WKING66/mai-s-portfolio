@@ -102,6 +102,8 @@ COMMENT ON TABLE agent_conversation IS '网站会话，保存所有者、匿名�
 
 保存匿名和登录用户的正式问答。登录后只更新会话归属，已有问答仍关联原 `conversation_id`。轮次计数和限流沿用现行需求。原 `ordinal` 改名为 `id` 并升为主键，仍承担会话内的轮次顺序。`error_mes` 只保存可对用户展示的报错信息，例如「模型服务暂不可用」。服务间错误码与 API 错误契约各按原职责处理。
 
+Flyway `V22` 增加 `sources`。Java 随轮次终态保存本轮可公开链接的文档 Slug，历史读取沿用该轮记录。存量轮次默认为空数组。
+
 ```sql
 CREATE TABLE agent_turn (
     id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, -- 原 ordinal，轮次主键及排序
@@ -110,6 +112,7 @@ CREATE TABLE agent_turn (
     execution_id    bigint UNIQUE, -- Python 执行编号，未绑定或历史导入时为空
     question        text NOT NULL, -- 用户问题
     answer          text NOT NULL DEFAULT '', -- 网站正式保存的回答
+    sources         text[] NOT NULL DEFAULT '{}'::text[], -- 按检索顺序去重的公开文档 Slug
     status          smallint NOT NULL DEFAULT 0
                     CHECK (status IN (0, 1, 3, 4, 5)), -- 0 待受理，1 已受理，3 已完成，4 失败，5 已中断
     error_mes       text, -- 可供网站展示的业务错误信息，无错误时为空
@@ -202,7 +205,7 @@ COMMENT ON TABLE prompt_version IS '不可覆盖的 Prompt 正文版本，可被
 
 ### model_execution
 
-Python 保存执行状态和用于断线恢复的临时正文。终态正文保留一天，到期清空。正式问答统一由网站持久化。
+Python 保存执行状态和用于断线恢复的临时正文。Alembic `0014` 增加 `sources`，存量执行默认为空数组。当前轮的公开文档 Slug 随首段可见正文提交。终态正文和来源保留一天，到期一起清空。正式问答统一由网站持久化。
 
 ```sql
 CREATE TABLE model_execution (
@@ -211,6 +214,7 @@ CREATE TABLE model_execution (
     input_hash  text NOT NULL, -- 检查同一请求是否换了业务输入
     status      smallint NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2, 3, 4)), -- 0 已受理，1 运行中，2 完成，3 失败，4 中断
     text        text NOT NULL DEFAULT '', -- 用于断线恢复的已生成正文
+    sources     text[] NOT NULL DEFAULT '{}'::text[], -- 用于断线恢复的公开文档 Slug
     error         text, -- 执行错误码
     input_tokens  bigint CHECK (input_tokens >= 0), -- 本轮已知输入 Token 总数
     output_tokens bigint CHECK (output_tokens >= 0), -- 本轮已知输出 Token 总数
@@ -225,7 +229,7 @@ CREATE TABLE model_execution (
     )
 );
 CREATE INDEX model_execution_pending_cleanup_idx ON model_execution (finished_at, id)
-    WHERE finished_at IS NOT NULL AND text <> '';
+    WHERE finished_at IS NOT NULL AND (text <> '' OR cardinality(sources) > 0);
 COMMENT ON TABLE model_execution IS 'Python 模型执行状态和用于流式恢复的临时正文';
 ```
 
@@ -261,7 +265,7 @@ flowchart TD
 
 ## 每轮 Token 怎么保存
 
-Python 在运行时累计当前 Chat 链报告的输入和输出 Token。终态只写一份汇总。检索、向量化与改写尚未接入对话链。Spring 随正式问答写入 `agent_turn`，断线后恢复时同步保存。Python 到期清理的仍只有正文。
+Python 在运行时累计当前 Chat 链报告的输入和输出 Token。终态只写一份汇总。Spring 随正式问答写入 `agent_turn`，断线后恢复时同步保存。Python 清理过期正文和来源时保留 Token 汇总。
 
 | usage_status | 含义 |
 | --- | --- |

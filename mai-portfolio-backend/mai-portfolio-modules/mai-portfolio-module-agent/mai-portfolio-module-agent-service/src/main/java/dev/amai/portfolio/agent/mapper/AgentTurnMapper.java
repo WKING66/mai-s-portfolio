@@ -82,19 +82,18 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
                 .eq(AgentTurn::getStatus, AgentTurnState.PENDING.getCode()));
     }
 
-    default int saveTerminal(String requestId, Long executionId, String answer, AgentTurnState state,
-            String errorMes, Long inputTokens, Long outputTokens, int usageStatus) {
-        return update(Wrappers.lambdaUpdate(AgentTurn.class)
-                .set(AgentTurn::getAnswer, answer)
-                .set(AgentTurn::getStatus, state.getCode())
-                .set(AgentTurn::getErrorMes, errorMes)
-                .set(AgentTurn::getInputTokens, inputTokens)
-                .set(AgentTurn::getOutputTokens, outputTokens)
-                .set(AgentTurn::getUsageStatus, usageStatus)
-                .eq(AgentTurn::getRequestId, requestId)
-                .eq(AgentTurn::getExecutionId, executionId)
-                .in(AgentTurn::getStatus, AgentTurnState.activeCodes()));
-    }
+    /**
+     * 将匹配原请求和执行编号的活动轮次更新为终态，同时保存正文、公开来源和用量。
+     *
+     * @param sources 本轮经授权的公开文档 Slug，按检索顺序排列
+     * @param state 上游执行对应的终态
+     * @return 更新轮数。已被恢复或其他订阅提交的终态返回零
+     */
+    int saveTerminal(@Param("requestId") String requestId, @Param("executionId") Long executionId,
+            @Param("answer") String answer, @Param("sources") List<String> sources,
+            @Param("state") AgentTurnState state, @Param("errorMes") String errorMes,
+            @Param("inputTokens") Long inputTokens, @Param("outputTokens") Long outputTokens,
+            @Param("usageStatus") int usageStatus);
 
     default List<AgentTurn> unfinished(int limit) {
         return selectList(new Page<>(1, limit, false), Wrappers.lambdaQuery(AgentTurn.class)

@@ -65,29 +65,30 @@ class AgentConversationRecoveryTest {
 
     @Test
     void missingExecutionDoesNotBlockCompletedAndExpiredTurns() {
-        var missing = boundTurn(1L);
-        var completed = boundTurn(2L);
-        var expired = boundTurn(3L);
+        AgentTurn missing = boundTurn(1L);
+        AgentTurn completed = boundTurn(2L);
+        AgentTurn expired = boundTurn(3L);
+        List<String> sources = List.of("z-first", "a-second");
         when(agentTurnMapper.unfinished(12)).thenReturn(List.of(missing, completed, expired));
         when(agentTurnMapper.byRequestId(missing.getRequestId())).thenReturn(missing);
         when(agentTurnMapper.byRequestId(completed.getRequestId())).thenReturn(completed);
         when(agentTurnMapper.byRequestId(expired.getRequestId())).thenReturn(expired);
         when(agentAiClient.findExecution(completed.getExecutionId().toString())).thenReturn(new AgentExecutionSnapshot(
-                completed.getRequestId(), completed.getExecutionId().toString(), "completed", "回答", List.of(), null));
+                completed.getRequestId(), completed.getExecutionId().toString(), "completed", "回答", sources, null));
         when(agentAiClient.findExecution(expired.getExecutionId().toString())).thenReturn(new AgentExecutionSnapshot(
-                expired.getRequestId(), expired.getExecutionId().toString(), "completed", "", List.of(),
+                expired.getRequestId(), expired.getExecutionId().toString(), "completed", "", sources,
                 new AgentExecutionSnapshot.ExecutionError("EXECUTION_TEXT_EXPIRED", "正文已过期", expired.getRequestId())));
 
         agentConversationService.recoverUnfinished();
 
         verify(agentTurnMapper).saveTerminal(
-                missing.getRequestId(), missing.getExecutionId(), "", AgentTurnState.FAILED,
+                missing.getRequestId(), missing.getExecutionId(), "", List.of(), AgentTurnState.FAILED,
                 "模型服务暂不可用。", null, null, 3);
         verify(agentTurnMapper).saveTerminal(
-                completed.getRequestId(), completed.getExecutionId(), "回答", AgentTurnState.COMPLETED,
+                completed.getRequestId(), completed.getExecutionId(), "回答", sources, AgentTurnState.COMPLETED,
                 null, null, null, 3);
         verify(agentTurnMapper).saveTerminal(
-                expired.getRequestId(), expired.getExecutionId(), "", AgentTurnState.FAILED,
+                expired.getRequestId(), expired.getExecutionId(), "", List.of(), AgentTurnState.FAILED,
                 "原回答已无法恢复。", null, null, 3);
     }
 
@@ -207,6 +208,22 @@ class AgentConversationRecoveryTest {
         assertEquals("{\"phase\":\"thinking\"}", client.publicProgress(
                 "{\"phase\":\"thinking\",\"reasoning_content\":\"private fixture\",\"model\":\"fixture\"}"));
         assertNull(client.publicProgress("{\"phase\":\"unknown\"}"));
+    }
+
+    @Test
+    void upstreamSnapshotKeepsSourceOrderAndAcceptsMissingSources() {
+        AgentAiClient aiClient = new AgentAiClient("http://localhost", "", JsonMapper.builder().build());
+        AgentExecutionSnapshot cited = aiClient.snapshot("""
+                {"requestId":"request","executionId":"11","status":"running","text":"回答",
+                 "sources":["z-first","a-second"]}
+                """);
+        AgentExecutionSnapshot legacy = aiClient.snapshot("""
+                {"requestId":"request","executionId":"11","status":"running","text":"回答"}
+                """);
+
+        assertEquals(List.of("z-first", "a-second"), cited.sources());
+        assertEquals(List.of(), legacy.sources());
+        assertEquals(cited, aiClient.snapshot(aiClient.json(cited)));
     }
 
     @Test

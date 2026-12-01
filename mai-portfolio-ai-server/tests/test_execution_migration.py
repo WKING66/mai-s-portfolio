@@ -84,5 +84,8 @@ def test_migration_backfills_history_and_preserves_diagnostics_on_rollback() -> 
                 FROM model_execution WHERE id IN (1, %s) ORDER BY id
             """, (2**62 + 11,)).fetchall()
             assert rows == [(1, 0, True, None), (2**62 + 11, 10, True, [])]
+            migrate("upgrade", "head")
+            sources = connection.execute("SELECT sources FROM model_execution ORDER BY id").fetchall()
+            assert sources == [([],)] * len(history)
         finally:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

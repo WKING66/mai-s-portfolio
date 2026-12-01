@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sys
 from base64 import urlsafe_b64encode
@@ -8,7 +9,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from pydantic import PostgresDsn, SecretStr
+from pydantic import AnyHttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import delete
 from sqlalchemy import update as update_rows
 from sqlmodel import col, select
@@ -18,6 +19,9 @@ from app.chat_timing import ChatTiming
 from app.config import Settings
 from app.contracts.execution_diagnostics import FinishReason
 from app.contracts.wire import ExecutionRejected
+from app.knowledge.client import SourceVersion
+from app.knowledge.rag import KnowledgeRag, VerifiedEvidence
+from app.knowledge.store import Evidence
 from app.main import create_app
 from app.provider.model_routing import ModelRouting
 from app.service.execution import (
@@ -45,6 +49,7 @@ class ScriptedChat(ConfiguredChat):
         self, state: ChatState, *, on_thinking: Callable[[], None] | None = None,
         timing: ChatTiming | None = None,
     ) -> AsyncGenerator[str]:
+        self.sources = ["z-first", "a-second"]
         self.diagnostics.start(1, 0)
         async for text in self.chunks():
             self.diagnostics.observe(bool(text.strip()))
@@ -102,10 +107,13 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                 )
                 async with asyncio.timeout(8):
                     snapshot = await service.submit(request)
+                    assert snapshot.sources == []
                     execution_id = int(snapshot.execution_id)
                     try:
                         await reached_first.wait()
-                        assert (await service.get(execution_id)).text == "首"
+                        active_snapshot = await service.get(execution_id)
+                        assert active_snapshot.text == "首"
+                        assert active_snapshot.sources == ["z-first", "a-second"]
                         async with sessions() as session:
                             active = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
                             assert active.is_body_committed is True
@@ -144,6 +152,7 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             await service.tasks[execution_id]
                         terminal = await service.get(execution_id)
                         assert terminal.text == "首" + partial + "a尾"
+                        assert terminal.sources == ["z-first", "a-second"]
                         if exit_path == "failure":
                             assert terminal.status == "failed"
                             assert terminal.error is not None
@@ -289,12 +298,28 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
         "app.main.provider_http_client",
         lambda: httpx.AsyncClient(transport=httpx.MockTransport(reply)),
     )
+
+    async def evidence(
+        _rag: KnowledgeRag, _routing: ModelRouting, _question: str, _request_id: UUID | None,
+    ) -> list[VerifiedEvidence]:
+        return [
+            VerifiedEvidence(
+                Evidence(SourceVersion(source_type=1, source_id=source_id, change_seq=1), 0, "正文"),
+                f"文档 {source_id}", slug,
+            )
+            for source_id, slug in ((11, "z-first"), (12, "a-second"))
+        ]
+
+    monkeypatch.setattr(KnowledgeRag, "evidence", evidence)
     server_token = "e" * 32
     settings = Settings(
         ai_database_url=PostgresDsn(TEST_DATABASE),
         ai_db_schema="site_guide_test",
         ai_server_token=SecretStr(server_token),
         config_encryption_key=SecretStr(urlsafe_b64encode(bytes(32)).decode()),
+        java_base_url=AnyHttpUrl("http://java.test"),
+        knowledge_rag_enabled=True,
+        knowledge_sync_enabled=False,
     )
     app = create_app(settings)
 
@@ -352,9 +377,20 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             response = await client.get(f"{execution_path}/events")
             assert response.headers["content-type"].startswith("text/event-stream")
             assert "no-store" in response.headers["cache-control"]
-            assert "event: snapshot" in response.text
-            assert "event: terminal" in response.text
-            assert "回答" in response.text
+            frames = {
+                event.removeprefix("event: "): json.loads(data.removeprefix("data: "))
+                for frame in response.text.replace("\r\n", "\n").strip().split("\n\n")
+                for event, data in [frame.splitlines()]
+            }
+            assert "snapshot" in frames
+            assert frames["terminal"]["text"] == "回答"
+            sources = ["z-first", "a-second"]
+            assert frames["terminal"]["sources"] == sources
+            execution = await client.get(execution_path)
+            assert execution.json() == frames["terminal"]
+            replay = await client.get(f"{execution_path}/events")
+            assert "event: snapshot" in replay.text
+            assert json.loads(replay.text.splitlines()[1].removeprefix("data: "))["sources"] == sources
             duplicate = await client.post(path, json=payload)
             assert duplicate.json()["executionId"] == execution_path.rsplit("/", 1)[-1]
             conflict = await client.post(
@@ -367,7 +403,8 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             assert stopped.json()["status"] == "completed"
             assert (stopped.json()["inputTokens"], stopped.json()["outputTokens"]) == (5, 2)
             assert stopped.json()["usageStatus"] == 1
-            async with app.state.executions.sessions() as session:
+            service: Executions = app.state.executions
+            async with service.sessions() as session:
                 row = (await session.exec(select(Execution).where(col(Execution.request_id) == UUID(request_id)))).one()
                 assert row.finish_reason == FinishReason.COMPLETED
                 assert row.is_body_committed is True
@@ -384,6 +421,21 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
                 "outputTokens",
                 "usageStatus",
             }
+            # 模拟正文与来源须清理，以及正文已为空但来源仍需清理的记录。
+            for stored_text in ("回答", ""):
+                async with service.sessions.begin() as session:
+                    await session.exec(
+                        update_rows(Execution)
+                        .where(col(Execution.request_id) == UUID(request_id))
+                        .values(
+                            text=stored_text, sources=sources, finished_at=datetime.now(UTC) - timedelta(days=2),
+                        )
+                    )
+                await service.expire_answers()
+                expired = (await client.get(execution_path)).json()
+                assert expired["text"] == ""
+                assert expired["sources"] == []
+                assert expired["error"]["code"] == "EXECUTION_TEXT_EXPIRED"
             await client.put(catalog + "/routes/1", json={
                 "expectedModelIds": selected, "modelIds": original,
             })

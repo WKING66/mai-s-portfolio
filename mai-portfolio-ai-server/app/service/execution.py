@@ -22,7 +22,10 @@ from sqlalchemy import (
     func,
     update,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import (
+    text as sql_text,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Field, SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -89,6 +92,10 @@ class Execution(SQLModel, table=True):
     status: int = Field(sa_type=SmallInteger)
     input_hash: str = Field(sa_type=Text)
     text: str = Field(default="", sa_type=Text)
+    sources: list[str] = Field(
+        default_factory=list, sa_type=ARRAY(Text()),
+        sa_column_kwargs={"server_default": sql_text("'{}'::text[]")},
+    )
     error: str | None = Field(default=None, sa_type=Text)
     finish_reason: int | None = Field(default=None, sa_type=SmallInteger)
     is_body_committed: bool | None = Field(
@@ -137,6 +144,7 @@ BODY_FLUSH_BYTES = 256
 class BodyBatch:
     timing: ChatTiming | None
     diagnostics: ExecutionDiagnostics
+    sources: list[str] = field(default_factory=list)
     committed: bool = False
     changed: asyncio.Condition = field(default_factory=asyncio.Condition)
     parts: list[str] = field(default_factory=list)
@@ -192,7 +200,7 @@ class Executions:
             await self.recover()
 
     async def expire_answers(self) -> None:
-        # AI 只保存短期可恢复正文。请求标识和账本独立保留，避免清理后重复收费。
+        # AI 的正文及来源都只用于短期恢复。请求标识和账本独立保留，避免清理后重复收费。
         cutoff = datetime.now(UTC) - timedelta(days=1)
         batch_size = 500
         for _ in range(20):
@@ -200,7 +208,9 @@ class Executions:
                 ids = (
                     select(col(Execution.id))
                     .where(
-                        col(Execution.finished_at) < cutoff, col(Execution.text) != ""
+                        col(Execution.finished_at) < cutoff,
+                        # 固定谓词与 0014 的部分索引一致，准备语句也能使用该索引。
+                        sql_text("(text <> '' OR cardinality(sources) > 0)"),
                     )
                     .order_by(col(Execution.finished_at), col(Execution.id))
                     .limit(batch_size)
@@ -211,6 +221,7 @@ class Executions:
                     .where(col(Execution.id).in_(ids))
                     .values(
                         text="",
+                        sources=[],
                         error=case(
                             (col(Execution.status) == ExecutionCode.COMPLETED, "EXECUTION_TEXT_EXPIRED"),
                             else_=col(Execution.error),
@@ -303,17 +314,23 @@ class Executions:
         if request_id is not None:
             condition = col(Execution.request_id) == request_id
         statement = select(col(Execution.id), col(Execution.request_id)).add_columns(
-            col(Execution.status), col(Execution.text), col(Execution.error),
+            col(Execution.status), col(Execution.text), col(Execution.sources), col(Execution.error),
             col(Execution.input_tokens), col(Execution.output_tokens), col(Execution.usage_status),
             col(Execution.input_hash),
         ).where(condition)
         # add_columns 保留 SQLModel Select 子类，SQLAlchemy 的返回类型仅标注其基类。
-        projection = cast(Select[int, UUID, int, str, str | None, int | None, int | None, int, str], statement)
+        projection = cast(
+            Select[int, UUID, int, str, list[str], str | None, int | None, int | None, int, str],
+            statement,
+        )
         row = (await session.exec(projection)).one_or_none()
         # 缺少记录由查询入口返回 404，查询路径始终不创建执行。
         if row is None:
             return None
-        row_id, row_request_id, status, text, error_code, input_tokens, output_tokens, usage_status, input_hash = row
+        (
+            row_id, row_request_id, status, text, sources, error_code,
+            input_tokens, output_tokens, usage_status, input_hash,
+        ) = row
         error = None
         # 只返回稳定错误码。供应商异常可能包含密钥或会话正文。
         if error_code:
@@ -327,6 +344,7 @@ class Executions:
             request_id=row_request_id,
             status=cast(ExecutionStatus, ExecutionCode(status).name.lower()),
             text=text,
+            sources=sources,
             error=error,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -451,7 +469,8 @@ class Executions:
             .values(text=col(Execution.text) + text)
         )
         if visible and not body.committed:
-            statement = statement.values(is_body_committed=True)
+            # 首段可见正文与本轮来源一起提交，中断和重连读取同一份已保存结果。
+            statement = statement.values(is_body_committed=True, sources=body.sources)
         async with self.sessions.begin() as session:
             saved = await session.scalar(statement.returning(col(Execution.id)))
         body.parts.clear()
@@ -510,6 +529,8 @@ class Executions:
                         async with body.changed:
                             if body.closed:
                                 break
+                            if not body.committed:
+                                body.sources = graph.sources
                             body.parts.append(text)
                             body.size += len(text.encode())
                             if loop.time() >= body.deadline or body.size >= BODY_FLUSH_BYTES:

@@ -61,6 +61,7 @@ public interface AgentConversationService {
 
             List<TurnView> turns) {}
 
+    /** 会话历史中的问答轮次，来源是该轮提交终态时保存的公开文档 Slug。 */
     record TurnView(
             String requestId,
 
@@ -69,6 +70,8 @@ public interface AgentConversationService {
             String question,
 
             String text,
+
+        List<String> sources,
 
             String status,
 

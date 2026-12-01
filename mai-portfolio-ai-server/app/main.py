@@ -102,8 +102,8 @@ def create_app(settings: Settings) -> FastAPI:
             # 会话锁保证单执行进程，避免第二个进程启动时误把正在运行的问答标为中断。
             async with engine.connect() as connection:
                 current = await connection.scalar(text("SELECT version_num FROM alembic_version"))
-                if current is None or current < "0008":
-                    raise RuntimeError("AI execution migration 0008 is required.")
+                if current is None or current < "0014":
+                    raise RuntimeError("AI execution migration 0014 is required.")
                 lock = await connection.scalar(
                     select(func.pg_try_advisory_lock(317341, 2))
                 )
@@ -119,24 +119,21 @@ def create_app(settings: Settings) -> FastAPI:
                     if settings.java_base_url and (
                         settings.knowledge_rag_enabled or settings.knowledge_sync_enabled
                     ):
-                        if current >= "0013":
-                            client = KnowledgeClient(
-                                java_http, str(settings.java_base_url),
-                                settings.ai_server_token.get_secret_value(),
+                        client = KnowledgeClient(
+                            java_http, str(settings.java_base_url),
+                            settings.ai_server_token.get_secret_value(),
+                        )
+                        store = KnowledgeStore(engine)
+                        if settings.knowledge_rag_enabled:
+                            knowledge = KnowledgeRag(store, client, embedding_candidates)
+                        if settings.knowledge_sync_enabled:
+                            worker = KnowledgeWorker(
+                                client, store, routing, embedding_candidates,
+                                lambda: len(executions.tasks),
+                                threshold=settings.knowledge_sync_chat_threshold,
+                                poll_seconds=settings.knowledge_sync_poll_seconds,
                             )
-                            store = KnowledgeStore(engine)
-                            if settings.knowledge_rag_enabled:
-                                knowledge = KnowledgeRag(store, client, embedding_candidates)
-                            if settings.knowledge_sync_enabled:
-                                worker = KnowledgeWorker(
-                                    client, store, routing, embedding_candidates,
-                                    lambda: len(executions.tasks),
-                                    threshold=settings.knowledge_sync_chat_threshold,
-                                    poll_seconds=settings.knowledge_sync_poll_seconds,
-                                )
-                                knowledge_task = asyncio.create_task(worker.run())
-                        else:
-                            logger.warning("Knowledge features require migration 0013.")
+                            knowledge_task = asyncio.create_task(worker.run())
                     monitor = asyncio.create_task(
                         monitor_worker(connection, executions, knowledge_task)
                     )

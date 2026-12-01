@@ -51,7 +51,7 @@ async def retrieve_knowledge(
 
 @dataclass(frozen=True, slots=True)
 class VerifiedEvidence:
-    """通过版本及公开授权复核的切块，附 Java 确认的标题与可选 slug。"""
+    """通过 Java 版本及授权复核的切块，附标题及允许公开链接时的 slug。"""
 
     evidence: Evidence
     title: str
@@ -80,7 +80,8 @@ async def validate_knowledge(client: KnowledgeClient, candidates: list[Evidence]
     for item in candidates:
         auth = authorized.get(item.source.key)
         if auth is not None and auth.title is not None:
-            verified.append(VerifiedEvidence(item, auth.title, auth.slug))
+            # L2 文档可供回答参考，但只有 Java 确认为 L1 的文档可展示链接。
+            verified.append(VerifiedEvidence(item, auth.title, auth.slug if auth.visibility_level == 1 else None))
     return verified
 
 
