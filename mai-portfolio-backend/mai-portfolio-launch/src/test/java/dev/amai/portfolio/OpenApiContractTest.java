@@ -254,20 +254,22 @@ class OpenApiContractTest extends AuthKeyTestSupport {
     }
 
     @Test
-    void separatesInternalKnowledgeOperationsFromBothPublicDocuments() throws Exception {
-        var defaultPublic = readSpec("/v3/api-docs");
+    void scopesGroupedKnowledgeOperationsAndIncludesThemInTheDefaultDocument() throws Exception {
+        var defaultSpec = readSpec("/v3/api-docs");
         var groupedPublic = readSpec("/v3/api-docs/public");
-        for (var spec : List.of(defaultPublic, groupedPublic)) {
-            assertThat(spec.path("paths").propertyNames()).noneMatch(path -> path.startsWith("/internal/"));
-            assertThat(spec.path("paths").has("/api/v1/profile")).isTrue();
-            assertThat(spec.path("components").path("schemas").has("ClaimInput")).isFalse();
-        }
-        assertThat(groupedPublic.path("paths").propertyNames())
-                .containsExactlyInAnyOrderElementsOf(defaultPublic.path("paths").propertyNames());
+        var publicPaths = groupedPublic.path("paths");
+        assertThat(publicPaths.propertyNames()).noneMatch(path -> path.startsWith("/internal/"));
+        assertThat(publicPaths.has("/api/v1/profile")).isTrue();
+        assertThat(groupedPublic.path("components").path("schemas").has("ClaimInput")).isFalse();
 
         var internal = readSpec("/v3/api-docs/internal");
         var paths = internal.path("paths");
         String prefix = "/internal/v1/knowledge";
+        assertThat(defaultSpec.path("paths").propertyNames())
+                .containsAll(publicPaths.propertyNames())
+                .containsAll(paths.propertyNames());
+        assertThat(defaultSpec.at("/components/securitySchemes/knowledgeBearer/scheme").asText())
+                .isEqualTo("bearer");
         assertThat(paths.propertyNames()).containsExactlyInAnyOrder(
                 prefix + "/sync/claims",
                 prefix + "/sync/claims/{queueId}/projection",

@@ -26,7 +26,7 @@ import dev.amai.portfolio.document.enums.DocumentPublishStatus;
 import dev.amai.portfolio.document.enums.ResourceStatus;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncAction;
 import dev.amai.portfolio.knowledge.component.CachedDocumentAuthSnapshot;
-import dev.amai.portfolio.knowledge.exception.KnowledgeEndpointException;
+import dev.amai.portfolio.knowledge.exception.LeaseExpiredException;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
 import dev.amai.portfolio.security.context.AccountContext;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -278,6 +278,16 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                         .param("leaseToken", UUID.randomUUID().toString()))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+        String projectionPath = "/internal/v1/knowledge/sync/claims/1/projection";
+        for (var request : List.of(
+                get(projectionPath),
+                get(projectionPath).param("changeSeq", "1").param("leaseToken", "invalid"),
+                post("/internal/v1/knowledge/sync/claims").contentType("application/json").content("{"))) {
+            mvc.perform(request.header("Authorization", "Bearer integration-knowledge-token"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("INVALID_REQUEST"))
+                    .andExpect(jsonPath("$.message").value("Invalid knowledge request"));
+        }
         mvc.perform(get("/internal/v1/knowledge/sync/claims/9223372036854775807/projection")
                         .header("Authorization", "Bearer integration-knowledge-token")
                         .param("changeSeq", "1")
@@ -288,8 +298,33 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     }
 
     @Test
+    void internalHttpReturnsServiceUnavailableOnDatabaseFailure() throws Exception {
+        jdbc.execute("ALTER TABLE knowledge_source_sync_queue RENAME TO unavailable_knowledge_queue");
+        try {
+            mvc.perform(post("/internal/v1/knowledge/sync/claims")
+                            .contentType("application/json")
+                            .header("Authorization", "Bearer integration-knowledge-token")
+                            .content("{\"workerId\":\"test-worker\"}"))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.code").value("KNOWLEDGE_UNAVAILABLE"))
+                    .andExpect(jsonPath("$.message").value("Knowledge storage is temporarily unavailable"))
+                    .andExpect(jsonPath("$.details").isEmpty());
+        } finally {
+            jdbc.execute("ALTER TABLE unavailable_knowledge_queue RENAME TO knowledge_source_sync_queue");
+        }
+    }
+
+    @Test
     void completeHttpAcknowledgesReplayAndRejectsExpiredUnfinishedLease() throws Exception {
         var published = transition(create("complete-http", "Formal", "# Body", false), BlogAction.PUBLISH);
+        mvc.perform(post("/internal/v1/knowledge/sync/retry")
+                        .contentType("application/json")
+                        .header("Authorization", "Bearer integration-knowledge-token")
+                        .content("{\"sourceType\":1,\"sourceId\":%d}".formatted(published.documentId())))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("SOURCE_NOT_TERMINAL"))
+                .andExpect(jsonPath("$.message").value("Knowledge source is not terminal"));
+
         var claim = sync.claim(1).claims().getFirst();
         mvc.perform(completeRequest(claim, 0))
                 .andExpect(status().isBadRequest())
@@ -573,9 +608,9 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                 claim.queueId());
         var expired = lease(claim);
         assertThatThrownBy(() -> sync.renew(claim.queueId(), expired))
-                .isInstanceOfSatisfying(KnowledgeEndpointException.class, e -> assertThat(e.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
+                .isInstanceOfSatisfying(LeaseExpiredException.class, e -> assertThat(e.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
         assertThatThrownBy(() -> sync.complete(claim.queueId(), expired, null))
-                .isInstanceOfSatisfying(KnowledgeEndpointException.class, e -> assertThat(e.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
+                .isInstanceOfSatisfying(LeaseExpiredException.class, e -> assertThat(e.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
         assertThat(sync.claim(1).claims()).isEmpty();
         for (int attempt = 2; attempt <= 5; attempt++) {
             jdbc.update("UPDATE knowledge_source_sync_queue SET due_at = now() - interval '1 second' WHERE id = ?",

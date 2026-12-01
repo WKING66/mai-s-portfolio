@@ -15,7 +15,7 @@ import dev.amai.portfolio.knowledge.api.KnowledgeSyncStatus;
 import dev.amai.portfolio.knowledge.component.KnowledgeProjections;
 import dev.amai.portfolio.knowledge.component.KnowledgeSchedule;
 import dev.amai.portfolio.knowledge.entity.domain.KnowledgeSyncQueueDO;
-import dev.amai.portfolio.knowledge.exception.KnowledgeEndpointException;
+import dev.amai.portfolio.knowledge.exception.LeaseExpiredException;
 import dev.amai.portfolio.knowledge.mapper.KnowledgeQueueMapper;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import java.time.Instant;
@@ -92,7 +92,7 @@ class KnowledgeSyncServiceTest {
 
         assertThatThrownBy(() -> service.complete(10L,
                 new KnowledgeSyncService.Lease(1, 11L, 2L, lease.leaseToken()), 1))
-                .isInstanceOfSatisfying(KnowledgeEndpointException.class,
+                .isInstanceOfSatisfying(LeaseExpiredException.class,
                         error -> assertThat(error.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
         verify(knowledgeQueueMapper, never()).update(any());
     }
@@ -114,7 +114,7 @@ class KnowledgeSyncServiceTest {
         when(knowledgeQueueMapper.lockLease(10L)).thenReturn(row);
 
         assertThatThrownBy(() -> service.complete(10L, lease, null))
-                .isInstanceOfSatisfying(KnowledgeEndpointException.class,
+                .isInstanceOfSatisfying(LeaseExpiredException.class,
                         error -> assertThat(error.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
         verify(knowledgeQueueMapper, never()).update(any());
     }

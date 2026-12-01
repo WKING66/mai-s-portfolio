@@ -8,7 +8,7 @@ import java.util.List;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
-/** 读写知识同步队列，并提供依赖 PostgreSQL 行锁与冲突处理的原子操作。 */
+// 读写知识同步队列，并提供依赖 PostgreSQL 行锁与冲突处理的原子操作。
 @Mapper
 public interface KnowledgeQueueMapper extends BaseMapper<KnowledgeSyncQueueDO> {
     /**

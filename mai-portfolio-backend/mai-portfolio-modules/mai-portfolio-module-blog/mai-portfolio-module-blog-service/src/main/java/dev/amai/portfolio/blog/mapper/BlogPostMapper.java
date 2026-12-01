@@ -13,8 +13,7 @@ public interface BlogPostMapper extends BaseMapper<BlogPostDO> {
 
     /** 按视图在数据库筛选可见标题/标识，再分页；不会将一篇文章的两个槽位重复计数。 */
     Page<BlogPostDO> selectListPage(
-            /** 按视图在数据库筛选可见标题/标识，再分页；不会将一篇文章的两个槽位重复计数。 */
-    Page<BlogPostDO> page,
+            Page<BlogPostDO> page,
             @Param("status") Integer status,
             @Param("keyword") String keyword,
             @Param("manage") boolean manage,

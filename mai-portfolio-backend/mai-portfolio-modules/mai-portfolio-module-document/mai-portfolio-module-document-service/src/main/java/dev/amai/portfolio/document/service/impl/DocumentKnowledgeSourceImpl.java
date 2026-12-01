@@ -14,7 +14,7 @@ import java.util.List;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 
-/** 从文档主表读取授权状态，从正式正文槽位读取索引内容和标签，并使用文档主行锁协调写入。 */
+// 从文档主表读取授权状态，从正式正文槽位读取索引内容和标签，并使用文档主行锁协调写入。
 @Service
 public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
     private final DocumentMapper documentMapper;
@@ -23,13 +23,6 @@ public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
 
     private final DocumentContentTagMapper documentContentTagMapper;
 
-    /**
-     * 装配文档、正式正文和标签的读取组件。
-     *
-     * @param documentMapper 文档主行 Mapper
-     * @param documentContentMapper 文档内容槽位 Mapper
-     * @param documentContentTagMapper 文档正文标签 Mapper
-     */
     public DocumentKnowledgeSourceImpl(DocumentMapper documentMapper, DocumentContentMapper documentContentMapper,
                                        DocumentContentTagMapper documentContentTagMapper) {
         this.documentMapper = documentMapper;
@@ -37,13 +30,11 @@ public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
         this.documentContentTagMapper = documentContentTagMapper;
     }
 
-    /** {@inheritDoc} */
     @Override
     public KnowledgeSourceType sourceType() {
         return KnowledgeSourceType.DOCUMENT;
     }
 
-    /** {@inheritDoc} */
     @Override
     public List<Long> sourceIds() {
         return documentMapper.selectList(Wrappers.<DocumentDO>lambdaQuery().select(DocumentDO::getId))
@@ -52,14 +43,12 @@ public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
                 .toList();
     }
 
-    /** {@inheritDoc} */
     @Override
     public Access access(long id) {
         var document = documentMapper.selectById(id);
         return document == null ? null : access(document);
     }
 
-    /** {@inheritDoc} */
     @Override
     public List<Access> accessSnapshot() {
         return documentMapper.selectList(Wrappers.<DocumentDO>lambdaQuery()
@@ -75,7 +64,6 @@ public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
                 document.getAiIndexEnabled());
     }
 
-    /** {@inheritDoc} */
     @Override
     public boolean lock(long id) {
         return locked(id) != null;
@@ -86,7 +74,6 @@ public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
                 .eq(DocumentDO::getId, id).last("FOR UPDATE"));
     }
 
-    /** {@inheritDoc} */
     @Override
     public List<Formal> formalSnapshot(List<Long> ids) {
         if (ids.isEmpty()) {
@@ -118,7 +105,6 @@ public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
                 .toList();
     }
 
-    /** {@inheritDoc} */
     @Override
     public Formal formal(long id) {
         var content = documentContentMapper.selectOne(Wrappers.<DocumentContentDO>lambdaQuery()

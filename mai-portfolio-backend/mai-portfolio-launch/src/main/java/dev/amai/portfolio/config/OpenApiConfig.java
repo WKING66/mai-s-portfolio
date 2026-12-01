@@ -2,7 +2,6 @@ package dev.amai.portfolio.config;
 
 import dev.amai.portfolio.knowledge.controller.KnowledgeController;
 import dev.amai.portfolio.system.api.AuthConstants;
-import dev.amai.portfolio.web.InternalApi;
 import io.swagger.v3.oas.annotations.OpenAPIDefinition;
 import io.swagger.v3.oas.annotations.enums.SecuritySchemeIn;
 import io.swagger.v3.oas.annotations.enums.SecuritySchemeType;
@@ -12,12 +11,13 @@ import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.media.StringSchema;
 import io.swagger.v3.oas.models.parameters.Parameter;
-import org.springdoc.core.filters.OpenApiMethodFilter;
+import org.springdoc.core.customizers.OpenApiCustomizer;
 import org.springdoc.core.models.GroupedOpenApi;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-/** 配置项目 OpenAPI 元数据、公开文档和内部服务文档。 */
+// 配置项目 OpenAPI 元数据、公开文档和内部服务文档。
 @Configuration
 @OpenAPIDefinition(
         info = @Info(
@@ -45,12 +45,6 @@ public class OpenApiConfig {
                         .schema(new StringSchema())));
     }
 
-    /** 保留默认文档路径，供现有集成读取公开 API。 */
-    @Bean
-    OpenApiMethodFilter defaultPublicApiMethodFilter() {
-        return method -> !method.getDeclaringClass().isAnnotationPresent(InternalApi.class);
-    }
-
     /** 为 Swagger UI 提供公开分组，排除内部服务路径。 */
     @Bean
     GroupedOpenApi publicApi() {
@@ -60,17 +54,24 @@ public class OpenApiConfig {
                 .build();
     }
 
+    /** 默认文档与内部文档共用 AI 服务的 Bearer 认证方案。 */
+    @Bean
+    OpenApiCustomizer knowledgeBearerDocumentation() {
+        return api -> api.getComponents().addSecuritySchemes(KnowledgeController.BEARER_SCHEME,
+                new io.swagger.v3.oas.models.security.SecurityScheme()
+                        .type(io.swagger.v3.oas.models.security.SecurityScheme.Type.HTTP)
+                        .scheme("bearer")
+                        .description("使用环境配置中的 AI 服务共享令牌"));
+    }
+
     /** 仅收录内部路径，并在该分组中声明 AI 服务使用的 Bearer 凭据。 */
     @Bean
-    GroupedOpenApi internalApi() {
+    GroupedOpenApi internalApi(
+            @Qualifier("knowledgeBearerDocumentation") OpenApiCustomizer knowledgeBearerDocumentation) {
         return GroupedOpenApi.builder()
                 .group("internal")
                 .pathsToMatch(INTERNAL_PATHS)
-                .addOpenApiCustomizer(api -> api.getComponents().addSecuritySchemes(KnowledgeController.BEARER_SCHEME,
-                        new io.swagger.v3.oas.models.security.SecurityScheme()
-                                .type(io.swagger.v3.oas.models.security.SecurityScheme.Type.HTTP)
-                                .scheme("bearer")
-                                .description("使用环境配置中的 AI 服务共享令牌")))
+                .addOpenApiCustomizer(knowledgeBearerDocumentation)
                 .build();
     }
 }

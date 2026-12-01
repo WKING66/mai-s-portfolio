@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** 文档身份、当前内容、授权及关系的事务边界。 */
+// 文档身份、当前内容、授权及关系的事务边界。
 public interface DocumentService {
     Map<Long, DocumentSummary> summaries(Set<Long> ids, boolean manage);
 

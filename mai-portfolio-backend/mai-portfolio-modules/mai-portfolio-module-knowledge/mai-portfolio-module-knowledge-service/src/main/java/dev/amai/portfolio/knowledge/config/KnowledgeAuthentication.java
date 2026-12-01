@@ -14,19 +14,15 @@ import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
-/** 保护知识内部接口，要求执行方提供与 AI 服务配置一致的 Bearer 凭据。 */
+// 保护知识内部接口，要求执行方提供与 AI 服务配置一致的 Bearer 凭据。
 @Configuration(proxyBeanMethods = false)
 public class KnowledgeAuthentication implements WebMvcConfigurer, HandlerInterceptor {
     private static final String BEARER = "Bearer ";
 
     private final byte[] token;
 
-    /**
-     * 载入知识内部接口使用的共享凭据。
-     *
-     * @param token 配置的 AI 服务令牌，空配置将拒绝所有知识接口请求
-     */
     public KnowledgeAuthentication(@Value("${site-guide.ai-server-token:}") String token) {
+        // 令牌为空时拒绝所有知识接口请求。
         this.token = token.isBlank() ? new byte[0] : token.getBytes(StandardCharsets.UTF_8);
     }
 

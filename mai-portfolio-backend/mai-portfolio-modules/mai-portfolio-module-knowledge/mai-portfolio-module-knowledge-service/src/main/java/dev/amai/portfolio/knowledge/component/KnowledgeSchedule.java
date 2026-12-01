@@ -8,20 +8,13 @@ import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-/** 计算立即任务、离峰任务及失败重试的可领取时间。 */
+// 计算立即任务、离峰任务及失败重试的可领取时间。
 @Component
 public class KnowledgeSchedule {
     private final ZoneId zone;
     private final LocalTime start;
     private final LocalTime end;
 
-    /**
-     * 按配置建立每日离峰窗口，支持跨午夜。
-     *
-     * @param zone 计算窗口使用的时区
-     * @param start 当地窗口开始时间，包含该时刻
-     * @param end 当地窗口结束时间，到达该时刻后关闭窗口
-     */
     public KnowledgeSchedule(@Value("${knowledge.off-peak.zone:Asia/Shanghai}") String zone,
             @Value("${knowledge.off-peak.start:02:00}") String start,
             @Value("${knowledge.off-peak.end:05:00}") String end) {

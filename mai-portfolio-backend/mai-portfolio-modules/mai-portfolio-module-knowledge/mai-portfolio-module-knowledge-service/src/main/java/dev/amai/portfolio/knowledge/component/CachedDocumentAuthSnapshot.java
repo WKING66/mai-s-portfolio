@@ -26,39 +26,22 @@ import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/**
- * 按授权状态、当前投影指纹和队列序号判定检索候选能否引用。
- * 快照在独立的可重复读事务中加载。本实例在知识源变更事务提交后失效，
- * 其他实例上的旧快照最长保留一个 TTL（默认 60 秒）；调大 TTL 前须评估继续授权已下架或私有文档的风险。
- */
+// 按授权状态、当前投影指纹和队列序号判定检索候选能否引用。
+// 快照在独立的可重复读事务中加载。本实例在知识源变更事务提交后失效，
+// 其他实例上的旧快照最长保留一个 TTL（默认 60 秒）；调大 TTL 前须评估继续授权已下架或私有文档的风险。
 @Service
 public class CachedDocumentAuthSnapshot {
-    /**
-     * 执行方提交的待授权引用。
-     *
-     * @param sourceType 知识源类型编码
-     * @param sourceId 源记录 ID
-     * @param changeSeq 索引候选记录中的变更序号
-     */
+    //执行方提交的待授权引用。
     public record Candidate(
+            //知识源类型编码
             int sourceType,
 
+            //源记录 ID
             long sourceId,
 
+            //索引候选记录中的变更序号
             long changeSeq) {}
 
-    /**
-     * 单条检索候选的当前授权结果。
-     *
-     * @param sourceType 知识源类型编码
-     * @param sourceId 源记录 ID
-     * @param changeSeq 候选索引的变更序号
-     * @param authorized 是否允许引用
-     * @param currentChangeSeq 当前队列序号，尚未入队时为空
-     * @param title 授权成功时的引用标题
-     * @param slug 授权成功的博客标识
-     * @param visibilityLevel 当前来源可见性编码，无法取得时为空
-     */
     @Schema(description = "单条检索候选的当前授权结果")
     public record Decision(
             @Schema(description = "知识源类型编码", allowableValues = "1")
@@ -85,32 +68,42 @@ public class CachedDocumentAuthSnapshot {
             @Schema(description = "当前来源可见性编码，无法取得时为空")
             Integer visibilityLevel) {}
 
-    /** 按知识源类型和来源 ID 定位快照条目。 */
+    //按知识源类型和来源 ID 定位快照条目。
     private record SourceKey(
+            //知识源类型编码
             int sourceType,
 
+            //来源记录 ID
             long sourceId) {}
 
-    /** 从当前投影得到的授权资格与引用元数据。 */
+    //从当前投影得到的授权资格与引用元数据。
     private record Access(
+            //是否允许引用
             boolean permitted,
 
+            //引用标题
             String title,
 
+            //博客标识
             String slug,
 
+            //当前来源可见性
             DocumentVisibilityLevel visibilityLevel) {}
 
-    /** 授权快照中单个来源的资格和队列序号。 */
+    //授权快照中单个来源的资格和队列序号。
     private record Entry(
+            //引用权限和元数据
             Access access,
 
+            //当前队列变更序号，尚未入队时为空
             Long seq) {}
 
-    /** 同一数据库快照下收集的授权条目及缓存到期时间。 */
+    //同一数据库快照下收集的授权条目及缓存到期时间。
     private record Snapshot(
+            //按来源定位的授权条目
             Map<SourceKey, Entry> entries,
 
+            //缓存到期时间
             Instant expiresAt) {}
 
     private final KnowledgeQueueMapper knowledgeQueueMapper;
@@ -121,6 +114,7 @@ public class CachedDocumentAuthSnapshot {
 
     private final TransactionTemplate transaction;
 
+    // 零时长关闭缓存，每次授权均重新读取数据库快照。
     private final Duration ttl;
 
     private final Object lock = new Object();
@@ -129,15 +123,6 @@ public class CachedDocumentAuthSnapshot {
 
     private volatile Snapshot cached;
 
-    /**
-     * 装配授权快照所需的读接口和独立只读事务。
-     *
-     * @param knowledgeQueueMapper 知识同步队列读写组件
-     * @param documentKnowledgeSource 文档授权状态及正式正文来源
-     * @param blogKnowledgeSource 博客引用元数据来源
-     * @param manager 管理只读快照事务的事务管理器
-     * @param ttl 快照缓存时长，零表示每次重新读取
-     */
     public CachedDocumentAuthSnapshot(KnowledgeQueueMapper knowledgeQueueMapper, DocumentKnowledgeSource documentKnowledgeSource,
             BlogKnowledgeSource blogKnowledgeSource, PlatformTransactionManager manager,
             @Value("${knowledge.auth.cache-ttl:PT60S}") Duration ttl) {

@@ -15,7 +15,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
-/** 读取可索引的来源字段并生成稳定的 SHA-256 投影指纹，用于同步与引用授权。 */
+// 读取可索引的来源字段并生成稳定的 SHA-256 投影指纹，用于同步与引用授权。
 @Component
 public class KnowledgeProjections {
     private static final Comparator<String> UTF8_ORDER = (left, right) ->
@@ -25,21 +25,13 @@ public class KnowledgeProjections {
     private static final Pattern SIGNED_PARAM = Pattern.compile(
             "(?i)(?:^|&(?:amp;)?)(?:x-oss-signature|ossaccesskeyid|x-amz-signature|signature)=[^&]");
 
-    /**
-     * 提供给索引执行方的稳定投影。
-     *
-     * @param hash 规范化投影的 SHA-256 摘要
-     * @param fields 脱敏后的索引字段
-     */
+    //提供给索引执行方的稳定投影。
     public record Projection(
+            //规范化投影的 SHA-256 摘要
             byte[] hash,
 
+            //脱敏后的索引字段
             Map<String, Object> fields) {
-        /**
-         * 以十六进制表示投影指纹。
-         *
-         * @return 小写十六进制 SHA-256 字符串
-         */
         public String hex() {
             return HexFormat.of().formatHex(hash);
         }
@@ -49,12 +41,6 @@ public class KnowledgeProjections {
 
     private final BlogKnowledgeSource blogKnowledgeSource;
 
-    /**
-     * 装配文档和博客发布元数据读取接口。
-     *
-     * @param documentKnowledgeSource 文档授权状态及正式正文来源
-     * @param blogKnowledgeSource 博客公开引用元数据来源
-     */
     public KnowledgeProjections(DocumentKnowledgeSource documentKnowledgeSource, BlogKnowledgeSource blogKnowledgeSource) {
         this.documentKnowledgeSource = documentKnowledgeSource;
         this.blogKnowledgeSource = blogKnowledgeSource;

@@ -5,26 +5,21 @@ import dev.amai.portfolio.document.enums.DocumentVisibilityLevel;
 import dev.amai.portfolio.knowledge.api.KnowledgeSource;
 import java.util.List;
 
-/**
- * 向知识模块提供文档的授权状态和正式正文。
- * 跨多次读取需要一致视图时，由调用方开启事务并选择相应隔离级别。
- */
+// 向知识模块提供文档的授权状态和正式正文。
+// 跨多次读取需要一致视图时，由调用方开启事务并选择相应隔离级别。
 public interface DocumentKnowledgeSource extends KnowledgeSource {
-    /**
-     * 决定文档是否可进入知识索引的当前状态。
-     *
-     * @param id 文档 ID
-     * @param publishStatus 发布状态编码
-     * @param visibilityLevel 可见性等级编码
-     * @param aiIndexEnabled 是否允许 AI 索引
-     */
+    //决定文档是否可进入知识索引的当前状态。
     record Access(
+            //文档 ID
             long id,
 
+            //发布状态编码
             int publishStatus,
 
+            //可见性等级编码
             int visibilityLevel,
 
+            //是否允许 AI 索引
             boolean aiIndexEnabled) {
         /**
          * 检查文档是否已上架、启用 AI 索引且可见性允许检索。
@@ -38,24 +33,21 @@ public interface DocumentKnowledgeSource extends KnowledgeSource {
         }
     }
 
-    /**
-     * 从正式正文槽位读取的索引内容。
-     *
-     * @param id 文档 ID
-     * @param title 正式标题
-     * @param summary 正式摘要
-     * @param markdown 正式 Markdown 正文
-     * @param tags 正式标签名称
-     */
+    //从正式正文槽位读取的索引内容。
     record Formal(
+            //文档 ID
             long id,
 
+            //正式标题
             String title,
 
+            //正式摘要
             String summary,
 
+            //正式 Markdown 正文
             String markdown,
 
+            //正式标签名称
             List<String> tags) {}
 
     /**

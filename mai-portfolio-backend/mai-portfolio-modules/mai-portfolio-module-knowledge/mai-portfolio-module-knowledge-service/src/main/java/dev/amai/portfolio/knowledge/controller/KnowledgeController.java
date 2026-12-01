@@ -3,7 +3,6 @@ package dev.amai.portfolio.knowledge.controller;
 import dev.amai.portfolio.common.R;
 import dev.amai.portfolio.knowledge.component.CachedDocumentAuthSnapshot;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
-import dev.amai.portfolio.web.InternalApi;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -32,9 +31,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-/** 为知识执行方提供领取、租约回报和引用授权接口，并提供队列补录及对账入口。 */
 @RestController
-@InternalApi
 @Tag(name = "知识同步", description = "供 AI 执行方领取任务、更新租约、校验引用及修复队列")
 @SecurityRequirement(name = KnowledgeController.BEARER_SCHEME)
 @ApiResponse(responseCode = "400", description = "请求字段缺失、格式不正确或来源编码无效")
@@ -45,23 +42,14 @@ import org.springframework.web.bind.annotation.RestController;
 public class KnowledgeController {
     private static final Logger log = LoggerFactory.getLogger(KnowledgeController.class);
 
-    /** 知识内部接口的统一路径前缀。 */
     public static final String PREFIX = "/internal/v1/knowledge";
 
-    /** OpenAPI 中的 AI 服务 Bearer 认证方案。 */
     public static final String BEARER_SCHEME = "knowledgeBearer";
 
-    /**
-     * 领取请求。
-     *
-     * @param workerId 执行方标识，仅用于关联领取日志，不持久化，租约仍由令牌标识
-     * @param limit 领取上限，省略时领取一条
-     * @param sourceTypes 允许处理的来源类型编码，仅支持文档（1），省略时处理文档
-     */
     @Schema(description = "领取请求")
     public record ClaimInput(
             @NotBlank
-            @Schema(description = "执行方标识")
+            @Schema(description = "执行方标识，仅用于关联领取日志，无需持久化；租约由令牌标识")
             String workerId,
 
             @Min(1)
@@ -73,14 +61,6 @@ public class KnowledgeController {
             @Schema(description = "允许处理的来源类型编码，仅支持文档（1），省略时处理文档")
             List<@NotNull @Min(1) @Max(1) Integer> sourceTypes) {}
 
-    /**
-     * 续租时回传的租约身份。
-     *
-     * @param sourceType 知识源类型编码，文档为 1
-     * @param sourceId 源记录 ID
-     * @param changeSeq 领取时的队列变更序号
-     * @param leaseToken 领取时取得的租约令牌
-     */
     @Schema(description = "续租时回传的租约身份")
     public record LeaseInput(
             @NotNull
@@ -107,15 +87,6 @@ public class KnowledgeController {
         }
     }
 
-    /**
-     * 执行方提交的成功回报。
-     *
-     * @param sourceType 知识源类型编码，文档为 1
-     * @param sourceId 源记录 ID
-     * @param changeSeq 领取时的队列变更序号
-     * @param leaseToken 领取时取得的租约令牌
-     * @param chunkCount 执行方可选回传的分块数，构建须为正数，撤回和彻底清除须为零
-     */
     @Schema(description = "执行方提交的成功回报")
     public record CompleteInput(
             @NotNull
@@ -142,16 +113,6 @@ public class KnowledgeController {
             @Schema(description = "执行方可选回传的分块数，构建须为正数，撤回和彻底清除须为零")
             Integer chunkCount) {}
 
-    /**
-     * 执行方提交的失败回报。
-     *
-     * @param sourceType 知识源类型编码，文档为 1
-     * @param sourceId 源记录 ID
-     * @param changeSeq 领取时的队列变更序号
-     * @param leaseToken 领取时取得的租约令牌
-     * @param errorKind 失败原因编码
-     * @param permanent 是否为永久失败
-     */
     @Schema(description = "执行方提交的失败回报")
     public record FailInput(
             @NotNull
@@ -183,13 +144,6 @@ public class KnowledgeController {
             @Schema(description = "是否为永久失败")
             boolean permanent) {}
 
-    /**
-     * 检索执行方提供的单条候选引用。
-     *
-     * @param sourceType 知识源类型编码，文档为 1
-     * @param sourceId 源记录 ID
-     * @param changeSeq 候选索引记录对应的队列变更序号
-     */
     @Schema(description = "检索执行方提供的单条候选引用")
     public record AuthItem(
             @NotNull
@@ -208,11 +162,6 @@ public class KnowledgeController {
             @Schema(description = "候选索引记录对应的队列变更序号")
             Long changeSeq) {}
 
-    /**
-     * 内部批量引用授权请求。
-     *
-     * @param items 最多 50 条待校验候选引用
-     */
     @Schema(description = "内部批量引用授权请求")
     public record AuthInput(
             @NotNull
@@ -220,12 +169,6 @@ public class KnowledgeController {
             @Schema(description = "最多 50 条待校验候选引用")
             List<@NotNull @Valid AuthItem> items) {}
 
-    /**
-     * 手动重试请求。
-     *
-     * @param sourceType 需重试的知识源类型编码，文档为 1
-     * @param sourceId 源记录 ID
-     */
     @Schema(description = "手动重试请求")
     public record RetryInput(
             @NotNull
@@ -239,12 +182,6 @@ public class KnowledgeController {
             @Schema(description = "源记录 ID")
             Long sourceId) {}
 
-    /**
-     * 补录请求。
-     *
-     * @param sourceTypes 补录只扫描所选知识源类型。当前仅支持文档（1），省略时扫描文档
-     * @param dryRun 是否仅统计可入队数
-     */
     @Schema(description = "补录请求")
     public record BackfillInput(
             @Size(min = 1, max = 1)
@@ -254,12 +191,6 @@ public class KnowledgeController {
             @Schema(description = "是否仅统计可入队数")
             boolean dryRun) {}
 
-    /**
-     * 队列对账请求。
-     *
-     * @param sourceTypes 对账只检查所选知识源类型。当前仅支持文档（1），省略时对账文档
-     * @param sourceIds 所选类型内的来源 ID，省略时检查该类型的当前来源与历史入队来源
-     */
     @Schema(description = "队列对账请求")
     public record ReconcileInput(
             @Size(min = 1, max = 1)
@@ -269,22 +200,11 @@ public class KnowledgeController {
             @Schema(description = "所选类型内的来源 ID，省略时检查该类型的当前来源与历史入队来源")
             List<@NotNull @Positive Long> sourceIds) {}
 
-    /**
-     * 续租结果。
-     *
-     * @param leaseUntil 新的租约到期时间
-     */
     @Schema(description = "续租结果")
     public record Renewal(
             @Schema(description = "新的租约到期时间")
             Instant leaseUntil) {}
 
-    /**
-     * 任务完成确认。
-     *
-     * @param status 任务完成状态
-     * @param alreadyApplied 本次完成前是否已应用相同结果
-     */
     @Schema(description = "任务完成确认")
     public record Completion(
             @Schema(description = "任务完成状态")
@@ -293,11 +213,6 @@ public class KnowledgeController {
             @Schema(description = "本次完成前是否已应用相同结果")
             boolean alreadyApplied) {}
 
-    /**
-     * 批量引用授权响应。
-     *
-     * @param items 与请求中候选顺序对应的授权判定
-     */
     @Schema(description = "批量引用授权响应")
     public record Authorization(
             @Schema(description = "与请求中候选顺序对应的授权判定")
@@ -307,23 +222,11 @@ public class KnowledgeController {
 
     private final CachedDocumentAuthSnapshot auth;
 
-    /**
-     * 装配知识接口使用的同步和授权组件。
-     *
-     * @param knowledgeSyncService 队列同步和租约服务
-     * @param auth 当前来源与队列序号的授权快照
-     */
     public KnowledgeController(KnowledgeSyncService knowledgeSyncService, CachedDocumentAuthSnapshot auth) {
         this.knowledgeSyncService = knowledgeSyncService;
         this.auth = auth;
     }
 
-    /**
-     * 领取到期同步任务，并返回下一次调度时间。
-     *
-     * @param input 执行方提供的领取条件
-     * @return 本批领取的任务及下一次调度时间
-     */
     @Operation(summary = "领取知识同步任务", description = "领取到期任务并返回下一次调度时间")
     @ApiResponse(responseCode = "200", description = "领取到期任务并返回下一次调度时间")
     @PostMapping("/sync/claims")
@@ -343,16 +246,8 @@ public class KnowledgeController {
         return R.ok(claims);
     }
 
-    /**
-     * 为持有当前租约的执行方重新读取投影。
-     *
-     * @param queueId 队列行 ID
-     * @param changeSeq 领取时的队列变更序号
-     * @param leaseToken 领取时取得的租约令牌
-     * @return 与当前租约匹配的投影，清理任务的投影字段为空
-     */
     @Operation(summary = "读取租约对应的知识投影", description = "租约有效且目标未变化时返回投影")
-    @ApiResponse(responseCode = "200", description = "租约有效且目标未变化时返回投影")
+    @ApiResponse(responseCode = "200", description = "租约有效且目标未变化时返回投影，清理任务的投影字段为空")
     @ApiResponse(responseCode = "409", description = "租约已过期、已被替换或投影发生变化")
     @GetMapping("/sync/claims/{queueId}/projection")
     public R<KnowledgeSyncService.ProjectionResponse> projection(
@@ -370,13 +265,6 @@ public class KnowledgeController {
         return R.ok(knowledgeSyncService.projection(queueId, changeSeq, leaseToken));
     }
 
-    /**
-     * 为当前执行方续租同一目标。
-     *
-     * @param queueId 队列行 ID
-     * @param input 领取时取得的租约身份
-     * @return 新的租约到期时间
-     */
     @Operation(summary = "为知识同步任务续租", description = "延长当前执行方的有效租约并返回到期时间")
     @ApiResponse(responseCode = "200", description = "延长当前执行方的有效租约并返回到期时间")
     @ApiResponse(responseCode = "409", description = "租约已过期或已被替换")
@@ -393,13 +281,6 @@ public class KnowledgeController {
         return R.ok(new Renewal(knowledgeSyncService.renew(queueId, input.lease())));
     }
 
-    /**
-     * 接收执行方的成功回报并完成当前目标。
-     *
-     * @param queueId 队列行 ID
-     * @param input 租约身份和可选的分块数
-     * @return 完成确认
-     */
     @Operation(summary = "回报知识同步成功", description = "确认当前目标已执行并完成队列任务")
     @ApiResponse(responseCode = "200", description = "确认当前目标已执行并完成队列任务")
     @ApiResponse(responseCode = "409", description = "租约已过期或已被替换")
@@ -418,13 +299,6 @@ public class KnowledgeController {
         return R.ok(new Completion("completed", alreadyApplied));
     }
 
-    /**
-     * 接收执行方的失败回报并更新重试安排。
-     *
-     * @param queueId 队列行 ID
-     * @param input 租约身份、错误原因和失败性质
-     * @return 终止或重试结果
-     */
     @Operation(summary = "回报知识同步失败", description = "按失败原因和尝试次数安排重试或终止")
     @ApiResponse(responseCode = "200", description = "按失败原因和尝试次数安排重试或终止")
     @ApiResponse(responseCode = "409", description = "租约已过期或已被替换")
@@ -443,12 +317,6 @@ public class KnowledgeController {
                 input.errorKind(), input.permanent()));
     }
 
-    /**
-     * 按请求顺序批量校验候选引用是否仍可使用。
-     *
-     * @param input 执行方提供的候选来源和索引序号
-     * @return 每个候选的授权判定
-     */
     @Operation(summary = "批量校验检索引用授权", description = "依请求顺序返回当前授权判定")
     @ApiResponse(responseCode = "200", description = "依请求顺序返回当前授权判定")
     @PostMapping("/auth/validate")
@@ -462,12 +330,6 @@ public class KnowledgeController {
                 .toList())));
     }
 
-    /**
-     * 按当前来源状态尝试恢复该来源的同步任务。
-     *
-     * @param input 要重试的来源类型和 ID
-     * @return 已登记的重试目标
-     */
     @Operation(summary = "手动重试知识同步任务", description = "重新登记已变化的目标或重试已终止的目标")
     @ApiResponse(responseCode = "200", description = "重新登记已变化的目标或重试已终止的目标")
     @ApiResponse(responseCode = "404", description = "文档尚未入队")
@@ -481,12 +343,6 @@ public class KnowledgeController {
         return R.ok(knowledgeSyncService.retry(input.sourceId()));
     }
 
-    /**
-     * 扫描可索引来源并补录缺失的任务，支持预演。
-     *
-     * @param input 扫描范围和预演开关
-     * @return 扫描、入队和跳过计数
-     */
     @Operation(summary = "补录文档知识同步任务", description = "扫描可索引文档并补录缺失任务，支持预演")
     @ApiResponse(responseCode = "200", description = "扫描可索引文档并补录缺失任务，支持预演")
     @PostMapping("/sync/backfill")
@@ -498,12 +354,6 @@ public class KnowledgeController {
         return R.ok(knowledgeSyncService.backfill(input.sourceTypes(), input.dryRun()));
     }
 
-    /**
-     * 对账并修复指定知识源的队列目标。
-     *
-     * @param input 要对账的来源类型和 ID 范围
-     * @return 检查及修复计数
-     */
     @Operation(summary = "对账并修复文档同步任务", description = "比较当前文档投影和队列目标并修复差异")
     @ApiResponse(responseCode = "200", description = "比较当前文档投影和队列目标并修复差异")
     @PostMapping("/sync/reconcile")

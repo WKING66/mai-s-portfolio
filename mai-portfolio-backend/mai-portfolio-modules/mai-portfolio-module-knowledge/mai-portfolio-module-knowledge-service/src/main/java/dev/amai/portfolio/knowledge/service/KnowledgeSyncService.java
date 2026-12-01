@@ -16,7 +16,10 @@ import dev.amai.portfolio.knowledge.component.KnowledgeProjections;
 import dev.amai.portfolio.knowledge.component.KnowledgeSchedule;
 import dev.amai.portfolio.knowledge.entity.domain.KnowledgeSyncQueueDO;
 import dev.amai.portfolio.knowledge.entity.model.KnowledgeQueueTarget;
-import dev.amai.portfolio.knowledge.exception.KnowledgeEndpointException;
+import dev.amai.portfolio.knowledge.exception.InvalidChunkCountException;
+import dev.amai.portfolio.knowledge.exception.LeaseExpiredException;
+import dev.amai.portfolio.knowledge.exception.SourceNotQueuedException;
+import dev.amai.portfolio.knowledge.exception.SourceNotTerminalException;
 import dev.amai.portfolio.knowledge.mapper.KnowledgeQueueMapper;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.time.Instant;
@@ -37,10 +40,8 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/**
- * 编排知识源登记、任务领取、租约处理和队列修复。
- * 登记和修复先取得来源行锁；执行方领取、续租及回报时在短事务中持有队列行锁。
- */
+// 编排知识源登记、任务领取、租约处理和队列修复。
+// 登记和修复先取得来源行锁；执行方领取、续租及回报时在短事务中持有队列行锁。
 @Service
 public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     private static final int MAX_ATTEMPTS = 5;
@@ -49,21 +50,6 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
 
     private static final String UUID_MAPPING = "jdbcType=OTHER,typeHandler=org.apache.ibatis.type.ObjectTypeHandler";
 
-    /**
-     * 单个已领取任务，包含执行方处理目标所需的租约及投影。
-     *
-     * @param queueId 队列行 ID
-     * @param sourceType 知识源类型编码
-     * @param sourceId 源记录 ID
-     * @param changeSeq 本次领取对应的队列变更序号
-     * @param action 同步动作编码
-     * @param buildMode 调度模式编码
-     * @param projectionHash 构建投影的十六进制指纹，清理任务为空
-     * @param leaseToken 租约令牌
-     * @param leaseUntil 租约到期时间
-     * @param attemptCount 含本次领取的累计尝试次数
-     * @param projection 构建所需字段，清理任务为空
-     */
     @Schema(description = "单个已领取任务，包含执行方处理目标所需的租约及投影")
     public record Claim(
             @Schema(description = "队列行 ID")
@@ -99,12 +85,6 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             @Schema(description = "构建所需字段，清理任务为空")
             Map<String, Object> projection) {}
 
-    /**
-     * 一次领取的批次结果。
-     *
-     * @param claims 本批取得租约的任务
-     * @param nextDueAt 指定来源类型下一次可推进任务的时间，无候选任务时为空
-     */
     @Schema(description = "一次领取的批次结果")
     public record Claims(
             @Schema(description = "本批取得租约的任务")
@@ -113,15 +93,6 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             @Schema(description = "指定来源类型下一次可推进任务的时间，无候选任务时为空")
             Instant nextDueAt) {}
 
-    /**
-     * 指定租约对应的知识源投影。
-     *
-     * @param sourceType 知识源类型编码
-     * @param sourceId 源记录 ID
-     * @param changeSeq 租约对应的队列变更序号
-     * @param projectionHash 构建投影的十六进制指纹，清理任务为空
-     * @param projection 构建所需字段，撤回和清除任务为空
-     */
     @Schema(description = "指定租约对应的知识源投影")
     public record ProjectionResponse(
             @Schema(description = "知识源类型编码", allowableValues = "1")
@@ -139,30 +110,20 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             @Schema(description = "构建所需字段，撤回和清除任务为空")
             Map<String, Object> projection) {}
 
-    /**
-     * 执行方续租或回报时提供的租约身份。
-     *
-     * @param sourceType 知识源类型编码
-     * @param sourceId 源记录 ID
-     * @param changeSeq 领取时的队列变更序号
-     * @param leaseToken 领取时发放的令牌
-     */
+    //执行方续租或回报时提供的租约身份。
     public record Lease(
+            //知识源类型编码
             int sourceType,
 
+            //源记录 ID
             long sourceId,
 
+            //领取时的队列变更序号
             long changeSeq,
 
+            //领取时发放的令牌
             UUID leaseToken) {}
 
-    /**
-     * 执行失败后的状态和重试安排。
-     *
-     * @param status 终止或已安排重试
-     * @param attemptCount 含本次执行的累计尝试次数
-     * @param dueAt 下次重试时间，终止时为空
-     */
     @Schema(description = "执行失败后的状态和重试安排")
     public record Failure(
             @Schema(description = "终止或已安排重试")
@@ -174,13 +135,6 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             @Schema(description = "下次重试时间，终止时为空")
             Instant dueAt) {}
 
-    /**
-     * 手动重试后等待领取的目标。
-     *
-     * @param changeSeq 重试对应的队列变更序号
-     * @param status 待处理状态编码
-     * @param dueAt 任务最早领取时间
-     */
     @Schema(description = "手动重试后等待领取的目标")
     public record Retry(
             @Schema(description = "重试对应的队列变更序号")
@@ -192,13 +146,6 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             @Schema(description = "任务最早领取时间")
             Instant dueAt) {}
 
-    /**
-     * 补录扫描结果。
-     *
-     * @param scanned 扫描来源数
-     * @param enqueued 已入队数，预演时为可入队数
-     * @param skipped 已有任务、来源已消失或不可索引而跳过的来源数
-     */
     @Schema(description = "补录扫描结果")
     public record Backfill(
             @Schema(description = "扫描来源数")
@@ -210,13 +157,6 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             @Schema(description = "已有任务、来源已消失或不可索引而跳过的来源数")
             int skipped) {}
 
-    /**
-     * 对账扫描结果。
-     *
-     * @param checked 检查的来源数
-     * @param mismatched 已发现且写回队列的目标差异数
-     * @param repaired 已成功写回的目标数
-     */
     @Schema(description = "对账扫描结果")
     public record Reconcile(
             @Schema(description = "检查的来源数")
@@ -238,18 +178,9 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
 
     private final DocumentKnowledgeSource knowledgeSource;
 
+    // 补录和对账按来源分别开启事务。
     private final TransactionTemplate transaction;
 
-    /**
-     * 创建知识同步服务，并配置补录和对账使用的逐来源事务。
-     *
-     * @param knowledgeQueueMapper 知识同步队列读写组件
-     * @param projections 当前知识源投影读取组件
-     * @param schedule 离峰窗口及重试时间计算组件
-     * @param events 事务内知识源变更事件发布器
-     * @param knowledgeSource 当前知识源的身份、枚举及行锁契约
-     * @param transactionManager 管理来源行锁和队列写入的事务管理器
-     */
     public KnowledgeSyncService(KnowledgeQueueMapper knowledgeQueueMapper, KnowledgeProjections projections,
             KnowledgeSchedule schedule, ApplicationEventPublisher events, DocumentKnowledgeSource knowledgeSource,
             PlatformTransactionManager transactionManager) {
@@ -367,7 +298,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      * @param seq 领取时的队列变更序号
      * @param token 领取时获得的租约令牌
      * @return 对应投影，撤回或清除时投影字段为空
-     * @throws KnowledgeEndpointException 租约已过期、已被替换或投影不再匹配
+     * @throws LeaseExpiredException 租约已过期、已被替换或投影不再匹配
      */
     @Transactional
     public ProjectionResponse projection(long id, long seq, UUID token) {
@@ -376,7 +307,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         // 2. 构建必须读取与领取时指纹一致的正式投影，匹配失败时使本次读取失败。
         var projection = readMatching(row);
         if (row.getAction() == BUILD.code() && projection == null) {
-            throw KnowledgeEndpointException.staleLease();
+            throw new LeaseExpiredException();
         }
         return new ProjectionResponse(row.getSourceType(), row.getSourceId(), row.getChangeSeq(),
                 projection == null ? null : projection.hex(), projection == null ? null : projection.fields());
@@ -388,7 +319,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      * @param id 队列行 ID
      * @param lease 当前执行方持有的租约身份
      * @return 新的租约到期时间
-     * @throws KnowledgeEndpointException 租约已过期或已被替换
+     * @throws LeaseExpiredException 租约已过期或已被替换
      */
     @Transactional
     public Instant renew(long id, Lease lease) {
@@ -406,7 +337,8 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      * @param lease 执行完成的租约身份
      * @param chunkCount 执行方在向量库中应用的可选分块数
      * @return 当前目标此前已经完成时返回 true，本次首次完成时返回 false
-     * @throws KnowledgeEndpointException 目标已变化、未完成的租约失效或分块数与动作不符
+     * @throws LeaseExpiredException 目标已变化或未完成的租约失效
+     * @throws InvalidChunkCountException 分块数与动作不符
      */
     @Transactional
     public boolean complete(long id, Lease lease, Integer chunkCount) {
@@ -419,7 +351,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         }
         // 2. Java 不执行分块，按动作校验执行方回报：构建产生分块，撤回和彻底清除不产生分块。
         if (chunkCount != null && (row.getAction() == BUILD.code() ? chunkCount <= 0 : chunkCount != 0)) {
-            throw KnowledgeEndpointException.invalidChunkCount();
+            throw new InvalidChunkCountException();
         }
         if (alreadyApplied) {
             return true;
@@ -441,7 +373,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      * @param error 失败原因编码
      * @param permanent 执行方是否判定为永久失败
      * @return 失败后的任务状态和重试安排
-     * @throws KnowledgeEndpointException 租约已过期或已被替换
+     * @throws LeaseExpiredException 租约已过期或已被替换
      */
     @Transactional
     public Failure fail(long id, Lease lease, int error, boolean permanent) {
@@ -474,7 +406,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
                 .eq(KnowledgeSyncQueueDO::getStatus, LEASED.code())
                 .apply("lease_until > clock_timestamp()");
         if (knowledgeQueueMapper.update(update) != 1) {
-            throw KnowledgeEndpointException.staleLease();
+            throw new LeaseExpiredException();
         }
     }
 
@@ -484,7 +416,8 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      *
      * @param id 源记录 ID
      * @return 重新进入待处理状态的序号及到期时间
-     * @throws KnowledgeEndpointException 来源尚未入队，或目标未变且任务未终止
+     * @throws SourceNotQueuedException 来源尚未入队
+     * @throws SourceNotTerminalException 目标未变且任务未终止
      */
     @Transactional
     public Retry retry(long id) {
@@ -493,7 +426,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         knowledgeSource.lock(id);
         var row = knowledgeQueueMapper.lockSource(type.code(), id);
         if (row == null) {
-            throw KnowledgeEndpointException.sourceNotQueued();
+            throw new SourceNotQueuedException();
         }
         // 2. 重新计算目标，来源已变化时用新序号替换旧任务。
         var target = target(type, id, row.getBuildMode(), isPurge(row));
@@ -503,7 +436,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         }
         // 3. 同一目标只有终止后才可重试，重置尝试次数并保留序号。
         if (row.getStatus() != TERMINAL.code()) {
-            throw KnowledgeEndpointException.sourceNotTerminal();
+            throw new SourceNotTerminalException();
         }
         update(row.getId(), PENDING.code(), target.dueAt(), null, null, 0, null);
         return new Retry(row.getChangeSeq(), PENDING.code(), target.dueAt());
@@ -664,7 +597,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
 
     private void requireLeaseSource(KnowledgeSyncQueueDO row, Lease lease) {
         if (row == null || row.getSourceId() != lease.sourceId() || row.getSourceType() != lease.sourceType()) {
-            throw KnowledgeEndpointException.staleLease();
+            throw new LeaseExpiredException();
         }
     }
 
@@ -676,7 +609,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         // 时间在获取行锁之后读取，避免等待期间过期的租约仍被接受。
         if (row == null || row.getStatus() != LEASED.code() || row.getChangeSeq() != seq
                 || !Objects.equals(row.getLeaseToken(), token) || !row.getLeaseUntil().isAfter(Instant.now())) {
-            throw KnowledgeEndpointException.staleLease();
+            throw new LeaseExpiredException();
         }
         return row;
     }
