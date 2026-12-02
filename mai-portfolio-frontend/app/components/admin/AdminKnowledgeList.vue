@@ -6,6 +6,7 @@ import type {
   KnowledgeVisibilityLevel,
 } from '../../api/knowledgeAdmin'
 import type {
+  KnowledgeBlogAction,
   KnowledgeIndexStatusFilter,
   KnowledgeVisibilityFilter,
 } from '../../composables/useAdminKnowledge'
@@ -21,8 +22,9 @@ import {
 } from '../../utils/knowledge/presentation'
 
 /**
- * 文档索引管理列表屏（第二屏）：
- * 严格保留「文档 | 可见等级 | 索引状态 | 操作」四列，AI 开关与更新时机统一在「属性」弹窗内调整。
+ * 文档索引管理列表区：
+ * 保留「文档 | 可见等级 | 索引状态 | 操作」四列，整合博客新建、导入、发布、恢复上架、下架与删除，
+ * 并避免内层嵌套滚动容器，统一由外层页面单层平滑滚动。
  */
 const props = defineProps<{
   result: KnowledgeDocumentPage | null
@@ -34,6 +36,9 @@ const props = defineProps<{
   indexStatusFilter: KnowledgeIndexStatusFilter
   updatingVisibilityIds: number[]
   retryingDocumentIds: number[]
+  mutatingBlogIds: number[]
+  transitionBlog: (doc: KnowledgeDocumentIndex, action: KnowledgeBlogAction) => Promise<boolean>
+  removeBlog: (doc: KnowledgeDocumentIndex) => Promise<boolean>
 }>()
 
 const emit = defineEmits<{
@@ -48,6 +53,7 @@ const emit = defineEmits<{
   updateVisibility: [doc: KnowledgeDocumentIndex, nextLevel: KnowledgeVisibilityLevel]
   retry: [doc: KnowledgeDocumentIndex]
   openProperties: [blogId: number]
+  openImport: []
   backToOverview: []
 }>()
 
@@ -59,21 +65,25 @@ const inlineVisibilityItems = KNOWLEDGE_VISIBILITY_OPTIONS.map((item) => ({
 }))
 
 const columns: TableColumn<KnowledgeDocumentIndex>[] = [
-  { accessorKey: 'title', header: '文档' },
+  {
+    accessorKey: 'title',
+    header: '文档',
+    meta: { class: { th: 'min-w-52', td: 'min-w-52' } },
+  },
   {
     accessorKey: 'visibilityLevel',
     header: '可见等级',
-    meta: { class: { th: 'w-44 whitespace-nowrap', td: 'w-44' } },
+    meta: { class: { th: 'w-40 whitespace-nowrap', td: 'w-40' } },
   },
   {
     accessorKey: 'indexStatus',
     header: '索引状态',
-    meta: { class: { th: 'w-48 whitespace-nowrap', td: 'w-48' } },
+    meta: { class: { th: 'w-40 whitespace-nowrap', td: 'w-40' } },
   },
   {
     id: 'actions',
     header: '操作',
-    meta: { class: { th: 'min-w-44 text-right whitespace-nowrap', td: 'min-w-44 text-right' } },
+    meta: { class: { th: 'min-w-64 text-right whitespace-nowrap', td: 'min-w-64 text-right' } },
   },
 ]
 
@@ -83,6 +93,10 @@ function isUpdatingVisibility(id: number): boolean {
 
 function isRetrying(id: number): boolean {
   return props.retryingDocumentIds.includes(id)
+}
+
+function isMutatingBlog(id: number): boolean {
+  return props.mutatingBlogIds.includes(id)
 }
 
 function handleVisibilityChange(doc: KnowledgeDocumentIndex, value: unknown) {
@@ -115,19 +129,18 @@ function handleIndexStatusFilterChange(value: unknown) {
 </script>
 
 <template>
-  <section class="admin-list flex h-full min-h-0 flex-col gap-3" aria-label="文档索引管理列表">
-    <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="text-base font-semibold text-highlighted">文档索引管理列表</h2>
-        <p class="text-xs text-muted">
-          快捷调整每篇文档的公开与 AI
-          可见等级、重试失败项，或打开文章属性弹窗调整检索开关与构建时机。
+  <section class="admin-list flex flex-col gap-4" aria-label="文档索引管理列表">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="min-w-0">
+        <h2 class="text-base font-semibold text-highlighted">文档索引列表</h2>
+        <p class="mt-0.5 text-xs text-muted">
+          统一管理博客文章的新建、导入、发布、上下架与删除，并快捷调整可见等级、重试失败索引或修改属性策略。
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <UButton
           color="neutral"
-          variant="outline"
+          variant="ghost"
           size="sm"
           icon="i-lucide-arrow-up"
           @click="emit('backToOverview')"
@@ -145,12 +158,23 @@ function handleIndexStatusFilterChange(value: unknown) {
         >
           刷新
         </UButton>
+        <UButton
+          color="neutral"
+          variant="outline"
+          size="sm"
+          icon="i-lucide-file-up"
+          @click="emit('openImport')"
+        >
+          导入文章
+        </UButton>
+        <UButton :to="`${ADMIN_PATHS.blogs}/new`" size="sm" icon="i-lucide-plus">
+          新建文章
+        </UButton>
       </div>
     </div>
 
-    <!-- 复用博客列表风格的检索与筛选栏 -->
     <form
-      class="flex shrink-0 flex-wrap items-center gap-2.5"
+      class="flex flex-wrap items-center gap-2.5"
       role="search"
       aria-label="文档索引列表查询"
       @submit.prevent="emit('search')"
@@ -205,21 +229,23 @@ function handleIndexStatusFilterChange(value: unknown) {
       </UButton>
     </form>
 
-    <!-- 粘性表头表格（桌面端）与卡片列表（窄屏） -->
-    <div class="admin-table-viewport relative flex min-h-0 flex-1 flex-col" :aria-busy="pending">
-      <UCard
-        class="admin-desktop-list admin-list-card min-h-0 flex-1 flex-col"
-        :ui="{ body: 'flex min-h-0 flex-1 flex-col p-0 sm:p-0' }"
+    <!-- 桌面语义化表格与窄屏卡片列表，均跟随页面主滚动，不制造内层嵌套滚动条 -->
+    <div class="knowledge-list-stage relative" :aria-busy="pending">
+      <div
+        class="knowledge-table-region admin-desktop-list rounded-xl border border-default bg-default"
+        role="region"
+        aria-label="文档索引列表表格"
+        tabindex="0"
       >
         <UTable
-          sticky="header"
-          class="min-h-0 flex-1"
+          class="w-full"
           :data="result?.items ?? []"
           :columns="columns"
           :ui="{
+            root: 'min-w-full overflow-visible',
             th: 'px-4 py-3 text-xs text-muted',
-            td: 'px-4 py-3',
-            tr: 'border-b border-default',
+            td: 'px-4 py-3 align-top',
+            tr: 'border-b border-default last:border-b-0',
             thead: 'bg-elevated/50',
           }"
         >
@@ -247,6 +273,9 @@ function handleIndexStatusFilterChange(value: unknown) {
                 >
                   {{ KNOWLEDGE_DOCUMENT_STATUS_META[row.original.status].label }}
                 </UBadge>
+                <UBadge v-if="row.original.hasDraft" color="warning" variant="subtle" size="sm">
+                  有待发布草稿
+                </UBadge>
               </div>
               <p v-if="row.original.summary" class="line-clamp-1 text-xs text-muted">
                 {{ row.original.summary }}
@@ -265,7 +294,9 @@ function handleIndexStatusFilterChange(value: unknown) {
               size="sm"
               class="w-36"
               :aria-label="`调整「${row.original.title || '未命名文档'}」可见等级`"
-              :disabled="pending || isUpdatingVisibility(row.original.id)"
+              :disabled="
+                pending || isUpdatingVisibility(row.original.id) || isMutatingBlog(row.original.id)
+              "
               :loading="isUpdatingVisibility(row.original.id)"
               @update:model-value="handleVisibilityChange(row.original, $event)"
             />
@@ -286,52 +317,21 @@ function handleIndexStatusFilterChange(value: unknown) {
           </template>
 
           <template #actions-cell="{ row }">
-            <div class="admin-row-actions">
-              <UButton
-                v-if="row.original.indexStatus === 'FAILED'"
-                color="warning"
-                variant="soft"
-                size="sm"
-                icon="i-lucide-rotate-cw"
-                :loading="isRetrying(row.original.id)"
-                :disabled="pending || isRetrying(row.original.id)"
-                @click="emit('retry', row.original)"
-              >
-                重试
-              </UButton>
-              <UButton
-                v-if="row.original.blogId !== null"
-                :to="`${ADMIN_PATHS.blogs}/${row.original.blogId}`"
-                color="neutral"
-                variant="outline"
-                size="sm"
-                :disabled="pending"
-              >
-                编辑正文
-              </UButton>
-              <UButton
-                v-if="row.original.blogId !== null"
-                color="neutral"
-                variant="outline"
-                size="sm"
-                :disabled="pending"
-                @click="emit('openProperties', row.original.blogId)"
-              >
-                属性
-              </UButton>
-              <span
-                v-if="row.original.blogId === null && row.original.indexStatus !== 'FAILED'"
-                class="text-xs text-muted"
-              >
-                非博客文档
-              </span>
-            </div>
+            <AdminKnowledgeActions
+              :doc="row.original"
+              :pending="pending || isMutatingBlog(row.original.id)"
+              :retrying="isRetrying(row.original.id)"
+              :transition-blog="transitionBlog"
+              :remove-blog="removeBlog"
+              @retry="emit('retry', $event)"
+              @open-properties="emit('openProperties', $event)"
+            />
           </template>
         </UTable>
-      </UCard>
+      </div>
 
       <!-- 窄屏卡片视图 -->
-      <div class="admin-mobile-list min-h-0 flex-1 overflow-y-auto">
+      <div class="admin-mobile-list">
         <AdminListState
           v-if="!result?.items.length"
           :loading="false"
@@ -341,15 +341,33 @@ function handleIndexStatusFilterChange(value: unknown) {
         <UCard v-for="doc in result?.items ?? []" :key="doc.id" as="article">
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0">
-              <h3 class="font-semibold text-highlighted">{{ doc.title || '未命名文档' }}</h3>
+              <h3 class="font-semibold text-highlighted">
+                <NuxtLink
+                  v-if="doc.blogId !== null"
+                  :to="`${ADMIN_PATHS.blogs}/${doc.blogId}`"
+                  class="hover:text-primary"
+                >
+                  {{ doc.title || '未命名文档' }}
+                </NuxtLink>
+                <template v-else>{{ doc.title || '未命名文档' }}</template>
+              </h3>
               <p class="mt-0.5 text-xs text-muted tabular-nums">
                 {{ doc.slug || '未设置地址' }} · v{{ doc.revision }} ·
                 {{ formatKnowledgeTimestamp(doc.updatedAt) }}
               </p>
             </div>
-            <UBadge :color="KNOWLEDGE_DOCUMENT_STATUS_META[doc.status].color" variant="subtle">
-              {{ KNOWLEDGE_DOCUMENT_STATUS_META[doc.status].label }}
-            </UBadge>
+            <div class="flex shrink-0 flex-wrap justify-end gap-1">
+              <UBadge
+                :color="KNOWLEDGE_DOCUMENT_STATUS_META[doc.status].color"
+                variant="subtle"
+                size="sm"
+              >
+                {{ KNOWLEDGE_DOCUMENT_STATUS_META[doc.status].label }}
+              </UBadge>
+              <UBadge v-if="doc.hasDraft" color="warning" variant="subtle" size="sm">
+                有待发布草稿
+              </UBadge>
+            </div>
           </div>
           <p v-if="doc.summary" class="mt-2 line-clamp-2 text-xs text-muted">{{ doc.summary }}</p>
           <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -359,7 +377,7 @@ function handleIndexStatusFilterChange(value: unknown) {
               size="sm"
               class="w-36"
               :aria-label="`调整「${doc.title || '未命名文档'}」可见等级`"
-              :disabled="pending || isUpdatingVisibility(doc.id)"
+              :disabled="pending || isUpdatingVisibility(doc.id) || isMutatingBlog(doc.id)"
               :loading="isUpdatingVisibility(doc.id)"
               @update:model-value="handleVisibilityChange(doc, $event)"
             />
@@ -370,40 +388,15 @@ function handleIndexStatusFilterChange(value: unknown) {
           <p v-if="doc.failureReason" class="mt-2 text-xs text-error">
             {{ KNOWLEDGE_FAILURE_REASON_LABELS[doc.failureReason] }}
           </p>
-          <div class="admin-row-actions">
-            <UButton
-              v-if="doc.indexStatus === 'FAILED'"
-              color="warning"
-              variant="soft"
-              size="sm"
-              icon="i-lucide-rotate-cw"
-              :loading="isRetrying(doc.id)"
-              :disabled="pending || isRetrying(doc.id)"
-              @click="emit('retry', doc)"
-            >
-              重试
-            </UButton>
-            <UButton
-              v-if="doc.blogId !== null"
-              :to="`${ADMIN_PATHS.blogs}/${doc.blogId}`"
-              color="neutral"
-              variant="outline"
-              size="sm"
-              :disabled="pending"
-            >
-              编辑正文
-            </UButton>
-            <UButton
-              v-if="doc.blogId !== null"
-              color="neutral"
-              variant="outline"
-              size="sm"
-              :disabled="pending"
-              @click="emit('openProperties', doc.blogId)"
-            >
-              属性
-            </UButton>
-          </div>
+          <AdminKnowledgeActions
+            :doc="doc"
+            :pending="pending || isMutatingBlog(doc.id)"
+            :retrying="isRetrying(doc.id)"
+            :transition-blog="transitionBlog"
+            :remove-blog="removeBlog"
+            @retry="emit('retry', $event)"
+            @open-properties="emit('openProperties', $event)"
+          />
         </UCard>
       </div>
 
@@ -432,3 +425,14 @@ function handleIndexStatusFilterChange(value: unknown) {
     />
   </section>
 </template>
+
+<style scoped>
+.knowledge-list-stage {
+  min-block-size: 10rem;
+}
+
+.knowledge-table-region {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+</style>

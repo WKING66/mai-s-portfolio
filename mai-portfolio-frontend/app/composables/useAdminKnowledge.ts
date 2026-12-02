@@ -1,4 +1,5 @@
 import { ref, shallowRef } from 'vue'
+import { useBlogApi, type BlogRevisionInput } from '../api/blogs'
 import {
   useKnowledgeAdminApi,
   type KnowledgeBackfillResult,
@@ -14,12 +15,15 @@ import {
 } from '../api/knowledgeAdmin'
 import { ApiRequestError } from '../api/request'
 import { ADMIN_DEFAULT_PAGE_SIZE, ADMIN_PAGE_SIZES } from '../constants/admin'
+import { blogDeletionBlocker } from '../utils/blog/lifecycle'
+import { createBlogPersistence } from '../utils/editor/session/blogPersistence'
 import { visibilityOptionByLevel } from '../utils/knowledge/presentation'
 import { useFeedback } from './useFeedback'
 
 export type KnowledgeWorkspaceSection = 'overview' | 'list'
 export type KnowledgeVisibilityFilter = 'ALL' | KnowledgeVisibilityLevel
 export type KnowledgeIndexStatusFilter = 'ALL' | KnowledgeIndexStatus
+export type KnowledgeBlogAction = 'publish' | 'restore' | 'unpublish'
 
 export type KnowledgeSyncActionKind =
   'reconcile-dry' | 'reconcile-exec' | 'backfill-dry' | 'backfill-exec'
@@ -41,12 +45,20 @@ export type KnowledgeSyncActionSummary =
 const FIRST_PAGE = 1
 const FAILED_CLEANUPS_PAGE_SIZE = 12
 
+const BLOG_ACTION_SUCCESS_MESSAGES: Record<KnowledgeBlogAction, string> = {
+  publish: '草稿已发布。',
+  restore: '已恢复最近正式正文，文章已重新上架。',
+  unpublish: '文章已下架。',
+}
+
 /**
- * 协调 `/admin/knowledge` 总览统计、只读向量状态、失败清理任务、同步队列运维和文档分页列表。
+ * 协调 `/admin/knowledge` 总览统计、只读向量状态、失败清理任务、同步队列运维、
+ * 文档分页列表以及合并后的博客生命周期操作（发布草稿、恢复上架、下架与删除）。
  * 总览刷新与独立向量刷新共用同一向量请求序号，防止迟到的总览响应覆盖较新的向量结果或 503 错误。
  */
 export function useAdminKnowledge() {
   const api = useKnowledgeAdminApi()
+  const blogApi = useBlogApi()
   const feedback = useFeedback()
 
   const dashboard = shallowRef<KnowledgeDashboard | null>(null)
@@ -77,8 +89,12 @@ export function useAdminKnowledge() {
 
   const updatingVisibilityIds = ref<number[]>([])
   const retryingDocumentIds = ref<number[]>([])
+  const mutatingBlogIds = ref<number[]>([])
   const syncPending = ref<KnowledgeSyncActionKind | null>(null)
   const lastSyncResult = shallowRef<KnowledgeSyncActionSummary | null>(null)
+
+  const blogSessions = new Map<number, ReturnType<typeof createBlogPersistence>>()
+  const blogDeletions = new Map<number, BlogRevisionInput>()
 
   let overviewGeneration = 0
   let vectorSequence = 0
@@ -239,6 +255,22 @@ export function useAdminKnowledge() {
         }
       }
       documentsPage.value = result
+      for (const [blogId, deletion] of blogDeletions) {
+        const currentDoc = result.items.find((item) => item.blogId === blogId)
+        if (currentDoc && currentDoc.revision !== deletion.revision) {
+          blogDeletions.delete(blogId)
+        }
+      }
+      for (const [blogId, session] of blogSessions) {
+        // 重读确认新修订号或已冲突时清理旧会话，避免阻塞后续基于最新修订的状态操作。
+        const currentDoc = result.items.find((item) => item.blogId === blogId)
+        if (
+          session.conflicted.value ||
+          (currentDoc && currentDoc.revision !== session.post.value?.revision)
+        ) {
+          blogSessions.delete(blogId)
+        }
+      }
     } catch (cause) {
       if (current !== listGeneration) {
         return
@@ -436,6 +468,100 @@ export function useAdminKnowledge() {
     }
   }
 
+  async function transitionBlog(
+    doc: KnowledgeDocumentIndex,
+    action: KnowledgeBlogAction,
+  ): Promise<boolean> {
+    if (doc.blogId === null) {
+      throw new Error('非博客文档不支持文章发布状态操作。')
+    }
+    if (listPending.value || mutatingBlogIds.value.includes(doc.id)) {
+      return false
+    }
+    const blogId = doc.blogId
+    addId(mutatingBlogIds, doc.id)
+    try {
+      let session = blogSessions.get(blogId)
+      if (!session) {
+        const post = await blogApi.get(blogId)
+        if (post.revision !== doc.revision) {
+          throw new Error('文章已被更新，请刷新列表并核对后再操作。')
+        }
+        if (
+          action === 'publish' &&
+          (!post.hasDraft ||
+            !post.resourcesReady ||
+            !post.title.trim() ||
+            !post.slug ||
+            !post.content.trim())
+        ) {
+          throw new Error('请先保存完整的标题、文章地址和正文，并处理未就绪资源，再发布草稿。')
+        }
+        if (action === 'restore' && (!post.hasPublished || post.status === 'PUBLISHED')) {
+          throw new Error('当前文章不满足恢复上架条件，请刷新列表后核对。')
+        }
+        if (action === 'unpublish' && post.status !== 'PUBLISHED') {
+          throw new Error('文章当前未处于已发布状态，请刷新列表后核对。')
+        }
+        session = createBlogPersistence(blogApi, post, () => {})
+        blogSessions.set(blogId, session)
+      }
+      await session.transition(action)
+      blogSessions.delete(blogId)
+      feedback.success(BLOG_ACTION_SUCCESS_MESSAGES[action])
+    } finally {
+      removeId(mutatingBlogIds, doc.id)
+    }
+    await refreshAll()
+    return true
+  }
+
+  async function removeBlog(doc: KnowledgeDocumentIndex): Promise<boolean> {
+    if (doc.blogId === null) {
+      throw new Error('非博客文档不支持在此删除。')
+    }
+    if (listPending.value || mutatingBlogIds.value.includes(doc.id)) {
+      return false
+    }
+    const blocker = blogDeletionBlocker(doc)
+    if (blocker) {
+      throw new Error(blocker)
+    }
+    const blogId = doc.blogId
+    const targetPage =
+      documentsPage.value?.items.length === 1 && page.value > FIRST_PAGE
+        ? page.value - 1
+        : page.value
+    const previous = blogDeletions.get(blogId)
+    const body =
+      previous?.revision === doc.revision
+        ? previous
+        : { revision: doc.revision, requestId: crypto.randomUUID() }
+    blogDeletions.set(blogId, body)
+    addId(mutatingBlogIds, doc.id)
+    try {
+      await blogApi.remove(blogId, body)
+      blogDeletions.delete(blogId)
+      blogSessions.delete(blogId)
+      feedback.success('文章已删除。')
+    } catch (cause) {
+      if (
+        cause instanceof ApiRequestError &&
+        cause.status &&
+        cause.status >= 400 &&
+        cause.status < 500
+      ) {
+        blogDeletions.delete(blogId)
+      }
+      throw cause
+    } finally {
+      removeId(mutatingBlogIds, doc.id)
+    }
+    page.value = targetPage
+    await refreshAll()
+    return true
+  }
+
   function dismissSyncResult() {
     lastSyncResult.value = null
   }
@@ -460,6 +586,7 @@ export function useAdminKnowledge() {
     indexStatusFilter,
     updatingVisibilityIds,
     retryingDocumentIds,
+    mutatingBlogIds,
     syncPending,
     lastSyncResult,
     loadOverview,
@@ -475,6 +602,8 @@ export function useAdminKnowledge() {
     retryFailedCleanup,
     runReconcile,
     runBackfill,
+    transitionBlog,
+    removeBlog,
     dismissSyncResult,
   }
 }

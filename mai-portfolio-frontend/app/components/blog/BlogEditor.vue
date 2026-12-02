@@ -357,7 +357,7 @@ onBeforeUnmount(() => {
             >
             <UDropdownMenu
               :items="[
-                { label: '返回文章列表', to: ADMIN_PATHS.blogs },
+                { label: '返回文章列表', to: ADMIN_PATHS.knowledge },
                 {
                   label: '查看公开文章',
                   to: savedPost?.status === 'PUBLISHED' ? '/blog/' + savedPost.slug : undefined,

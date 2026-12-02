@@ -35,8 +35,13 @@ watch(
   },
 )
 const activePage = computed(() => {
-  if (route.path.startsWith(ADMIN_PATHS.blogs)) {
-    return ADMIN_PATHS.blogs
+  if (
+    route.path === ADMIN_PATHS.knowledge ||
+    route.path.startsWith(ADMIN_PATHS.knowledge + '/') ||
+    route.path === ADMIN_PATHS.blogs ||
+    route.path.startsWith(ADMIN_PATHS.blogs + '/')
+  ) {
+    return ADMIN_PATHS.knowledge
   }
   if (route.path === ADMIN_PATHS.profile) {
     return ADMIN_PATHS.profile
@@ -49,9 +54,6 @@ const activePage = computed(() => {
     route.path.startsWith(ADMIN_PATHS.agentSettings + '/')
   ) {
     return ADMIN_PATHS.agentSettings
-  }
-  if (route.path === ADMIN_PATHS.knowledge || route.path.startsWith(ADMIN_PATHS.knowledge + '/')) {
-    return ADMIN_PATHS.knowledge
   }
   return null
 })

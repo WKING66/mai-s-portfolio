@@ -92,6 +92,10 @@ export interface KnowledgeDocumentIndex {
   status: KnowledgeDocumentStatus
   revision: number
   slug: string | null
+  /** 是否存在尚未发布的工作草稿；旧版后端未返回时按无草稿处理。 */
+  hasDraft?: boolean | null
+  /** 是否存在已正式发布过的正文版本；用于判断是否支持从已下架恢复上架及删除限制。 */
+  hasPublished?: boolean
   visibilityLevel: KnowledgeVisibilityLevel
   aiIndexEnabled: boolean
   indexBuildMode: KnowledgeBuildMode
