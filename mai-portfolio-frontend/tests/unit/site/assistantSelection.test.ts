@@ -9,25 +9,41 @@ import * as assistantSelectionModule from '../../../app/utils/site/assistantSele
 import {
   ASSISTANT_SELECTION_EXCLUDED,
   ASSISTANT_SELECTION_SCOPE,
+  ASSISTANT_SOURCE_SELECTOR,
   computeSelectionToolsPosition,
   isEligibleSelectionElement,
   isEligibleSelectionRange,
+  resolveSelectionSource,
   resolveSelectionViewport,
 } from '../../../app/utils/site/assistantSelection'
+import {
+  ASSISTANT_QUESTION_LIMIT,
+  formatAssistantQuestion,
+  formatAssistantQuoteSource,
+  prepareAssistantQuote,
+} from '../../../app/utils/site/assistantQuestion'
 
 function fakeElement(
   matchedSelectors: readonly string[],
   excludedDescendants: readonly unknown[] = [],
+  attrs: Readonly<Record<string, string>> = {},
 ) {
-  return {
+  const self = {
     closest(selector: string) {
       const candidates = selector.split(',').map((item) => item.trim())
-      return candidates.some((candidate) => matchedSelectors.includes(candidate)) ? {} : null
+      if (candidates.includes(ASSISTANT_SOURCE_SELECTOR) && attrs['data-assistant-source-type']) {
+        return self
+      }
+      return candidates.some((candidate) => matchedSelectors.includes(candidate)) ? self : null
+    },
+    getAttribute(name: string) {
+      return attrs[name] ?? null
     },
     querySelectorAll(selector: string) {
       return selector === ASSISTANT_SELECTION_EXCLUDED ? excludedDescendants : []
     },
   }
+  return self
 }
 
 describe('划词容器匹配与排除规则', () => {
@@ -105,6 +121,111 @@ describe('划词容器匹配与排除规则', () => {
         intersectsNode: (node) => node === inlineCode,
       }),
     ).toBe(false)
+  })
+})
+
+describe('划词摘录来源解析与格式化', () => {
+  it('优先解析最近实体或容器的 data-assistant-source-*，无标注时按聊天容器与路由兜底', () => {
+    const blogNode = fakeElement(['[data-assistant-content]'], [], {
+      'data-assistant-source-type': 'blog',
+      'data-assistant-source-title': '喜欢的食物',
+      'data-assistant-source-slug': 'food-liked',
+    })
+    expect(resolveSelectionSource({ commonAncestorContainer: blogNode })).toEqual({
+      type: 'blog',
+      title: '喜欢的食物',
+      slug: 'food-liked',
+    })
+
+    const projectNode = fakeElement(['[data-assistant-content]'], [], {
+      'data-assistant-source-type': 'project',
+      'data-assistant-source-title': 'Mai Portfolio',
+    })
+    expect(resolveSelectionSource({ commonAncestorContainer: projectNode })).toEqual({
+      type: 'project',
+      title: 'Mai Portfolio',
+    })
+
+    const assistantLogNode = fakeElement(['.assistant-log'])
+    expect(resolveSelectionSource({ commonAncestorContainer: assistantLogNode })).toEqual({
+      type: 'assistant',
+    })
+
+    const plainPageNode = fakeElement(['[data-assistant-content]'])
+    expect(
+      resolveSelectionSource(
+        { commonAncestorContainer: plainPageNode },
+        { pathname: '/blog/food-liked', documentTitle: '喜欢的食物 · 阿霾' },
+      ),
+    ).toEqual({
+      type: 'blog',
+      title: '喜欢的食物',
+      slug: 'food-liked',
+    })
+    expect(
+      resolveSelectionSource(
+        { commonAncestorContainer: plainPageNode },
+        { pathname: '/projects', documentTitle: '项目作品 · 阿霾' },
+      ),
+    ).toEqual({
+      type: 'page',
+      title: '项目作品',
+    })
+    expect(
+      resolveSelectionSource(
+        { commonAncestorContainer: fakeElement(['[data-home-content]']) },
+        { pathname: '/' },
+      ),
+    ).toEqual({
+      type: 'page',
+      title: '首页',
+    })
+  })
+
+  it('将精炼来源标识格式化进发送内容，并控制长标题与超长 slug 不挤爆 300 字预算', () => {
+    expect(
+      formatAssistantQuoteSource({ type: 'blog', title: '喜欢的食物', slug: 'food-liked' }),
+    ).toBe('博客文章《喜欢的食物》 / slug: food-liked')
+    expect(formatAssistantQuoteSource({ type: 'project', title: '个人作品集' })).toBe(
+      '项目《个人作品集》',
+    )
+    expect(formatAssistantQuoteSource({ type: 'page', title: '首页' })).toBe('网页内容·首页')
+    expect(formatAssistantQuoteSource({ type: 'assistant' })).toBe('AI对话回复')
+
+    const blogQuote = prepareAssistantQuote('平时很能吃辣', {
+      type: 'blog',
+      title: '喜欢的食物',
+      slug: 'food-liked',
+    })
+    expect(blogQuote).toEqual({
+      text: '平时很能吃辣',
+      truncated: false,
+      source: { type: 'blog', title: '喜欢的食物', slug: 'food-liked' },
+      sourceLabel: '博客文章《喜欢的食物》 / slug: food-liked',
+    })
+    expect(formatAssistantQuestion('解释这段', blogQuote)).toBe(
+      '参考以下摘录（博客文章《喜欢的食物》 / slug: food-liked）：\n平时很能吃辣\n\n解释这段',
+    )
+
+    // 即使摘录打满 200 字且文章标题与 slug 接近上限，快捷动作依然不会超过 300 字限制。
+    const maxedQuote = prepareAssistantQuote('摘'.repeat(260), {
+      type: 'blog',
+      title: '超长博客标题测试'.repeat(6),
+      slug: 'a'.repeat(40),
+    })
+    expect(maxedQuote.truncated).toBe(true)
+    expect(formatAssistantQuestion('解释这段', maxedQuote).length).toBeLessThanOrEqual(
+      ASSISTANT_QUESTION_LIMIT,
+    )
+
+    // 超出 40 字的 slug 不截断伪造，仅保留精炼标题。
+    expect(
+      formatAssistantQuoteSource({
+        type: 'blog',
+        title: '长地址文章',
+        slug: 'very-long-slug-'.repeat(4),
+      }),
+    ).toBe('博客文章《长地址文章》')
   })
 })
 
@@ -332,7 +453,8 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
     const FakeElement = function FakeElement() {}
 
     const vm = runInNewContext(
-      compiled + ';({ onSelectionChange, selectAction, selectedText, tools, quote });',
+      compiled +
+        ';({ onSelectionChange, selectAction, selectedText, tools, quote, draft, quotedLength });',
       {
         computed,
         ref,
@@ -405,6 +527,7 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
         computeSelectionToolsPosition: assistantSelectionModule.computeSelectionToolsPosition,
         DEFAULT_SELECTION_TOOLS_SIZE: assistantSelectionModule.DEFAULT_SELECTION_TOOLS_SIZE,
         isEligibleSelectionRange: assistantSelectionModule.isEligibleSelectionRange,
+        resolveSelectionSource: assistantSelectionModule.resolveSelectionSource,
         resolveSelectionViewport: assistantSelectionModule.resolveSelectionViewport,
       },
     )
@@ -434,5 +557,26 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
       expect.any(Function),
     )
     expect(removeAllRanges).toHaveBeenCalledOnce()
+
+    // 3. 选区位于带来源标注的文章容器时，quotedLength 与实际发送内容完全一致。
+    const blogProse = fakeElement(['[data-assistant-content]'], [], {
+      'data-assistant-source-type': 'blog',
+      'data-assistant-source-title': '喜欢的食物',
+      'data-assistant-source-slug': 'food-liked',
+    })
+    selectionState.getRangeAt = () => ({
+      commonAncestorContainer: blogProse,
+      startContainer: { parentElement: blogProse },
+      endContainer: { parentElement: blogProse },
+      intersectsNode: () => false,
+      getBoundingClientRect: () => liveRect,
+    })
+    liveText = '我很喜欢吃辣'
+    vm.selectAction('就这段提问')
+    expect(vm.quote.value?.sourceLabel).toBe('博客文章《喜欢的食物》 / slug: food-liked')
+    vm.draft.value = '具体喜欢哪些菜？'
+    const expectedPayload =
+      '参考以下摘录（博客文章《喜欢的食物》 / slug: food-liked）：\n我很喜欢吃辣\n\n具体喜欢哪些菜？'
+    expect(vm.quotedLength.value).toBe(expectedPayload.length)
   })
 })

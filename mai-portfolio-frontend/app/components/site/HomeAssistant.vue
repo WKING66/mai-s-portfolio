@@ -10,11 +10,14 @@ import {
   ASSISTANT_QUOTE_LIMIT,
   formatAssistantQuestion,
   prepareAssistantQuote,
+  type AssistantPreparedQuote,
+  type AssistantQuoteSource,
 } from '../../utils/site/assistantQuestion'
 import {
   computeSelectionToolsPosition,
   DEFAULT_SELECTION_TOOLS_SIZE,
   isEligibleSelectionRange,
+  resolveSelectionSource,
   resolveSelectionViewport,
   type SelectionToolsPosition,
 } from '../../utils/site/assistantSelection'
@@ -172,9 +175,10 @@ const inviting = ref(false)
 function dismissInvitation() {
   inviting.value = false
 }
-const quote = ref<ReturnType<typeof prepareAssistantQuote>>()
-const quotedLength = computed(() => formatAssistantQuestion(draft.value, quote.value?.text).length)
+const quote = ref<AssistantPreparedQuote>()
+const quotedLength = computed(() => formatAssistantQuestion(draft.value, quote.value).length)
 const selectedText = ref('')
+const selectedSource = ref<AssistantQuoteSource>()
 const tools = ref<SelectionToolsPosition | null>(null)
 const drawerWidth = ref(940)
 const follow = ref(true)
@@ -228,7 +232,7 @@ async function submit(question: string, source?: 'draft' | 'home') {
   }
   open()
   const contextQuote = quote.value
-  const payload = formatAssistantQuestion(question, contextQuote?.text)
+  const payload = formatAssistantQuestion(question, contextQuote)
   if (payload.length > ASSISTANT_QUESTION_LIMIT) {
     actionError.value = `问题和引用合计 ${payload.length} 字，最多 ${ASSISTANT_QUESTION_LIMIT} 字（含提示语和换行）。请缩短问题或移除引用。`
     return
@@ -323,7 +327,11 @@ function currentViewportSize() {
     height: document.documentElement.clientHeight,
   })
 }
-function readActiveSelection(): { text: string; range: Range } | null {
+function readActiveSelection(): {
+  text: string
+  range: Range
+  source?: AssistantQuoteSource
+} | null {
   const selection = window.getSelection()
   if (!selection || selection.isCollapsed || !selection.rangeCount) {
     return null
@@ -336,7 +344,11 @@ function readActiveSelection(): { text: string; range: Range } | null {
   if (!text) {
     return null
   }
-  return { text, range }
+  const source = resolveSelectionSource(range, {
+    pathname: window.location?.pathname,
+    documentTitle: document.title,
+  })
+  return { text, range, source }
 }
 function hideTools() {
   selectionSequence++
@@ -356,6 +368,7 @@ function inspectSelection() {
       return
     }
     selectedText.value = activeSelection.text
+    selectedSource.value = activeSelection.source
     const rect = activeSelection.range.getBoundingClientRect()
     const viewport = currentViewportSize()
     const nextPosition = computeSelectionToolsPosition(rect, viewport, measuredToolsSize)
@@ -385,14 +398,16 @@ function selectAction(action: string) {
   if (generating.value || restoring.value || recoverable.value || clearing.value) {
     return
   }
-  const liveText = readActiveSelection()?.text
-  const quoteText = liveText || selectedText.value
+  const liveSelection = readActiveSelection()
+  const quoteText = liveSelection?.text || selectedText.value
+  const quoteSource = liveSelection ? liveSelection.source : selectedSource.value
   if (!quoteText) {
     hideTools()
     return
   }
   selectedText.value = quoteText
-  quote.value = prepareAssistantQuote(quoteText)
+  selectedSource.value = quoteSource
+  quote.value = prepareAssistantQuote(quoteText, quoteSource)
   hideTools()
   window.getSelection()?.removeAllRanges()
   open()
@@ -622,7 +637,14 @@ onBeforeUnmount(() => {
           </button>
           <button v-if="nextCursor" @click="manage(() => loadHistory(true))">加载更多</button>
         </div>
-        <div ref="log" class="assistant-log" role="log" aria-label="AI 对话" @scroll="trackScroll">
+        <div
+          ref="log"
+          class="assistant-log"
+          role="log"
+          aria-label="AI 对话"
+          data-assistant-source-type="assistant"
+          @scroll="trackScroll"
+        >
           <div class="assistant-welcome">
             <span>✳</span>
             <h2>你好，想了解什么？</h2>
@@ -670,7 +692,10 @@ onBeforeUnmount(() => {
         <div class="assistant-bottom">
           <div v-if="quote" class="assistant-quote">
             <div class="assistant-quote-content">
-              <span>{{ quote.text }}</span>
+              <span v-if="quote.sourceLabel" class="assistant-quote-source">{{
+                quote.sourceLabel
+              }}</span>
+              <span class="assistant-quote-text">{{ quote.text }}</span>
               <small v-if="quote.truncated"
                 >选区超过 {{ ASSISTANT_QUOTE_LIMIT }} 字，仅引用前段。</small
               >
@@ -1047,7 +1072,15 @@ onBeforeUnmount(() => {
   flex: 1;
   gap: 4px;
 }
-.assistant-quote-content span {
+.assistant-quote-source {
+  font-size: 11px;
+  color: var(--site-accent);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.assistant-quote-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 80px;

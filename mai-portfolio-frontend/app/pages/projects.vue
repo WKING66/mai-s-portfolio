@@ -59,7 +59,12 @@ useHead(() => {
 })
 </script>
 <template>
-  <main class="site-container site-page" data-assistant-content>
+  <main
+    class="site-container site-page"
+    data-assistant-content
+    data-assistant-source-type="page"
+    data-assistant-source-title="项目作品"
+  >
     <UiSectionHeading
       id="all-projects"
       eyebrow="PROJECTS"

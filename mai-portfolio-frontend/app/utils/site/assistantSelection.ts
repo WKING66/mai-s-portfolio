@@ -1,3 +1,5 @@
+import type { AssistantQuoteSource, AssistantQuoteSourceType } from './assistantQuestion'
+
 /** 允许触发划词快捷提问的站内内容容器。 */
 export const ASSISTANT_SELECTION_SCOPE =
   '[data-home-content], [data-assistant-content], .assistant-log'
@@ -5,6 +7,9 @@ export const ASSISTANT_SELECTION_SCOPE =
 /** 划词工具栏需要避开的交互控件、可编辑区域、链接、代码块与导航容器。 */
 export const ASSISTANT_SELECTION_EXCLUDED =
   'button, input, textarea, select, [contenteditable="true"], a[href], pre, code, nav, [data-assistant-selection-ignore]'
+
+/** 公开内容容器与实体卡片标注划词来源的语义属性选择器。 */
+export const ASSISTANT_SOURCE_SELECTOR = '[data-assistant-source-type]'
 
 export const SELECTION_TOOLS_GAP = 8
 export const SELECTION_TOOLS_VIEWPORT_PADDING = 8
@@ -58,7 +63,13 @@ interface SelectionToolsPositionOptions {
 
 export interface ClosestCapableElement<TNode = unknown> {
   closest(selector: string): unknown
+  getAttribute?(name: string): string | null
   querySelectorAll?(selector: string): Iterable<TNode>
+}
+
+export interface SelectionSourceFallbackContext {
+  pathname?: string
+  documentTitle?: string
 }
 
 export interface SelectionNodeLike<TNode = unknown> {
@@ -125,6 +136,121 @@ export function isEligibleSelectionRange<TNode>(range: SelectionRangeLike<TNode>
     }
   }
   return true
+}
+
+const VALID_SOURCE_TYPES = new Set<AssistantQuoteSourceType>([
+  'blog',
+  'project',
+  'page',
+  'assistant',
+])
+
+function isValidSourceType(value: string | null | undefined): value is AssistantQuoteSourceType {
+  return typeof value === 'string' && VALID_SOURCE_TYPES.has(value as AssistantQuoteSourceType)
+}
+
+function readElementAttribute(element: unknown, name: string): string {
+  if (!element || typeof element !== 'object') {
+    return ''
+  }
+  const candidate = element as { getAttribute?: (attr: string) => string | null }
+  if (typeof candidate.getAttribute !== 'function') {
+    return ''
+  }
+  return candidate.getAttribute(name)?.trim() ?? ''
+}
+
+function cleanDocumentTitle(rawTitle: string | undefined): string {
+  if (!rawTitle) {
+    return ''
+  }
+  const trimmed = rawTitle.trim()
+  if (!trimmed) {
+    return ''
+  }
+  const primary = trimmed.split(/\s+[·|-]\s+/)[0]?.trim() ?? ''
+  return primary || trimmed
+}
+
+function safeDecodeSlug(rawSlug: string): string {
+  try {
+    return decodeURIComponent(rawSlug).trim()
+  } catch {
+    return rawSlug.trim()
+  }
+}
+
+/**
+ * 解析当前有效选区所属的语义来源：
+ * 1. 优先读取选区最近实体卡片或内容容器上的 `data-assistant-source-*`；
+ * 2. 其次识别聊天历史 `.assistant-log`；
+ * 3. 最后结合路由路径与页面标题兜底区分博客文章、项目、网页内容与首页。
+ */
+export function resolveSelectionSource<TNode>(
+  range: SelectionRangeLike<TNode> | null,
+  fallback: SelectionSourceFallbackContext = {},
+): AssistantQuoteSource | undefined {
+  if (!range) {
+    return undefined
+  }
+  const anchorElement =
+    toClosestCapableElement(range.commonAncestorContainer) ??
+    toClosestCapableElement(range.startContainer)
+  if (!anchorElement) {
+    return undefined
+  }
+
+  const taggedElement = anchorElement.closest(ASSISTANT_SOURCE_SELECTOR)
+  const rawType = readElementAttribute(taggedElement, 'data-assistant-source-type')
+  if (isValidSourceType(rawType)) {
+    const title = readElementAttribute(taggedElement, 'data-assistant-source-title')
+    const slug = readElementAttribute(taggedElement, 'data-assistant-source-slug')
+    return {
+      type: rawType,
+      ...(title ? { title } : {}),
+      ...(slug ? { slug } : {}),
+    }
+  }
+
+  if (anchorElement.closest('.assistant-log')) {
+    return { type: 'assistant' }
+  }
+
+  const rawPath = fallback.pathname?.trim() ?? ''
+  const normalizedPath = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
+  const pageTitle = cleanDocumentTitle(fallback.documentTitle)
+
+  if (normalizedPath === '/' || anchorElement.closest('[data-home-content]')) {
+    return { type: 'page', title: '首页' }
+  }
+
+  const blogDetailMatch = /^\/blog\/([^/?#]+)$/.exec(normalizedPath)
+  if (blogDetailMatch?.[1]) {
+    const slug = safeDecodeSlug(blogDetailMatch[1])
+    return {
+      type: 'blog',
+      ...(pageTitle && pageTitle !== '博客' ? { title: pageTitle } : {}),
+      ...(slug ? { slug } : {}),
+    }
+  }
+
+  if (normalizedPath === '/blog') {
+    return { type: 'page', title: '博客笔记' }
+  }
+
+  if (normalizedPath === '/projects') {
+    return { type: 'page', title: '项目作品' }
+  }
+
+  if (pageTitle) {
+    return { type: 'page', title: pageTitle }
+  }
+
+  if (normalizedPath) {
+    return { type: 'page' }
+  }
+
+  return undefined
 }
 
 /**

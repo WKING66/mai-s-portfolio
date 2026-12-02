@@ -1,15 +1,20 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import type { ComponentPublicInstance } from 'vue'
+import { computed, defineComponent, h, onBeforeUnmount, ref, watch } from 'vue'
+import type { ComponentPublicInstance, VNodeChild } from 'vue'
 import {
   filterReferencedCitations,
   formatCitationIndex,
   parseAnswerCitationSegments,
   resolveCitationItems,
 } from '../../utils/site/assistantCitations'
+import {
+  parseAnswerMarkdownNodes,
+  type AnswerMarkdownNode,
+  type AnswerMarkdownTag,
+} from '../../utils/site/assistantMarkdown'
 
 /**
- * 渲染单轮 AI 回答正文、行内暖橙色脚注 [1]/[2] 与底部极简来源列表。
+ * 渲染单轮 AI 回答正文（安全 Markdown + 行内暖橙色脚注 [1]/[2]）与底部极简来源列表。
  * 正文脚注与底部来源按 sources 顺序严格一一对应；流式输出期间暂不展示底部来源列表，
  * 输出完成后仅展示正文中实际被引用的来源，点击脚注定位并短暂高亮来源行。
  */
@@ -26,8 +31,24 @@ const emit = defineEmits<{
 }>()
 
 const HIGHLIGHT_DURATION_MS = 1_400
+const INLINE_CARET_CONTAINERS = new Set<AnswerMarkdownTag>([
+  'p',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'li',
+  'blockquote',
+  'ul',
+  'ol',
+])
 
 const segments = computed(() => parseAnswerCitationSegments(props.text, props.sources))
+const markdownNodes = computed(() =>
+  parseAnswerMarkdownNodes(props.text, props.sources, { segments: segments.value }),
+)
 const citations = computed(() => resolveCitationItems(props.sources, props.titles))
 const visibleCitations = computed(() =>
   filterReferencedCitations(segments.value, citations.value, Boolean(props.streaming)),
@@ -103,6 +124,79 @@ function handleSourceClick(event: MouseEvent) {
   }
 }
 
+function createCaretVNode() {
+  return h('span', { class: 'stream-caret', 'aria-hidden': 'true' })
+}
+
+function findLastNonBlankIndex(nodes: readonly AnswerMarkdownNode[]): number {
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i]!
+    if (node.kind === 'text' && !node.text.trim()) {
+      continue
+    }
+    return i
+  }
+  return -1
+}
+
+function renderMarkdownNode(
+  node: AnswerMarkdownNode,
+  key: number,
+  attachCaret: boolean,
+): VNodeChild {
+  if (node.kind === 'text') {
+    return node.text
+  }
+  if (node.kind === 'citation') {
+    const item = interactiveCitation(node.index)
+    if (item) {
+      return h(
+        'button',
+        {
+          key: `cite-${key}-${node.index}`,
+          type: 'button',
+          class: 'cite-ref',
+          'aria-label': citationLabel(node.index),
+          title: item.title,
+          onClick: () => focusCitation(node.index),
+        },
+        node.label,
+      )
+    }
+    return h(
+      'span',
+      { key: `cite-${key}-${node.index}`, class: 'cite-ref cite-ref-static' },
+      node.label,
+    )
+  }
+  const children = renderMarkdownNodeList(node.children, attachCaret)
+  return h(node.tag, { key: `el-${key}-${node.tag}`, ...node.attrs }, children)
+}
+
+function renderMarkdownNodeList(
+  nodes: readonly AnswerMarkdownNode[],
+  attachCaret: boolean,
+): VNodeChild[] {
+  if (!attachCaret) {
+    return nodes.map((node, index) => renderMarkdownNode(node, index, false))
+  }
+  const lastIndex = findLastNonBlankIndex(nodes)
+  const lastNode = lastIndex >= 0 ? nodes[lastIndex] : undefined
+  if (lastNode?.kind === 'element' && INLINE_CARET_CONTAINERS.has(lastNode.tag)) {
+    return nodes.map((node, index) => renderMarkdownNode(node, index, index === lastIndex))
+  }
+  const rendered = nodes.map((node, index) => renderMarkdownNode(node, index, false))
+  rendered.push(createCaretVNode())
+  return rendered
+}
+
+const MarkdownAnswerContent = defineComponent({
+  name: 'MarkdownAnswerContent',
+  render() {
+    return renderMarkdownNodeList(markdownNodes.value, caretVisible.value)
+  },
+})
+
 onBeforeUnmount(() => {
   clearHighlight()
   rowElements.clear()
@@ -110,23 +204,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <p v-if="segments.length || caretVisible" class="stream-content">
-    <template v-for="(segment, idx) in segments" :key="idx">
-      <template v-if="segment.kind === 'text'">{{ segment.text }}</template>
-      <button
-        v-else-if="interactiveCitation(segment.index)"
-        type="button"
-        class="cite-ref"
-        :aria-label="citationLabel(segment.index)"
-        :title="interactiveCitation(segment.index)?.title"
-        @click="focusCitation(segment.index)"
-      >
-        {{ segment.label }}
-      </button>
-      <span v-else class="cite-ref cite-ref-static">{{ segment.label }}</span>
-    </template>
-    <span v-if="caretVisible" class="stream-caret" aria-hidden="true" />
-  </p>
+  <div v-if="markdownNodes.length || caretVisible" class="stream-content">
+    <MarkdownAnswerContent />
+  </div>
 
   <section v-if="visibleCitations.length" class="source-section" aria-label="参考来源">
     <div class="source-head">
@@ -157,12 +237,140 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .stream-content {
-  white-space: pre-wrap;
-  line-height: 1.9;
+  line-height: 1.85;
   margin: 12px 0;
+  overflow-wrap: anywhere;
 }
 
-.stream-caret {
+.stream-content :deep(:is(p, ul, ol, pre, blockquote, table, hr)) {
+  margin: 0.65em 0;
+}
+
+.stream-content :deep(:is(h1, h2, h3, h4, h5, h6)) {
+  margin: 0.9em 0 0.45em;
+  font-weight: 650;
+  line-height: 1.45;
+  color: var(--site-text);
+}
+
+.stream-content :deep(h1) {
+  font-size: 1.15em;
+}
+
+.stream-content :deep(h2) {
+  font-size: 1.08em;
+}
+
+.stream-content :deep(:is(h3, h4, h5, h6)) {
+  font-size: 1em;
+}
+
+.stream-content :deep(:first-child) {
+  margin-top: 0;
+}
+
+.stream-content :deep(:last-child) {
+  margin-bottom: 0;
+}
+
+.stream-content :deep(:is(strong, b)) {
+  font-weight: 650;
+  color: var(--site-text);
+}
+
+.stream-content :deep(:is(em, i)) {
+  font-style: italic;
+}
+
+.stream-content :deep(ul),
+.stream-content :deep(ol) {
+  padding-inline-start: 1.35em;
+}
+
+.stream-content :deep(ul) {
+  list-style: disc;
+}
+
+.stream-content :deep(ol) {
+  list-style: decimal;
+}
+
+.stream-content :deep(li) {
+  margin: 0.25em 0;
+}
+
+.stream-content :deep(li > :is(ul, ol)) {
+  margin: 0.25em 0;
+}
+
+.stream-content :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.875em;
+  padding: 0.12em 0.4em;
+  border-radius: 4px;
+  background: var(--site-bg-muted);
+  border: 1px solid color-mix(in srgb, var(--site-line) 75%, transparent);
+}
+
+.stream-content :deep(pre) {
+  overflow-x: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--site-bg-muted);
+  border: 1px solid var(--site-line);
+  line-height: 1.6;
+}
+
+.stream-content :deep(pre code) {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 0.84em;
+  white-space: pre;
+}
+
+.stream-content :deep(blockquote) {
+  padding: 2px 0 2px 12px;
+  border-inline-start: 2px solid var(--site-accent);
+  color: var(--site-muted);
+}
+
+.stream-content :deep(a) {
+  color: var(--site-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.stream-content :deep(a:hover),
+.stream-content :deep(a:focus-visible) {
+  color: var(--site-primary-hover);
+}
+
+.stream-content :deep(hr) {
+  border: 0;
+  border-top: 1px solid var(--site-line);
+}
+
+.stream-content :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9em;
+}
+
+.stream-content :deep(:is(th, td)) {
+  padding: 6px 8px;
+  border: 1px solid var(--site-line);
+  text-align: start;
+}
+
+.stream-content :deep(th) {
+  background: var(--site-bg-muted);
+  font-weight: 600;
+}
+
+.stream-content :deep(.stream-caret) {
   display: inline-block;
   width: 2px;
   height: 1em;
@@ -172,7 +380,7 @@ onBeforeUnmount(() => {
   animation: caret-blink 1s steps(2) infinite;
 }
 
-.cite-ref {
+.stream-content :deep(.cite-ref) {
   display: inline;
   border: 0;
   background: transparent;
@@ -189,16 +397,16 @@ onBeforeUnmount(() => {
   transition: background-color 140ms ease;
 }
 
-.cite-ref-static {
+.stream-content :deep(.cite-ref-static) {
   cursor: inherit;
 }
 
-button.cite-ref:hover,
-button.cite-ref:focus-visible {
+.stream-content :deep(button.cite-ref:hover),
+.stream-content :deep(button.cite-ref:focus-visible) {
   background: color-mix(in srgb, var(--site-cite) 14%, transparent);
 }
 
-button.cite-ref:focus-visible {
+.stream-content :deep(button.cite-ref:focus-visible) {
   outline: 2px solid var(--site-cite);
   outline-offset: 1px;
 }
@@ -288,8 +496,8 @@ button.cite-ref:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .stream-caret,
-  .cite-ref,
+  .stream-content :deep(.stream-caret),
+  .stream-content :deep(.cite-ref),
   .source-row {
     animation: none;
     transition: none;

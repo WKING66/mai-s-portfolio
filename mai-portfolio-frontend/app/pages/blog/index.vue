@@ -85,7 +85,12 @@ usePortfolioSeo({
 })
 </script>
 <template>
-  <main class="site-container site-page journal-page" data-assistant-content>
+  <main
+    class="site-container site-page journal-page"
+    data-assistant-content
+    data-assistant-source-type="page"
+    data-assistant-source-title="博客笔记"
+  >
     <header class="journal-intro">
       <p class="eyebrow">笔记 / JOURNAL</p>
       <div class="journal-heading">
@@ -127,7 +132,14 @@ usePortfolioSeo({
         class="my-8"
       />
       <template v-else-if="status !== 'pending' && items.length">
-        <article v-for="article in items" :key="article.id" class="journal-entry">
+        <article
+          v-for="article in items"
+          :key="article.id"
+          class="journal-entry"
+          data-assistant-source-type="blog"
+          :data-assistant-source-title="article.title || undefined"
+          :data-assistant-source-slug="article.slug || undefined"
+        >
           <div class="journal-entry-copy">
             <h2>
               <NuxtLink

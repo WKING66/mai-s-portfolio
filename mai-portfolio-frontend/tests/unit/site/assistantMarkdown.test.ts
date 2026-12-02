@@ -1,0 +1,186 @@
+import { describe, expect, it, vi } from 'vitest'
+import {
+  parseAnswerMarkdownNodes,
+  sanitizeAnswerHref,
+  sanitizeAnswerHtml,
+  type AnswerHtmlPurifier,
+  type AnswerMarkdownNode,
+} from '../../../app/utils/site/assistantMarkdown'
+
+function flattenTextAndCitations(nodes: readonly AnswerMarkdownNode[]): string {
+  let result = ''
+  for (const node of nodes) {
+    if (node.kind === 'text') {
+      result += node.text
+    } else if (node.kind === 'citation') {
+      result += `{CITE:${node.index}}`
+    } else {
+      result += `<${node.tag}>${flattenTextAndCitations(node.children)}</${node.tag}>`
+    }
+  }
+  return result
+}
+
+describe('AI 回答 Markdown 安全解析与脚注混排', () => {
+  it('同一自然段内的加粗、斜体、行内代码与脚注不会拆段换行，且保留标点后的加粗闭合', () => {
+    const nodes = parseAnswerMarkdownNodes(
+      '站长平时**能吃辣。**[1]，也会写 *TypeScript* 和 `items[2]`，连续引用 [1][2]。',
+      ['food-liked', 'ts-notes'],
+    )
+
+    expect(nodes).toHaveLength(1)
+    expect(nodes[0]?.kind).toBe('element')
+    expect(flattenTextAndCitations(nodes)).toBe(
+      '<p>站长平时<strong>能吃辣。</strong>{CITE:1}，也会写 <em>TypeScript</em> 和 <code>items[2]</code>，连续引用 {CITE:1}{CITE:2}。</p>',
+    )
+  })
+
+  it('正确解析多段、无序/有序列表、围栏代码块与引用内脚注', () => {
+    const markdown = [
+      '主要特点：',
+      '',
+      '- **能吃辣**[1]',
+      '- 常用 `PostgreSQL` 存储[2]',
+      '',
+      '```ts',
+      'const value = items[1]',
+      '```',
+    ].join('\n')
+
+    const nodes = parseAnswerMarkdownNodes(markdown, ['food-liked', 'pg-notes'])
+    expect(nodes.map((node) => (node.kind === 'element' ? node.tag : node.kind))).toEqual([
+      'p',
+      'ul',
+      'pre',
+    ])
+    expect(flattenTextAndCitations(nodes)).toContain('<li><strong>能吃辣</strong>{CITE:1}</li>')
+    expect(flattenTextAndCitations(nodes)).toContain(
+      '<li>常用 <code>PostgreSQL</code> 存储{CITE:2}</li>',
+    )
+    // 围栏代码块中的 [1] 保持字面文本，不转换为脚注。
+    expect(flattenTextAndCitations(nodes)).toContain(
+      '<pre><code>const value = items[1]\n</code></pre>',
+    )
+  })
+
+  it('四空格缩进代码块与碰撞占位符原文都不会误转为脚注或泄漏内部标记', () => {
+    const markdown = '正文含字面量 ⟦AMAICITE0:1⟧ 与有效引用 [1]\n\n    const arr = items[1]'
+    const nodes = parseAnswerMarkdownNodes(markdown, ['doc-a'])
+    const serialized = flattenTextAndCitations(nodes)
+
+    expect(serialized).toContain('正文含字面量 ⟦AMAICITE0:1⟧ 与有效引用 {CITE:1}')
+    expect(serialized).toContain('<pre><code>const arr = items[1]\n</code></pre>')
+    expect(serialized).not.toContain('AMAICITE1')
+  })
+
+  it('流式输出期间未闭合的加粗、行内代码或代码块平滑渲染不抛错', () => {
+    expect(() => parseAnswerMarkdownNodes('正在输出 **能吃辣', ['food-liked'])).not.toThrow()
+    expect(
+      flattenTextAndCitations(parseAnswerMarkdownNodes('正在输出 **能吃辣', ['food-liked'])),
+    ).toBe('<p>正在输出 **能吃辣</p>')
+    expect(
+      flattenTextAndCitations(
+        parseAnswerMarkdownNodes('说明见 [1]\n```ts\nconst x = a[1]', ['doc-a']),
+      ),
+    ).toBe('<p>说明见 {CITE:1}</p><pre><code>const x = a[1]\n</code></pre>')
+    expect(parseAnswerMarkdownNodes('', ['doc-a'])).toEqual([])
+  })
+
+  it('过滤危险标签、事件属性与非安全协议，外链自动附加安全属性', () => {
+    const dangerous = [
+      '<script>alert(1)</script>',
+      '<img src="x" onerror="alert(2)">',
+      '<svg onload="alert(3)"><script>alert(4)</script></svg>',
+      '<iframe src="https://evil.example"></iframe>',
+      '<style>body{display:none}</style>',
+      '<a href="javascript:alert(5)" onclick="evil()">危险链接</a>',
+      '<a href="&#106;avascript:alert(6)">实体混淆链接</a>',
+      '<a href="data:text/html,<script>alert(7)</script>">data链接</a>',
+      '[协议相对](//evil.example/phish)',
+      '[安全外链](https://example.com/docs "说明")',
+      '[站内文章](/blog/food-liked)',
+      '[邮件](mailto:test@example.com)',
+    ].join('\n\n')
+
+    const nodes = parseAnswerMarkdownNodes(dangerous, [])
+    const serialized = flattenTextAndCitations(nodes)
+
+    expect(serialized).not.toContain('script')
+    expect(serialized).not.toContain('alert(')
+    expect(serialized).not.toContain('<img')
+    expect(serialized).not.toContain('<svg')
+    expect(serialized).not.toContain('<iframe')
+    expect(serialized).not.toContain('<style')
+    expect(serialized).toContain('危险链接')
+    expect(serialized).toContain('实体混淆链接')
+    expect(serialized).toContain('data链接')
+    expect(serialized).toContain('协议相对')
+
+    const links: Array<Extract<AnswerMarkdownNode, { kind: 'element' }>> = []
+    function collectLinks(list: readonly AnswerMarkdownNode[]) {
+      for (const node of list) {
+        if (node.kind === 'element') {
+          if (node.tag === 'a') {
+            links.push(node)
+          }
+          collectLinks(node.children)
+        }
+      }
+    }
+    collectLinks(nodes)
+
+    expect(links).toHaveLength(3)
+    expect(links[0]?.attrs).toEqual({
+      href: 'https://example.com/docs',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      title: '说明',
+    })
+    expect(links[1]?.attrs).toEqual({
+      href: '/blog/food-liked',
+    })
+    expect(links[2]?.attrs).toEqual({
+      href: 'mailto:test@example.com',
+    })
+  })
+
+  it('sanitizeAnswerHref 严格拦截控制字符混淆、vbscript、data 与协议相对地址', () => {
+    expect(sanitizeAnswerHref('https://example.com/a?x=1')).toEqual({
+      href: 'https://example.com/a?x=1',
+      external: true,
+    })
+    expect(sanitizeAnswerHref('/blog/demo')).toEqual({ href: '/blog/demo', external: false })
+    expect(sanitizeAnswerHref('#section')).toEqual({ href: '#section', external: false })
+    expect(sanitizeAnswerHref('mailto:hi@example.com')).toEqual({
+      href: 'mailto:hi@example.com',
+      external: false,
+    })
+    expect(sanitizeAnswerHref('javascript:alert(1)')).toBeNull()
+    expect(sanitizeAnswerHref('  java\tscript:alert(1)')).toBeNull()
+    expect(sanitizeAnswerHref('vbscript:msgbox(1)')).toBeNull()
+    expect(sanitizeAnswerHref('data:text/html,hi')).toBeNull()
+    expect(sanitizeAnswerHref('//evil.example/x')).toBeNull()
+  })
+
+  it('浏览器支持 DOMPurify 时携带严格白名单配置调用消毒器', () => {
+    const sanitize = vi.fn((html: string, _config: Record<string, unknown>) =>
+      html.replace(/<script[\s\S]*?<\/script>/gi, ''),
+    )
+    const fakePurifier: AnswerHtmlPurifier = {
+      isSupported: true,
+      sanitize,
+    }
+
+    const result = sanitizeAnswerHtml('<p>正常</p><script>bad()</script>', fakePurifier)
+    expect(result).toBe('<p>正常</p>')
+    expect(sanitize).toHaveBeenCalledOnce()
+    const config = sanitize.mock.calls[0]?.[1]
+    expect(config).toBeDefined()
+    expect(config?.ALLOW_DATA_ATTR).toBe(false)
+    expect(config?.ALLOW_ARIA_ATTR).toBe(false)
+    expect(config?.ALLOW_UNKNOWN_PROTOCOLS).toBe(false)
+    expect(config?.FORBID_TAGS).toContain('script')
+    expect(config?.FORBID_TAGS).toContain('iframe')
+    expect(config?.FORBID_TAGS).toContain('img')
+  })
+})

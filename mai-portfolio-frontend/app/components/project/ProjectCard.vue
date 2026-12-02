@@ -22,6 +22,8 @@ watch(
     class="project-card flex self-start flex-col"
     :class="{ 'project-card-compact': compactOnMobile, 'is-expanded': expanded }"
     data-project-card
+    data-assistant-source-type="project"
+    :data-assistant-source-title="project.title || undefined"
   >
     <div v-if="project.cover && !hasImageFailed" class="project-cover">
       <img

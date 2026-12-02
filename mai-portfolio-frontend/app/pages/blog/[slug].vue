@@ -81,6 +81,9 @@ async function downloadBlogPost() {
   <main
     class="site-container site-page blog-reading-page blog-editorial-page"
     data-assistant-content
+    data-assistant-source-type="blog"
+    :data-assistant-source-title="blogPost?.title || undefined"
+    :data-assistant-source-slug="blogPost?.slug || articleSlug || undefined"
   >
     <NuxtLink to="/blog" class="article-back text-accent">← 博客笔记</NuxtLink>
     <BlogArticle

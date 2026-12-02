@@ -10,6 +10,7 @@ import {
   type AssistantCitationResolverDeps,
 } from '../../../app/composables/useAssistantCitations'
 import * as assistantCitationsModule from '../../../app/utils/site/assistantCitations'
+import * as assistantMarkdownModule from '../../../app/utils/site/assistantMarkdown'
 import {
   buildCitationHref,
   createCitationTitleMap,
@@ -277,6 +278,9 @@ function loadAssistantTurnAnswerComponent(): Component {
       if (specifier === '../../utils/site/assistantCitations') {
         return assistantCitationsModule
       }
+      if (specifier === '../../utils/site/assistantMarkdown') {
+        return assistantMarkdownModule
+      }
       throw new Error(`Unexpected import in AssistantTurnAnswer test: ${specifier}`)
     }
     const runner = new Function('require', 'module', 'exports', code)
@@ -325,8 +329,9 @@ describe('AssistantTurnAnswer 渲染与无障碍语义', () => {
       showCaret: true,
     })
     expect(streamingHtml).not.toContain('<button')
-    expect(streamingHtml).toContain('<span class="cite-ref cite-ref-static">[1]</span>')
-    expect(streamingHtml).toContain('class="stream-caret"')
+    expect(streamingHtml).toContain(
+      '<p>正在输出 <span class="cite-ref cite-ref-static">[1]</span>，暂未完成。<span class="stream-caret" aria-hidden="true"></span></p>',
+    )
     expect(streamingHtml).not.toContain('class="source-section"')
 
     // 可恢复断流：turn 仍处于运行态（streaming=true），但 progress 已清空（showCaret=false）。
@@ -343,20 +348,27 @@ describe('AssistantTurnAnswer 渲染与无障碍语义', () => {
     expect(disconnectedHtml).not.toContain('class="source-section"')
   })
 
-  it('非流式且来源命中最终过滤列表时渲染可聚焦 button，代码块中 [2] 保持纯文本', async () => {
+  it('非流式且来源命中最终过滤列表时渲染可聚焦 button，Markdown 富文本与脚注自然混排且代码块中 [2] 保持纯文本', async () => {
     const completedHtml = await renderAnswer({
-      text: '架构设计参考 [1]，代码 `items[2]` 不应成按钮。',
+      text: '架构设计参考**核心实践**[1]，代码 `items[2]` 不应成按钮。\n\n- 列表条目 [1]\n- 外链 [文档](https://example.com/guide)',
       sources: ['arch-guide', 'rag-notes'],
       titles: { 'arch-guide': '全栈架构设计', 'rag-notes': '混合检索调优' },
       streaming: false,
       showCaret: false,
     })
-    expect(completedHtml).toContain('<button type="button" class="cite-ref"')
+    expect(completedHtml).toContain(
+      '<strong>核心实践</strong><button type="button" class="cite-ref"',
+    )
     expect(completedHtml).toContain('aria-label="定位至来源 01：全栈架构设计"')
+    expect(completedHtml).toContain('<code>items[2]</code>')
+    expect(completedHtml).toContain('<ul><li>列表条目 <button type="button" class="cite-ref"')
+    expect(completedHtml).toContain(
+      '<a href="https://example.com/guide" target="_blank" rel="noopener noreferrer">文档</a>',
+    )
     expect(completedHtml).toContain('class="source-section"')
     expect(completedHtml).toContain('href="/blog/arch-guide"')
     expect(completedHtml).not.toContain('href="/blog/rag-notes"')
-    expect(completedHtml).toContain('`items[2]`')
+    expect(completedHtml).not.toContain('**核心实践**')
   })
 })
 
