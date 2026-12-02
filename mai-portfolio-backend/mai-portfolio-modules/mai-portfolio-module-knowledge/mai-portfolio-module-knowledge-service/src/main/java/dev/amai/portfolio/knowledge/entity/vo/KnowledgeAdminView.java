@@ -3,6 +3,8 @@ package dev.amai.portfolio.knowledge.entity.vo;
 import dev.amai.portfolio.document.enums.DocumentPublishStatus;
 import dev.amai.portfolio.document.enums.DocumentVisibilityLevel;
 import dev.amai.portfolio.knowledge.api.KnowledgeBuildMode;
+import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
+import dev.amai.portfolio.knowledge.api.KnowledgeSyncAction;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncError;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncStatus;
 import java.time.Instant;
@@ -51,6 +53,22 @@ public final class KnowledgeAdminView {
             KnowledgeSyncStatus status,
 
             long count) {}
+
+    /** 已终止的撤回或彻底清理任务。即使文档已永久删除，sourceId 仍可用于重试。 */
+    public record FailedCleanup(
+            long sourceId,
+
+            KnowledgeSourceType sourceType,
+
+            KnowledgeSyncAction action,
+
+            boolean sourceDeleted,
+
+            KnowledgeSyncError failureReason,
+
+            int attemptCount,
+
+            Instant updatedAt) {}
 
     /** Java 文档及队列快照。syncedDocuments 为当前资格有效且已收到构建回执的篇数。 */
     public record DocumentCounts(

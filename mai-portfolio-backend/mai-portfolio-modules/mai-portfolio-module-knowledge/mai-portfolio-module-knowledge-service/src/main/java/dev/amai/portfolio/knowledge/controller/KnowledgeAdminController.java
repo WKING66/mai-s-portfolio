@@ -3,6 +3,8 @@ package dev.amai.portfolio.knowledge.controller;
 import static dev.amai.portfolio.document.constant.DocumentPolicy.REQUEST_ID_PATTERN;
 
 import cn.dev33.satoken.annotation.SaCheckRole;
+import com.fasterxml.jackson.annotation.JsonAnySetter;
+import dev.amai.portfolio.common.PageRequest;
 import dev.amai.portfolio.common.PageVO;
 import dev.amai.portfolio.common.R;
 import dev.amai.portfolio.document.enums.DocumentVisibilityLevel;
@@ -10,6 +12,7 @@ import dev.amai.portfolio.knowledge.component.KnowledgeVectorClient;
 import dev.amai.portfolio.knowledge.entity.request.KnowledgeDocumentListRequest;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.Dashboard;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.DocumentIndex;
+import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.FailedCleanup;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.VectorOverview;
 import dev.amai.portfolio.knowledge.service.KnowledgeAdminService;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
@@ -59,23 +62,38 @@ public class KnowledgeAdminController {
             String requestId,
 
             @NotNull
-            DocumentVisibilityLevel visibilityLevel) {}
+            @Pattern(regexp = "L[123]")
+            @Schema(allowableValues = {"L1", "L2", "L3"})
+            String visibilityLevel) {}
 
     /** documentIds 省略时对账所有文档及已有队列项；dryRun 为 true 时仅统计差异。 */
+    @Schema(additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     public record ReconcileRequest(
             @Size(max = 100)
             List<@NotNull @Positive Long> documentIds,
 
             @Schema(defaultValue = "false")
-            Boolean dryRun) {}
+            Boolean dryRun) {
+        @JsonAnySetter
+        void rejectUnknown(String property, Object ignored) {
+            // 字段拼错可能把指定范围或预演变成全量写入，绑定阶段必须拒绝。
+            throw new IllegalArgumentException("Unknown knowledge reconcile field: " + property);
+        }
+    }
 
     /** 省略 documentIds 扫描所有文档；dryRun 为 true 时返回可补录数量并跳过写入。 */
+    @Schema(additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     public record BackfillRequest(
             @Size(max = 100)
             List<@NotNull @Positive Long> documentIds,
 
             @Schema(defaultValue = "false")
-            Boolean dryRun) {}
+            Boolean dryRun) {
+        @JsonAnySetter
+        void rejectUnknown(String property, Object ignored) {
+            throw new IllegalArgumentException("Unknown knowledge backfill field: " + property);
+        }
+    }
 
     @GetMapping("/overview")
     @Operation(summary = "读取文档索引总览")
@@ -114,13 +132,20 @@ public class KnowledgeAdminController {
     public R<KnowledgeAdminService.Visibility> visibility(@PathVariable @Positive long id,
             @Valid @RequestBody VisibilityRequest request) {
         return R.ok(knowledgeAdminService.visibility(id, request.revision(), request.requestId(),
-                request.visibilityLevel()));
+                DocumentVisibilityLevel.valueOf(request.visibilityLevel())));
     }
 
     @PostMapping("/documents/{id}/retry")
-    @Operation(summary = "重试单篇同步任务", parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
+    @Operation(summary = "重试单篇同步任务", description = "可用失败清理任务返回的 sourceId 重试已删除文档。",
+            parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<KnowledgeSyncService.Retry> retry(@PathVariable @Positive long id) {
         return R.ok(knowledgeSyncService.retry(id));
+    }
+
+    @GetMapping("/sync/failed-cleanups")
+    @Operation(summary = "分页读取已终止的清理任务", description = "包含文档永久删除后保留的彻底清理任务。")
+    public R<PageVO<FailedCleanup>> failedCleanups(@Valid @ParameterObject PageRequest request) {
+        return R.ok(knowledgeAdminService.failedCleanups(request));
     }
 
     @PostMapping("/sync/reconcile")

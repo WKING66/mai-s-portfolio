@@ -54,12 +54,19 @@ class OpenApiContractTest extends AuthKeyTestSupport {
         JsonNode spec = json.readTree(body);
         JsonNode paths = spec.path("paths");
         String prefix = "/api/v1/admin/knowledge";
-        for (String route : List.of("/overview", "/documents", "/documents/{id}", "/vector-space")) {
+        for (String route : List.of("/overview", "/documents", "/documents/{id}", "/vector-space",
+                "/sync/failed-cleanups")) {
             assertThat(paths.path(prefix + route).at("/get/security/0").has("userSession")).isTrue();
         }
         JsonNode visibility = paths.path(prefix + "/documents/{id}/visibility").path("patch");
         assertThat(visibility.at("/security/0").has("userSession")).isTrue();
         assertThat(visibility.path("parameters").toString()).contains(AuthConstants.OPENAPI_CSRF_PARAMETER_REF);
+        JsonNode schemas = spec.at("/components/schemas");
+        assertThat(schemas.at("/VisibilityRequest/properties/visibilityLevel/enum").toString())
+                .isEqualTo("[\"L1\",\"L2\",\"L3\"]");
+        assertThat(schemas.at("/ReconcileRequest/additionalProperties").toString()).isEqualTo("false");
+        assertThat(schemas.at("/BackfillRequest/additionalProperties").toString()).isEqualTo("false");
+        assertThat(schemas.at("/FailedCleanup/properties").has("sourceDeleted")).isTrue();
         JsonNode properties = spec.at("/components/schemas/BlogPropertiesRequest/properties");
         assertThat(properties.has("visibilityLevel")).isTrue();
         assertThat(properties.has("aiIndexEnabled")).isTrue();

@@ -2,6 +2,7 @@ package dev.amai.portfolio.knowledge.mapper;
 
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.DocumentCounts;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.DocumentIndex;
+import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.FailedCleanup;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.IndexStatus;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.QueueCount;
 import java.time.Instant;
@@ -39,4 +40,16 @@ public interface KnowledgeAdminMapper {
 
     /** 读取存在队列记录的状态及计数，缺少的状态由调用方补零。 */
     List<QueueCount> queueCounts();
+
+    /**
+     * 从队列读取已终止的清理任务，即使来源文档已删除，也保留队列中的来源 ID。
+     *
+     * @param offset 跳过的匹配任务数
+     * @param limit 返回条数
+     * @return 按更新时间及队列 ID 倒序的清理任务，例如文档删除后失败的 PURGE
+     */
+    List<FailedCleanup> failedCleanups(@Param("offset") long offset, @Param("limit") int limit);
+
+    /** 统计所有已终止的清理任务，与失败清理分页使用相同条件。 */
+    long countFailedCleanups();
 }

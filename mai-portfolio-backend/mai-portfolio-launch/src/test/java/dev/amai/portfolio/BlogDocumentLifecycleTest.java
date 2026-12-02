@@ -55,6 +55,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -315,6 +316,153 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     }
 
     @Test
+    void maintenanceRejectsMisspelledFieldsWithoutExpandingOrExecutingTheCommand() throws Exception {
+        BlogVo published = transition(create("reconcile-strict", "Before drift", "# Formal", false), BlogAction.PUBLISH);
+        long publishedId = documentId(published);
+        jdbc.update("UPDATE document_content SET title = 'After drift' WHERE document_id = ?", publishedId);
+        long legacyId = documentId(create("backfill-strict", "Legacy", "# Formal", false));
+        jdbc.update("UPDATE document_content SET stage = 1 WHERE document_id = ?", legacyId);
+        jdbc.update("UPDATE document SET publish_status = 1 WHERE id = ?", legacyId);
+        AdminSession owner = loginKnowledgeOwner();
+
+        String prefix = "/api/v1/admin/knowledge/sync/";
+        for (String command : List.of("reconcile", "backfill")) {
+            long selectedId = command.equals("reconcile") ? publishedId : legacyId;
+            for (String body : List.of(
+                    "{\"documentIds\":[%d],\"dryrun\":true}".formatted(selectedId),
+                    "{\"documentId\":[],\"dryRun\":false}")) {
+                mvc.perform(post(prefix + command).cookie(owner.cookie())
+                                .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf())
+                                .contentType("application/json").content(body))
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.code").value("MALFORMED_REQUEST"));
+            }
+            mvc.perform(post(prefix + command).cookie(owner.cookie())
+                            .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf())
+                            .contentType("application/json").content("{\"documentIds\":[]}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath(command.equals("reconcile") ? "$.data.checked" : "$.data.scanned").value(0));
+        }
+        assertThat(sequence(publishedId)).isEqualTo(1);
+        assertThat(sequence(legacyId)).isNull();
+    }
+
+    @Test
+    void terminalPurgeSurvivesPermanentDeletionAndCanBeRetriedByItsSourceId() throws Exception {
+        BlogVo published = transition(create("failed-orphan-purge", "To delete", "# Formal", false), BlogAction.PUBLISH);
+        long id = documentId(published);
+        KnowledgeSyncService.Claim build = sync.claim(1).claims().getFirst();
+        sync.complete(build.queueId(), lease(build), 1);
+        BlogVo unpublished = transition(published, BlogAction.UNPUBLISH);
+        blogs.delete(unpublished.id(), new BlogRevisionRequest(unpublished.revision(), requestId()));
+        KnowledgeSyncService.Claim purge = sync.claim(1).claims().getFirst();
+        assertThat(purge.action()).isEqualTo(KnowledgeSyncAction.PURGE.code());
+        sync.fail(purge.queueId(), lease(purge), KnowledgeSyncError.VENDOR.code(), true);
+
+        BlogVo unrelated = transition(create("failed-build", "Build", "# Formal", false), BlogAction.PUBLISH);
+        KnowledgeSyncService.Claim failedBuild = sync.claim(1).claims().getFirst();
+        assertThat(failedBuild.sourceId()).isEqualTo(unrelated.documentId());
+        sync.fail(failedBuild.queueId(), lease(failedBuild), KnowledgeSyncError.PROJECTION.code(), true);
+        AdminSession owner = loginKnowledgeOwner();
+
+        String prefix = "/api/v1/admin/knowledge";
+        String failedCleanups = prefix + "/sync/failed-cleanups";
+        mvc.perform(get(prefix + "/documents/{id}", id).cookie(owner.cookie()))
+                .andExpect(status().isNotFound());
+        mvc.perform(get(failedCleanups).cookie(owner.cookie()).param("size", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(1))
+                .andExpect(jsonPath("$.data.items[0].sourceId").value(id))
+                .andExpect(jsonPath("$.data.items[0].sourceType").value("DOCUMENT"))
+                .andExpect(jsonPath("$.data.items[0].action").value("PURGE"))
+                .andExpect(jsonPath("$.data.items[0].sourceDeleted").value(true))
+                .andExpect(jsonPath("$.data.items[0].failureReason").value("VENDOR"))
+                .andExpect(jsonPath("$.data.items[0].attemptCount").value(1))
+                .andExpect(jsonPath("$.data.items[0].updatedAt").isNotEmpty());
+        mvc.perform(get(failedCleanups).cookie(owner.cookie()).param("page", "2").param("size", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(1))
+                .andExpect(jsonPath("$.data.items").isEmpty());
+        mvc.perform(post(prefix + "/documents/{id}/retry", id).cookie(owner.cookie())
+                        .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.changeSeq").value(purge.changeSeq()))
+                .andExpect(jsonPath("$.data.status").value(0));
+        mvc.perform(get(failedCleanups).cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(0));
+        KnowledgeSyncService.Claim retry = sync.claim(1).claims().getFirst();
+        assertThat(retry.sourceId()).isEqualTo(id);
+        assertThat(retry.action()).isEqualTo(KnowledgeSyncAction.PURGE.code());
+        assertThat(retry.attemptCount()).isEqualTo(1);
+        sync.complete(retry.queueId(), lease(retry), 0);
+        mvc.perform(post(prefix + "/documents/{id}/retry", id).cookie(owner.cookie())
+                        .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf()))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("SOURCE_NOT_QUEUED"));
+    }
+
+    @Test
+    void visibilityRejectsNumbersAndStringifiedOrdinals() throws Exception {
+        BlogVo draft = create("visibility-enum", "Restricted", "# Formal", false);
+        BlogVo restricted = blogs.transition(draft.id(), new BlogRevisionRequest(draft.revision(),
+                requestId(), 3, true, null, null), BlogAction.PUBLISH);
+        AdminSession owner = loginKnowledgeOwner();
+
+        String path = "/api/v1/admin/knowledge/documents/{id}";
+        for (String value : List.of("0", "1", "2", "\"0\"", "\"l1\"")) {
+            String body = """
+                    {"revision":%d,"requestId":"%s","visibilityLevel":%s}
+                    """.formatted(restricted.revision(), requestId(), value);
+            mvc.perform(patch(path + "/visibility", restricted.documentId()).cookie(owner.cookie())
+                            .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf())
+                            .contentType("application/json").content(body))
+                    .andExpect(status().isUnprocessableEntity());
+        }
+        mvc.perform(get(path, restricted.documentId()).cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.visibilityLevel").value("L3"))
+                .andExpect(jsonPath("$.data.revision").value(restricted.revision()));
+        assertThat(sequence(restricted.documentId())).isNull();
+    }
+
+    @Test
+    void noOpVisibilityChangeReservesTheRequestIdAndSupportsReplay() throws Exception {
+        BlogVo published = transition(create("visibility-replay", "Same level", "# Formal", false), BlogAction.PUBLISH);
+        AdminSession owner = loginKnowledgeOwner();
+        String path = "/api/v1/admin/knowledge/documents/{id}";
+        String requestId = requestId();
+        String body = """
+                {"revision":%d,"requestId":"%s","visibilityLevel":"L1"}
+                """.formatted(published.revision(), requestId);
+        for (int submission = 0; submission < 2; submission++) {
+            mvc.perform(patch(path + "/visibility", published.documentId()).cookie(owner.cookie())
+                            .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf())
+                            .contentType("application/json").content(body))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.revision").value(published.revision() + 1));
+        }
+        mvc.perform(patch(path + "/visibility", published.documentId()).cookie(owner.cookie())
+                        .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf())
+                        .contentType("application/json").content(body.replace("L1", "L3")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("REQUEST_ID_CONFLICT"));
+        mvc.perform(get(path, published.documentId()).cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.visibilityLevel").value("L1"));
+        assertThat(sequence(published.documentId())).isEqualTo(1);
+    }
+
+    private AdminSession loginKnowledgeOwner() throws Exception {
+        identity.close();
+        identity = null;
+        String password = "knowledge-tests-only-password";
+        jdbc.update("UPDATE user_account SET username = 'knowledge-owner', password_hash = ?, status = ? WHERE id = ?",
+                passwords.encode(password), AccountStatus.ENABLED.code(), account);
+        return loginForKnowledge("knowledge-owner", password);
+    }
+
+    @Test
     void blogPropertiesCanRescheduleAPendingBuildAndRequestPurgeWhenDisabled() {
         BlogVo published = transition(create("knowledge-options", "Settings", "# Formal", false), BlogAction.PUBLISH);
         long id = documentId(published);
@@ -335,7 +483,8 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     }
 
     private AdminSession loginForKnowledge(String username, String password) throws Exception {
-        var response = mvc.perform(post(AuthConstants.AUTH_SESSION_PATH).with(LoginTestClient.newClientAddress())
+        MockHttpServletResponse response = mvc.perform(
+                        post(AuthConstants.AUTH_SESSION_PATH).with(LoginTestClient.newClientAddress())
                         .header("Origin", "https://test.example")
                         .contentType("application/json")
                         .content(LoginTestClient.encryptedLoginBody(json, username, password)))

@@ -1,5 +1,6 @@
 package dev.amai.portfolio.knowledge.service;
 
+import dev.amai.portfolio.common.PageRequest;
 import dev.amai.portfolio.common.PageVO;
 import dev.amai.portfolio.document.api.DocumentPublicationOptions;
 import dev.amai.portfolio.document.api.DocumentService;
@@ -8,6 +9,7 @@ import dev.amai.portfolio.knowledge.api.KnowledgeSyncStatus;
 import dev.amai.portfolio.knowledge.entity.request.KnowledgeDocumentListRequest;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.DocumentCounts;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.DocumentIndex;
+import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.FailedCleanup;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.QueueCount;
 import dev.amai.portfolio.knowledge.mapper.KnowledgeAdminMapper;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
@@ -86,8 +88,25 @@ public class KnowledgeAdminService {
     }
 
     /**
+     * 为已授权的 OWNER 读取需要手动处理的清理任务。
+     *
+     * @param request 已校验的分页参数，例如 page=1 且 size=12
+     * @return 同一数据库快照中的实际计数与分页记录，超出范围时返回空页
+     */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public PageVO<FailedCleanup> failedCleanups(PageRequest request) {
+        int page = request.getPage();
+        int size = request.sizeOrDefault();
+        long total = knowledgeAdminMapper.countFailedCleanups();
+        long offset = (long) (page - 1) * size;
+        List<FailedCleanup> cleanups = offset < total ? knowledgeAdminMapper.failedCleanups(offset, size) : List.of();
+        return new PageVO<>(page, size, total, cleanups);
+    }
+
+    /**
      * 修改指定文档的可见性，例如将等级设为 L2，同时同步当前索引资格。
      * revision 与 requestId 遵循统一文档写契约，过期修订或不同载荷的同请求 ID 会返回冲突。
+     * 接受的新请求会登记请求标识并推进修订，即使所选等级原样保留。
      */
     @Transactional
     public Visibility visibility(long id, long revision, String requestId, DocumentVisibilityLevel visibility) {
@@ -95,16 +114,16 @@ public class KnowledgeAdminService {
         String requestHash = visibilityFingerprint(visibility);
         boolean apply = documentService.beginWrite(id, revision, requestId, requestHash);
 
-        // 2. 让文档服务应用权限及索引目标变更，与队列写入一同提交。
         if (!apply) {
             return new Visibility(id, document(id).revision(), visibility);
         }
-        if (documentService.changePublication(id, null,
-                new DocumentPublicationOptions(visibility.code(), null, null, false))) {
-            documentService.recordWrite(id, requestId, requestHash);
-            return new Visibility(id, revision + 1, visibility);
-        }
-        return new Visibility(id, revision, visibility);
+        // 2. 应用确有变化的权限及索引目标，与文档写登记一起提交。
+        documentService.changePublication(id, null,
+                new DocumentPublicationOptions(visibility.code(), null, null, false));
+
+        // 3. 在同一文档锁内记录已接受的指令，防止成功后用同一标识提交另一等级。
+        documentService.recordWrite(id, requestId, requestHash);
+        return new Visibility(id, revision + 1, visibility);
     }
 
     private String visibilityFingerprint(DocumentVisibilityLevel visibility) {

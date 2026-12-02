@@ -5,6 +5,13 @@
         d.publish_status = 1 AND d.visibility_level IN (1, 2) AND d.ai_index_enabled
     </sql>
 
+    <sql id="failureReason">
+        CASE q.last_error
+            WHEN 1 THEN 'TRANSPORT' WHEN 2 THEN 'VENDOR'
+            WHEN 3 THEN 'PROJECTION' WHEN 4 THEN 'LEASE_TIMEOUT'
+        END
+    </sql>
+
     <sql id="filteredDocuments">
         WITH document_metadata AS (
             SELECT d.id, b.id AS blog_id, b.slug, d.revision, d.publish_status, d.visibility_level,
@@ -48,10 +55,7 @@
                        WHEN q.action = 1 AND q.status = 3 THEN 'SYNCED'
                        ELSE 'NOT_QUEUED'
                    END AS index_status,
-                   CASE q.last_error
-                       WHEN 1 THEN 'TRANSPORT' WHEN 2 THEN 'VENDOR'
-                       WHEN 3 THEN 'PROJECTION' WHEN 4 THEN 'LEASE_TIMEOUT'
-                   END AS failure_reason,
+                   <include refid="failureReason"/> AS failure_reason,
                    greatest(d.updated_at AT TIME ZONE 'UTC', q.updated_at) AS index_updated_at
             FROM document_metadata d
             LEFT JOIN knowledge_source_sync_queue q ON q.source_type = 1 AND q.source_id = d.id
@@ -114,5 +118,27 @@
         FROM knowledge_source_sync_queue
         WHERE source_type = 1
         GROUP BY knowledge_source_sync_queue.status
+    </select>
+
+    <sql id="failedCleanupFilter">
+        q.source_type = 1 AND q.status = 4 AND q.action IN (2, 3)
+    </sql>
+
+    <select id="failedCleanups" resultType="dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView$FailedCleanup">
+        SELECT q.source_id, 'DOCUMENT' AS source_type,
+               CASE q.action WHEN 2 THEN 'WITHDRAW' WHEN 3 THEN 'PURGE' END AS action,
+               d.id IS NULL AS source_deleted, <include refid="failureReason"/> AS failure_reason,
+               q.attempt_count, q.updated_at
+        FROM knowledge_source_sync_queue q
+        LEFT JOIN document d ON d.id = q.source_id
+        WHERE <include refid="failedCleanupFilter"/>
+        ORDER BY q.updated_at DESC, q.id DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="countFailedCleanups" resultType="long">
+        SELECT count(*)
+        FROM knowledge_source_sync_queue q
+        WHERE <include refid="failedCleanupFilter"/>
     </select>
 </mapper>

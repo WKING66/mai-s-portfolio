@@ -436,6 +436,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     /**
      * 按来源行、队列行的顺序在一个事务内取锁并安排手动重试。
      * 目标已变化时登记新序号；目标未变化时仅允许终止任务重排并重置尝试次数。
+     * 文档永久删除后，仍可用原文档 ID 重试保留在队列中的彻底清理任务。
      *
      * @param id 源记录 ID
      * @return 重新进入待处理状态的序号及到期时间
@@ -446,6 +447,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
     public Retry retry(long id) {
         // 1. 与来源写入采用相同的锁顺序，避免并发重试读到不一致的目标。
         KnowledgeSourceType sourceType = knowledgeSource.sourceType();
+        // 文档行不存在时仍锁定队列行，失败的彻底清理仍由该行持有。
         knowledgeSource.lock(id);
         KnowledgeSyncQueueDO queueRow = knowledgeQueueMapper.lockSource(sourceType.code(), id);
         if (queueRow == null) {
