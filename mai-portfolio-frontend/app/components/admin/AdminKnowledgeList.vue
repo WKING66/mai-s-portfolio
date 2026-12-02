@@ -8,6 +8,7 @@ import type {
 import type {
   KnowledgeBlogAction,
   KnowledgeIndexStatusFilter,
+  KnowledgePublishStatusFilter,
   KnowledgeVisibilityFilter,
 } from '../../composables/useAdminKnowledge'
 import { ADMIN_KEYWORD_MAX_LENGTH, ADMIN_PATHS } from '../../constants/admin'
@@ -17,6 +18,7 @@ import {
   KNOWLEDGE_FAILURE_REASON_LABELS,
   KNOWLEDGE_INDEX_STATUS_FILTERS,
   KNOWLEDGE_INDEX_STATUS_META,
+  KNOWLEDGE_PUBLISH_STATUS_FILTERS,
   KNOWLEDGE_VISIBILITY_FILTERS,
   KNOWLEDGE_VISIBILITY_OPTIONS,
 } from '../../utils/knowledge/presentation'
@@ -32,6 +34,7 @@ const props = defineProps<{
   error: string
   pageSize: number
   keyword: string
+  publishStatusFilter: KnowledgePublishStatusFilter
   visibilityFilter: KnowledgeVisibilityFilter
   indexStatusFilter: KnowledgeIndexStatusFilter
   updatingVisibilityIds: number[]
@@ -43,6 +46,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:keyword': [value: string]
+  'update:publishStatusFilter': [value: KnowledgePublishStatusFilter]
   'update:visibilityFilter': [value: KnowledgeVisibilityFilter]
   'update:indexStatusFilter': [value: KnowledgeIndexStatusFilter]
   search: []
@@ -57,6 +61,7 @@ const emit = defineEmits<{
   backToOverview: []
 }>()
 
+const publishStatusFilterItems = KNOWLEDGE_PUBLISH_STATUS_FILTERS.map((item) => ({ ...item }))
 const visibilityFilterItems = KNOWLEDGE_VISIBILITY_FILTERS.map((item) => ({ ...item }))
 const statusFilterItems = KNOWLEDGE_INDEX_STATUS_FILTERS.map((item) => ({ ...item }))
 const inlineVisibilityItems = KNOWLEDGE_VISIBILITY_OPTIONS.map((item) => ({
@@ -105,6 +110,12 @@ function handleVisibilityChange(doc: KnowledgeDocumentIndex, value: unknown) {
   }
 }
 
+function handlePublishStatusFilterChange(value: unknown) {
+  if (value === 'ALL' || value === 'UNPUBLISHED' || value === 'PUBLISHED' || value === 'OFFLINE') {
+    emit('update:publishStatusFilter', value)
+  }
+}
+
 function handleVisibilityFilterChange(value: unknown) {
   if (value === 'ALL' || value === 'L1' || value === 'L2' || value === 'L3') {
     emit('update:visibilityFilter', value)
@@ -132,7 +143,14 @@ function handleIndexStatusFilterChange(value: unknown) {
   <section class="admin-list flex flex-col gap-4" aria-label="文档索引管理列表">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0">
-        <h2 class="text-base font-semibold text-highlighted">文档索引列表</h2>
+        <h2
+          id="knowledge-list-heading"
+          data-section-heading="list"
+          tabindex="-1"
+          class="text-base font-semibold text-highlighted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+        >
+          文档索引列表
+        </h2>
         <p class="mt-0.5 text-xs text-muted">
           统一管理博客文章的新建、导入、发布、上下架与删除，并快捷调整可见等级、重试失败索引或修改属性策略。
         </p>
@@ -190,6 +208,14 @@ function handleIndexStatusFilterChange(value: unknown) {
         @update:model-value="emit('update:keyword', $event)"
       />
       <USelect
+        :model-value="publishStatusFilter"
+        :items="publishStatusFilterItems"
+        aria-label="按发布状态筛选"
+        :disabled="pending"
+        class="w-36"
+        @update:model-value="handlePublishStatusFilterChange"
+      />
+      <USelect
         :model-value="visibilityFilter"
         :items="visibilityFilterItems"
         aria-label="按可见等级筛选"
@@ -241,6 +267,7 @@ function handleIndexStatusFilterChange(value: unknown) {
           class="w-full"
           :data="result?.items ?? []"
           :columns="columns"
+          :get-row-id="(row) => String(row.id)"
           :ui="{
             root: 'min-w-full overflow-visible',
             th: 'px-4 py-3 text-xs text-muted',

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue'
+
 const props = withDefaults(
   defineProps<{
     label: string
@@ -9,17 +11,49 @@ const props = withDefaults(
     pending?: boolean
     disabled?: boolean
     destructive?: boolean
+    /** 目标对象身份或修订键；变化时自动关闭已打开的确认弹层并清空残留错误。 */
+    resetKey?: string | number
     action: () => Promise<boolean>
   }>(),
-  { pending: false, disabled: false, destructive: false, icon: undefined, disabledReason: '' },
+  {
+    pending: false,
+    disabled: false,
+    destructive: false,
+    icon: undefined,
+    disabledReason: '',
+    resetKey: undefined,
+  },
 )
 const open = ref(false)
 const error = ref('')
 const confirming = ref(false)
+
+function close() {
+  open.value = false
+  error.value = ''
+}
+
+watch(
+  () => props.resetKey,
+  (next, previous) => {
+    if (previous !== undefined && next !== previous) {
+      close()
+    }
+  },
+  { flush: 'sync' },
+)
+
+watch(open, (isOpen) => {
+  if (!isOpen) {
+    error.value = ''
+  }
+})
+
 async function confirm() {
   if (confirming.value || props.pending || props.disabled) {
     return
   }
+  const submittedKey = props.resetKey
   confirming.value = true
   error.value = ''
   try {
@@ -27,11 +61,15 @@ async function confirm() {
       open.value = false
     }
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : '操作未完成，请重试。'
+    if (props.resetKey === submittedKey) {
+      error.value = cause instanceof Error ? cause.message : '操作未完成，请重试。'
+    }
   } finally {
     confirming.value = false
   }
 }
+
+defineExpose({ open, error, close, confirm })
 </script>
 <template>
   <UPopover

@@ -119,6 +119,7 @@ describe('知识索引管理 API 封装', () => {
       page: 1,
       size: 10,
       keyword: '  rag  ',
+      publishStatus: 'OFFLINE',
       visibilityLevel: 'L2',
       indexStatus: 'FAILED',
     })
@@ -130,6 +131,7 @@ describe('知识索引管理 API 封装', () => {
           page: 1,
           size: 10,
           keyword: 'rag',
+          publishStatus: 'OFFLINE',
           visibilityLevel: 'L2',
           indexStatus: 'FAILED',
         },

@@ -25,6 +25,10 @@ const emit = defineEmits<{
 const docLabel = computed(() => props.doc.title || '未命名文档')
 const canRestore = computed(() => props.doc.status === 'OFFLINE' && Boolean(props.doc.hasPublished))
 const deletionBlocker = computed(() => blogDeletionBlocker(props.doc))
+/** 绑定当前行文档身份与修订号，列表刷新或修订变化时自动关闭陈旧确认弹层。 */
+const confirmTargetKey = computed(
+  () => `${props.doc.id}:${props.doc.blogId ?? 'none'}:${props.doc.revision}`,
+)
 </script>
 
 <template>
@@ -71,6 +75,7 @@ const deletionBlocker = computed(() => blogDeletionBlocker(props.doc))
         label="发布草稿"
         title="发布已保存草稿？"
         description="将已保存的草稿作为公开正文，请确认内容和资源已经准备完成。"
+        :reset-key="confirmTargetKey"
         :pending="pending"
         :action="() => transitionBlog(doc, 'publish')"
       />
@@ -79,6 +84,7 @@ const deletionBlocker = computed(() => blogDeletionBlocker(props.doc))
         label="上架"
         title="恢复上架文章？"
         description="恢复最近一次正式发布的公开正文并重新开放访问；若仍有工作草稿，草稿修改不会被发布。"
+        :reset-key="confirmTargetKey"
         :pending="pending"
         :action="() => transitionBlog(doc, 'restore')"
       />
@@ -87,6 +93,7 @@ const deletionBlocker = computed(() => blogDeletionBlocker(props.doc))
         label="下架"
         title="下架文章？"
         description="关闭公开入口并撤回 AI 检索授权，保留正式正文和工作草稿。"
+        :reset-key="confirmTargetKey"
         :pending="pending"
         :action="() => transitionBlog(doc, 'unpublish')"
       />
@@ -96,6 +103,7 @@ const deletionBlocker = computed(() => blogDeletionBlocker(props.doc))
         destructive
         :title="`删除文章「${docLabel}」？`"
         description="将永久删除整篇文章及草稿和关联关系，无法恢复；共享图片与附件文件会保留。"
+        :reset-key="confirmTargetKey"
         :pending="pending"
         :disabled="Boolean(deletionBlocker)"
         :disabled-reason="deletionBlocker"

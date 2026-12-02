@@ -117,6 +117,7 @@ export interface KnowledgeDocumentQuery {
   page?: number
   size?: number
   keyword?: string
+  publishStatus?: KnowledgeDocumentStatus
   visibilityLevel?: KnowledgeVisibilityLevel
   indexStatus?: KnowledgeIndexStatus
 }
@@ -243,6 +244,7 @@ export function createKnowledgeAdminApi(
       page = 1,
       size = 10,
       keyword = '',
+      publishStatus,
       visibilityLevel,
       indexStatus,
     }: KnowledgeDocumentQuery = {}) => {
@@ -254,6 +256,7 @@ export function createKnowledgeAdminApi(
             page,
             size,
             ...(trimmedKeyword ? { keyword: trimmedKeyword } : {}),
+            ...(publishStatus ? { publishStatus } : {}),
             ...(visibilityLevel ? { visibilityLevel } : {}),
             ...(indexStatus ? { indexStatus } : {}),
           },

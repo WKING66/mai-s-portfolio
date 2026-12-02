@@ -69,7 +69,7 @@ function received(post: Blog, scope: BlogSaveScope) {
   if (scope === 'properties' || scope === 'create') {
     metadata.value = {
       ...metadata.value,
-      title: post.title,
+      title: post.title ?? '',
       slug: post.slug ?? '',
       summary: post.summary,
       tagIds: post.tags.map((tag) => tag.id),
@@ -348,7 +348,7 @@ onBeforeUnmount(() => {
                 session?.busy.value ||
                 session?.conflicted.value ||
                 !savedPost.resourcesReady ||
-                !savedPost.title.trim() ||
+                !(savedPost.title ?? '').trim() ||
                 !savedPost.slug ||
                 !savedPost.content.trim()
               "
@@ -357,7 +357,7 @@ onBeforeUnmount(() => {
             >
             <UDropdownMenu
               :items="[
-                { label: '返回文章列表', to: ADMIN_PATHS.knowledge },
+                { label: '返回文章列表', to: `${ADMIN_PATHS.knowledge}#knowledge-list` },
                 {
                   label: '查看公开文章',
                   to: savedPost?.status === 'PUBLISHED' ? '/blog/' + savedPost.slug : undefined,

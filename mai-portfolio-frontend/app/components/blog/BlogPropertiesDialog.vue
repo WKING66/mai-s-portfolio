@@ -88,7 +88,7 @@ function accept() {
     return
   }
   Object.assign(fields, {
-    title: post.title,
+    title: post.title ?? '',
     slug: post.slug ?? '',
     summary: post.summary,
     tagIds: post.tags.map((tag) => tag.id),

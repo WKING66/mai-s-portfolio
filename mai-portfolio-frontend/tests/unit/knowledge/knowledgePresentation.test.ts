@@ -9,6 +9,7 @@ import {
   KNOWLEDGE_CLEANUP_ACTION_META,
   KNOWLEDGE_FAILURE_REASON_LABELS,
   KNOWLEDGE_INDEX_STATUS_META,
+  KNOWLEDGE_PUBLISH_STATUS_FILTERS,
   KNOWLEDGE_QUEUE_STATUS_ORDER,
   KNOWLEDGE_VECTOR_STATUS_META,
   resolveVectorStatusPresentation,
@@ -35,6 +36,7 @@ describe('知识索引展示映射与属性策略规则', () => {
   it('所有状态、清理动作、失败原因与向量状态均提供可读中文标签，不暴露代码标识符', () => {
     const allLabels = [
       ...Object.values(KNOWLEDGE_INDEX_STATUS_META).map((item) => item.label),
+      ...KNOWLEDGE_PUBLISH_STATUS_FILTERS.map((item) => item.label),
       ...Object.values(KNOWLEDGE_CLEANUP_ACTION_META).map((item) => item.label),
       ...Object.values(KNOWLEDGE_FAILURE_REASON_LABELS),
       ...KNOWLEDGE_QUEUE_STATUS_ORDER.map((item) => item.label),
@@ -44,6 +46,12 @@ describe('知识索引展示映射与属性策略规则', () => {
       expect(label.trim().length).toBeGreaterThan(0)
       expect(label).not.toMatch(/[A-Z_]{4,}/)
     }
+    expect(KNOWLEDGE_PUBLISH_STATUS_FILTERS.map((item) => item.value)).toEqual([
+      'ALL',
+      'UNPUBLISHED',
+      'PUBLISHED',
+      'OFFLINE',
+    ])
   })
 
   it('向量状态为可用时区分首选空间可用与备用空间承接文案', () => {

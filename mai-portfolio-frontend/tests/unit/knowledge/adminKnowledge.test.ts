@@ -318,9 +318,10 @@ describe('知识与索引管理状态协调', () => {
     expect(knowledge.documentsPage.value?.items).toEqual([firstPageDoc])
   })
 
-  it('按关键词、可见等级与索引状态提交查询，支持分页尺寸切换与重置筛选', async () => {
+  it('按关键词、发布状态、可见等级与索引状态提交查询，支持分页尺寸切换与重置筛选', async () => {
     const knowledge = useAdminKnowledge()
     knowledge.keyword.value = '  检索  '
+    knowledge.publishStatusFilter.value = 'OFFLINE'
     knowledge.visibilityFilter.value = 'L1'
     knowledge.indexStatusFilter.value = 'FAILED'
 
@@ -329,6 +330,7 @@ describe('知识与索引管理状态协调', () => {
       page: 1,
       size: 10,
       keyword: '检索',
+      publishStatus: 'OFFLINE',
       visibilityLevel: 'L1',
       indexStatus: 'FAILED',
     })
@@ -338,12 +340,14 @@ describe('知识与索引管理状态协调', () => {
       page: 1,
       size: 20,
       keyword: '检索',
+      publishStatus: 'OFFLINE',
       visibilityLevel: 'L1',
       indexStatus: 'FAILED',
     })
 
     await knowledge.clearFilters()
     expect(knowledge.keyword.value).toBe('')
+    expect(knowledge.publishStatusFilter.value).toBe('ALL')
     expect(knowledge.visibilityFilter.value).toBe('ALL')
     expect(knowledge.indexStatusFilter.value).toBe('ALL')
     expect(api.documents).toHaveBeenLastCalledWith({
@@ -506,6 +510,15 @@ describe('知识与索引管理状态协调', () => {
     await expect(knowledge.transitionBlog(draftDoc, 'publish')).rejects.toThrow('未就绪资源')
     expect(blogApi.transition).not.toHaveBeenCalled()
 
+    // 空标题（title: null）草稿发布应返回明确中文校验提示，不得抛出 TypeError
+    blogApi.get.mockResolvedValueOnce(
+      sampleBlog({ revision: 4, hasDraft: true, resourcesReady: true, title: null }),
+    )
+    await expect(knowledge.transitionBlog(draftDoc, 'publish')).rejects.toThrow(
+      '请先保存完整的标题、文章地址和正文',
+    )
+    expect(blogApi.transition).not.toHaveBeenCalled()
+
     // 不确定网络失败后重试必须复用同一幂等 requestId
     const offlineDoc = sampleDoc({ status: 'OFFLINE', hasPublished: true, revision: 4 })
     blogApi.get.mockResolvedValueOnce(
@@ -532,14 +545,18 @@ describe('知识与索引管理状态协调', () => {
     ).rejects.toThrow('工作草稿')
     expect(blogApi.remove).not.toHaveBeenCalled()
 
-    // 停留在第 2 页且仅剩 1 条可删记录，删除成功后自动回退到第 1 页并刷新总览
+    // 停留在第 2 页且仅剩 1 条可删记录，删除成功后由统一分页加载回退到第 1 页并刷新总览
     const removableDoc = sampleDoc({
       status: 'OFFLINE',
       hasPublished: true,
       hasDraft: false,
       revision: 4,
     })
-    api.documents.mockResolvedValueOnce({ page: 2, size: 10, total: 11, items: [removableDoc] })
+    const remainingFirstPageDoc = sampleDoc({ id: 201, blogId: 22 })
+    api.documents
+      .mockResolvedValueOnce({ page: 2, size: 10, total: 11, items: [removableDoc] })
+      .mockResolvedValueOnce({ page: 2, size: 10, total: 10, items: [] })
+      .mockResolvedValueOnce({ page: 1, size: 10, total: 10, items: [remainingFirstPageDoc] })
     await knowledge.loadDocuments(2)
 
     expect(await knowledge.removeBlog(removableDoc)).toBe(true)
@@ -548,9 +565,57 @@ describe('知识与索引管理状态协调', () => {
       requestId: expect.stringMatching(/^[a-f0-9-]{36}$/),
     })
     expect(api.documents).toHaveBeenLastCalledWith({ page: 1, size: 10, keyword: '' })
+    expect(knowledge.page.value).toBe(1)
+    expect(knowledge.documentsPage.value?.items).toEqual([remainingFirstPageDoc])
     expect(api.overview).toHaveBeenCalledTimes(1)
     expect(api.failedCleanups).toHaveBeenCalledTimes(1)
     expect(feedback.success).toHaveBeenCalledWith('文章已删除。')
+  })
+
+  it('第 3 页发起延迟删除期间用户触发无结果新筛选回到第 1 页，删除返回后保持第 1 页共 0 条不被覆盖', async () => {
+    const knowledge = useAdminKnowledge()
+    const page3Doc = sampleDoc({
+      id: 303,
+      blogId: 33,
+      status: 'OFFLINE',
+      hasPublished: true,
+      hasDraft: false,
+      revision: 7,
+    })
+
+    // 1. 停留在第 3 页且仅剩 1 条记录
+    api.documents.mockResolvedValueOnce({ page: 3, size: 10, total: 21, items: [page3Doc] })
+    await knowledge.loadDocuments(3)
+    expect(knowledge.page.value).toBe(3)
+
+    // 2. 发起延迟删除
+    let resolveRemove!: () => void
+    blogApi.remove.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        resolveRemove = resolve
+      }),
+    )
+    const removePromise = knowledge.removeBlog(page3Doc)
+
+    // 3. 删除等待期间，用户输入无匹配关键词筛选并回到第 1 页（共 0 条）
+    api.documents.mockResolvedValueOnce({ page: 1, size: 10, total: 0, items: [] })
+    knowledge.keyword.value = '不存在的文章关键词'
+    await knowledge.search()
+    expect(knowledge.page.value).toBe(1)
+    expect(knowledge.documentsPage.value).toEqual({ page: 1, size: 10, total: 0, items: [] })
+
+    // 4. 删除完成：必须按当前最新筛选与第 1 页刷新，不得回退覆盖成旧的第 2/3 页
+    api.documents.mockResolvedValueOnce({ page: 1, size: 10, total: 0, items: [] })
+    resolveRemove()
+    expect(await removePromise).toBe(true)
+
+    expect(api.documents).toHaveBeenLastCalledWith({
+      page: 1,
+      size: 10,
+      keyword: '不存在的文章关键词',
+    })
+    expect(knowledge.page.value).toBe(1)
+    expect(knowledge.documentsPage.value).toEqual({ page: 1, size: 10, total: 0, items: [] })
   })
 
   it('删除遇到不确定网络错误时保留幂等键，并兼容未返回 hasPublished 的已下架文档禁删规则', async () => {

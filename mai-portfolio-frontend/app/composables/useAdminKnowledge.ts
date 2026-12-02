@@ -6,6 +6,7 @@ import {
   type KnowledgeDashboard,
   type KnowledgeDocumentIndex,
   type KnowledgeDocumentPage,
+  type KnowledgeDocumentStatus,
   type KnowledgeFailedCleanup,
   type KnowledgeFailedCleanupPage,
   type KnowledgeIndexStatus,
@@ -21,6 +22,7 @@ import { visibilityOptionByLevel } from '../utils/knowledge/presentation'
 import { useFeedback } from './useFeedback'
 
 export type KnowledgeWorkspaceSection = 'overview' | 'list'
+export type KnowledgePublishStatusFilter = 'ALL' | KnowledgeDocumentStatus
 export type KnowledgeVisibilityFilter = 'ALL' | KnowledgeVisibilityLevel
 export type KnowledgeIndexStatusFilter = 'ALL' | KnowledgeIndexStatus
 export type KnowledgeBlogAction = 'publish' | 'restore' | 'unpublish'
@@ -82,6 +84,8 @@ export function useAdminKnowledge() {
 
   const keyword = ref('')
   const appliedKeyword = ref('')
+  const publishStatusFilter = ref<KnowledgePublishStatusFilter>('ALL')
+  const appliedPublishStatus = ref<KnowledgePublishStatusFilter>('ALL')
   const visibilityFilter = ref<KnowledgeVisibilityFilter>('ALL')
   const appliedVisibility = ref<KnowledgeVisibilityFilter>('ALL')
   const indexStatusFilter = ref<KnowledgeIndexStatusFilter>('ALL')
@@ -230,6 +234,9 @@ export function useAdminKnowledge() {
       const baseQuery = {
         size: pageSize.value,
         keyword: appliedKeyword.value,
+        ...(appliedPublishStatus.value === 'ALL'
+          ? {}
+          : { publishStatus: appliedPublishStatus.value }),
         ...(appliedVisibility.value === 'ALL' ? {} : { visibilityLevel: appliedVisibility.value }),
         ...(appliedIndexStatus.value === 'ALL' ? {} : { indexStatus: appliedIndexStatus.value }),
       }
@@ -240,8 +247,8 @@ export function useAdminKnowledge() {
       if (current !== listGeneration) {
         return
       }
-      // 筛选结果缩减导致当前页落空且仍有数据时，回退重拉一次尾页保持列表可见。
-      if (result.items.length === 0 && result.total > 0 && nextPage > FIRST_PAGE) {
+      // 删除或筛选结果缩减导致当前页落空或页码越界时，统一回退重拉一次最后一页非空页。
+      if (result.total > 0 && nextPage > FIRST_PAGE) {
         const lastPage = Math.max(FIRST_PAGE, Math.ceil(result.total / pageSize.value))
         if (lastPage < nextPage) {
           page.value = lastPage
@@ -253,6 +260,9 @@ export function useAdminKnowledge() {
             return
           }
         }
+      } else if (result.total === 0 && nextPage > FIRST_PAGE) {
+        page.value = FIRST_PAGE
+        result = { ...result, page: FIRST_PAGE }
       }
       documentsPage.value = result
       for (const [blogId, deletion] of blogDeletions) {
@@ -295,6 +305,7 @@ export function useAdminKnowledge() {
   async function search() {
     keyword.value = keyword.value.trim()
     appliedKeyword.value = keyword.value
+    appliedPublishStatus.value = publishStatusFilter.value
     appliedVisibility.value = visibilityFilter.value
     appliedIndexStatus.value = indexStatusFilter.value
     await loadDocuments(FIRST_PAGE)
@@ -302,9 +313,11 @@ export function useAdminKnowledge() {
 
   async function clearFilters() {
     keyword.value = ''
+    publishStatusFilter.value = 'ALL'
     visibilityFilter.value = 'ALL'
     indexStatusFilter.value = 'ALL'
     appliedKeyword.value = ''
+    appliedPublishStatus.value = 'ALL'
     appliedVisibility.value = 'ALL'
     appliedIndexStatus.value = 'ALL'
     await loadDocuments(FIRST_PAGE)
@@ -491,7 +504,7 @@ export function useAdminKnowledge() {
           action === 'publish' &&
           (!post.hasDraft ||
             !post.resourcesReady ||
-            !post.title.trim() ||
+            !(post.title ?? '').trim() ||
             !post.slug ||
             !post.content.trim())
         ) {
@@ -528,10 +541,6 @@ export function useAdminKnowledge() {
       throw new Error(blocker)
     }
     const blogId = doc.blogId
-    const targetPage =
-      documentsPage.value?.items.length === 1 && page.value > FIRST_PAGE
-        ? page.value - 1
-        : page.value
     const previous = blogDeletions.get(blogId)
     const body =
       previous?.revision === doc.revision
@@ -557,7 +566,7 @@ export function useAdminKnowledge() {
     } finally {
       removeId(mutatingBlogIds, doc.id)
     }
-    page.value = targetPage
+    // 按当前最新筛选与当前页刷新；若当前页落空或越界，由 loadDocuments 统一回退到最后一页非空页。
     await refreshAll()
     return true
   }
@@ -582,6 +591,7 @@ export function useAdminKnowledge() {
     page,
     pageSize,
     keyword,
+    publishStatusFilter,
     visibilityFilter,
     indexStatusFilter,
     updatingVisibilityIds,

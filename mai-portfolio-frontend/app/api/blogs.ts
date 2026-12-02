@@ -34,7 +34,7 @@ export interface BlogTag {
 export interface BlogCard {
   id: number
   slug: string | null
-  title: string
+  title: string | null
   summary: string
   status: 'DRAFT' | 'PUBLISHED'
   revision: number | null

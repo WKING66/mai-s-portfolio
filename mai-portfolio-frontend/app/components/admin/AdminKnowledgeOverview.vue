@@ -128,7 +128,15 @@ function queueCountFor(key: (typeof KNOWLEDGE_QUEUE_STATUS_ORDER)[number]['key']
 </script>
 
 <template>
-  <section class="flex flex-col gap-4" aria-label="知识索引总览">
+  <section class="flex flex-col gap-4" aria-labelledby="knowledge-overview-heading">
+    <h2
+      id="knowledge-overview-heading"
+      data-section-heading="overview"
+      tabindex="-1"
+      class="sr-only"
+    >
+      索引总览
+    </h2>
     <UAlert
       v-if="error"
       color="error"

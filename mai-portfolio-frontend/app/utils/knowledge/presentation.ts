@@ -85,6 +85,17 @@ export const KNOWLEDGE_BUILD_MODE_OPTIONS: readonly KnowledgeBuildModeOption[] =
   },
 ] as const
 
+/** 列表筛选：文档发布状态下拉项。 */
+export const KNOWLEDGE_PUBLISH_STATUS_FILTERS: readonly {
+  label: string
+  value: 'ALL' | KnowledgeDocumentStatus
+}[] = [
+  { label: '全部发布状态', value: 'ALL' },
+  { label: '未发布', value: 'UNPUBLISHED' },
+  { label: '已发布', value: 'PUBLISHED' },
+  { label: '已下架', value: 'OFFLINE' },
+] as const
+
 /** 列表筛选：可见等级下拉项。 */
 export const KNOWLEDGE_VISIBILITY_FILTERS: readonly {
   label: string

@@ -233,7 +233,7 @@ export function createBlogPersistence(
             const current = post.value
             if (
               !hasKnowledgeOptions &&
-              properties.title === current.title &&
+              properties.title === (current.title ?? '') &&
               properties.summary === current.summary &&
               properties.slug === (current.slug ?? '') &&
               properties.allowDownload === current.allowDownload &&

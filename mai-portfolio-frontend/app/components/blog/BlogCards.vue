@@ -14,7 +14,7 @@ const displayDate = useBlogDate()
       <p class="font-mono text-xs text-muted">
         {{ article.publishedAt ? displayDate(article.publishedAt) : '' }}
       </p>
-      <h3 class="mt-2 break-words text-xl font-semibold">{{ article.title }}</h3>
+      <h3 class="mt-2 break-words text-xl font-semibold">{{ article.title ?? '' }}</h3>
       <p class="mt-3 break-words leading-7 text-muted">{{ article.summary }}</p>
     </NuxtLink>
   </div>

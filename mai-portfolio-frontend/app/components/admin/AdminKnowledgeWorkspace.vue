@@ -1,17 +1,32 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
+import { useRoute } from '#app'
 import {
   useAdminKnowledge,
   type KnowledgeWorkspaceSection,
 } from '../../composables/useAdminKnowledge'
+import {
+  computeWorkspaceActiveSection,
+  isListScrollTargetClamped,
+  KNOWLEDGE_WORKSPACE_SECTIONS,
+  resolveWorkspaceHashSection,
+  shouldScrollWorkspaceHashOnChange,
+  shouldScrollWorkspaceHashOnMount,
+} from '../../utils/knowledge/workspaceNavigation'
+import { SCROLL_SNAPSHOT_KEY } from '../../utils/site/scrollPosition'
+
+/** 记录已完成首屏滚动恢复判定的窗口实例，避免旧刷新快照干扰后续站内跳转。 */
+const initialLoadHandledWindows = new WeakSet<Window>()
 
 /**
- * 知识与索引工作台：采用页面级单层自然滚动，顶部吸顶分区栏实时同步当前视口分区，
+ * 知识与索引工作台：采用页面级单层自然滚动，顶部吸顶页内导航实时同步当前视口分区，
  * 并将知识索引总览、博客导入/属性编辑和文档生命周期列表统一在同一工作流内。
  */
 const emit = defineEmits<{
   sectionChange: [section: KnowledgeWorkspaceSection]
 }>()
+
+const route = useRoute()
 
 const {
   dashboard,
@@ -28,6 +43,7 @@ const {
   listError,
   pageSize,
   keyword,
+  publishStatusFilter,
   visibilityFilter,
   indexStatusFilter,
   updatingVisibilityIds,
@@ -56,8 +72,6 @@ const {
 const stickyBar = useTemplateRef<HTMLElement>('stickyBar')
 const overviewSection = useTemplateRef<HTMLElement>('overviewSection')
 const listSection = useTemplateRef<HTMLElement>('listSection')
-const overviewTab = useTemplateRef<HTMLButtonElement>('overviewTab')
-const listTab = useTemplateRef<HTMLButtonElement>('listTab')
 
 const activeSection = ref<KnowledgeWorkspaceSection>('overview')
 const stickyBarHeight = ref(56)
@@ -67,10 +81,13 @@ const importing = ref(false)
 const propertiesBlogId = ref<number | null>(null)
 
 let lockedSection: KnowledgeWorkspaceSection | null = null
+let clampedSection: KnowledgeWorkspaceSection | null = null
+let pendingInitialHashSection: KnowledgeWorkspaceSection | null = null
 let lockTimer: ReturnType<typeof setTimeout> | undefined
 let rafId: number | undefined
 let stickyObserver: ResizeObserver | undefined
 let sectionObserver: IntersectionObserver | undefined
+let disposed = false
 
 function setSection(section: KnowledgeWorkspaceSection) {
   if (activeSection.value !== section) {
@@ -97,24 +114,55 @@ function readStickyOffset(): number {
   return safeHeaderPx + barPx
 }
 
+function readListScrollMarginTop(): number {
+  const listEl = listSection.value
+  if (listEl) {
+    const marginPx = Number.parseFloat(getComputedStyle(listEl).scrollMarginTop)
+    if (Number.isFinite(marginPx) && marginPx > 0) {
+      return marginPx
+    }
+  }
+  return readStickyOffset() + 16
+}
+
+function readNavigationType(): string | undefined {
+  const entries = window.performance?.getEntriesByType?.('navigation')
+  const firstEntry = entries?.[0] as PerformanceNavigationTiming | undefined
+  return firstEntry?.type
+}
+
+function readSavedScrollSnapshot(): string | null {
+  try {
+    return window.sessionStorage.getItem(SCROLL_SNAPSHOT_KEY)
+  } catch {
+    return null
+  }
+}
+
+function focusSectionHeading(section: KnowledgeWorkspaceSection) {
+  const container = section === 'list' ? listSection.value : overviewSection.value
+  const heading = container?.querySelector<HTMLElement>('[data-section-heading]')
+  heading?.focus({ preventScroll: true })
+}
+
 function computeActiveSection(): KnowledgeWorkspaceSection {
   const listEl = listSection.value
   if (!listEl) {
     return 'overview'
   }
-  const listTop = listEl.getBoundingClientRect().top
-  const stickyOffset = readStickyOffset()
-  const activationLine = stickyOffset + Math.min(180, window.innerHeight * 0.22)
-  if (listTop <= activationLine) {
-    return 'list'
+  const scrollHeight = document.documentElement.scrollHeight
+  const maxScrollTop = Math.max(0, scrollHeight - window.innerHeight)
+  if (clampedSection === 'list' && maxScrollTop > 0 && window.scrollY < maxScrollTop - 24) {
+    clampedSection = null
   }
-  const nearBottom =
-    window.scrollY > 0 &&
-    window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 24
-  if (nearBottom && listTop < window.innerHeight * 0.8) {
-    return 'list'
-  }
-  return 'overview'
+  return computeWorkspaceActiveSection({
+    listTop: listEl.getBoundingClientRect().top,
+    stickyOffset: readStickyOffset(),
+    scrollY: window.scrollY,
+    innerHeight: window.innerHeight,
+    scrollHeight,
+    clampedSection,
+  })
 }
 
 function syncActiveSection() {
@@ -139,48 +187,64 @@ function scheduleSync() {
   })
 }
 
+function handleUserScrollIntent() {
+  clearScrollLock()
+  pendingInitialHashSection = null
+  const maxScrollTop = Math.max(0, document.documentElement.scrollHeight - window.innerHeight)
+  if (clampedSection === 'list' && maxScrollTop > 0 && window.scrollY < maxScrollTop - 24) {
+    clampedSection = null
+  }
+}
+
 function handleScrollEnd() {
   clearScrollLock()
   scheduleSync()
 }
 
-function scrollToSection(section: KnowledgeWorkspaceSection) {
+function scrollToSection(
+  section: KnowledgeWorkspaceSection,
+  options: { focusHeading?: boolean; instant?: boolean } = {},
+) {
   const target = section === 'list' ? listSection.value : overviewSection.value
   if (!target) {
     return
   }
   setSection(section)
+  if (section === 'list') {
+    clampedSection = isListScrollTargetClamped(
+      target.getBoundingClientRect().top,
+      readListScrollMarginTop(),
+      window.scrollY,
+      window.innerHeight,
+      document.documentElement.scrollHeight,
+    )
+      ? 'list'
+      : null
+  } else {
+    clampedSection = null
+  }
   const prefersReducedMotion =
     typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  if (prefersReducedMotion) {
+  if (options.instant || prefersReducedMotion) {
     clearScrollLock()
     target.scrollIntoView({ behavior: 'auto', block: 'start' })
-    return
-  }
-  clearScrollLock()
-  lockedSection = section
-  lockTimer = setTimeout(() => {
+  } else {
     clearScrollLock()
-    syncActiveSection()
-  }, 700)
-  target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    lockedSection = section
+    lockTimer = setTimeout(() => {
+      clearScrollLock()
+      syncActiveSection()
+    }, 700)
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+  if (options.focusHeading) {
+    focusSectionHeading(section)
+  }
 }
 
-function handleTabKeydown(event: KeyboardEvent, current: KnowledgeWorkspaceSection) {
-  let targetSection: KnowledgeWorkspaceSection | null = null
-  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
-    targetSection = current === 'overview' ? 'list' : 'overview'
-  } else if (event.key === 'Home') {
-    targetSection = 'overview'
-  } else if (event.key === 'End') {
-    targetSection = 'list'
-  }
-  if (!targetSection) {
-    return
-  }
-  event.preventDefault()
-  const nextTab = targetSection === 'overview' ? overviewTab.value : listTab.value
-  nextTab?.focus()
+function navigateToSection(section: KnowledgeWorkspaceSection) {
+  pendingInitialHashSection = null
+  scrollToSection(section, { focusHeading: true })
 }
 
 async function handleRefreshAll() {
@@ -198,6 +262,26 @@ async function handleRefreshAll() {
 async function handlePropertiesSaved() {
   await refreshAll()
 }
+
+watch(
+  () => route.hash,
+  (nextHash) => {
+    if (typeof window === 'undefined') {
+      return
+    }
+    const targetSection = resolveWorkspaceHashSection(nextHash)
+    if (!targetSection || !shouldScrollWorkspaceHashOnChange(nextHash, window.history.state)) {
+      scheduleSync()
+      return
+    }
+    pendingInitialHashSection = null
+    void nextTick(() => {
+      if (!disposed) {
+        scrollToSection(targetSection, { focusHeading: true })
+      }
+    })
+  },
+)
 
 defineExpose({
   activeSection,
@@ -231,14 +315,55 @@ onMounted(() => {
   window.addEventListener('scroll', scheduleSync, { passive: true })
   window.addEventListener('resize', scheduleSync, { passive: true })
   window.addEventListener('scrollend', handleScrollEnd, { passive: true })
-  window.addEventListener('wheel', clearScrollLock, { passive: true })
-  window.addEventListener('touchstart', clearScrollLock, { passive: true })
+  window.addEventListener('wheel', handleUserScrollIntent, { passive: true })
+  window.addEventListener('touchstart', handleUserScrollIntent, { passive: true })
 
-  syncActiveSection()
-  void refreshAll()
+  const currentHash = route.hash || window.location.hash
+  const initialHashSection = resolveWorkspaceHashSection(currentHash)
+  const initialLoadHandled = initialLoadHandledWindows.has(window)
+  initialLoadHandledWindows.add(window)
+
+  const shouldFollowInitialHash =
+    initialHashSection !== null &&
+    shouldScrollWorkspaceHashOnMount({
+      hash: currentHash,
+      currentPath: window.location.pathname + window.location.search + window.location.hash,
+      historyState: window.history.state,
+      navigationType: readNavigationType(),
+      savedSnapshotRaw: readSavedScrollSnapshot(),
+      initialLoadHandled,
+    })
+
+  if (shouldFollowInitialHash && initialHashSection) {
+    pendingInitialHashSection = initialHashSection
+    setSection(initialHashSection)
+    void nextTick(() => {
+      if (!disposed && pendingInitialHashSection === initialHashSection) {
+        scrollToSection(initialHashSection, { instant: true, focusHeading: true })
+      }
+    })
+  } else {
+    syncActiveSection()
+  }
+
+  void refreshAll().then(async () => {
+    await nextTick()
+    if (disposed) {
+      return
+    }
+    if (pendingInitialHashSection !== null) {
+      const targetSection = pendingInitialHashSection
+      pendingInitialHashSection = null
+      scrollToSection(targetSection, { instant: true, focusHeading: false })
+      return
+    }
+    scheduleSync()
+  })
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  pendingInitialHashSection = null
   clearScrollLock()
   if (rafId !== undefined) {
     window.cancelAnimationFrame(rafId)
@@ -249,42 +374,26 @@ onBeforeUnmount(() => {
   window.removeEventListener('scroll', scheduleSync)
   window.removeEventListener('resize', scheduleSync)
   window.removeEventListener('scrollend', handleScrollEnd)
-  window.removeEventListener('wheel', clearScrollLock)
-  window.removeEventListener('touchstart', clearScrollLock)
+  window.removeEventListener('wheel', handleUserScrollIntent)
+  window.removeEventListener('touchstart', handleUserScrollIntent)
 })
 </script>
 
 <template>
   <div class="knowledge-workspace" :style="{ '--knowledge-sticky-height': `${stickyBarHeight}px` }">
     <div ref="stickyBar" class="knowledge-sticky-bar">
-      <div class="knowledge-tablist" role="tablist" aria-label="页面分区切换">
-        <button
-          id="knowledge-tab-overview"
-          ref="overviewTab"
-          type="button"
-          role="tab"
-          class="knowledge-tab"
-          :aria-selected="activeSection === 'overview'"
-          :tabindex="activeSection === 'overview' ? 0 : -1"
-          @click="scrollToSection('overview')"
-          @keydown="handleTabKeydown($event, 'overview')"
+      <nav class="knowledge-section-nav" aria-label="知识与索引分区">
+        <a
+          v-for="section in KNOWLEDGE_WORKSPACE_SECTIONS"
+          :key="section.id"
+          :href="`#${section.anchorId}`"
+          class="knowledge-section-link"
+          :aria-current="activeSection === section.id ? 'location' : undefined"
+          @click.prevent="navigateToSection(section.id)"
         >
-          索引总览
-        </button>
-        <button
-          id="knowledge-tab-list"
-          ref="listTab"
-          type="button"
-          role="tab"
-          class="knowledge-tab"
-          :aria-selected="activeSection === 'list'"
-          :tabindex="activeSection === 'list' ? 0 : -1"
-          @click="scrollToSection('list')"
-          @keydown="handleTabKeydown($event, 'list')"
-        >
-          文档索引列表
-        </button>
-      </div>
+          {{ section.label }}
+        </a>
+      </nav>
 
       <UButton
         color="neutral"
@@ -320,7 +429,7 @@ onBeforeUnmount(() => {
         @failed-cleanups-page-change="loadFailedCleanups"
         @retry-failed-cleanup="retryFailedCleanup"
         @dismiss-sync-result="dismissSyncResult"
-        @jump-to-list="scrollToSection('list')"
+        @jump-to-list="navigateToSection('list')"
       />
     </div>
 
@@ -331,6 +440,7 @@ onBeforeUnmount(() => {
         :error="listError"
         :page-size="pageSize"
         :keyword="keyword"
+        :publish-status-filter="publishStatusFilter"
         :visibility-filter="visibilityFilter"
         :index-status-filter="indexStatusFilter"
         :updating-visibility-ids="updatingVisibilityIds"
@@ -339,6 +449,7 @@ onBeforeUnmount(() => {
         :transition-blog="transitionBlog"
         :remove-blog="removeBlog"
         @update:keyword="keyword = $event"
+        @update:publish-status-filter="publishStatusFilter = $event"
         @update:visibility-filter="visibilityFilter = $event"
         @update:index-status-filter="indexStatusFilter = $event"
         @search="search"
@@ -350,7 +461,7 @@ onBeforeUnmount(() => {
         @retry="retryDocument"
         @open-properties="propertiesBlogId = $event"
         @open-import="importOpen = true"
-        @back-to-overview="scrollToSection('overview')"
+        @back-to-overview="navigateToSection('overview')"
       />
     </div>
 
@@ -400,7 +511,7 @@ onBeforeUnmount(() => {
   backdrop-filter: blur(8px);
 }
 
-.knowledge-tablist {
+.knowledge-section-nav {
   display: inline-flex;
   flex-wrap: nowrap;
   align-items: safe center;
@@ -413,37 +524,44 @@ onBeforeUnmount(() => {
   background: var(--site-surface);
 }
 
-.knowledge-tab {
+.knowledge-section-link {
   position: relative;
+  display: inline-flex;
   flex: none;
+  align-items: center;
   min-block-size: 2.125rem;
   padding-block: 0.375rem;
   padding-inline: 0.875rem;
-  border: 0;
   border-radius: 0.4375rem;
   background: transparent;
   color: var(--site-muted);
   font-size: 0.8125rem;
   font-weight: 500;
   line-height: 1.25;
+  text-decoration: none;
   white-space: nowrap;
-  cursor: pointer;
   transition:
     color 0.15s ease,
     background-color 0.15s ease;
 }
 
-.knowledge-tab:hover {
+.knowledge-section-link:hover {
   color: var(--site-text);
   background: color-mix(in srgb, var(--site-accent) 8%, transparent);
 }
 
-.knowledge-tab[aria-selected='true'] {
+.knowledge-section-link:focus-visible {
+  outline: 2px solid var(--site-accent);
+  outline-offset: 2px;
+}
+
+.knowledge-section-link[aria-current='location'] {
   color: var(--site-accent);
+  font-weight: 600;
   background: color-mix(in srgb, var(--site-accent) 12%, transparent);
 }
 
-.knowledge-tab[aria-selected='true']::after {
+.knowledge-section-link[aria-current='location']::after {
   content: '';
   position: absolute;
   inset-inline: 0.625rem;
