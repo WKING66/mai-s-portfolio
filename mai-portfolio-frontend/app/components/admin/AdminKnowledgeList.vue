@@ -142,7 +142,12 @@ function handleIndexStatusFilterChange(value: unknown) {
   <section class="admin-list flex flex-col gap-4" aria-label="文档索引管理列表">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0">
-        <h2 id="knowledge-list-heading" class="text-base font-semibold text-highlighted">
+        <h2
+          id="knowledge-list-heading"
+          data-section-heading="list"
+          tabindex="-1"
+          class="text-base font-semibold text-highlighted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+        >
           文档索引列表
         </h2>
         <p class="mt-0.5 text-xs text-muted">

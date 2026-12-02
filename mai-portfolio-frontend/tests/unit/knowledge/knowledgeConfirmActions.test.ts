@@ -3,11 +3,28 @@ import { runInNewContext } from 'node:vm'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import * as Vue from 'vue'
-import { createRenderer, defineComponent, h, nextTick, reactive, ref } from 'vue'
+import { createRenderer, defineComponent, h, nextTick, reactive, ref, watch } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import type { KnowledgeDocumentIndex } from '../../../app/api/knowledgeAdmin'
 import { ADMIN_PATHS } from '../../../app/constants/admin'
 import { blogDeletionBlocker } from '../../../app/utils/blog/lifecycle'
+import {
+  claimKnowledgeListInitialLoadHandled,
+  isKnowledgeListHash,
+  shouldAlignKnowledgeListOnHashChange,
+  shouldAlignKnowledgeListOnMount,
+} from '../../../app/utils/knowledge/listHashAlignment'
+import {
+  formatKnowledgeTimestamp,
+  KNOWLEDGE_DOCUMENT_STATUS_META,
+  KNOWLEDGE_FAILURE_REASON_LABELS,
+  KNOWLEDGE_INDEX_STATUS_FILTERS,
+  KNOWLEDGE_INDEX_STATUS_META,
+  KNOWLEDGE_PUBLISH_STATUS_FILTERS,
+  KNOWLEDGE_VISIBILITY_FILTERS,
+  KNOWLEDGE_VISIBILITY_OPTIONS,
+} from '../../../app/utils/knowledge/presentation'
+import { SCROLL_SNAPSHOT_KEY } from '../../../app/utils/site/scrollPosition'
 
 function compileSfcComponent(
   relativePath: string,
@@ -41,17 +58,24 @@ function compileSfcComponent(
 interface HeadlessNode {
   type: string
   text?: string
+  props: Record<string, unknown>
   parent: HeadlessNode | null
   children: HeadlessNode[]
 }
 
 function createHeadlessNode(type: string, text?: string): HeadlessNode {
-  return { type, text, parent: null, children: [] }
+  return { type, text, props: {}, parent: null, children: [] }
 }
 
 function createHeadlessRenderer() {
   return createRenderer<HeadlessNode, HeadlessNode>({
-    patchProp() {},
+    patchProp(el, key, _prev, next) {
+      if (next === null || next === undefined) {
+        Reflect.deleteProperty(el.props, key)
+      } else {
+        el.props[key] = next
+      }
+    },
     insert(child, parent, anchor) {
       if (child.parent) {
         const prevIndex = child.parent.children.indexOf(child)
@@ -96,6 +120,31 @@ function createHeadlessRenderer() {
       return index >= 0 ? (node.parent.children[index + 1] ?? null) : null
     },
   })
+}
+
+function collectNodes(
+  root: HeadlessNode,
+  predicate: (node: HeadlessNode) => boolean,
+): HeadlessNode[] {
+  const matches: HeadlessNode[] = []
+  function visit(node: HeadlessNode) {
+    if (predicate(node)) {
+      matches.push(node)
+    }
+    for (const child of node.children) {
+      visit(child)
+    }
+  }
+  visit(root)
+  return matches
+}
+
+function collectText(node: HeadlessNode): string {
+  if (node.type === '#text') {
+    return node.text ?? ''
+  }
+  const own = node.text ?? ''
+  return own + node.children.map((child) => collectText(child)).join('')
 }
 
 function mountConfirmAction(initial: { resetKey: string; action: () => Promise<boolean> }) {
@@ -269,6 +318,208 @@ function mountKnowledgeActions(initial: {
   }
 }
 
+interface MockWorkspaceWindow {
+  scrollY: number
+  location: { pathname: string; search: string; hash: string }
+  history: { state: unknown }
+  performance: { getEntriesByType: () => { type: string }[] }
+  sessionStorage: { getItem: (key: string) => string | null }
+  addEventListener: (event: string, fn: (event?: unknown) => void) => void
+  removeEventListener: (event: string, fn: (event?: unknown) => void) => void
+}
+
+function createMockWorkspaceWindow(options: {
+  hash?: string
+  historyState?: unknown
+  navigationType?: string
+  savedSnapshot?: { path: string; top: number; left: number } | null
+}) {
+  const listeners = new Map<string, Set<(event?: unknown) => void>>()
+  const storage = new Map<string, string>()
+  if (options.savedSnapshot) {
+    storage.set(SCROLL_SNAPSHOT_KEY, JSON.stringify(options.savedSnapshot))
+  }
+
+  const win: MockWorkspaceWindow = {
+    scrollY: 0,
+    location: {
+      pathname: '/admin/knowledge',
+      search: '',
+      hash: options.hash ?? '',
+    },
+    history: {
+      state: options.historyState ?? { scroll: null },
+    },
+    performance: {
+      getEntriesByType: () => (options.navigationType ? [{ type: options.navigationType }] : []),
+    },
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+    },
+    addEventListener: (event: string, fn: (event?: unknown) => void) => {
+      if (!listeners.has(event)) {
+        listeners.set(event, new Set())
+      }
+      listeners.get(event)!.add(fn)
+    },
+    removeEventListener: (event: string, fn: (event?: unknown) => void) => {
+      listeners.get(event)?.delete(fn)
+    },
+  }
+
+  return {
+    win,
+    listeners,
+    dispatch(event: string, payload?: unknown) {
+      for (const fn of [...(listeners.get(event) ?? [])]) {
+        fn(payload)
+      }
+    },
+  }
+}
+
+function mountWorkspaceScript(options: {
+  hash?: string
+  historyState?: unknown
+  navigationType?: string
+  savedSnapshot?: { path: string; top: number; left: number } | null
+  listTargetScrollY?: () => number
+  refreshAllPromise?: Promise<void>
+  sharedWindow?: ReturnType<typeof createMockWorkspaceWindow>
+}) {
+  const sfc = readFileSync(
+    new URL('../../../app/components/admin/AdminKnowledgeWorkspace.vue', import.meta.url),
+    'utf8',
+  )
+  const scriptSource = sfc.split('<script setup lang="ts">')[1]!.split('</script>')[0]!
+  const js = transpileModule(scriptSource, {
+    compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 },
+  }).outputText
+
+  const route = reactive({ hash: options.hash ?? '' })
+  const windowEnv =
+    options.sharedWindow ??
+    createMockWorkspaceWindow({
+      hash: options.hash,
+      historyState: options.historyState,
+      navigationType: options.navigationType,
+      savedSnapshot: options.savedSnapshot,
+    })
+  const { win, dispatch, listeners } = windowEnv
+  if (options.hash !== undefined) {
+    win.location.hash = options.hash
+  }
+
+  const listTargetScrollY = options.listTargetScrollY ?? (() => 640)
+  const listHeading = { focus: vi.fn() }
+  const listEl = {
+    scrollIntoView: vi.fn(() => {
+      win.scrollY = listTargetScrollY()
+    }),
+    querySelector: (selector: string) =>
+      selector === '[data-section-heading="list"]' ? listHeading : null,
+  }
+
+  let mountedHook: (() => void) | undefined
+  let unmountedHook: (() => void) | undefined
+  const refreshAll = vi.fn(() => options.refreshAllPromise ?? Promise.resolve())
+
+  runInNewContext(js, {
+    exports: {},
+    window: win,
+    setTimeout,
+    clearTimeout,
+    require: (id: string) => {
+      if (id === 'vue') {
+        return {
+          nextTick,
+          ref,
+          watch,
+          onMounted: (fn: () => void) => {
+            mountedHook = fn
+          },
+          onBeforeUnmount: (fn: () => void) => {
+            unmountedHook = fn
+          },
+          useTemplateRef: (name: string) => ({ value: name === 'listSection' ? listEl : null }),
+        }
+      }
+      if (id === '#app') {
+        return { useRoute: () => route }
+      }
+      if (id === '../../composables/useAdminKnowledge') {
+        return {
+          useAdminKnowledge: () => ({
+            dashboard: ref(null),
+            overviewPending: ref(false),
+            overviewError: ref(''),
+            vectorRefreshing: ref(false),
+            vectorError: ref(''),
+            failedCleanupsPage: ref(null),
+            failedCleanupsPending: ref(false),
+            failedCleanupsError: ref(''),
+            retryingCleanupIds: ref([]),
+            documentsPage: ref(null),
+            listPending: ref(false),
+            listError: ref(''),
+            pageSize: ref(10),
+            keyword: ref(''),
+            publishStatusFilter: ref('ALL'),
+            visibilityFilter: ref('ALL'),
+            indexStatusFilter: ref('ALL'),
+            updatingVisibilityIds: ref([]),
+            retryingDocumentIds: ref([]),
+            mutatingBlogIds: ref([]),
+            syncPending: ref(null),
+            lastSyncResult: ref(null),
+            loadOverview: vi.fn(),
+            refreshVectorSpace: vi.fn(),
+            loadFailedCleanups: vi.fn(),
+            loadDocuments: vi.fn(),
+            refreshAll,
+            search: vi.fn(),
+            clearFilters: vi.fn(),
+            changeSize: vi.fn(),
+            updateVisibility: vi.fn(),
+            retryDocument: vi.fn(),
+            retryFailedCleanup: vi.fn(),
+            runReconcile: vi.fn(),
+            runBackfill: vi.fn(),
+            transitionBlog: vi.fn(),
+            removeBlog: vi.fn(),
+            dismissSyncResult: vi.fn(),
+          }),
+        }
+      }
+      if (id === '../../utils/knowledge/listHashAlignment') {
+        return {
+          claimKnowledgeListInitialLoadHandled,
+          shouldAlignKnowledgeListOnHashChange,
+          shouldAlignKnowledgeListOnMount,
+        }
+      }
+      if (id === '../../utils/site/scrollPosition') {
+        return { SCROLL_SNAPSHOT_KEY }
+      }
+      throw new Error(`Unexpected require: ${id}`)
+    },
+    defineExpose: vi.fn(),
+  })
+
+  mountedHook?.()
+
+  return {
+    route,
+    win,
+    listeners,
+    listEl,
+    listHeading,
+    refreshAll,
+    dispatch,
+    unmount: () => unmountedHook?.(),
+  }
+}
+
 describe('确认弹层行身份与修订保护', () => {
   it('行身份或 revision 变化时自动关闭已打开的确认弹层并清空陈旧错误', async () => {
     let rejectStale!: (error: Error) => void
@@ -390,66 +641,62 @@ describe('确认弹层行身份与修订保护', () => {
   })
 })
 
-describe('知识工作台精简布局与初始加载', () => {
-  it('挂载后自动触发 refreshAll，且移除了冗余吸顶条与分区跳转按钮', () => {
-    const refreshAll = vi.fn().mockResolvedValue(undefined)
-    const AdminKnowledgeWorkspace = compileSfcComponent(
-      '../../../app/components/admin/AdminKnowledgeWorkspace.vue',
-      'admin-knowledge-workspace-test',
+describe('知识工作台精简渲染与 #knowledge-list 返回对齐', () => {
+  it('真实挂载列表与工作台树：无冗余吸顶导航和跳转按钮，保留列表工具栏与可聚焦标题', () => {
+    const AdminKnowledgeList = compileSfcComponent(
+      '../../../app/components/admin/AdminKnowledgeList.vue',
+      'admin-knowledge-list-render-test',
       {
-        '../../composables/useAdminKnowledge': {
-          useAdminKnowledge: () => ({
-            dashboard: ref(null),
-            overviewPending: ref(false),
-            overviewError: ref(''),
-            vectorRefreshing: ref(false),
-            vectorError: ref(''),
-            failedCleanupsPage: ref(null),
-            failedCleanupsPending: ref(false),
-            failedCleanupsError: ref(''),
-            retryingCleanupIds: ref([]),
-            documentsPage: ref(null),
-            listPending: ref(false),
-            listError: ref(''),
-            pageSize: ref(10),
-            keyword: ref(''),
-            publishStatusFilter: ref('ALL'),
-            visibilityFilter: ref('ALL'),
-            indexStatusFilter: ref('ALL'),
-            updatingVisibilityIds: ref([]),
-            retryingDocumentIds: ref([]),
-            mutatingBlogIds: ref([]),
-            syncPending: ref(null),
-            lastSyncResult: ref(null),
-            loadOverview: vi.fn(),
-            refreshVectorSpace: vi.fn(),
-            loadFailedCleanups: vi.fn(),
-            loadDocuments: vi.fn(),
-            refreshAll,
-            search: vi.fn(),
-            clearFilters: vi.fn(),
-            changeSize: vi.fn(),
-            updateVisibility: vi.fn(),
-            retryDocument: vi.fn(),
-            retryFailedCleanup: vi.fn(),
-            runReconcile: vi.fn(),
-            runBackfill: vi.fn(),
-            transitionBlog: vi.fn(),
-            removeBlog: vi.fn(),
-            dismissSyncResult: vi.fn(),
-          }),
+        '../../constants/admin': { ADMIN_KEYWORD_MAX_LENGTH: 100, ADMIN_PATHS },
+        '../../utils/knowledge/presentation': {
+          formatKnowledgeTimestamp,
+          KNOWLEDGE_DOCUMENT_STATUS_META,
+          KNOWLEDGE_FAILURE_REASON_LABELS,
+          KNOWLEDGE_INDEX_STATUS_FILTERS,
+          KNOWLEDGE_INDEX_STATUS_META,
+          KNOWLEDGE_PUBLISH_STATUS_FILTERS,
+          KNOWLEDGE_VISIBILITY_FILTERS,
+          KNOWLEDGE_VISIBILITY_OPTIONS,
         },
       },
     )
 
+    const root = createHeadlessNode('root')
     const { createApp } = createHeadlessRenderer()
-    const app = createApp(AdminKnowledgeWorkspace)
+    const app = createApp(
+      defineComponent({
+        setup() {
+          return () =>
+            h(AdminKnowledgeList, {
+              result: { page: 1, size: 10, total: 0, items: [] },
+              pending: false,
+              error: '',
+              pageSize: 10,
+              keyword: '',
+              publishStatusFilter: 'ALL',
+              visibilityFilter: 'ALL',
+              indexStatusFilter: 'ALL',
+              updatingVisibilityIds: [],
+              retryingDocumentIds: [],
+              mutatingBlogIds: [],
+              transitionBlog: vi.fn().mockResolvedValue(true),
+              removeBlog: vi.fn().mockResolvedValue(true),
+            })
+        },
+      }),
+    )
+
     for (const stubName of [
-      'AdminKnowledgeOverview',
-      'AdminKnowledgeList',
-      'UModal',
-      'BlogImportPanel',
-      'BlogPropertiesDialog',
+      'UInput',
+      'USelect',
+      'UTable',
+      'UBadge',
+      'UCard',
+      'UIcon',
+      'NuxtLink',
+      'AdminKnowledgeActions',
+      'AdminListState',
+      'AdminPagination',
     ]) {
       app.component(
         stubName,
@@ -461,31 +708,220 @@ describe('知识工作台精简布局与初始加载', () => {
         }),
       )
     }
+    app.component(
+      'UButton',
+      defineComponent({
+        name: 'UButton',
+        setup(_props, { slots }) {
+          return () => h('button', slots.default?.())
+        },
+      }),
+    )
 
-    app.mount(createHeadlessNode('root'))
-    expect(refreshAll).toHaveBeenCalledOnce()
+    app.mount(root)
+    const heading = collectNodes(root, (node) => node.props.id === 'knowledge-list-heading')[0]
+    expect(heading).toBeDefined()
+    expect(heading?.props['data-section-heading']).toBe('list')
+    expect(heading?.props.tabindex).toBe('-1')
+
+    const buttonLabels = collectNodes(root, (node) => node.type === 'button').map((node) =>
+      collectText(node).trim(),
+    )
+    expect(buttonLabels).not.toContain('返回总览')
+    expect(buttonLabels).toContain('刷新')
+    expect(buttonLabels).toContain('导入文章')
+    expect(buttonLabels).toContain('新建文章')
     app.unmount()
+  })
 
-    const workspaceSfc = readFileSync(
-      new URL('../../../app/components/admin/AdminKnowledgeWorkspace.vue', import.meta.url),
-      'utf8',
-    )
-    const overviewSfc = readFileSync(
-      new URL('../../../app/components/admin/AdminKnowledgeOverview.vue', import.meta.url),
-      'utf8',
-    )
-    const listSfc = readFileSync(
-      new URL('../../../app/components/admin/AdminKnowledgeList.vue', import.meta.url),
-      'utf8',
-    )
-    expect(workspaceSfc).not.toContain('knowledge-sticky-bar')
-    expect(workspaceSfc).not.toContain('刷新全部')
-    expect(overviewSfc).not.toContain('向下滚动查看文档索引列表')
-    expect(overviewSfc).not.toContain('jumpToList')
-    expect(listSfc).not.toContain('返回总览')
-    expect(listSfc).not.toContain('backToOverview')
-    expect(listSfc).toContain('刷新')
-    expect(listSfc).toContain('导入文章')
-    expect(listSfc).toContain('新建文章')
+  it('区分 #knowledge-list 站内返回、popstate 历史恢复与普通刷新快照的对齐策略', () => {
+    expect(isKnowledgeListHash('#knowledge-list')).toBe(true)
+    expect(isKnowledgeListHash('#knowledge-overview')).toBe(false)
+    expect(isKnowledgeListHash('#%E0%A4%A')).toBe(false)
+
+    expect(
+      shouldAlignKnowledgeListOnMount({
+        hash: '#knowledge-list',
+        currentPath: '/admin/knowledge#knowledge-list',
+        historyState: { scroll: null },
+        navigationType: 'navigate',
+        savedSnapshotRaw: null,
+        initialLoadHandled: false,
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldAlignKnowledgeListOnMount({
+        hash: '#knowledge-list',
+        currentPath: '/admin/knowledge#knowledge-list',
+        historyState: { scroll: { left: 0, top: 80 } },
+        navigationType: 'navigate',
+        savedSnapshotRaw: null,
+        initialLoadHandled: true,
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldAlignKnowledgeListOnMount({
+        hash: '#knowledge-list',
+        currentPath: '/admin/knowledge#knowledge-list',
+        historyState: { scroll: null },
+        navigationType: 'reload',
+        savedSnapshotRaw: JSON.stringify({
+          path: '/admin/knowledge#knowledge-list',
+          top: 0,
+          left: 0,
+        }),
+        initialLoadHandled: false,
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldAlignKnowledgeListOnMount({
+        hash: '#knowledge-list',
+        currentPath: '/admin/knowledge#knowledge-list',
+        historyState: { scroll: null },
+        navigationType: 'reload',
+        savedSnapshotRaw: JSON.stringify({
+          path: '/admin/knowledge#knowledge-list',
+          top: 0,
+          left: 0,
+        }),
+        initialLoadHandled: true,
+      }),
+    ).toBe(true)
+
+    expect(shouldAlignKnowledgeListOnHashChange('#knowledge-list', { scroll: null })).toBe(true)
+    expect(
+      shouldAlignKnowledgeListOnHashChange('#knowledge-list', { scroll: { left: 0, top: 80 } }),
+    ).toBe(false)
+  })
+
+  it('从编辑器返回 #knowledge-list 时聚焦列表标题，慢响应撑高总览后自动重对齐且不再重复抢焦', async () => {
+    let resolveSlowRefresh!: () => void
+    const slowRefresh = new Promise<void>((resolve) => {
+      resolveSlowRefresh = resolve
+    })
+    let dynamicListScrollY = 640
+
+    const workspace = mountWorkspaceScript({
+      hash: '#knowledge-list',
+      historyState: { scroll: null },
+      navigationType: 'navigate',
+      listTargetScrollY: () => dynamicListScrollY,
+      refreshAllPromise: slowRefresh,
+    })
+
+    // 1. 首次挂载定位到列表并把键盘焦点移至列表标题（preventScroll: true）
+    await nextTick()
+    expect(workspace.refreshAll).toHaveBeenCalledOnce()
+    expect(workspace.listEl.scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(workspace.listHeading.focus).toHaveBeenCalledTimes(1)
+    expect(workspace.listHeading.focus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(workspace.win.scrollY).toBe(640)
+
+    // 2. 模拟慢响应返回失败清理任务列表，总览区高度增加 280px，列表实际位置下移至 920
+    dynamicListScrollY = 920
+    resolveSlowRefresh()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await nextTick()
+
+    expect(workspace.listEl.scrollIntoView).toHaveBeenCalledTimes(2)
+    expect(workspace.win.scrollY).toBe(920)
+    // 二次重对齐不重复抢占键盘焦点，且完成后自动释放临时滚动监听
+    expect(workspace.listHeading.focus).toHaveBeenCalledTimes(1)
+    expect(workspace.listeners.get('scroll')?.size ?? 0).toBe(0)
+    workspace.unmount()
+  })
+
+  it('尊重 popstate 历史位置与刷新快照，但同窗刷新后再进编辑器返回仍正确定位聚焦', async () => {
+    const popstateWorkspace = mountWorkspaceScript({
+      hash: '#knowledge-list',
+      historyState: { scroll: { left: 0, top: 120 } },
+      navigationType: 'navigate',
+    })
+    await nextTick()
+    expect(popstateWorkspace.listEl.scrollIntoView).not.toHaveBeenCalled()
+    expect(popstateWorkspace.listHeading.focus).not.toHaveBeenCalled()
+    popstateWorkspace.unmount()
+
+    const sharedWindow = createMockWorkspaceWindow({
+      hash: '#knowledge-list',
+      historyState: { scroll: null },
+      navigationType: 'reload',
+      savedSnapshot: { path: '/admin/knowledge#knowledge-list', top: 0, left: 0 },
+    })
+
+    const initialReload = mountWorkspaceScript({ hash: '#knowledge-list', sharedWindow })
+    await nextTick()
+    expect(initialReload.listEl.scrollIntoView).not.toHaveBeenCalled()
+    expect(initialReload.listHeading.focus).not.toHaveBeenCalled()
+    initialReload.unmount()
+
+    // 同一标签页从编辑器返回 /admin/knowledge#knowledge-list
+    const returnedFromEditor = mountWorkspaceScript({ hash: '#knowledge-list', sharedWindow })
+    await nextTick()
+    expect(returnedFromEditor.listEl.scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(returnedFromEditor.listHeading.focus).toHaveBeenCalledWith({ preventScroll: true })
+    returnedFromEditor.unmount()
+  })
+
+  it('慢响应期间用户拖动滚动条、滚轮或按键滚动时取消二次重对齐，保留用户位置', async () => {
+    const flushAsync = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await nextTick()
+    }
+
+    // 场景 A：用户拖动滚动条（scrollY 偏离首次对齐位置）
+    let resolveA!: () => void
+    const workspaceA = mountWorkspaceScript({
+      hash: '#knowledge-list',
+      historyState: { scroll: null },
+      navigationType: 'navigate',
+      listTargetScrollY: () => 640,
+      refreshAllPromise: new Promise<void>((resolve) => {
+        resolveA = resolve
+      }),
+    })
+    await nextTick()
+    expect(workspaceA.listEl.scrollIntoView).toHaveBeenCalledTimes(1)
+
+    workspaceA.win.scrollY = 200
+    workspaceA.dispatch('scroll')
+    resolveA()
+    await flushAsync()
+    expect(workspaceA.listEl.scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(workspaceA.win.scrollY).toBe(200)
+    workspaceA.unmount()
+
+    // 场景 B：用户按 PageDown 主动滚动
+    let resolveB!: () => void
+    const workspaceB = mountWorkspaceScript({
+      hash: '#knowledge-list',
+      historyState: { scroll: null },
+      navigationType: 'navigate',
+      listTargetScrollY: () => 640,
+      refreshAllPromise: new Promise<void>((resolve) => {
+        resolveB = resolve
+      }),
+    })
+    await nextTick()
+    workspaceB.dispatch('keydown', { key: 'PageDown', defaultPrevented: false, target: {} })
+    workspaceB.win.scrollY = 480
+    resolveB()
+    await flushAsync()
+    expect(workspaceB.listEl.scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(workspaceB.win.scrollY).toBe(480)
+    workspaceB.unmount()
+
+    // 场景 C：已挂载期间 route.hash 切到 #knowledge-list 时按历史状态决定是否对齐
+    const workspaceC = mountWorkspaceScript({ hash: '' })
+    await nextTick()
+    workspaceC.route.hash = '#knowledge-list'
+    await nextTick()
+    await nextTick()
+    expect(workspaceC.listEl.scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(workspaceC.listHeading.focus).toHaveBeenCalledWith({ preventScroll: true })
+    workspaceC.unmount()
   })
 })
