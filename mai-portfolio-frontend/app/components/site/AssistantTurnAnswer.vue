@@ -212,11 +212,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="markdownNodes.length || caretVisible" class="stream-content">
+  <div
+    v-if="markdownNodes.length || caretVisible"
+    class="stream-content"
+    data-assistant-source-type="assistant"
+    data-assistant-source-title="AI对话回复"
+  >
     <MarkdownAnswerContent />
   </div>
 
-  <section v-if="visibleCitations.length" class="source-section" aria-label="参考来源">
+  <section
+    v-if="visibleCitations.length"
+    class="source-section"
+    aria-label="参考来源"
+    data-assistant-source-type="assistant"
+    data-assistant-source-title="参考来源"
+  >
     <div class="source-head">
       <span>来源</span>
       <span class="source-count">引用 {{ visibleCitations.length }} 条</span>

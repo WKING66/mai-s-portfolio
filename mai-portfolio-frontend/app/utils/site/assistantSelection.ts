@@ -219,8 +219,11 @@ export function resolveSelectionSource<TNode>(
   }
 
   if (anchorElement.closest('.assistant-log')) {
-    if (anchorElement.closest('.assistant-answer-body')) {
+    if (anchorElement.closest('.stream-content')) {
       return { type: 'assistant', title: 'AI对话回复' }
+    }
+    if (anchorElement.closest('.source-section')) {
+      return { type: 'assistant', title: '参考来源' }
     }
     if (anchorElement.closest('.assistant-question')) {
       return { type: 'assistant', title: '用户提问' }

@@ -219,8 +219,18 @@ export function sanitizeAnswerHref(rawHref: string): { href: string; external: b
       if (parsed.origin !== INTERNAL_LINK_ORIGIN) {
         return null
       }
+      const finalHref = `${parsed.pathname}${parsed.search}${parsed.hash}`
+      // 点路径段折叠（如 `/.//evil.example`、`/a/..//evil.example`）后 pathname 仍可能以 `//` 开头；
+      // 对最终写入 DOM 的站内 href 做二次反斜杠/双斜杠与 WHATWG 同源校验，彻底阻断跨站协议相对链接。
+      if (/^[/\\]{2}/.test(finalHref) || finalHref.includes('\\')) {
+        return null
+      }
+      const reparsed = new URL(finalHref, INTERNAL_LINK_ORIGIN)
+      if (reparsed.origin !== INTERNAL_LINK_ORIGIN || /^[/\\]{2}/.test(reparsed.pathname)) {
+        return null
+      }
       return {
-        href: `${parsed.pathname}${parsed.search}${parsed.hash}`,
+        href: finalHref,
         external: false,
       }
     } catch {

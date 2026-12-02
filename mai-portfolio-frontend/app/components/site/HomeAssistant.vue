@@ -671,26 +671,20 @@ onBeforeUnmount(() => {
                 :finished-phases="finishedProgress.get(turn)"
                 :status="turn.status"
               />
-              <div
-                class="assistant-answer-body"
-                data-assistant-source-type="assistant"
-                data-assistant-source-title="AI对话回复"
-              >
-                <AssistantTurnAnswer
-                  :text="turn.text"
-                  :sources="turn.sources ?? []"
-                  :titles="citationTitles"
-                  :streaming="isActiveTurnStatus(turn.status)"
-                  :show-caret="
-                    Boolean(
-                      progress?.requestId === turn.requestId &&
-                      progress.phases.includes('output') &&
-                      turn.text,
-                    )
-                  "
-                  @navigate="close"
-                />
-              </div>
+              <AssistantTurnAnswer
+                :text="turn.text"
+                :sources="turn.sources ?? []"
+                :titles="citationTitles"
+                :streaming="isActiveTurnStatus(turn.status)"
+                :show-caret="
+                  Boolean(
+                    progress?.requestId === turn.requestId &&
+                    progress.phases.includes('output') &&
+                    turn.text,
+                  )
+                "
+                @navigate="close"
+              />
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
                 已停止生成，已输出内容保留。
               </p>

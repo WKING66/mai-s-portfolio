@@ -105,6 +105,8 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
       '<a href="&#106;avascript:alert(6)">实体混淆链接</a>',
       '<a href="data:text/html,<script>alert(7)</script>">data链接</a>',
       '[协议相对](//evil.example/phish)',
+      '[点段折叠1](/.//evil.example/phish)',
+      '[点段折叠2](/a/..//evil.example/phish)',
       '<a href="/\\evil.example/phish">反斜杠绕过</a>',
       '<a href="\\/evil.example/phish">混合斜杠</a>',
       '<a href="\\\\evil.example/phish">双反斜杠</a>',
@@ -126,6 +128,8 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(serialized).toContain('实体混淆链接')
     expect(serialized).toContain('data链接')
     expect(serialized).toContain('协议相对')
+    expect(serialized).toContain('点段折叠1')
+    expect(serialized).toContain('点段折叠2')
     expect(serialized).toContain('反斜杠绕过')
     expect(serialized).toContain('混合斜杠')
     expect(serialized).toContain('双反斜杠')
@@ -177,6 +181,9 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(sanitizeAnswerHref('vbscript:msgbox(1)')).toBeNull()
     expect(sanitizeAnswerHref('data:text/html,hi')).toBeNull()
     expect(sanitizeAnswerHref('//evil.example/x')).toBeNull()
+    expect(sanitizeAnswerHref('/.//evil.example/x')).toBeNull()
+    expect(sanitizeAnswerHref('/a/..//evil.example/x')).toBeNull()
+    expect(sanitizeAnswerHref('/a/b/../..//evil.example/x')).toBeNull()
     expect(sanitizeAnswerHref('/\\evil.example/x')).toBeNull()
     expect(sanitizeAnswerHref('\\/evil.example/x')).toBeNull()
     expect(sanitizeAnswerHref('\\\\evil.example/x')).toBeNull()

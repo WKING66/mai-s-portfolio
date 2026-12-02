@@ -147,13 +147,31 @@ describe('划词摘录来源解析与格式化', () => {
       title: 'Mai Portfolio',
     })
 
-    const assistantReplyNode = fakeElement(['.assistant-log', '.assistant-answer-body'], [], {
+    const assistantReplyNode = fakeElement(['.assistant-log', '.stream-content'], [], {
       'data-assistant-source-type': 'assistant',
       'data-assistant-source-title': 'AI对话回复',
     })
     expect(resolveSelectionSource({ commonAncestorContainer: assistantReplyNode })).toEqual({
       type: 'assistant',
       title: 'AI对话回复',
+    })
+
+    const assistantSourceSectionNode = fakeElement(['.assistant-log', '.source-section'], [], {
+      'data-assistant-source-type': 'assistant',
+      'data-assistant-source-title': '参考来源',
+    })
+    expect(resolveSelectionSource({ commonAncestorContainer: assistantSourceSectionNode })).toEqual(
+      {
+        type: 'assistant',
+        title: '参考来源',
+      },
+    )
+
+    // 无属性标注时按 `.source-section` 兜底识别为参考来源，而非 AI 回复正文。
+    const untaggedSourceSectionNode = fakeElement(['.assistant-log', '.source-section'])
+    expect(resolveSelectionSource({ commonAncestorContainer: untaggedSourceSectionNode })).toEqual({
+      type: 'assistant',
+      title: '参考来源',
     })
 
     const assistantQuestionNode = fakeElement(['.assistant-log', '.assistant-question'], [], {
@@ -221,6 +239,9 @@ describe('划词摘录来源解析与格式化', () => {
     expect(formatAssistantQuoteSource({ type: 'page', title: '首页' })).toBe('网页内容·首页')
     expect(formatAssistantQuoteSource({ type: 'assistant', title: 'AI对话回复' })).toBe(
       'AI对话回复',
+    )
+    expect(formatAssistantQuoteSource({ type: 'assistant', title: '参考来源' })).toBe(
+      '对话记录·参考来源',
     )
     expect(formatAssistantQuoteSource({ type: 'assistant', title: '用户提问' })).toBe(
       '对话记录·用户提问',
