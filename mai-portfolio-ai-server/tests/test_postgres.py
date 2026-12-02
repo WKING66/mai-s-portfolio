@@ -71,7 +71,7 @@ class ScriptedChat(ConfiguredChat):
         self.diagnostics.end(FinishReason.COMPLETED)
 
 
-@pytest.mark.parametrize("exit_path", ["complete", "failure", "stop", "shutdown", "deadline", "race"])
+@pytest.mark.parametrize("exit_path", ["complete", "no-citations", "failure", "stop", "shutdown", "deadline", "race"])
 def test_execution_commits_first_chunk_batches_and_flushes_tail(
     exit_path: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -90,7 +90,7 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
             asyncio.Event() for _ in range(4)
         )
         request_id = uuid4()
-        first = "首 [2]"
+        first = "首 `items[2]`" if exit_path == "no-citations" else "首 [2]"
         partial = "你" * 85  # 255 字节，追加一个 ASCII 字节时触发阈值。
 
         async def chunks() -> AsyncGenerator[str]:
@@ -112,8 +112,10 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
 
         try:
             async with httpx.AsyncClient() as http:
+                chat = ScriptedChat(http, chunks)
+
                 async def configure(_: AsyncSession) -> tuple[ConfiguredChat, str]:
-                    return ScriptedChat(http, chunks), ""
+                    return chat, ""
 
                 service = Executions(sessions, configure, concurrency=1, queue_limit=0)
                 request = SubmitExecution(
@@ -180,13 +182,17 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             release_tail.set()
                             await service.tasks[execution_id]
                         terminal = await service.get(execution_id)
-                        if terminal.status == "completed":
+                        if exit_path == "no-citations":
+                            assert chat.final_text is None
+                            assert terminal.text == first + partial + "a尾"
+                            assert terminal.sources == []
+                        elif terminal.status == "completed":
                             assert terminal.text == "首 [1]" + partial + "a尾"
                             assert terminal.sources == ["a-second"]
                         else:
                             assert terminal.text == first + partial + "a尾"
                             assert terminal.sources == ["z-first", "a-second"]
-                        if exit_path == "complete":
+                        if exit_path in ("complete", "no-citations"):
                             assert [event async for event in service.events(active_snapshot)] == [
                                 ("snapshot", active_snapshot), ("terminal", terminal),
                             ]
@@ -202,6 +208,7 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             assert terminal.status == "completed"
                         async with sessions() as session:
                             row = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
+                        assert (row.text, row.sources) == (terminal.text, terminal.sources)
                         assert row.is_body_committed is True
                         expected_reason = {
                             "failure": FinishReason.STREAM_INTERRUPTED,

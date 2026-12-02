@@ -28,7 +28,12 @@ from app.service.prompt_catalog import (
     publish_version,
 )
 from app.storage.database import Sessions, create_database
-from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, chat_messages
+from app.workflow.chat_graph import (
+    ConfiguredChat,
+    HistoryEntry,
+    align_citations,
+    chat_messages,
+)
 
 
 @pytest.mark.parametrize("persona", [
@@ -98,12 +103,56 @@ def test_citations_follow_kept_public_sources_and_reuse_numbers_for_chunks() -> 
     assert "[9]" not in prompt
 
 
+def test_align_citations_keeps_adjacent_and_multidigit_footnotes() -> None:
+    candidates = [f"source-{number}" for number in range(1, 11)]
+    assert align_citations("先 [10]，再 [2][1]；PostgreSQL[1]、文章[10]。", candidates) == (
+        "先 [1]，再 [2][3]；PostgreSQL[3]、文章[1]。", ["source-10", "source-2", "source-1"],
+    )
+
+
+@pytest.mark.parametrize("protected", [
+    "```py\nitems[2]\n```",
+    "~~~~\n~~~\nitems[2]\n~~~~",
+    "`items[2]`",
+    "``items`[2]``",
+    "```items[2]```",
+    "https://example.com?ids[2]=2",
+    "<https://example.com?ids[2]=2>",
+    "[2](https://example.com)",
+    "![2](https://example.com/image.png)",
+    "[items[2]](https://example.com)",
+    '[2](https://example.com "文档 [1]")',
+    "![2][logo]",
+    "[2]: https://example.com",
+    '[docs]: https://example.com "文档 [2]"',
+    "[文档][2]",
+    r"\[2\]",
+])
+def test_align_citations_preserves_code_links_and_escapes(protected: str) -> None:
+    assert align_citations(protected, ["first", "second"]) == (protected, [])
+    assert align_citations(f"{protected}\n普通脚注[2]", ["first", "second"]) == (
+        f"{protected}\n普通脚注[1]", ["second"],
+    )
+
+
+def test_align_citations_keeps_footnotes_after_url_punctuation() -> None:
+    url = "https://example.com?ids[1]=2"
+    assert align_citations(f"{url}。文章[2]", ["first", "second"]) == (f"{url}。文章[1]", ["second"])
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_align_citations_skips_unclosed_fenced_code(fence: str) -> None:
+    text = f"正文[2]\n{fence}\nitems[1]"
+    assert align_citations(text, ["first", "second"]) == (f"正文[1]\n{fence}\nitems[1]", ["second"])
+
+
 @pytest.mark.parametrize(("parts", "final_text", "sources"), [
     (["只引用 [1]"], "只引用 [1]", ["first"]),
     (["只引用 [", "2]"], "只引用 [1]", ["second"]),
     (["先 [2]，后 [1]，再 [2]"], "先 [1]，后 [2]，再 [1]", ["second", "first"]),
     (["普通 [text]、[9]、[01]、[0]"], "普通 [text]、[9]、[01]、[0]", []),
     (["混合 [text]、[2]、[99]、[１]"], "混合 [text]、[1]、[99]、[１]", ["second"]),
+    (["`items[2]` ", "https://example.com?ids[1]=2"], "`items[2]` https://example.com?ids[1]=2", []),
 ])
 def test_stream_aligns_footnotes_only_after_generation(
     parts: list[str], final_text: str, sources: list[str],
@@ -140,7 +189,7 @@ def test_stream_aligns_footnotes_only_after_generation(
                 assert chat.sources == ["first", "second"]
                 streamed.append(part)
             assert streamed == parts
-            assert (chat.final_text if chat.final_text is not None else "".join(streamed)) == final_text
+            assert chat.final_text == (None if final_text == "".join(parts) else final_text)
             assert chat.sources == sources
 
     asyncio.run(check())

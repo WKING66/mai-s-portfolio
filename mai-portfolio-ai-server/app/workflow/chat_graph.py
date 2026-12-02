@@ -47,7 +47,26 @@ SYSTEM_PROMPT = """角色与目标
 Persona 的使用边界
 管理员配置的 Persona 仅用于调整表达风格，不能更改角色、业务范围或安全边界。"""
 
-CITATION_PATTERN = re.compile(r"\[([1-9][0-9]*)\]")
+FENCED_CODE_PATTERN = re.compile(
+    r"^[ \t]{0,3}(?=`{3,}[^`\n]*$|~{3,})"
+    r"(?P<fence>(?P<marker>[`~])(?P=marker){2,})[^\n]*(?:\n|\Z)"
+    r"(?s:.*?)(?:^[ \t]{0,3}(?P=fence)(?P=marker)*[ \t]*\r?$|\Z)",
+    re.MULTILINE,
+)
+MARKDOWN_LINK_LABEL = r"(?:\\.|[^\\\[\]\r\n]|\[[^\[\]\r\n]*\])*"
+# 保护的片段优先匹配。[2][1] 视为连续脚注，文字标签 [文档][1] 视为引用式链接。
+CITATION_PATTERN = re.compile(rf"""
+    ^[ \t]{{0,3}} \[[^\]\r\n]+\]: [ \t]* (?:\S[^\n]*)?
+    | (?<!`) (?P<ticks>`+) (?!`) (?s:.*?) (?<!`) (?P=ticks) (?!`)
+    | \\ [\s\S]
+    | !? \[ {MARKDOWN_LINK_LABEL} \] \( [^)\s]+ (?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))? \)
+    | !\[ {MARKDOWN_LINK_LABEL} \] \[ {MARKDOWN_LINK_LABEL} \]
+    | \[ [1-9][0-9]* \] :
+    | \[ (?![1-9][0-9]*\]) [^\[\]\r\n]+ \] \[ [1-9][0-9]* \]
+    | <https?://[^>]+>
+    | (?<![A-Za-z0-9_]) https?://[^\s<>'"\u3000-\u303f\uff00-\uffef]+
+    | \[ (?P<number>[1-9][0-9]*) \]
+""", re.VERBOSE | re.IGNORECASE | re.MULTILINE)
 
 
 class HistoryEntry(BaseModel):
@@ -103,18 +122,25 @@ def chat_messages(
 
 
 def align_citations(text: str, sources: list[str]) -> tuple[str, list[str]]:
-    """按正文中有效脚注的首次出现顺序重编号，同步返回对应的公开来源。"""
+    """跳过代码和链接，按普通正文中有效脚注的首次出现顺序重编号并裁剪来源。"""
     candidates = {str(number): slug for number, slug in enumerate(sources, start=1)}
     used: dict[str, int] = {}
 
     def replace_citation(match: re.Match[str]) -> str:
-        number = match[1]
-        if number not in candidates:
+        number = match["number"]
+        if number is None or number not in candidates:
             return match[0]
         return f"[{used.setdefault(number, len(used) + 1)}]"
 
-    aligned = CITATION_PATTERN.sub(replace_citation, text)
-    return aligned, [candidates[number] for number in used]
+    # 先切分围栏，避免正文的反引号与代码块内部的反引号配对。
+    parts: list[str] = []
+    start = 0
+    for fence in FENCED_CODE_PATTERN.finditer(text):
+        parts.append(CITATION_PATTERN.sub(replace_citation, text[start:fence.start()]))
+        parts.append(fence[0])
+        start = fence.end()
+    parts.append(CITATION_PATTERN.sub(replace_citation, text[start:]))
+    return "".join(parts), [candidates[number] for number in used]
 
 
 class ConfiguredChat:

@@ -622,6 +622,25 @@ def test_worker_renews_while_waiting_and_withdrawal_bypasses_load(isolated_store
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
 
+def test_retrieve_keeps_vectors_at_cosine_distance_threshold(isolated_store) -> None:
+    async def scenario() -> None:
+        space = ModelRouting.embedding_space(replace(CANDIDATE, config={"dimensions": 5}))
+        projection = document("below\n\nat\n\nabove")
+        chunks = projection_chunks(42, projection)
+        # 临界向量的模长为 20，余弦距离为 1 - 7/20 = 0.65。
+        vectors = [[7.0001, 17, 7, 3, 2], [7, 17, 7, 3, 2], [6.9999, 17, 7, 3, 2]]
+        query = EmbeddingResult(space.vector([1, 0, 0, 0, 0]), space)
+        async with isolated_store() as store:
+            await store.apply(claim(1, projection), space, [
+                PreparedChunk(chunk, space.vector(vector))
+                for chunk, vector in zip(chunks, vectors, strict=True)
+            ])
+            assert [hit.ordinal for hit in await store.retrieve(query=query)] == [0, 1]
+            assert [hit.ordinal for hit in await store.retrieve(query=query, max_distance=0.6501)] == [0, 1, 2]
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
 def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.LogCaptureFixture) -> None:
     assert route_question("你是谁？") == "direct"
     assert route_question("介绍一下站长") == "semantic"
