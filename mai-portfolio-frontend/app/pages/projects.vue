@@ -1,9 +1,22 @@
 <script setup lang="ts">
 import { usePublicProjects } from '../api/projects'
 import { PROJECT_MESSAGES, PROJECT_PAGE_SIZE } from '../constants/projects'
-import { createProjectStructuredData, getProjectCanonicalPath } from '#shared/utils/seo'
+import {
+  createProjectStructuredData,
+  getProjectCanonicalPath,
+  SEO_SITE_NAME,
+} from '#shared/utils/seo'
 import { useReadErrorFeedback } from '../composables/useFeedback'
+import { usePortfolioStore } from '../stores/portfolio'
+
 const route = useRoute()
+const portfolioStore = usePortfolioStore()
+const siteDisplayName = computed(
+  () =>
+    portfolioStore.profile?.data?.displayName?.trim() ||
+    SEO_SITE_NAME.split('·')[0]?.trim() ||
+    '站长',
+)
 // 1. 从路由解析合法页码，仍按实际 API 响应展示分页数据。
 const currentPage = computed(() => {
   const pageNumber = Number(route.query.page || 1)
@@ -46,7 +59,7 @@ useHead(() => {
 })
 </script>
 <template>
-  <main class="site-container site-page">
+  <main class="site-container site-page" data-assistant-content>
     <UiSectionHeading
       id="all-projects"
       eyebrow="PROJECTS"
@@ -80,5 +93,6 @@ useHead(() => {
         >下一页</NuxtLink
       >
     </nav>
+    <SiteHomeAssistant :name="siteDisplayName" :show-home-ask="false" />
   </main>
 </template>

@@ -8,8 +8,18 @@ import {
   BLOG_PUBLIC_CACHE_PREFIX,
   BLOG_VIEW,
 } from '../../constants/blogs'
+import { usePortfolioStore } from '../../stores/portfolio'
+import { SEO_SITE_NAME } from '#shared/utils/seo'
+
 const route = useRoute()
 const router = useRouter()
+const portfolioStore = usePortfolioStore()
+const siteDisplayName = computed(
+  () =>
+    portfolioStore.profile?.data?.displayName?.trim() ||
+    SEO_SITE_NAME.split('·')[0]?.trim() ||
+    '站长',
+)
 const keyword = computed(() =>
   typeof route.query.keyword === 'string' ? route.query.keyword.trim().slice(0, 50) : '',
 )
@@ -75,7 +85,7 @@ usePortfolioSeo({
 })
 </script>
 <template>
-  <main class="site-container site-page journal-page">
+  <main class="site-container site-page journal-page" data-assistant-content>
     <header class="journal-intro">
       <p class="eyebrow">笔记 / JOURNAL</p>
       <div class="journal-heading">
@@ -176,6 +186,7 @@ usePortfolioSeo({
         :sibling-count="1"
       />
     </nav>
+    <SiteHomeAssistant :name="siteDisplayName" :show-home-ask="false" />
   </main>
 </template>
 <style scoped>

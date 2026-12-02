@@ -6,8 +6,18 @@ import {
   usePublicBlogArticle,
 } from '../../api/blogs'
 import { useAssetUrlRefresh } from '../../composables/useAssetUrlRefresh'
+import { usePortfolioStore } from '../../stores/portfolio'
+import { SEO_SITE_NAME } from '#shared/utils/seo'
 import BlogArticle from '../../components/blog/BlogArticle.vue'
+
 const route = useRoute()
+const portfolioStore = usePortfolioStore()
+const siteDisplayName = computed(
+  () =>
+    portfolioStore.profile?.data?.displayName?.trim() ||
+    SEO_SITE_NAME.split('·')[0]?.trim() ||
+    '站长',
+)
 const articleSlug = computed(() => String(route.params.slug))
 // 1. SSR 首次水合复用公开投影；客户端再次进入文章页时复核公开可见性，已下架文章立即走 404/403。
 const {
@@ -68,7 +78,10 @@ async function downloadBlogPost() {
 }
 </script>
 <template>
-  <main class="site-container site-page blog-reading-page blog-editorial-page">
+  <main
+    class="site-container site-page blog-reading-page blog-editorial-page"
+    data-assistant-content
+  >
     <NuxtLink to="/blog" class="article-back text-accent">← 博客笔记</NuxtLink>
     <BlogArticle
       v-if="blogPost && !blogError"
@@ -98,6 +111,7 @@ async function downloadBlogPost() {
         <span class="text-xs text-muted">需要登录。仅正文中的资源链接有有效期。</span>
       </div>
     </BlogArticle>
+    <SiteHomeAssistant :name="siteDisplayName" :show-home-ask="false" />
   </main>
 </template>
 

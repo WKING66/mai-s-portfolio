@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 import {
+  filterReferencedCitations,
   formatCitationIndex,
   parseAnswerCitationSegments,
   resolveCitationItems,
@@ -9,7 +10,8 @@ import {
 
 /**
  * 渲染单轮 AI 回答正文、行内暖橙色脚注 [1]/[2] 与底部极简来源列表。
- * 正文脚注与底部来源按 sources 顺序严格一一对应，点击脚注定位并短暂高亮来源行。
+ * 正文脚注与底部来源按 sources 顺序严格一一对应；流式输出期间暂不展示底部来源列表，
+ * 输出完成后仅展示正文中实际被引用的来源，点击脚注定位并短暂高亮来源行。
  */
 const props = defineProps<{
   text: string
@@ -26,11 +28,26 @@ const HIGHLIGHT_DURATION_MS = 1_400
 
 const segments = computed(() => parseAnswerCitationSegments(props.text, props.sources))
 const citations = computed(() => resolveCitationItems(props.sources, props.titles))
+const visibleCitations = computed(() =>
+  filterReferencedCitations(segments.value, citations.value, Boolean(props.streaming)),
+)
 const citationMap = computed(() => new Map(citations.value.map((item) => [item.index, item])))
 
 const highlightedIndex = ref<number | null>(null)
 const rowElements = new Map<number, HTMLElement>()
 let highlightTimer: ReturnType<typeof setTimeout> | undefined
+
+function clearHighlight() {
+  if (highlightTimer) {
+    clearTimeout(highlightTimer)
+    highlightTimer = undefined
+  }
+  highlightedIndex.value = null
+}
+
+watch([() => Boolean(props.streaming), () => props.sources.join('\0')], () => {
+  clearHighlight()
+})
 
 function setSourceRowRef(index: number, element: Element | ComponentPublicInstance | null) {
   if (element instanceof HTMLElement) {
@@ -43,21 +60,28 @@ function setSourceRowRef(index: number, element: Element | ComponentPublicInstan
 function citationLabel(index: number): string {
   const item = citationMap.value.get(index)
   const displayIndex = formatCitationIndex(index)
+  if (props.streaming) {
+    return item ? `来源 ${displayIndex}：${item.title}` : `来源 ${displayIndex}`
+  }
   return item ? `定位至来源 ${displayIndex}：${item.title}` : `定位至来源 ${displayIndex}`
 }
 
 function focusCitation(index: number) {
-  const row = rowElements.get(index)
-  if (row) {
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    row.scrollIntoView({
-      behavior: reducedMotion ? 'auto' : 'smooth',
-      block: 'nearest',
-    })
+  if (props.streaming) {
+    return
   }
+  const row = rowElements.get(index)
+  if (!row) {
+    return
+  }
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  row.scrollIntoView({
+    behavior: reducedMotion ? 'auto' : 'smooth',
+    block: 'nearest',
+  })
   highlightedIndex.value = index
   if (highlightTimer) {
     clearTimeout(highlightTimer)
@@ -75,9 +99,7 @@ function handleSourceClick(event: MouseEvent) {
 }
 
 onBeforeUnmount(() => {
-  if (highlightTimer) {
-    clearTimeout(highlightTimer)
-  }
+  clearHighlight()
   rowElements.clear()
 })
 </script>
@@ -100,14 +122,14 @@ onBeforeUnmount(() => {
     <span v-if="streaming" class="stream-caret" aria-hidden="true" />
   </p>
 
-  <section v-if="citations.length" class="source-section" aria-label="参考来源">
+  <section v-if="visibleCitations.length" class="source-section" aria-label="参考来源">
     <div class="source-head">
       <span>来源</span>
-      <span class="source-count">引用 {{ citations.length }} 条</span>
+      <span class="source-count">引用 {{ visibleCitations.length }} 条</span>
     </div>
     <ol class="source-list">
       <li
-        v-for="item in citations"
+        v-for="item in visibleCitations"
         :key="item.slug"
         :ref="(el) => setSourceRowRef(item.index, el)"
         class="source-item"

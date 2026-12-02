@@ -11,8 +11,24 @@ import {
   formatAssistantQuestion,
   prepareAssistantQuote,
 } from '../../utils/site/assistantQuestion'
+import {
+  computeSelectionToolsPosition,
+  DEFAULT_SELECTION_TOOLS_SIZE,
+  isEligibleSelectionElement,
+  type SelectionToolsPosition,
+} from '../../utils/site/assistantSelection'
 
-defineProps<{ name: string }>()
+const props = withDefaults(
+  defineProps<{
+    name?: string
+    showHomeAsk?: boolean
+  }>(),
+  {
+    name: '站长',
+    showHomeAsk: true,
+  },
+)
+const assistantDisplayName = computed(() => props.name.trim() || '站长')
 const nuxtApp = useNuxtApp()
 
 function collectCachedPublicBlogTitles(): Record<string, string> {
@@ -131,6 +147,7 @@ function toggleHistory() {
 const dialog = useTemplateRef<HTMLDialogElement>('drawer')
 const log = useTemplateRef<HTMLElement>('log')
 const input = useTemplateRef<HTMLInputElement>('input')
+const selectionToolsElement = useTemplateRef<HTMLElement>('selectionTools')
 const draft = ref('')
 const homeQuestion = ref('')
 let draftRevision = 0
@@ -157,12 +174,14 @@ function dismissInvitation() {
 const quote = ref<ReturnType<typeof prepareAssistantQuote>>()
 const quotedLength = computed(() => formatAssistantQuestion(draft.value, quote.value?.text).length)
 const selectedText = ref('')
-const tools = ref<{ x: number; y: number } | null>(null)
+const tools = ref<SelectionToolsPosition | null>(null)
 const drawerWidth = ref(940)
 const follow = ref(true)
 let previousOverflow = ''
 let opener: HTMLElement | null = null
 let selectionFrame = 0
+let selectionSequence = 0
+let measuredToolsSize: { width: number; height: number } = { ...DEFAULT_SELECTION_TOOLS_SIZE }
 
 function open() {
   dismissInvitation()
@@ -183,7 +202,7 @@ function afterClose() {
   drawerOpen.value = false
   clearTarget.value = undefined
   document.body.style.overflow = previousOverflow
-  tools.value = null
+  hideTools()
   opener?.focus({ preventScroll: true })
 }
 function jumpToLatest() {
@@ -242,7 +261,8 @@ watch(
 watch(
   [
     () => latest.value?.text,
-    () => latest.value?.sources?.length,
+    () => latest.value?.sources?.join('\0'),
+    () => latest.value?.status,
     () => progress.value?.phases.length,
   ],
   async () => {
@@ -296,9 +316,24 @@ function resizeKey(event: KeyboardEvent) {
     )
   }
 }
+function currentViewportSize() {
+  return {
+    width: document.documentElement.clientWidth || window.innerWidth,
+    height: document.documentElement.clientHeight || window.innerHeight,
+  }
+}
+function hideTools() {
+  selectionSequence++
+  cancelAnimationFrame(selectionFrame)
+  tools.value = null
+}
 function inspectSelection() {
   cancelAnimationFrame(selectionFrame)
+  const sequence = ++selectionSequence
   selectionFrame = requestAnimationFrame(() => {
+    if (sequence !== selectionSequence) {
+      return
+    }
     const selection = window.getSelection()
     if (!selection || selection.isCollapsed || !selection.rangeCount) {
       tools.value = null
@@ -307,21 +342,32 @@ function inspectSelection() {
     const range = selection.getRangeAt(0)
     const node = range.commonAncestorContainer
     const element = node instanceof Element ? node : node.parentElement
-    if (
-      !element?.closest('[data-home-content], .assistant-log') ||
-      element.closest('button,input,textarea')
-    ) {
+    if (!isEligibleSelectionElement(element)) {
       tools.value = null
       return
     }
     selectedText.value = selection.toString().trim()
+    if (!selectedText.value) {
+      tools.value = null
+      return
+    }
     const rect = range.getBoundingClientRect()
-    tools.value = selectedText.value
-      ? {
-          x: Math.max(8, Math.min(rect.left, innerWidth - 290)),
-          y: Math.max(8, Math.min(rect.bottom + 8, innerHeight - 60)),
-        }
-      : null
+    const viewport = currentViewportSize()
+    const nextPosition = computeSelectionToolsPosition(rect, viewport, measuredToolsSize)
+    tools.value = nextPosition
+    if (!nextPosition) {
+      return
+    }
+    void nextTick(() => {
+      if (sequence !== selectionSequence || !tools.value || !selectionToolsElement.value) {
+        return
+      }
+      const measured = selectionToolsElement.value.getBoundingClientRect()
+      if (measured.width > 0 && measured.height > 0) {
+        measuredToolsSize = { width: measured.width, height: measured.height }
+        tools.value = computeSelectionToolsPosition(rect, currentViewportSize(), measuredToolsSize)
+      }
+    })
   })
 }
 function selectAction(action: string) {
@@ -329,7 +375,7 @@ function selectAction(action: string) {
     return
   }
   quote.value = prepareAssistantQuote(selectedText.value)
-  tools.value = null
+  hideTools()
   window.getSelection()?.removeAllRanges()
   open()
   if (action !== '就这段提问') {
@@ -341,8 +387,21 @@ function onPointerUp(event: PointerEvent) {
     inspectSelection()
   }
 }
-function hideTools() {
-  tools.value = null
+function onSelectionChange() {
+  const selection = window.getSelection()
+  if (!selection || selection.isCollapsed || !selection.rangeCount) {
+    hideTools()
+  }
+}
+function onKeyDown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && tools.value) {
+    hideTools()
+  }
+}
+function onKeyUp(event: KeyboardEvent) {
+  if (event.shiftKey && event.key.startsWith('Arrow')) {
+    inspectSelection()
+  }
 }
 function onResize() {
   setWidth(drawerWidth.value)
@@ -352,14 +411,24 @@ onMounted(() => {
   // 浮动入口短暂邀请一次，交互后停止；不循环提醒。
   inviting.value = !matchMedia('(prefers-reduced-motion: reduce)').matches
   document.addEventListener('pointerup', onPointerUp)
+  document.addEventListener('selectionchange', onSelectionChange)
+  document.addEventListener('keydown', onKeyDown)
+  document.addEventListener('keyup', onKeyUp)
   document.addEventListener('scroll', hideTools, true)
   window.addEventListener('resize', onResize)
+  window.visualViewport?.addEventListener('resize', hideTools)
+  window.visualViewport?.addEventListener('scroll', hideTools)
 })
 onBeforeUnmount(() => {
-  cancelAnimationFrame(selectionFrame)
+  hideTools()
   document.removeEventListener('pointerup', onPointerUp)
+  document.removeEventListener('selectionchange', onSelectionChange)
+  document.removeEventListener('keydown', onKeyDown)
+  document.removeEventListener('keyup', onKeyUp)
   document.removeEventListener('scroll', hideTools, true)
   window.removeEventListener('resize', onResize)
+  window.visualViewport?.removeEventListener('resize', hideTools)
+  window.visualViewport?.removeEventListener('scroll', hideTools)
   if (dialog.value?.open) {
     document.body.style.overflow = previousOverflow
   }
@@ -368,7 +437,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section
-    v-if="enabled"
+    v-if="enabled && showHomeAsk"
     class="home-ask"
     aria-labelledby="home-ask-title"
     @focusin="dismissInvitation"
@@ -395,6 +464,7 @@ onBeforeUnmount(() => {
         <button
           v-for="question in ['介绍一下站主', '做过哪些项目？', '推荐一篇文章']"
           :key="question"
+          type="button"
           :disabled="generating || restoring || recoverable"
           @click="submit(question)"
         >
@@ -405,6 +475,7 @@ onBeforeUnmount(() => {
   </section>
   <button
     v-if="enabled"
+    type="button"
     class="assistant-launch"
     :class="{ 'is-inviting': inviting }"
     @click="open"
@@ -418,16 +489,19 @@ onBeforeUnmount(() => {
   </button>
   <Teleport v-if="enabled" to="body">
     <div
-      v-if="tools && !dialog?.open"
+      v-if="tools && !drawerOpen"
+      ref="selectionTools"
       class="selection-tools"
       role="toolbar"
       aria-label="选区 AI 操作"
+      :data-placement="tools.placement"
       :style="{ left: tools.x + 'px', top: tools.y + 'px' }"
       @pointerdown.prevent
     >
       <button
         v-for="action in ['解释这段', '展开讲讲', '就这段提问']"
         :key="action"
+        type="button"
         @click="selectAction(action)"
       >
         {{ action }}
@@ -458,14 +532,21 @@ onBeforeUnmount(() => {
       <div class="assistant-chat">
         <header class="assistant-head">
           <div>
-            <strong id="assistant-title">{{ name }}的 AI 向导</strong><small>站长数字人</small>
+            <strong id="assistant-title">{{ assistantDisplayName }}的 AI 向导</strong
+            ><small>站长数字人</small>
           </div>
           <div class="assistant-head-actions">
-            <button v-if="loggedIn" :aria-expanded="showHistory" @click="toggleHistory">
+            <button
+              v-if="loggedIn"
+              type="button"
+              :aria-expanded="showHistory"
+              @click="toggleHistory"
+            >
               历史
             </button>
             <button
               v-if="loggedIn"
+              type="button"
               :disabled="generating || restoring || clearing"
               @click="startConversation"
             >
@@ -479,7 +560,7 @@ onBeforeUnmount(() => {
             >
               {{ clearing ? '正在清空…' : '清空聊天内容' }}
             </button>
-            <button aria-label="关闭 AI 向导" @click="close">×</button>
+            <button type="button" aria-label="关闭 AI 向导" @click="close">×</button>
           </div>
         </header>
         <div
@@ -606,16 +687,19 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div
-        v-if="tools"
+        v-if="tools && drawerOpen"
+        ref="selectionTools"
         class="selection-tools"
         role="toolbar"
         aria-label="选区 AI 操作"
+        :data-placement="tools.placement"
         :style="{ left: tools.x + 'px', top: tools.y + 'px' }"
         @pointerdown.prevent
       >
         <button
           v-for="action in ['解释这段', '展开讲讲', '就这段提问']"
           :key="action"
+          type="button"
           @click="selectAction(action)"
         >
           {{ action }}
@@ -825,9 +909,14 @@ onBeforeUnmount(() => {
   display: flex;
   animation: drawer-in 0.23s ease-out;
 }
+.assistant-drawer:modal {
+  overscroll-behavior: contain;
+}
 .assistant-drawer::backdrop {
   background: #0006;
   backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 .assistant-chat {
   display: flex;
@@ -1005,6 +1094,8 @@ onBeforeUnmount(() => {
   position: fixed;
   z-index: 60;
   display: flex;
+  flex-wrap: wrap;
+  max-width: calc(100vw - 16px);
   padding: 4px;
   border: 1px solid var(--site-line);
   border-radius: 8px;
@@ -1015,9 +1106,15 @@ onBeforeUnmount(() => {
 .selection-tools button {
   font-size: 12px;
   padding: 8px 10px;
+  border-radius: 6px;
 }
-.selection-tools button:hover {
+.selection-tools button:hover,
+.selection-tools button:focus-visible {
   background: var(--site-bg-muted);
+}
+.selection-tools button:focus-visible {
+  outline: 2px solid var(--site-accent);
+  outline-offset: 2px;
 }
 @keyframes drawer-in {
   from {

@@ -165,3 +165,27 @@ export function resolveCitationItems(
     }
   })
 }
+
+/**
+ * 筛选回答正文中实际被引用的来源项；流式输出期间返回空数组以避免未引用候选提前闪烁。
+ * 保留来源原始 `index` 与 `displayIndex`，确保与正文 `[N]` 脚注编号一致。
+ */
+export function filterReferencedCitations(
+  segments: readonly AnswerSegment[],
+  citations: readonly ResolvedCitation[],
+  streaming = false,
+): ResolvedCitation[] {
+  if (streaming || !segments.length || !citations.length) {
+    return []
+  }
+  const citedIndices = new Set<number>()
+  for (const segment of segments) {
+    if (segment.kind === 'citation') {
+      citedIndices.add(segment.index)
+    }
+  }
+  if (!citedIndices.size) {
+    return []
+  }
+  return citations.filter((item) => citedIndices.has(item.index))
+}

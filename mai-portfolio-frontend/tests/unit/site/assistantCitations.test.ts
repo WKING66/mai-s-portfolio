@@ -7,6 +7,7 @@ import {
 import {
   buildCitationHref,
   createCitationTitleMap,
+  filterReferencedCitations,
   formatCitationFallbackTitle,
   formatCitationIndex,
   normalizeCitationSources,
@@ -143,6 +144,53 @@ describe('来源引用组装与脚注解析', () => {
         typeLabel: '博客',
       },
     ])
+  })
+
+  it('流式输出期间隐藏底部来源，完成后仅展示正文中实际被引用的来源并保持原始序号', () => {
+    const sources = ['unused-candidate', 'arch-guide', 'rag-notes']
+    const titles = {
+      'unused-candidate': '未被引用的候选文章',
+      'arch-guide': '全栈架构设计',
+      'rag-notes': '混合检索调优',
+    }
+    const citations = resolveCitationItems(sources, titles)
+
+    // 流式阶段即使已有 [2] 和候选 sources，也暂不展示底部来源列表。
+    const streamingSegments = parseAnswerCitationSegments('架构实践参考 [2]', sources)
+    expect(filterReferencedCitations(streamingSegments, citations, true)).toEqual([])
+
+    // 完成后仅展示实际被引用的 [2] 与 [3]，忽略未引用的 [1]，且保留 02/03 序号对应正文脚注。
+    const completedSegments = parseAnswerCitationSegments(
+      '架构实践参考 [2]，检索调优见 [3]。',
+      sources,
+    )
+    expect(filterReferencedCitations(completedSegments, citations, false)).toEqual([
+      {
+        index: 2,
+        displayIndex: '02',
+        slug: 'arch-guide',
+        href: '/blog/arch-guide',
+        title: '全栈架构设计',
+        typeLabel: '博客',
+      },
+      {
+        index: 3,
+        displayIndex: '03',
+        slug: 'rag-notes',
+        href: '/blog/rag-notes',
+        title: '混合检索调优',
+        typeLabel: '博客',
+      },
+    ])
+
+    // 旧记录中 sources 非空但正文没有任何有效 [N] 脚注时，不误展示候选来源。
+    const unreferencedSegments = parseAnswerCitationSegments(
+      '这是没有引用脚注的普通回答。',
+      sources,
+    )
+    expect(filterReferencedCitations(unreferencedSegments, citations, false)).toEqual([])
+    expect(filterReferencedCitations([], citations, false)).toEqual([])
+    expect(filterReferencedCitations(completedSegments, [], false)).toEqual([])
   })
 })
 
