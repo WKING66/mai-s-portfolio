@@ -61,7 +61,7 @@ public class KnowledgeAdminService {
         return new Overview(knowledgeAdminMapper.documentCounts(), counts);
     }
 
-    /** 返回符合请求条件的文档页，例如 keyword=缓存 且 indexStatus=FAILED。 */
+    /** 返回符合请求条件的文档页，例如 publishStatus=PUBLISHED 且 indexStatus=FAILED。 */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PageVO<DocumentIndex> documents(KnowledgeDocumentListRequest request) {
         int page = request.getPage();
@@ -69,11 +69,13 @@ public class KnowledgeAdminService {
         String keyword = request.getKeyword() == null || request.getKeyword().isBlank()
                 ? null : request.getKeyword().strip();
         Integer visibility = request.getVisibilityLevel() == null ? null : request.getVisibilityLevel().code();
+        Integer publishStatus = request.getPublishStatus() == null ? null : request.getPublishStatus().code();
         Instant now = Instant.now();
-        long total = knowledgeAdminMapper.countDocuments(keyword, visibility, request.getIndexStatus(), now);
+        long total = knowledgeAdminMapper.countDocuments(keyword, visibility, publishStatus, request.getIndexStatus(), now);
         long offset = (long) (page - 1) * size;
         List<DocumentIndex> documents = offset < total
-                ? knowledgeAdminMapper.documents(keyword, visibility, request.getIndexStatus(), now, offset, size)
+                ? knowledgeAdminMapper.documents(
+                        keyword, visibility, publishStatus, request.getIndexStatus(), now, offset, size)
                 : List.of();
         return new PageVO<>(page, size, total, documents);
     }

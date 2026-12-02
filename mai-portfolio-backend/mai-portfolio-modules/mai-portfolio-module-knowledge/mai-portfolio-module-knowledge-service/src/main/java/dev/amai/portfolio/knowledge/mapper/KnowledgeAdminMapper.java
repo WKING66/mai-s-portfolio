@@ -18,6 +18,7 @@ public interface KnowledgeAdminMapper {
      *
      * @param keyword 标题和 slug 的字面子串，空值不搜索
      * @param visibility 可见等级编码，空值不限
+     * @param publishStatus 文档发布状态编码，空值不限
      * @param status 展示状态，空值不限
      * @param now 判断离峰作业是否可领取的时刻
      * @param offset 跳过的匹配记录数
@@ -25,12 +26,12 @@ public interface KnowledgeAdminMapper {
      * @return 按更新时间和 ID 倒序排列的页面
      */
     List<DocumentIndex> documents(@Param("keyword") String keyword, @Param("visibility") Integer visibility,
-            @Param("status") IndexStatus status, @Param("now") Instant now,
+            @Param("publishStatus") Integer publishStatus, @Param("status") IndexStatus status, @Param("now") Instant now,
             @Param("offset") long offset, @Param("limit") int limit);
 
     /** 统计同一列表过滤条件命中的文档数，分页范围不影响计数。 */
     long countDocuments(@Param("keyword") String keyword, @Param("visibility") Integer visibility,
-            @Param("status") IndexStatus status, @Param("now") Instant now);
+            @Param("publishStatus") Integer publishStatus, @Param("status") IndexStatus status, @Param("now") Instant now);
 
     /** 按文档 ID 读取一条索引属性，供博客属性表单读取，文档不存在时为空。 */
     DocumentIndex document(@Param("id") long id, @Param("now") Instant now);

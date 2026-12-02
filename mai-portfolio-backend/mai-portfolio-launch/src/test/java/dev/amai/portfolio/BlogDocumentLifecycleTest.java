@@ -24,6 +24,7 @@ import dev.amai.portfolio.document.api.DocumentImportTaskService;
 import dev.amai.portfolio.document.api.DocumentPublicationOptions;
 import dev.amai.portfolio.document.api.DocumentService;
 import dev.amai.portfolio.document.enums.DocumentPublishStatus;
+import dev.amai.portfolio.document.enums.DocumentVisibilityLevel;
 import dev.amai.portfolio.document.enums.ResourceStatus;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncAction;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncError;
@@ -464,12 +465,16 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         publishedWithDraft = edit(publishedWithDraft, "knowledge-working-draft", "Working draft", "# Draft", false);
         BlogVo offline = transition(create("knowledge-offline", "Offline", "# Formal", false), BlogAction.PUBLISH);
         offline = transition(offline, BlogAction.UNPUBLISH);
+        BlogVo offlineWithDraft = transition(create("knowledge-offline-draft", "Published", "# Formal", false),
+                BlogAction.PUBLISH);
+        offlineWithDraft = edit(offlineWithDraft, "knowledge-offline-draft", "Working draft", "# Draft", false);
+        offlineWithDraft = transition(offlineWithDraft, BlogAction.UNPUBLISH);
         AdminSession owner = loginKnowledgeOwner();
 
         String path = "/api/v1/admin/knowledge/documents";
         byte[] responseBody = mvc.perform(get(path).cookie(owner.cookie()))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.total").value(4))
+                .andExpect(jsonPath("$.data.total").value(5))
                 .andReturn().getResponse().getContentAsByteArray();
         JsonNode response = json.readTree(responseBody);
         assertThat(response.at("/data/items").values())
@@ -479,11 +484,61 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                         tuple(draft.documentId(), "UNPUBLISHED", true, false),
                         tuple(published.documentId(), "PUBLISHED", false, true),
                         tuple(publishedWithDraft.documentId(), "PUBLISHED", true, true),
-                        tuple(offline.documentId(), "OFFLINE", false, true));
+                        tuple(offline.documentId(), "OFFLINE", false, true),
+                        tuple(offlineWithDraft.documentId(), "OFFLINE", true, true));
         mvc.perform(get(path + "/{id}", offline.documentId()).cookie(owner.cookie()))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("OFFLINE"))
                 .andExpect(jsonPath("$.data.hasDraft").value(false))
                 .andExpect(jsonPath("$.data.hasPublished").value(true));
+        mvc.perform(get(path + "/{id}", offlineWithDraft.documentId()).cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("OFFLINE"))
+                .andExpect(jsonPath("$.data.hasDraft").value(true))
+                .andExpect(jsonPath("$.data.hasPublished").value(true));
+    }
+
+    @Test
+    void knowledgeDocumentsFilterPublicationStatusBeforePagination() throws Exception {
+        BlogVo draft = create("filter-draft", "Draft", "# Draft", false);
+        BlogVo publicBlog = transition(create("filter-public", "Public", "# Formal", false), BlogAction.PUBLISH);
+        BlogVo restrictedDraft = create("filter-restricted", "Restricted", "# Formal", false);
+        BlogVo restrictedBlog = blogs.transition(restrictedDraft.id(), new BlogRevisionRequest(
+                restrictedDraft.revision(), requestId(), DocumentVisibilityLevel.L2.code(), true, null, null),
+                BlogAction.PUBLISH);
+        BlogVo disabledDraft = create("filter-disabled", "Index disabled", "# Formal", false);
+        BlogVo disabledBlog = blogs.transition(disabledDraft.id(), new BlogRevisionRequest(
+                disabledDraft.revision(), requestId(), DocumentVisibilityLevel.L2.code(), false, null, null),
+                BlogAction.PUBLISH);
+        BlogVo offlineDraft = create("filter-offline", "Offline", "# Formal", false);
+        BlogVo offlineBlog = blogs.transition(offlineDraft.id(), new BlogRevisionRequest(
+                offlineDraft.revision(), requestId(), DocumentVisibilityLevel.L2.code(), true, null, null),
+                BlogAction.PUBLISH);
+        offlineBlog = transition(offlineBlog, BlogAction.UNPUBLISH);
+        AdminSession owner = loginKnowledgeOwner();
+        String path = "/api/v1/admin/knowledge/documents";
+
+        assertKnowledgeDocumentPage(get(path).param("publishStatus", "UNPUBLISHED"), owner, 1, draft.documentId());
+        assertKnowledgeDocumentPage(get(path).param("publishStatus", "PUBLISHED"), owner, 3,
+                publicBlog.documentId(), restrictedBlog.documentId(), disabledBlog.documentId());
+        assertKnowledgeDocumentPage(get(path).param("publishStatus", "OFFLINE"), owner, 1, offlineBlog.documentId());
+        assertKnowledgeDocumentPage(get(path).param("publishStatus", "PUBLISHED")
+                .param("visibilityLevel", "L2").param("indexStatus", "PENDING").param("size", "1"),
+                owner, 1, restrictedBlog.documentId());
+        assertKnowledgeDocumentPage(get(path).param("publishStatus", "PUBLISHED")
+                .param("visibilityLevel", "L2").param("indexStatus", "PENDING").param("size", "1").param("page", "2"),
+                owner, 1);
+    }
+
+    private void assertKnowledgeDocumentPage(MockHttpServletRequestBuilder request, AdminSession owner,
+            int expectedTotal, Long... expectedDocumentIds) throws Exception {
+        byte[] responseBody = mvc.perform(request.cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(expectedTotal))
+                .andReturn().getResponse().getContentAsByteArray();
+        assertThat(json.readTree(responseBody).at("/data/items").values())
+                .extracting(row -> row.required("id").longValue())
+                .containsExactlyInAnyOrder(expectedDocumentIds);
     }
 
     private AdminSession loginKnowledgeOwner() throws Exception {

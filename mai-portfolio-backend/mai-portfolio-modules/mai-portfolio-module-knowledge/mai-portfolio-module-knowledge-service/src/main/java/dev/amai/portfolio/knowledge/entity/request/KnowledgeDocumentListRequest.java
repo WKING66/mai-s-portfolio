@@ -1,6 +1,7 @@
 package dev.amai.portfolio.knowledge.entity.request;
 
 import dev.amai.portfolio.common.PageRequest;
+import dev.amai.portfolio.document.enums.DocumentPublishStatus;
 import dev.amai.portfolio.document.enums.DocumentVisibilityLevel;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.IndexStatus;
 import jakarta.validation.constraints.Size;
@@ -15,6 +16,8 @@ public class KnowledgeDocumentListRequest extends PageRequest {
     private String keyword;
 
     private DocumentVisibilityLevel visibilityLevel;
+
+    private DocumentPublishStatus publishStatus;
 
     private IndexStatus indexStatus;
 }

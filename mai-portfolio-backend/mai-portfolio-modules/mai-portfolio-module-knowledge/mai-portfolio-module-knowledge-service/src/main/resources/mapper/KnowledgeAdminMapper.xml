@@ -38,6 +38,9 @@
                         <if test="visibility != null">
                             AND d.visibility_level = #{visibility}
                         </if>
+                        <if test="publishStatus != null">
+                            AND d.publish_status = #{publishStatus}
+                        </if>
                     </otherwise>
                 </choose>
             </where>

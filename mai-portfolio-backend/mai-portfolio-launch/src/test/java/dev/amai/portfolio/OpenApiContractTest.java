@@ -58,6 +58,16 @@ class OpenApiContractTest extends AuthKeyTestSupport {
                 "/sync/failed-cleanups")) {
             assertThat(paths.path(prefix + route).at("/get/security/0").has("userSession")).isTrue();
         }
+        assertThat(paths.path(prefix + "/documents").at("/get/parameters").values())
+                .filteredOn(parameter -> parameter.path("name").asText().equals("publishStatus"))
+                .singleElement()
+                .satisfies(parameter -> {
+                    assertThat(parameter.path("in").asText()).isEqualTo("query");
+                    assertThat(parameter.path("required").asBoolean(false)).isFalse();
+                    assertThat(parameter.at("/schema/enum").values())
+                            .extracting(JsonNode::stringValue)
+                            .containsExactlyInAnyOrder("UNPUBLISHED", "PUBLISHED", "OFFLINE");
+                });
         JsonNode visibility = paths.path(prefix + "/documents/{id}/visibility").path("patch");
         assertThat(visibility.at("/security/0").has("userSession")).isTrue();
         assertThat(visibility.path("parameters").toString()).contains(AuthConstants.OPENAPI_CSRF_PARAMETER_REF);
