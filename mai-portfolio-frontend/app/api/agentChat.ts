@@ -46,8 +46,24 @@ function readProgress(data: string): ChatProgressPhase | undefined {
   }
 }
 
+function readSources(data: string): string[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(data)
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray((parsed as { sources?: unknown }).sources)
+    ) {
+      return normalizeCitationSources((parsed as { sources: unknown }).sources)
+    }
+  } catch {
+    // 无效来源帧不中断正文流，最终仍以终态快照兜底。
+  }
+}
+
 type ChatEvent =
   | { kind: 'progress'; value: { phase: ChatProgressPhase } }
+  | { kind: 'sources'; value: { sources: string[] } }
   | { kind: 'accepted'; value: Pick<ChatSnapshot, 'requestId' | 'executionId' | 'status'> }
   | { kind: 'snapshot' | 'terminal'; value: ChatSnapshot }
   | { kind: 'delta'; value: { offset: number; text: string } }
@@ -149,6 +165,11 @@ export function createAgentChatApi(csrfToken: () => string) {
             const phase = readProgress(data)
             if (phase) {
               receive({ kind, value: { phase } })
+            }
+          } else if (data && kind === 'sources') {
+            const sources = readSources(data)
+            if (sources) {
+              receive({ kind, value: { sources } })
             }
           } else if (data && (kind === 'snapshot' || kind === 'terminal')) {
             receive({ kind, value: normalizeSnapshot(JSON.parse(data) as ChatSnapshot) })

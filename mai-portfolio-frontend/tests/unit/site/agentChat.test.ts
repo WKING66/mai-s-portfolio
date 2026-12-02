@@ -138,6 +138,52 @@ describe('网站聊天流', () => {
     expect(stopped.sources).toEqual(['arch-guide'])
   })
 
+  it('流式解析提前到达的 sources 事件并忽略非法 sources 载荷', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(
+        stream(
+          `event: snapshot\ndata: ${JSON.stringify({ ...receipt, status: 'running', text: '', sources: [] })}\n\n`,
+          'event: sources\ndata: {"sources":[" postgresql-notes ","","postgresql-notes","arch-guide"]}\n\n',
+          'event: sources\ndata: {"sources":"invalid"}\n\n',
+          'event: sources\ndata: not-json\n\n',
+          'event: delta\ndata: {"offset":0,"text":"项目使用 PostgreSQL[1]。"}\n\n',
+          `event: terminal\ndata: ${JSON.stringify({ ...final, text: '项目使用 PostgreSQL[1]。', sources: ['postgresql-notes', 'arch-guide'] })}\n\n`,
+        ),
+      )
+    vi.stubGlobal('fetch', fetcher)
+    const api = createAgentChatApi(() => 'csrf')
+    const received: unknown[] = []
+    await api.submit(
+      '12',
+      { requestId, question: '数据库选型' },
+      (event) => received.push(event),
+      new AbortController().signal,
+    )
+    expect(received).toEqual([
+      {
+        kind: 'snapshot',
+        value: { ...receipt, status: 'running', text: '', sources: [] },
+      },
+      {
+        kind: 'sources',
+        value: { sources: ['postgresql-notes', 'arch-guide'] },
+      },
+      {
+        kind: 'delta',
+        value: { offset: 0, text: '项目使用 PostgreSQL[1]。' },
+      },
+      {
+        kind: 'terminal',
+        value: {
+          ...final,
+          text: '项目使用 PostgreSQL[1]。',
+          sources: ['postgresql-notes', 'arch-guide'],
+        },
+      },
+    ])
+  })
+
   it('无终态的断流仍可按同一执行编号订阅恢复', async () => {
     const fetcher = vi
       .fn()

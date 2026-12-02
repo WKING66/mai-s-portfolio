@@ -118,6 +118,35 @@ export function parseAnswerCitationSegments(
   return segments
 }
 
+/** 创建无原型链的标题映射表，避免 constructor、toString 等合法 slug 命中 Object.prototype。 */
+export function createCitationTitleMap(
+  initial?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const map: Record<string, string> = Object.create(null)
+  if (initial) {
+    for (const [slug, title] of Object.entries(initial)) {
+      const cleanSlug = slug.trim()
+      const cleanTitle = typeof title === 'string' ? title.trim() : ''
+      if (cleanSlug && cleanTitle) {
+        map[cleanSlug] = cleanTitle
+      }
+    }
+  }
+  return map
+}
+
+/** 安全读取指定 slug 的已缓存标题，严格忽略原型链属性。 */
+export function readCitationTitle(
+  titleMap: Readonly<Record<string, string>>,
+  slug: string,
+): string | undefined {
+  if (!Object.hasOwn(titleMap, slug)) {
+    return undefined
+  }
+  const title = titleMap[slug]
+  return typeof title === 'string' && title.trim() ? title.trim() : undefined
+}
+
 /** 结合已解析标题缓存组装有序来源展示项；缺失标题平滑降级为 Slug。 */
 export function resolveCitationItems(
   sources: readonly string[],
@@ -125,7 +154,7 @@ export function resolveCitationItems(
 ): ResolvedCitation[] {
   return sources.map((slug, offset) => {
     const index = offset + 1
-    const resolvedTitle = titleMap[slug]?.trim()
+    const resolvedTitle = readCitationTitle(titleMap, slug)
     return {
       index,
       displayIndex: formatCitationIndex(index),

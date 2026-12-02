@@ -138,6 +138,11 @@ export function useSiteAssistant() {
             recordPhase(event.value.phase)
           }
           break
+        case 'sources':
+          if (active(turn.status)) {
+            turn.sources = event.value.sources
+          }
+          break
         case 'snapshot':
         case 'terminal':
           if (event.value.executionId) {

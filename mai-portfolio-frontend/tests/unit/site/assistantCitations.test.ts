@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
-import { effectScope } from 'vue'
+import { effectScope, nextTick, ref } from 'vue'
 import {
   useAssistantCitations,
   type AssistantCitationResolverDeps,
 } from '../../../app/composables/useAssistantCitations'
 import {
   buildCitationHref,
+  createCitationTitleMap,
   formatCitationFallbackTitle,
   formatCitationIndex,
   normalizeCitationSources,
@@ -85,9 +86,67 @@ describe('来源引用组装与脚注解析', () => {
       },
     ])
   })
+
+  it('合法 slug 为 constructor、toString 等原型属性名时不触发 TypeError', () => {
+    const protoSlugs = ['constructor', 'toString', 'valueOf', '__proto__']
+    expect(resolveCitationItems(protoSlugs, {})).toEqual([
+      {
+        index: 1,
+        displayIndex: '01',
+        slug: 'constructor',
+        href: '/blog/constructor',
+        title: 'constructor',
+        typeLabel: '博客',
+      },
+      {
+        index: 2,
+        displayIndex: '02',
+        slug: 'toString',
+        href: '/blog/toString',
+        title: 'toString',
+        typeLabel: '博客',
+      },
+      {
+        index: 3,
+        displayIndex: '03',
+        slug: 'valueOf',
+        href: '/blog/valueOf',
+        title: 'valueOf',
+        typeLabel: '博客',
+      },
+      {
+        index: 4,
+        displayIndex: '04',
+        slug: '__proto__',
+        href: '/blog/__proto__',
+        title: '__proto__',
+        typeLabel: '博客',
+      },
+    ])
+
+    const map = createCitationTitleMap({ constructor: 'Java 构造器笔记' })
+    expect(resolveCitationItems(['constructor', 'toString'], map)).toEqual([
+      {
+        index: 1,
+        displayIndex: '01',
+        slug: 'constructor',
+        href: '/blog/constructor',
+        title: 'Java 构造器笔记',
+        typeLabel: '博客',
+      },
+      {
+        index: 2,
+        displayIndex: '02',
+        slug: 'toString',
+        href: '/blog/toString',
+        title: 'toString',
+        typeLabel: '博客',
+      },
+    ])
+  })
 })
 
-describe('来源标题缓存与撤回降级', () => {
+describe('来源标题缓存、懒加载与撤回降级', () => {
   function createDeps(
     overrides: Partial<AssistantCitationResolverDeps> = {},
   ): AssistantCitationResolverDeps {
@@ -101,7 +160,12 @@ describe('来源标题缓存与撤回降级', () => {
   it('命中初始缓存时不额外请求网络', async () => {
     const deps = createDeps()
     const scope = effectScope()
-    const resolver = scope.run(() => useAssistantCitations({ 'arch-guide': '全栈架构笔记' }, deps))!
+    const resolver = scope.run(() =>
+      useAssistantCitations({
+        initialTitles: { 'arch-guide': '全栈架构笔记' },
+        deps,
+      }),
+    )!
 
     await resolver.ensureTitles(['arch-guide'])
     expect(deps.fetchPublicPage).not.toHaveBeenCalled()
@@ -124,27 +188,105 @@ describe('来源标题缓存与撤回降级', () => {
         if (slug === 'older-published') {
           return { status: 'ok', title: '早期公开文章' }
         }
+        if (slug === 'constructor') {
+          return { status: 'ok', title: '构造器实践' }
+        }
         return { status: 'unavailable' }
       })
     const scope = effectScope()
     const resolver = scope.run(() =>
-      useAssistantCitations({}, { fetchPublicPage, fetchPublicArticle }),
+      useAssistantCitations({ deps: { fetchPublicPage, fetchPublicArticle } }),
     )!
 
-    const historySources = ['arch-guide', 'older-published', 'revoked-article']
+    const historySources = ['arch-guide', 'older-published', 'constructor', 'revoked-article']
     await resolver.ensureTitles(historySources)
 
     expect(fetchPublicPage).toHaveBeenCalledTimes(1)
-    expect(fetchPublicArticle).toHaveBeenCalledTimes(2)
-    expect(resolver.titles.value).toEqual({
-      'arch-guide': '从零构建个人作品集全栈架构',
-      'rag-notes': '混合检索与召回调优笔记',
-      'older-published': '早期公开文章',
-    })
+    expect(fetchPublicArticle).toHaveBeenCalledTimes(3)
+    expect(resolver.titles.value['arch-guide']).toBe('从零构建个人作品集全栈架构')
+    expect(resolver.titles.value['rag-notes']).toBe('混合检索与召回调优笔记')
+    expect(resolver.titles.value['older-published']).toBe('早期公开文章')
+    expect(resolver.titles.value['constructor']).toBe('构造器实践')
     // 历史 sources 数组保持原样不被清理；已判定 404/403 的 slug 不重复请求。
-    expect(historySources).toEqual(['arch-guide', 'older-published', 'revoked-article'])
+    expect(historySources).toEqual([
+      'arch-guide',
+      'older-published',
+      'constructor',
+      'revoked-article',
+    ])
     await resolver.ensureTitles(['revoked-article'])
-    expect(fetchPublicArticle).toHaveBeenCalledTimes(2)
+    expect(fetchPublicArticle).toHaveBeenCalledTimes(3)
+    scope.stop()
+  })
+
+  it('抽屉关闭时不触发列表或详情拉取，打开后按有界并发按需补查', async () => {
+    const drawerOpen = ref(false)
+    let inFlight = 0
+    let peakInFlight = 0
+    const deferred = new Map<string, () => void>()
+
+    const fetchPublicPage = vi.fn().mockResolvedValue({
+      items: [{ slug: 'cached-in-catalog', title: '公开列表文章' }],
+      total: 100,
+    })
+    const fetchPublicArticle = vi
+      .fn<AssistantCitationResolverDeps['fetchPublicArticle']>()
+      .mockImplementation(async (slug) => {
+        inFlight++
+        peakInFlight = Math.max(peakInFlight, inFlight)
+        await new Promise<void>((resolve) => {
+          deferred.set(slug, resolve)
+        })
+        inFlight--
+        return { status: 'ok', title: `标题:${slug}` }
+      })
+
+    const scope = effectScope()
+    const resolver = scope.run(() =>
+      useAssistantCitations({
+        initialTitles: { 'home-post': '首页已缓存文章' },
+        active: drawerOpen,
+        maxConcurrency: 2,
+        deps: { fetchPublicPage, fetchPublicArticle },
+      }),
+    )!
+
+    // 恢复历史会话时抽屉未打开：完全不发起网络请求。
+    const slugs = ['home-post', 'cached-in-catalog', 's1', 's2', 's3', 's4', 's5']
+    await resolver.ensureTitles(slugs)
+    expect(fetchPublicPage).not.toHaveBeenCalled()
+    expect(fetchPublicArticle).not.toHaveBeenCalled()
+    expect(resolver.titles.value['home-post']).toBe('首页已缓存文章')
+
+    // 打开抽屉后，先 1 次列表预热，再以并发上限 2 拉取列表外详情。
+    drawerOpen.value = true
+    await nextTick()
+    await vi.waitFor(() => expect(fetchPublicArticle).toHaveBeenCalledTimes(2))
+    expect(fetchPublicPage).toHaveBeenCalledTimes(1)
+    expect(peakInFlight).toBe(2)
+
+    // 放行前 2 篇后继续拉取下一批，峰值并发始终不超过 2。
+    deferred.get('s1')?.()
+    deferred.get('s2')?.()
+    await vi.waitFor(() => expect(fetchPublicArticle).toHaveBeenCalledTimes(4))
+    expect(peakInFlight).toBe(2)
+
+    // 中途关闭抽屉：停止继续启动剩余未开始的 s5。
+    drawerOpen.value = false
+    await nextTick()
+    deferred.get('s3')?.()
+    deferred.get('s4')?.()
+    await vi.waitFor(() => expect(resolver.titles.value['s4']).toBe('标题:s4'))
+    expect(fetchPublicArticle).toHaveBeenCalledTimes(4)
+    expect(resolver.titles.value['s5']).toBeUndefined()
+
+    // 再次打开抽屉后补查剩余的 s5。
+    drawerOpen.value = true
+    await nextTick()
+    await vi.waitFor(() => expect(fetchPublicArticle).toHaveBeenCalledTimes(5))
+    deferred.get('s5')?.()
+    await vi.waitFor(() => expect(resolver.titles.value['s5']).toBe('标题:s5'))
+    expect(peakInFlight).toBe(2)
     scope.stop()
   })
 
@@ -165,7 +307,7 @@ describe('来源标题缓存与撤回降级', () => {
       .mockResolvedValueOnce({ status: 'error' })
     const scope = effectScope()
     const resolver = scope.run(() =>
-      useAssistantCitations({}, { fetchPublicPage, fetchPublicArticle }),
+      useAssistantCitations({ deps: { fetchPublicPage, fetchPublicArticle } }),
     )!
 
     await resolver.ensureTitles(['recovered-post'])

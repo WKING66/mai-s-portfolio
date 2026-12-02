@@ -4,6 +4,7 @@ import AssistantTurnAnswer from './AssistantTurnAnswer.vue'
 import { useAssistantCitations } from '../../composables/useAssistantCitations'
 import { useSiteAssistant } from '../../composables/useSiteAssistant'
 import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
+import { createCitationTitleMap } from '../../utils/site/assistantCitations'
 import {
   ASSISTANT_QUESTION_LIMIT,
   ASSISTANT_QUOTE_LIMIT,
@@ -15,7 +16,7 @@ defineProps<{ name: string }>()
 const nuxtApp = useNuxtApp()
 
 function collectCachedPublicBlogTitles(): Record<string, string> {
-  const titles: Record<string, string> = {}
+  const titles = createCitationTitleMap()
   const cacheSources = [nuxtApp.payload?.data, nuxtApp.static?.data]
   for (const bucket of cacheSources) {
     if (!bucket) {
@@ -65,9 +66,11 @@ function collectCachedPublicBlogTitles(): Record<string, string> {
   return titles
 }
 
-const { titles: citationTitles, ensureTitles: ensureCitationTitles } = useAssistantCitations(
-  collectCachedPublicBlogTitles(),
-)
+const drawerOpen = ref(false)
+const { titles: citationTitles, ensureTitles: ensureCitationTitles } = useAssistantCitations({
+  initialTitles: collectCachedPublicBlogTitles(),
+  active: drawerOpen,
+})
 const {
   enabled,
   turns,
@@ -169,12 +172,15 @@ function open() {
     document.body.style.overflow = 'hidden'
     dialog.value?.showModal()
   }
+  drawerOpen.value = true
   input.value?.focus()
 }
 function close() {
+  drawerOpen.value = false
   dialog.value?.close()
 }
 function afterClose() {
+  drawerOpen.value = false
   clearTarget.value = undefined
   document.body.style.overflow = previousOverflow
   tools.value = null
@@ -229,9 +235,7 @@ const citationSlugKey = computed(() =>
 watch(
   citationSlugKey,
   (joined) => {
-    if (joined) {
-      void ensureCitationTitles(joined.split('\0'))
-    }
+    void ensureCitationTitles(joined ? joined.split('\0') : [])
   },
   { immediate: true },
 )

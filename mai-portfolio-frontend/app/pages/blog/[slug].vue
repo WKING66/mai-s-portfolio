@@ -1,37 +1,32 @@
 <script setup lang="ts">
-import { BLOG_PATH, useBlogApi, type Blog } from '../../api/blogs'
-import type { ApiResponse } from '../../api/types'
+import {
+  publicBlogCacheKey,
+  toPublicBlogVisibilityError,
+  useBlogApi,
+  usePublicBlogArticle,
+} from '../../api/blogs'
 import { useAssetUrlRefresh } from '../../composables/useAssetUrlRefresh'
-import { assetUrlsFresh } from '../../utils/assets/urls'
-import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
 import BlogArticle from '../../components/blog/BlogArticle.vue'
 const route = useRoute()
 const articleSlug = computed(() => String(route.params.slug))
-// 1. SSR 与浏览器共享公开投影；签名地址过期则重新读取，正文引用不改写。
+// 1. SSR 首次水合复用公开投影；客户端再次进入文章页时复核公开可见性，已下架文章立即走 404/403。
 const {
   data: blogResponse,
   error: blogError,
   refresh: refreshBlogPost,
-} = await useFetch<ApiResponse<Blog>>(
-  () => BLOG_PATH + '/by-slug/' + encodeURIComponent(articleSlug.value),
-  {
-    key: () => BLOG_PUBLIC_CACHE_PREFIX + 'article:' + articleSlug.value,
-    getCachedData: (cacheKey, nuxtApp) => {
-      const cachedBlogResponse = nuxtApp.payload.data[cacheKey] ?? nuxtApp.static.data[cacheKey]
-      return cachedBlogResponse && assetUrlsFresh(cachedBlogResponse)
-        ? cachedBlogResponse
-        : undefined
-    },
-  },
-)
-if (blogError.value?.statusCode === 404 || blogError.value?.statusCode === 403) {
-  throw createError({
-    statusCode: blogError.value.statusCode,
-    statusMessage:
-      blogError.value.statusCode === 403 ? '你没有访问此文章的权限' : '文章不存在或未公开',
-    fatal: true,
-  })
+} = await usePublicBlogArticle(articleSlug)
+const initialVisibilityError = toPublicBlogVisibilityError(blogError.value)
+if (initialVisibilityError) {
+  clearNuxtData(publicBlogCacheKey(articleSlug.value))
+  throw createError(initialVisibilityError)
 }
+watch(blogError, (currentError) => {
+  const visibilityError = toPublicBlogVisibilityError(currentError)
+  if (visibilityError) {
+    clearNuxtData(publicBlogCacheKey(articleSlug.value))
+    showError(createError(visibilityError))
+  }
+})
 const blogPost = computed(() => blogResponse.value?.data)
 const feedback = useFeedback()
 const blogApi = useBlogApi()

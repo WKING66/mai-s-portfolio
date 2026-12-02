@@ -715,4 +715,51 @@ describe('回答来源状态流转', () => {
     expect(chat.latest.value?.status).toBe('interrupted')
     expect(chat.latest.value?.sources).toEqual(['arch-guide'])
   })
+
+  it('在 delta 之前消费 SSE sources 事件即时更新来源，并忽略终态后的迟到 sources', async () => {
+    const chat = setup()
+    await lifecycle.mount?.()
+
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'snapshot',
+        value: {
+          requestId: body.requestId,
+          executionId: '32',
+          status: 'running',
+          text: '',
+          sources: [],
+        },
+      })
+      expect(chat.latest.value?.sources).toEqual([])
+      receive({
+        kind: 'sources',
+        value: { sources: ['postgresql-notes'] },
+      })
+      expect(chat.latest.value?.sources).toEqual(['postgresql-notes'])
+      receive({
+        kind: 'delta',
+        value: { offset: 0, text: '项目使用 PostgreSQL[1]。' },
+      })
+      expect(chat.latest.value?.text).toBe('项目使用 PostgreSQL[1]。')
+      expect(chat.latest.value?.sources).toEqual(['postgresql-notes'])
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: body.requestId,
+          executionId: '32',
+          status: 'completed',
+          text: '项目使用 PostgreSQL[1]。',
+          sources: ['postgresql-notes'],
+        },
+      })
+      receive({
+        kind: 'sources',
+        value: { sources: ['late-ignored'] },
+      })
+    })
+
+    await chat.send('数据库')
+    expect(chat.latest.value?.sources).toEqual(['postgresql-notes'])
+  })
 })
