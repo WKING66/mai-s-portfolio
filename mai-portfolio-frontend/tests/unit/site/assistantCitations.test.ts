@@ -1,9 +1,15 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { effectScope, nextTick, ref } from 'vue'
+import { createSSRApp, defineComponent, effectScope, h, nextTick, ref, type Component } from 'vue'
+import * as vueRuntime from 'vue'
+import { compileScript, compileTemplate, parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
+import { transpileModule } from 'typescript'
 import {
   useAssistantCitations,
   type AssistantCitationResolverDeps,
 } from '../../../app/composables/useAssistantCitations'
+import * as assistantCitationsModule from '../../../app/utils/site/assistantCitations'
 import {
   buildCitationHref,
   createCitationTitleMap,
@@ -191,6 +197,166 @@ describe('来源引用组装与脚注解析', () => {
     expect(filterReferencedCitations(unreferencedSegments, citations, false)).toEqual([])
     expect(filterReferencedCitations([], citations, false)).toEqual([])
     expect(filterReferencedCitations(completedSegments, [], false)).toEqual([])
+  })
+
+  it('跳过代码块、行内代码、转义、Markdown 链接/图片与 URL 中的 [N]，并保留正文脚注', () => {
+    const sources = ['arch-guide', 'rag-notes', 'pg-notes']
+    const titles = {
+      'arch-guide': '全栈架构设计',
+      'rag-notes': '混合检索调优',
+      'pg-notes': 'PostgreSQL 实践',
+    }
+    const citations = resolveCitationItems(sources, titles)
+
+    const answer = [
+      'PostgreSQL[3] 与文章[1] 用于说明架构，连续脚注 [1][3] 也有效。',
+      '行内代码 `items[2]` 与双反引号 ``use `arr[2]` here`` 不应识别。',
+      '反斜杠转义 \\[2] 不应识别，但双反斜杠后 \\\\[1] 仍为有效脚注。',
+      '链接 [说明](https://example.com/a[2])、[2](https://example.com)、![图[2]](https://example.com/a.png) 不应识别。',
+      '引用链接 [混合检索文档][2] 与定义行不应识别：',
+      '[2]: https://example.com/ref[2]',
+      '裸链 https://example.com/api?items[2]=1&page[2]=3 和尖括号 <https://example.com/x?a[2]=1> 不应识别，句末见 https://example.com。[3]',
+      '```ts',
+      'const value = items[2]',
+      '```',
+      '~~~python',
+      'print(data[2])',
+      '~~~',
+    ].join('\n')
+
+    const segments = parseAnswerCitationSegments(answer, sources)
+    const citedIndices = segments
+      .filter((segment) => segment.kind === 'citation')
+      .map((segment) => segment.index)
+    expect(citedIndices).toEqual([3, 1, 1, 3, 1, 3])
+    expect(filterReferencedCitations(segments, citations, false).map((item) => item.index)).toEqual(
+      [1, 3],
+    )
+
+    // 流式输出中尚未闭合的围栏代码块同样不能把其中的 [2] 误识别为引用。
+    const unclosedFence = '说明见 [1]\n```js\nconst next = arr[2]'
+    const unclosedSegments = parseAnswerCitationSegments(unclosedFence, sources)
+    expect(
+      unclosedSegments
+        .filter((segment) => segment.kind === 'citation')
+        .map((segment) => segment.index),
+    ).toEqual([1])
+  })
+})
+
+/** 编译真实的 AssistantTurnAnswer.vue 并执行服务端渲染，校验模板交互语义与流式行为。 */
+function loadAssistantTurnAnswerComponent(): Component {
+  const source = readFileSync(
+    new URL('../../../app/components/site/AssistantTurnAnswer.vue', import.meta.url),
+    'utf8',
+  )
+  const { descriptor } = parse(source, { filename: 'AssistantTurnAnswer.vue' })
+  const compiledScript = compileScript(descriptor, { id: 'assistant-turn-answer' })
+  const compiledTemplate = compileTemplate({
+    id: 'assistant-turn-answer',
+    filename: 'AssistantTurnAnswer.vue',
+    source: descriptor.template!.content,
+    compilerOptions: {
+      bindingMetadata: compiledScript.bindings,
+    },
+  })
+
+  const scriptJs = transpileModule(compiledScript.content, {
+    compilerOptions: { module: 1 },
+  }).outputText
+  const templateJs = transpileModule(compiledTemplate.code, {
+    compilerOptions: { module: 1 },
+  }).outputText
+
+  const loadModule = (code: string) => {
+    const mod: { exports: Record<string, unknown> } = { exports: {} }
+    const fakeRequire = (specifier: string) => {
+      if (specifier === 'vue') {
+        return vueRuntime
+      }
+      if (specifier === '../../utils/site/assistantCitations') {
+        return assistantCitationsModule
+      }
+      throw new Error(`Unexpected import in AssistantTurnAnswer test: ${specifier}`)
+    }
+    const runner = new Function('require', 'module', 'exports', code)
+    runner(fakeRequire, mod, mod.exports)
+    return mod.exports
+  }
+
+  const component = loadModule(scriptJs).default as Component & { render?: unknown }
+  const { render } = loadModule(templateJs)
+  return {
+    ...component,
+    render: render as Component,
+  } as Component
+}
+
+describe('AssistantTurnAnswer 渲染与无障碍语义', () => {
+  const AssistantTurnAnswer = loadAssistantTurnAnswerComponent()
+  const NuxtLinkStub = defineComponent({
+    name: 'NuxtLink',
+    props: { to: { type: String, required: true } },
+    setup(props, { slots, attrs }) {
+      return () => h('a', { ...attrs, href: props.to }, slots.default?.())
+    },
+  })
+
+  async function renderAnswer(props: {
+    text: string
+    sources: readonly string[]
+    titles: Readonly<Record<string, string>>
+    streaming?: boolean
+    showCaret?: boolean
+  }) {
+    const app = createSSRApp({
+      render: () => h(AssistantTurnAnswer, props),
+    })
+    app.component('NuxtLink', NuxtLinkStub)
+    return renderToString(app)
+  }
+
+  it('流式输出与可恢复断流期间仅渲染不可聚焦文本脚注，并隐藏底部来源列表', async () => {
+    const streamingHtml = await renderAnswer({
+      text: '正在输出 [1]，暂未完成。',
+      sources: ['arch-guide', 'unused-candidate'],
+      titles: { 'arch-guide': '全栈架构设计', 'unused-candidate': '候选文章' },
+      streaming: true,
+      showCaret: true,
+    })
+    expect(streamingHtml).not.toContain('<button')
+    expect(streamingHtml).toContain('<span class="cite-ref cite-ref-static">[1]</span>')
+    expect(streamingHtml).toContain('class="stream-caret"')
+    expect(streamingHtml).not.toContain('class="source-section"')
+
+    // 可恢复断流：turn 仍处于运行态（streaming=true），但 progress 已清空（showCaret=false）。
+    const disconnectedHtml = await renderAnswer({
+      text: '断流前已输出 [1]。',
+      sources: ['arch-guide', 'unused-candidate'],
+      titles: { 'arch-guide': '全栈架构设计', 'unused-candidate': '候选文章' },
+      streaming: true,
+      showCaret: false,
+    })
+    expect(disconnectedHtml).not.toContain('<button')
+    expect(disconnectedHtml).toContain('<span class="cite-ref cite-ref-static">[1]</span>')
+    expect(disconnectedHtml).not.toContain('class="stream-caret"')
+    expect(disconnectedHtml).not.toContain('class="source-section"')
+  })
+
+  it('非流式且来源命中最终过滤列表时渲染可聚焦 button，代码块中 [2] 保持纯文本', async () => {
+    const completedHtml = await renderAnswer({
+      text: '架构设计参考 [1]，代码 `items[2]` 不应成按钮。',
+      sources: ['arch-guide', 'rag-notes'],
+      titles: { 'arch-guide': '全栈架构设计', 'rag-notes': '混合检索调优' },
+      streaming: false,
+      showCaret: false,
+    })
+    expect(completedHtml).toContain('<button type="button" class="cite-ref"')
+    expect(completedHtml).toContain('aria-label="定位至来源 01：全栈架构设计"')
+    expect(completedHtml).toContain('class="source-section"')
+    expect(completedHtml).toContain('href="/blog/arch-guide"')
+    expect(completedHtml).not.toContain('href="/blog/rag-notes"')
+    expect(completedHtml).toContain('`items[2]`')
   })
 })
 

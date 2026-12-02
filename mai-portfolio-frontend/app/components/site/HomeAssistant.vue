@@ -2,7 +2,7 @@
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
 import AssistantTurnAnswer from './AssistantTurnAnswer.vue'
 import { useAssistantCitations } from '../../composables/useAssistantCitations'
-import { useSiteAssistant } from '../../composables/useSiteAssistant'
+import { isActiveTurnStatus, useSiteAssistant } from '../../composables/useSiteAssistant'
 import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
 import { createCitationTitleMap } from '../../utils/site/assistantCitations'
 import {
@@ -14,7 +14,8 @@ import {
 import {
   computeSelectionToolsPosition,
   DEFAULT_SELECTION_TOOLS_SIZE,
-  isEligibleSelectionElement,
+  isEligibleSelectionRange,
+  resolveSelectionViewport,
   type SelectionToolsPosition,
 } from '../../utils/site/assistantSelection'
 
@@ -317,10 +318,25 @@ function resizeKey(event: KeyboardEvent) {
   }
 }
 function currentViewportSize() {
-  return {
-    width: document.documentElement.clientWidth || window.innerWidth,
-    height: document.documentElement.clientHeight || window.innerHeight,
+  return resolveSelectionViewport(window, {
+    width: document.documentElement.clientWidth,
+    height: document.documentElement.clientHeight,
+  })
+}
+function readActiveSelection(): { text: string; range: Range } | null {
+  const selection = window.getSelection()
+  if (!selection || selection.isCollapsed || !selection.rangeCount) {
+    return null
   }
+  const range = selection.getRangeAt(0)
+  if (!isEligibleSelectionRange(range)) {
+    return null
+  }
+  const text = selection.toString().trim()
+  if (!text) {
+    return null
+  }
+  return { text, range }
 }
 function hideTools() {
   selectionSequence++
@@ -334,24 +350,13 @@ function inspectSelection() {
     if (sequence !== selectionSequence) {
       return
     }
-    const selection = window.getSelection()
-    if (!selection || selection.isCollapsed || !selection.rangeCount) {
+    const activeSelection = readActiveSelection()
+    if (!activeSelection) {
       tools.value = null
       return
     }
-    const range = selection.getRangeAt(0)
-    const node = range.commonAncestorContainer
-    const element = node instanceof Element ? node : node.parentElement
-    if (!isEligibleSelectionElement(element)) {
-      tools.value = null
-      return
-    }
-    selectedText.value = selection.toString().trim()
-    if (!selectedText.value) {
-      tools.value = null
-      return
-    }
-    const rect = range.getBoundingClientRect()
+    selectedText.value = activeSelection.text
+    const rect = activeSelection.range.getBoundingClientRect()
     const viewport = currentViewportSize()
     const nextPosition = computeSelectionToolsPosition(rect, viewport, measuredToolsSize)
     tools.value = nextPosition
@@ -365,7 +370,13 @@ function inspectSelection() {
       const measured = selectionToolsElement.value.getBoundingClientRect()
       if (measured.width > 0 && measured.height > 0) {
         measuredToolsSize = { width: measured.width, height: measured.height }
-        tools.value = computeSelectionToolsPosition(rect, currentViewportSize(), measuredToolsSize)
+        const freshSelection = readActiveSelection()
+        const currentRect = freshSelection ? freshSelection.range.getBoundingClientRect() : rect
+        tools.value = computeSelectionToolsPosition(
+          currentRect,
+          currentViewportSize(),
+          measuredToolsSize,
+        )
       }
     })
   })
@@ -374,7 +385,14 @@ function selectAction(action: string) {
   if (generating.value || restoring.value || recoverable.value || clearing.value) {
     return
   }
-  quote.value = prepareAssistantQuote(selectedText.value)
+  const liveText = readActiveSelection()?.text
+  const quoteText = liveText || selectedText.value
+  if (!quoteText) {
+    hideTools()
+    return
+  }
+  selectedText.value = quoteText
+  quote.value = prepareAssistantQuote(quoteText)
   hideTools()
   window.getSelection()?.removeAllRanges()
   open()
@@ -391,7 +409,9 @@ function onSelectionChange() {
   const selection = window.getSelection()
   if (!selection || selection.isCollapsed || !selection.rangeCount) {
     hideTools()
+    return
   }
+  inspectSelection()
 }
 function onKeyDown(event: KeyboardEvent) {
   if (event.key === 'Escape' && tools.value) {
@@ -495,7 +515,11 @@ onBeforeUnmount(() => {
       role="toolbar"
       aria-label="选区 AI 操作"
       :data-placement="tools.placement"
-      :style="{ left: tools.x + 'px', top: tools.y + 'px' }"
+      :style="{
+        left: tools.x + 'px',
+        top: tools.y + 'px',
+        maxInlineSize: tools.maxWidth + 'px',
+      }"
       @pointerdown.prevent
     >
       <button
@@ -619,7 +643,8 @@ onBeforeUnmount(() => {
                 :text="turn.text"
                 :sources="turn.sources ?? []"
                 :titles="citationTitles"
-                :streaming="
+                :streaming="isActiveTurnStatus(turn.status)"
+                :show-caret="
                   Boolean(
                     progress?.requestId === turn.requestId &&
                     progress.phases.includes('output') &&
@@ -693,7 +718,11 @@ onBeforeUnmount(() => {
         role="toolbar"
         aria-label="选区 AI 操作"
         :data-placement="tools.placement"
-        :style="{ left: tools.x + 'px', top: tools.y + 'px' }"
+        :style="{
+          left: tools.x + 'px',
+          top: tools.y + 'px',
+          maxInlineSize: tools.maxWidth + 'px',
+        }"
         @pointerdown.prevent
       >
         <button
@@ -1093,9 +1122,10 @@ onBeforeUnmount(() => {
 .selection-tools {
   position: fixed;
   z-index: 60;
+  box-sizing: border-box;
   display: flex;
   flex-wrap: wrap;
-  max-width: calc(100vw - 16px);
+  max-inline-size: calc(100% - 16px);
   padding: 4px;
   border: 1px solid var(--site-line);
   border-radius: 8px;
@@ -1104,6 +1134,8 @@ onBeforeUnmount(() => {
   box-shadow: var(--site-shadow);
 }
 .selection-tools button {
+  min-inline-size: 24px;
+  min-block-size: 24px;
   font-size: 12px;
   padding: 8px 10px;
   border-radius: 6px;

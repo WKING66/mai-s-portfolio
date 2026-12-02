@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { effectScope, nextTick, shallowRef } from 'vue'
+import { effectScope, nextTick, ref, shallowRef, type Ref } from 'vue'
 import { AgentChatError, type createAgentChatApi } from '../../../app/api/agentChat'
-import { useSiteAssistant } from '../../../app/composables/useSiteAssistant'
+import { isActiveTurnStatus, useSiteAssistant } from '../../../app/composables/useSiteAssistant'
 import {
   formatAssistantQuestion,
   prepareAssistantQuote,
@@ -13,6 +13,7 @@ const lifecycle = vi.hoisted(() => ({
   mount: undefined as (() => Promise<void>) | undefined,
   unmount: undefined as (() => void) | undefined,
 }))
+const nuxtStates = vi.hoisted(() => new Map<string, Ref<unknown>>())
 const api = vi.hoisted(() => ({
   status: vi.fn<ChatApi['status']>(),
   claim: vi.fn<ChatApi['claim']>(),
@@ -23,6 +24,16 @@ const api = vi.hoisted(() => ({
   submit: vi.fn<ChatApi['submit']>(),
   resume: vi.fn<ChatApi['resume']>(),
   stop: vi.fn<ChatApi['stop']>(),
+}))
+vi.mock('#app', () => ({
+  useState: <T>(key: string, init?: () => T) => {
+    let state = nuxtStates.get(key) as Ref<T> | undefined
+    if (!state) {
+      state = ref(init ? init() : undefined) as Ref<T>
+      nuxtStates.set(key, state as Ref<unknown>)
+    }
+    return state
+  },
 }))
 vi.mock('vue', async (original) => ({
   ...(await original<typeof import('vue')>()),
@@ -49,6 +60,7 @@ function setup() {
 }
 beforeEach(() => {
   vi.resetAllMocks()
+  nuxtStates.clear()
   session.value = { loggedIn: false, username: '', csrfToken: 'csrf' }
   values = new Map()
   vi.stubGlobal('localStorage', {
@@ -761,5 +773,129 @@ describe('回答来源状态流转', () => {
 
     await chat.send('数据库')
     expect(chat.latest.value?.sources).toEqual(['postgresql-notes'])
+  })
+
+  it('可恢复断流时 progress 清空但轮次仍处于运行态，避免来源列表提前闪现', async () => {
+    expect(isActiveTurnStatus('pending')).toBe(true)
+    expect(isActiveTurnStatus('accepted')).toBe(true)
+    expect(isActiveTurnStatus('running')).toBe(true)
+    expect(isActiveTurnStatus('completed')).toBe(false)
+    expect(isActiveTurnStatus('interrupted')).toBe(false)
+    expect(isActiveTurnStatus('failed')).toBe(false)
+
+    const chat = setup()
+    await lifecycle.mount?.()
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'snapshot',
+        value: {
+          requestId: body.requestId,
+          executionId: '33',
+          status: 'running',
+          text: '部分回答 [1]',
+          sources: ['arch-guide', 'unused-candidate'],
+        },
+      })
+      throw new AgentChatError('连接中断', 0)
+    })
+
+    await chat.send('断流验证')
+    expect(chat.progress.value).toBeUndefined()
+    expect(chat.recoverable.value).toBe(true)
+    expect(chat.latest.value?.status).toBe('running')
+    expect(isActiveTurnStatus(chat.latest.value!.status)).toBe(true)
+  })
+})
+
+describe('跨公开页跳转保留登录会话 ID', () => {
+  it('同一登录身份从首页跳转到博客详情页后仍恢复刚才选中的会话而非重置回历史第一条', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValue({
+      items: [
+        { conversationId: 'conv-latest', title: '最新会话', updatedAt: '2026-12-02T10:00:00Z' },
+        { conversationId: 'conv-older', title: '更早会话', updatedAt: '2026-12-01T10:00:00Z' },
+      ],
+      nextCursor: null,
+    })
+    api.read.mockImplementation(async (id) => ({
+      turns: [{ ...oldTurn, requestId: `req-${id}`, text: `来自 ${id}` }],
+    }))
+
+    // 1. 首页挂载默认恢复最新会话，随后用户切到历史中的更早会话。
+    const homeChat = setup()
+    await lifecycle.mount?.()
+    expect(homeChat.conversationId.value).toBe('conv-latest')
+    await homeChat.open('conv-older')
+    expect(homeChat.conversationId.value).toBe('conv-older')
+
+    // 2. 模拟点击引用来源跳转到 /blog/[slug]：旧组件卸载，新组件挂载并共享 Nuxt useState。
+    lifecycle.unmount?.()
+    scope.stop()
+    api.list.mockClear()
+    api.read.mockClear()
+
+    const articleChat = setup()
+    await lifecycle.mount?.()
+    expect(articleChat.conversationId.value).toBe('conv-older')
+    expect(articleChat.turns.value[0]?.text).toBe('来自 conv-older')
+    expect(api.read).toHaveBeenCalledWith('conv-older')
+    expect(api.list).not.toHaveBeenCalled()
+  })
+
+  it('新建会话跨页保留；若已记忆会话失效(404)则清理并回退到最新历史会话', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValue({
+      items: [{ conversationId: 'conv-1', title: '旧会话', updatedAt: '2026-12-01T10:00:00Z' }],
+      nextCursor: null,
+    })
+    api.create.mockResolvedValueOnce({ conversationId: 'conv-fresh' })
+    api.read.mockResolvedValue({ turns: [] })
+
+    const firstPage = setup()
+    await lifecycle.mount?.()
+    await firstPage.newConversation()
+    expect(firstPage.conversationId.value).toBe('conv-fresh')
+
+    lifecycle.unmount?.()
+    scope.stop()
+    api.read.mockRejectedValueOnce(new AgentChatError('Not found', 404))
+    api.read.mockResolvedValueOnce({ turns: [oldTurn] })
+
+    const nextPage = setup()
+    await lifecycle.mount?.()
+    expect(nextPage.conversationId.value).toBe('conv-1')
+    expect(nextPage.turns.value).toEqual([oldTurn])
+  })
+
+  it('登出或切换账号时清理已记忆的会话 ID，不跨身份串用', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValueOnce({
+      items: [{ conversationId: 'alice-conv', title: 'Alice', updatedAt: '2026-12-02T10:00:00Z' }],
+      nextCursor: null,
+    })
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+
+    const chat = setup()
+    await lifecycle.mount?.()
+    expect(chat.conversationId.value).toBe('alice-conv')
+
+    // 切换为 bob：清理 alice 记忆并读取 bob 自己的历史。
+    api.list.mockResolvedValueOnce({
+      items: [{ conversationId: 'bob-conv', title: 'Bob', updatedAt: '2026-12-02T10:00:00Z' }],
+      nextCursor: null,
+    })
+    session.value = { loggedIn: true, username: 'bob', csrfToken: 'csrf' }
+    await vi.waitFor(() => expect(chat.conversationId.value).toBe('bob-conv'))
+
+    // 登出后重新挂载新页面：不会读取任何账号的记忆会话。
+    lifecycle.unmount?.()
+    scope.stop()
+    session.value = { loggedIn: false, username: '', csrfToken: 'csrf' }
+    api.read.mockClear()
+
+    const guestPage = setup()
+    await lifecycle.mount?.()
+    expect(guestPage.conversationId.value).toBeUndefined()
+    expect(api.read).not.toHaveBeenCalled()
   })
 })

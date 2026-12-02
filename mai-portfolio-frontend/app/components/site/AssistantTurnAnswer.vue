@@ -18,6 +18,7 @@ const props = defineProps<{
   sources: readonly string[]
   titles: Readonly<Record<string, string>>
   streaming?: boolean
+  showCaret?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -31,7 +32,10 @@ const citations = computed(() => resolveCitationItems(props.sources, props.title
 const visibleCitations = computed(() =>
   filterReferencedCitations(segments.value, citations.value, Boolean(props.streaming)),
 )
-const citationMap = computed(() => new Map(citations.value.map((item) => [item.index, item])))
+const visibleCitationMap = computed(
+  () => new Map(visibleCitations.value.map((item) => [item.index, item])),
+)
+const caretVisible = computed(() => props.showCaret ?? Boolean(props.streaming))
 
 const highlightedIndex = ref<number | null>(null)
 const rowElements = new Map<number, HTMLElement>()
@@ -57,17 +61,18 @@ function setSourceRowRef(index: number, element: Element | ComponentPublicInstan
   }
 }
 
+function interactiveCitation(index: number) {
+  return !props.streaming ? visibleCitationMap.value.get(index) : undefined
+}
+
 function citationLabel(index: number): string {
-  const item = citationMap.value.get(index)
+  const item = interactiveCitation(index)
   const displayIndex = formatCitationIndex(index)
-  if (props.streaming) {
-    return item ? `来源 ${displayIndex}：${item.title}` : `来源 ${displayIndex}`
-  }
   return item ? `定位至来源 ${displayIndex}：${item.title}` : `定位至来源 ${displayIndex}`
 }
 
 function focusCitation(index: number) {
-  if (props.streaming) {
+  if (!interactiveCitation(index)) {
     return
   }
   const row = rowElements.get(index)
@@ -105,21 +110,22 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <p v-if="segments.length || streaming" class="stream-content">
+  <p v-if="segments.length || caretVisible" class="stream-content">
     <template v-for="(segment, idx) in segments" :key="idx">
       <template v-if="segment.kind === 'text'">{{ segment.text }}</template>
       <button
-        v-else
+        v-else-if="interactiveCitation(segment.index)"
         type="button"
         class="cite-ref"
         :aria-label="citationLabel(segment.index)"
-        :title="citationMap.get(segment.index)?.title"
+        :title="interactiveCitation(segment.index)?.title"
         @click="focusCitation(segment.index)"
       >
         {{ segment.label }}
       </button>
+      <span v-else class="cite-ref cite-ref-static">{{ segment.label }}</span>
     </template>
-    <span v-if="streaming" class="stream-caret" aria-hidden="true" />
+    <span v-if="caretVisible" class="stream-caret" aria-hidden="true" />
   </p>
 
   <section v-if="visibleCitations.length" class="source-section" aria-label="参考来源">
@@ -183,9 +189,18 @@ onBeforeUnmount(() => {
   transition: background-color 140ms ease;
 }
 
-.cite-ref:hover,
-.cite-ref:focus-visible {
+.cite-ref-static {
+  cursor: inherit;
+}
+
+button.cite-ref:hover,
+button.cite-ref:focus-visible {
   background: color-mix(in srgb, var(--site-cite) 14%, transparent);
+}
+
+button.cite-ref:focus-visible {
+  outline: 2px solid var(--site-cite);
+  outline-offset: 1px;
 }
 
 .source-section {

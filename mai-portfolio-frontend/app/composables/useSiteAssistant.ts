@@ -1,3 +1,4 @@
+import { useState } from '#app'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { AgentChatError, createAgentChatApi } from '../api/agentChat'
 import type {
@@ -14,8 +15,18 @@ import {
 } from '../utils/site/assistantStorage'
 
 export type DisplayPhase = ChatProgressPhase | 'output'
-const active = (status: SavedTurn['status']) =>
-  status === 'pending' || status === 'accepted' || status === 'running'
+
+/** 判断单轮问答是否仍处于非终态执行阶段（含可恢复断流后的待续读状态）。 */
+export function isActiveTurnStatus(status: SavedTurn['status']): boolean {
+  return status === 'pending' || status === 'accepted' || status === 'running'
+}
+
+interface RememberedAccountConversation {
+  accountKey: string
+  conversationId: string
+}
+
+const ACCOUNT_CONVERSATION_STATE_KEY = 'site-assistant:account-conversation'
 
 function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted()
@@ -53,9 +64,13 @@ export function useSiteAssistant() {
       !restoring.value &&
       !opening.value &&
       !clearing.value &&
-      !turns.value.some((turn) => active(turn.status)),
+      !turns.value.some((turn) => isActiveTurnStatus(turn.status)),
   )
   const conversationId = ref<string>()
+  const rememberedAccountConversation = useState<RememberedAccountConversation | null>(
+    ACCOUNT_CONVERSATION_STATE_KEY,
+    () => null,
+  )
   const histories = ref<ConversationSummary[]>([])
   const nextCursor = ref<string | null>(null)
   const loggedIn = computed(() => auth.state.value.loggedIn)
@@ -70,7 +85,11 @@ export function useSiteAssistant() {
   let historySequence = 0
 
   function remember() {
-    if (!loggedIn.value) {
+    if (loggedIn.value) {
+      rememberedAccountConversation.value = conversationId.value
+        ? { accountKey: key.value, conversationId: conversationId.value }
+        : null
+    } else {
       rememberAnonymousConversation(conversationId.value)
     }
   }
@@ -134,12 +153,12 @@ export function useSiteAssistant() {
           remember()
           break
         case 'progress':
-          if (active(turn.status)) {
+          if (isActiveTurnStatus(turn.status)) {
             recordPhase(event.value.phase)
           }
           break
         case 'sources':
-          if (active(turn.status)) {
+          if (isActiveTurnStatus(turn.status)) {
             turn.sources = event.value.sources
           }
           break
@@ -149,7 +168,7 @@ export function useSiteAssistant() {
             markAccepted()
           }
           apply(turn, event.value)
-          if (event.kind === 'terminal' || !active(turn.status)) {
+          if (event.kind === 'terminal' || !isActiveTurnStatus(turn.status)) {
             pendingAcceptance.delete(turn.requestId)
             finishProgress(turn)
           } else if (turn.text.length) {
@@ -157,7 +176,7 @@ export function useSiteAssistant() {
           }
           break
         case 'delta':
-          if (!active(turn.status)) {
+          if (!isActiveTurnStatus(turn.status)) {
             break
           }
           if (turn.text.length !== event.value.offset) {
@@ -209,9 +228,13 @@ export function useSiteAssistant() {
           turn.status = 'failed'
           pendingAcceptance.delete(turn.requestId)
           finishProgress(turn)
-          if (failure.status === 404 && !loggedIn.value) {
-            conversationId.value = undefined
-            rememberAnonymousConversation()
+          if (failure.status === 404) {
+            if (!loggedIn.value) {
+              conversationId.value = undefined
+              rememberAnonymousConversation()
+            } else if (rememberedAccountConversation.value?.conversationId === conversation) {
+              rememberedAccountConversation.value = null
+            }
           }
         }
         remember()
@@ -244,7 +267,7 @@ export function useSiteAssistant() {
       conversationId.value = target
       turns.value = result.turns.map(normalizeTurn)
       remember()
-      const pending = turns.value.find((turn) => active(turn.status))
+      const pending = turns.value.find((turn) => isActiveTurnStatus(turn.status))
       if (pending) {
         void run(pending)
       }
@@ -278,7 +301,7 @@ export function useSiteAssistant() {
       opening.value ||
       clearing.value ||
       generating.value ||
-      turns.value.some((turn) => active(turn.status)) ||
+      turns.value.some((turn) => isActiveTurnStatus(turn.status)) ||
       !text.trim() ||
       text.length > ASSISTANT_QUESTION_LIMIT
     ) {
@@ -323,7 +346,7 @@ export function useSiteAssistant() {
   }
 
   async function stop() {
-    const turn = turns.value.find((item) => active(item.status))
+    const turn = turns.value.find((item) => isActiveTurnStatus(item.status))
     if (!turn?.executionId) {
       controller?.abort()
       return
@@ -334,7 +357,7 @@ export function useSiteAssistant() {
       const stopped = await api.stop(turn.executionId)
       if (owner === generation && turns.value.includes(turn)) {
         apply(turn, stopped)
-        if (controller === stoppedController && !active(turn.status)) {
+        if (controller === stoppedController && !isActiveTurnStatus(turn.status)) {
           finishProgress(turn)
         }
         stoppedController?.abort()
@@ -347,7 +370,7 @@ export function useSiteAssistant() {
   }
 
   function resume() {
-    const turn = turns.value.find((item) => active(item.status))
+    const turn = turns.value.find((item) => isActiveTurnStatus(item.status))
     if (turn && !generating.value && !clearing.value) {
       void run(turn)
     }
@@ -404,6 +427,7 @@ export function useSiteAssistant() {
       }
       conversationId.value = created.conversationId
       turns.value = []
+      remember()
       await loadHistory()
     } finally {
       if (owner === generation) {
@@ -434,32 +458,60 @@ export function useSiteAssistant() {
           return
         }
         rememberAnonymousConversation()
-      } else if (anonymousId) {
-        try {
-          await open(anonymousId)
-          return
-        } catch (failure) {
-          if (!(failure instanceof AgentChatError) || ![403, 404].includes(failure.status)) {
-            throw failure
-          }
-          if (owner !== generation) {
+      } else {
+        // 匿名访问时清理可能残留的账号会话记忆，避免跨登录身份串用。
+        if (rememberedAccountConversation.value) {
+          rememberedAccountConversation.value = null
+        }
+        if (anonymousId) {
+          try {
+            await open(anonymousId)
             return
-          }
-          if (
-            failure.status === 404 &&
-            /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(anonymousId)
-          ) {
-            // The migrated conversation is looked up by the existing guest cookie.
-            const restored = await api.create()
-            if (owner === generation) {
-              await open(restored.conversationId)
+          } catch (failure) {
+            if (!(failure instanceof AgentChatError) || ![403, 404].includes(failure.status)) {
+              throw failure
             }
-            return
+            if (owner !== generation) {
+              return
+            }
+            if (
+              failure.status === 404 &&
+              /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(anonymousId)
+            ) {
+              // The migrated conversation is looked up by the existing guest cookie.
+              const restored = await api.create()
+              if (owner === generation) {
+                await open(restored.conversationId)
+              }
+              return
+            }
+            rememberAnonymousConversation()
           }
-          rememberAnonymousConversation()
         }
       }
       if (loggedIn.value && owner === generation) {
+        // 同一登录身份跨公开页跳转时优先恢复刚才选中的会话，避免重置回历史列表第一条。
+        const saved = rememberedAccountConversation.value
+        const rememberedId = saved?.accountKey === key.value ? saved.conversationId : undefined
+        if (saved && !rememberedId) {
+          rememberedAccountConversation.value = null
+        }
+        if (rememberedId) {
+          try {
+            await open(rememberedId)
+            return
+          } catch (failure) {
+            if (!(failure instanceof AgentChatError) || ![403, 404].includes(failure.status)) {
+              throw failure
+            }
+            if (owner !== generation) {
+              return
+            }
+            if (rememberedAccountConversation.value?.conversationId === rememberedId) {
+              rememberedAccountConversation.value = null
+            }
+          }
+        }
         await loadHistory()
         const latestConversation = histories.value[0]
         if (owner === generation && latestConversation) {
@@ -508,6 +560,7 @@ export function useSiteAssistant() {
     restoring.value = false
     generating.value = false
     conversationId.value = undefined
+    rememberedAccountConversation.value = null
     turns.value = []
     histories.value = []
     nextCursor.value = null
@@ -533,8 +586,10 @@ export function useSiteAssistant() {
     nextCursor,
     loggedIn,
     latest: computed(() => turns.value.at(-1)),
-    recoverable: computed(() => turns.value.some((turn) => active(turn.status))),
-    canStop: computed(() => turns.value.some((turn) => active(turn.status) && turn.executionId)),
+    recoverable: computed(() => turns.value.some((turn) => isActiveTurnStatus(turn.status))),
+    canStop: computed(() =>
+      turns.value.some((turn) => isActiveTurnStatus(turn.status) && turn.executionId),
+    ),
     canCancelWait: computed(() =>
       turns.value.some(
         (turn) =>

@@ -1,28 +1,47 @@
-import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+import { transpileModule } from 'typescript'
+import { computed, nextTick, ref, watch } from 'vue'
+import { describe, expect, it, vi } from 'vitest'
+import * as assistantCitationsModule from '../../../app/utils/site/assistantCitations'
+import * as assistantQuestionModule from '../../../app/utils/site/assistantQuestion'
+import * as assistantSelectionModule from '../../../app/utils/site/assistantSelection'
 import {
   ASSISTANT_SELECTION_EXCLUDED,
   ASSISTANT_SELECTION_SCOPE,
   computeSelectionToolsPosition,
   isEligibleSelectionElement,
+  isEligibleSelectionRange,
+  resolveSelectionViewport,
 } from '../../../app/utils/site/assistantSelection'
 
-function fakeElement(matchedSelectors: readonly string[]) {
+function fakeElement(
+  matchedSelectors: readonly string[],
+  excludedDescendants: readonly unknown[] = [],
+) {
   return {
     closest(selector: string) {
       const candidates = selector.split(',').map((item) => item.trim())
       return candidates.some((candidate) => matchedSelectors.includes(candidate)) ? {} : null
     },
+    querySelectorAll(selector: string) {
+      return selector === ASSISTANT_SELECTION_EXCLUDED ? excludedDescendants : []
+    },
   }
 }
 
 describe('划词容器匹配与排除规则', () => {
-  it('允许首页、公开内容页和聊天记录容器内的选区，并排除交互控件', () => {
+  it('允许首页、公开内容页和聊天记录容器内的选区，并排除交互控件、链接与代码块', () => {
     expect(ASSISTANT_SELECTION_SCOPE).toContain('[data-home-content]')
     expect(ASSISTANT_SELECTION_SCOPE).toContain('[data-assistant-content]')
     expect(ASSISTANT_SELECTION_SCOPE).toContain('.assistant-log')
     expect(ASSISTANT_SELECTION_EXCLUDED).toContain('button')
     expect(ASSISTANT_SELECTION_EXCLUDED).toContain('input')
     expect(ASSISTANT_SELECTION_EXCLUDED).toContain('textarea')
+    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('a[href]')
+    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('pre')
+    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('code')
+    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('nav')
 
     expect(isEligibleSelectionElement(null)).toBe(false)
     expect(isEligibleSelectionElement(fakeElement(['[data-home-content]']))).toBe(true)
@@ -41,12 +60,87 @@ describe('划词容器匹配与排除规则', () => {
         fakeElement(['[data-assistant-content]', '[contenteditable="true"]']),
       ),
     ).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'a[href]']))).toBe(
+      false,
+    )
+    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'pre']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'code']))).toBe(
+      false,
+    )
+    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'nav']))).toBe(false)
+  })
+
+  it('真实 Range 检查起止端点及 intersectsNode 是否撞到链接、按钮或代码块', () => {
+    const prose = fakeElement(['[data-assistant-content]'])
+    const backLink = fakeElement(['[data-assistant-content]', 'a[href]'])
+    const inlineCode = fakeElement(['[data-assistant-content]', 'code'])
+    const containerWithControls = fakeElement(['[data-assistant-content]'], [backLink, inlineCode])
+
+    expect(isEligibleSelectionRange(null)).toBe(false)
+    expect(
+      isEligibleSelectionRange({
+        commonAncestorContainer: containerWithControls,
+        startContainer: { parentElement: prose },
+        endContainer: { parentElement: prose },
+        intersectsNode: () => false,
+      }),
+    ).toBe(true)
+
+    // 选区从正文跨进返回链接：即使公共祖先是容器，端点检查也应拒绝。
+    expect(
+      isEligibleSelectionRange({
+        commonAncestorContainer: containerWithControls,
+        startContainer: { parentElement: backLink },
+        endContainer: { parentElement: prose },
+        intersectsNode: () => false,
+      }),
+    ).toBe(false)
+
+    // 起止端点都在正文文本节点，但选区中间横跨了 <code>：intersectsNode 应拦截。
+    expect(
+      isEligibleSelectionRange({
+        commonAncestorContainer: containerWithControls,
+        startContainer: { parentElement: prose },
+        endContainer: { parentElement: prose },
+        intersectsNode: (node) => node === inlineCode,
+      }),
+    ).toBe(false)
   })
 })
 
-describe('划词工具栏视口自适应定位', () => {
+describe('划词工具栏视口自适应定位与 visualViewport 适配', () => {
   const viewport = { width: 1280, height: 800 }
   const toolbar = { width: 240, height: 44 }
+
+  it('resolveSelectionViewport 优先读取 visualViewport 偏移与宽高，缺省回退布局视口', () => {
+    expect(
+      resolveSelectionViewport(
+        {
+          innerWidth: 1000,
+          innerHeight: 800,
+          visualViewport: { width: 420, height: 320, offsetLeft: 180, offsetTop: 140 },
+        },
+        { width: 980, height: 780 },
+      ),
+    ).toEqual({
+      width: 420,
+      height: 320,
+      offsetLeft: 180,
+      offsetTop: 140,
+    })
+
+    expect(
+      resolveSelectionViewport(
+        { innerWidth: 1000, innerHeight: 800, visualViewport: null },
+        { width: 980, height: 780 },
+      ),
+    ).toEqual({
+      width: 980,
+      height: 780,
+      offsetLeft: 0,
+      offsetTop: 0,
+    })
+  })
 
   it('视口中部选区默认落在选区下方并与左缘对齐', () => {
     expect(
@@ -58,6 +152,7 @@ describe('划词工具栏视口自适应定位', () => {
     ).toEqual({
       x: 200,
       y: 332,
+      maxWidth: 1264,
       placement: 'bottom',
     })
   })
@@ -72,6 +167,7 @@ describe('划词工具栏视口自适应定位', () => {
     ).toEqual({
       x: 200,
       y: 688,
+      maxWidth: 1264,
       placement: 'top',
     })
   })
@@ -86,8 +182,35 @@ describe('划词工具栏视口自适应定位', () => {
     ).toEqual({
       x: 1020,
       y: 698,
+      maxWidth: 1264,
       placement: 'top',
     })
+  })
+
+  it('双指缩放下按 visualViewport 偏移与可见宽度计算翻转、钳制与 maxWidth', () => {
+    const zoomedViewport = { width: 320, height: 260, offsetLeft: 200, offsetTop: 150 }
+    // 可见区域 x ∈ [200, 520]，y ∈ [150, 410]，maxWidth = 304。
+    expect(
+      computeSelectionToolsPosition(
+        { left: 380, right: 500, top: 360, bottom: 384, width: 120, height: 24 },
+        zoomedViewport,
+        toolbar,
+      ),
+    ).toEqual({
+      x: 260,
+      y: 308,
+      maxWidth: 304,
+      placement: 'top',
+    })
+
+    // 位于布局视口内但已滚出 visualViewport 可见区时隐藏工具栏。
+    expect(
+      computeSelectionToolsPosition(
+        { left: 50, right: 180, top: 200, bottom: 224, width: 130, height: 24 },
+        zoomedViewport,
+        toolbar,
+      ),
+    ).toBeNull()
   })
 
   it('左缘越界与超长跨屏选区都会安全钳制在视口内', () => {
@@ -100,6 +223,7 @@ describe('划词工具栏视口自适应定位', () => {
     ).toEqual({
       x: 8,
       y: 228,
+      maxWidth: 1264,
       placement: 'bottom',
     })
 
@@ -135,5 +259,180 @@ describe('划词工具栏视口自适应定位', () => {
         toolbar,
       ),
     ).toBeNull()
+  })
+})
+
+describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
+  it('selectionchange 在有效选区变动时调度 rAF 刷新定位，且 selectAction 优先读取最新有效选区', async () => {
+    const source = readFileSync(
+      new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url),
+      'utf8',
+    )
+    const rawScript = source.split('<script setup lang="ts">')[1]!.split('</script>')[0]!
+    const scriptBody = rawScript.replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '').trim()
+    const compiled = transpileModule(scriptBody, {}).outputText
+
+    let queuedFrame: (() => void) | undefined
+    const send = vi.fn().mockResolvedValue(undefined)
+    const prose = fakeElement(['[data-assistant-content]'])
+    let liveText = '初始选区文本'
+    let liveRect = { left: 220, right: 340, top: 200, bottom: 224, width: 120, height: 24 }
+    const removeAllRanges = vi.fn()
+    const selectionState = {
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => liveText,
+      getRangeAt: () => ({
+        commonAncestorContainer: prose,
+        startContainer: { parentElement: prose },
+        endContainer: { parentElement: prose },
+        intersectsNode: () => false,
+        getBoundingClientRect: () => liveRect,
+      }),
+      removeAllRanges,
+    }
+    const dialogStub = {
+      open: false,
+      showModal() {
+        this.open = true
+      },
+      close() {
+        this.open = false
+      },
+    }
+    const selectionToolsRef = {
+      getBoundingClientRect: () => ({ width: 210, height: 40 }),
+    }
+    const listeners = new Map<string, (...args: unknown[]) => void>()
+    const winStub = {
+      innerWidth: 800,
+      innerHeight: 600,
+      visualViewport: {
+        width: 320,
+        height: 260,
+        offsetLeft: 200,
+        offsetTop: 150,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+      getSelection: () => selectionState,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+
+    function resolveTemplateRef(name: string) {
+      if (name === 'drawer') {
+        return dialogStub
+      }
+      if (name === 'selectionTools') {
+        return selectionToolsRef
+      }
+      return { focus: vi.fn(), scrollTo: vi.fn() }
+    }
+    const FakeElement = function FakeElement() {}
+
+    const vm = runInNewContext(
+      compiled + ';({ onSelectionChange, selectAction, selectedText, tools, quote });',
+      {
+        computed,
+        ref,
+        watch,
+        nextTick,
+        defineProps: () => ({ name: '站长', showHomeAsk: false }),
+        withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
+        useNuxtApp: () => ({ payload: {}, static: {} }),
+        useTemplateRef: (name: string) => ({ value: resolveTemplateRef(name) }),
+        onMounted: (cb: () => void) => cb(),
+        onBeforeUnmount: vi.fn(),
+        requestAnimationFrame: (cb: () => void) => {
+          queuedFrame = cb
+          return 1
+        },
+        cancelAnimationFrame: () => {
+          queuedFrame = undefined
+        },
+        matchMedia: () => ({ matches: false }),
+        window: winStub,
+        document: {
+          activeElement: null,
+          body: { style: { overflow: '' } },
+          documentElement: { clientWidth: 800, clientHeight: 600 },
+          addEventListener: (name: string, fn: (...args: unknown[]) => void) => {
+            listeners.set(name, fn)
+          },
+          removeEventListener: vi.fn(),
+        },
+        HTMLElement: FakeElement,
+        Element: FakeElement,
+        useAssistantCitations: () => ({
+          titles: ref({}),
+          ensureTitles: vi.fn(),
+        }),
+        useSiteAssistant: () => ({
+          enabled: ref(true),
+          turns: ref([]),
+          generating: ref(false),
+          progress: ref(undefined),
+          finishedProgress: new WeakMap(),
+          restoring: ref(false),
+          latest: ref(undefined),
+          error: ref(''),
+          recoverable: ref(false),
+          canStop: ref(false),
+          canCancelWait: ref(false),
+          histories: ref([]),
+          conversationId: ref(undefined),
+          nextCursor: ref(null),
+          loggedIn: ref(false),
+          send,
+          stop: vi.fn(),
+          clearing: ref(false),
+          canClearContent: ref(false),
+          clearContent: vi.fn(),
+          newConversation: vi.fn(),
+          resume: vi.fn(),
+          open: vi.fn(),
+          loadHistory: vi.fn(),
+        }),
+        isActiveTurnStatus: (status: string) =>
+          status === 'pending' || status === 'accepted' || status === 'running',
+        BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
+        createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
+        ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
+        ASSISTANT_QUOTE_LIMIT: assistantQuestionModule.ASSISTANT_QUOTE_LIMIT,
+        formatAssistantQuestion: assistantQuestionModule.formatAssistantQuestion,
+        prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,
+        computeSelectionToolsPosition: assistantSelectionModule.computeSelectionToolsPosition,
+        DEFAULT_SELECTION_TOOLS_SIZE: assistantSelectionModule.DEFAULT_SELECTION_TOOLS_SIZE,
+        isEligibleSelectionRange: assistantSelectionModule.isEligibleSelectionRange,
+        resolveSelectionViewport: assistantSelectionModule.resolveSelectionViewport,
+      },
+    )
+
+    // 1. 移动端拖拽手柄触发 selectionchange -> 调度 rAF 并按 visualViewport 定位。
+    vm.onSelectionChange()
+    expect(queuedFrame).toBeTypeOf('function')
+    queuedFrame?.()
+    await nextTick()
+    expect(vm.selectedText.value).toBe('初始选区文本')
+    expect(vm.tools.value).toEqual({
+      x: 220,
+      y: 232,
+      maxWidth: 304,
+      placement: 'bottom',
+    })
+
+    // 2. 手柄继续移动，即使 rAF 尚未执行，点击快捷动作也优先读取最新有效选区文本。
+    liveText = '拖动手柄后的完整段落'
+    liveRect = { left: 360, right: 500, top: 360, bottom: 384, width: 140, height: 24 }
+    vm.onSelectionChange()
+    vm.selectAction('解释这段')
+    expect(vm.selectedText.value).toBe('拖动手柄后的完整段落')
+    expect(vm.quote.value?.text).toBe('拖动手柄后的完整段落')
+    expect(send).toHaveBeenCalledWith(
+      '参考以下摘录：\n拖动手柄后的完整段落\n\n解释这段',
+      expect.any(Function),
+    )
+    expect(removeAllRanges).toHaveBeenCalledOnce()
   })
 })
