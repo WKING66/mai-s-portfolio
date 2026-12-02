@@ -58,7 +58,6 @@ const emit = defineEmits<{
   retry: [doc: KnowledgeDocumentIndex]
   openProperties: [blogId: number]
   openImport: []
-  backToOverview: []
 }>()
 
 const publishStatusFilterItems = KNOWLEDGE_PUBLISH_STATUS_FILTERS.map((item) => ({ ...item }))
@@ -143,12 +142,7 @@ function handleIndexStatusFilterChange(value: unknown) {
   <section class="admin-list flex flex-col gap-4" aria-label="文档索引管理列表">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0">
-        <h2
-          id="knowledge-list-heading"
-          data-section-heading="list"
-          tabindex="-1"
-          class="text-base font-semibold text-highlighted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-        >
+        <h2 id="knowledge-list-heading" class="text-base font-semibold text-highlighted">
           文档索引列表
         </h2>
         <p class="mt-0.5 text-xs text-muted">
@@ -156,15 +150,6 @@ function handleIndexStatusFilterChange(value: unknown) {
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <UButton
-          color="neutral"
-          variant="ghost"
-          size="sm"
-          icon="i-lucide-arrow-up"
-          @click="emit('backToOverview')"
-        >
-          返回总览
-        </UButton>
         <UButton
           color="neutral"
           variant="outline"

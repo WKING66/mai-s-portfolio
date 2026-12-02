@@ -21,7 +21,6 @@ import { createBlogPersistence } from '../utils/editor/session/blogPersistence'
 import { visibilityOptionByLevel } from '../utils/knowledge/presentation'
 import { useFeedback } from './useFeedback'
 
-export type KnowledgeWorkspaceSection = 'overview' | 'list'
 export type KnowledgePublishStatusFilter = 'ALL' | KnowledgeDocumentStatus
 export type KnowledgeVisibilityFilter = 'ALL' | KnowledgeVisibilityLevel
 export type KnowledgeIndexStatusFilter = 'ALL' | KnowledgeIndexStatus

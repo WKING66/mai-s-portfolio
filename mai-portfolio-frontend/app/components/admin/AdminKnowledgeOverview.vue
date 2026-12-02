@@ -48,7 +48,6 @@ const emit = defineEmits<{
   failedCleanupsPageChange: [page: number]
   retryFailedCleanup: [item: KnowledgeFailedCleanup]
   dismissSyncResult: []
-  jumpToList: []
 }>()
 
 const vectors = computed(() => props.dashboard?.vectors ?? null)
@@ -129,14 +128,7 @@ function queueCountFor(key: (typeof KNOWLEDGE_QUEUE_STATUS_ORDER)[number]['key']
 
 <template>
   <section class="flex flex-col gap-4" aria-labelledby="knowledge-overview-heading">
-    <h2
-      id="knowledge-overview-heading"
-      data-section-heading="overview"
-      tabindex="-1"
-      class="sr-only"
-    >
-      索引总览
-    </h2>
+    <h2 id="knowledge-overview-heading" class="sr-only">索引总览</h2>
     <UAlert
       v-if="error"
       color="error"
@@ -612,14 +604,5 @@ function queueCountFor(key: (typeof KNOWLEDGE_QUEUE_STATUS_ORDER)[number]['key']
         />
       </template>
     </UCard>
-
-    <button
-      type="button"
-      class="flex shrink-0 items-center justify-center gap-2 rounded-xl border border-dashed border-default bg-default px-4 py-2.5 text-xs font-medium text-muted transition-colors hover:border-primary hover:bg-elevated/60 hover:text-highlighted"
-      @click="emit('jumpToList')"
-    >
-      <span>向下滚动查看文档索引列表</span>
-      <UIcon name="i-lucide-arrow-down" class="size-3.5" />
-    </button>
   </section>
 </template>
