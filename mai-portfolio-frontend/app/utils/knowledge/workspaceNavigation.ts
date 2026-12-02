@@ -169,3 +169,17 @@ export function shouldScrollWorkspaceHashOnMount(context: WorkspaceHashScrollCon
 export function shouldScrollWorkspaceHashOnChange(hash: string, historyState: unknown): boolean {
   return resolveWorkspaceHashSection(hash) !== null && !hasHistorySavedScroll(historyState)
 }
+
+/** 记录已完成首屏滚动恢复判定的窗口实例，按模块作用域跨组件重挂载持久共享。 */
+const initialLoadHandledWindows = new WeakSet<Window>()
+
+/**
+ * 读取并登记当前窗口的首屏恢复判定状态：
+ * 同窗口首次挂载返回 false 并记录，后续重挂载（如从编辑器返回）返回 true，
+ * 避免刷新遗留快照阻断站内锚点定位。
+ */
+export function claimWorkspaceInitialLoadHandled(win: Window): boolean {
+  const handled = initialLoadHandledWindows.has(win)
+  initialLoadHandledWindows.add(win)
+  return handled
+}

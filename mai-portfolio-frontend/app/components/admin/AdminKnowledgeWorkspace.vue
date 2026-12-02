@@ -6,6 +6,7 @@ import {
   type KnowledgeWorkspaceSection,
 } from '../../composables/useAdminKnowledge'
 import {
+  claimWorkspaceInitialLoadHandled,
   computeWorkspaceActiveSection,
   isListScrollTargetClamped,
   KNOWLEDGE_WORKSPACE_SECTIONS,
@@ -15,8 +16,17 @@ import {
 } from '../../utils/knowledge/workspaceNavigation'
 import { SCROLL_SNAPSHOT_KEY } from '../../utils/site/scrollPosition'
 
-/** 记录已完成首屏滚动恢复判定的窗口实例，避免旧刷新快照干扰后续站内跳转。 */
-const initialLoadHandledWindows = new WeakSet<Window>()
+const PROGRAMMATIC_SCROLL_TOLERANCE_PX = 4
+const PROGRAMMATIC_SCROLL_WINDOW_MS = 120
+const SCROLL_INTENT_KEYS = new Set([
+  'ArrowUp',
+  'ArrowDown',
+  'PageUp',
+  'PageDown',
+  'Home',
+  'End',
+  ' ',
+])
 
 /**
  * 知识与索引工作台：采用页面级单层自然滚动，顶部吸顶页内导航实时同步当前视口分区，
@@ -83,6 +93,9 @@ const propertiesBlogId = ref<number | null>(null)
 let lockedSection: KnowledgeWorkspaceSection | null = null
 let clampedSection: KnowledgeWorkspaceSection | null = null
 let pendingInitialHashSection: KnowledgeWorkspaceSection | null = null
+let inProgrammaticScroll = false
+let programmaticScrollTargetY: number | null = null
+let programmaticScrollTimer: ReturnType<typeof setTimeout> | undefined
 let lockTimer: ReturnType<typeof setTimeout> | undefined
 let rafId: number | undefined
 let stickyObserver: ResizeObserver | undefined
@@ -187,8 +200,47 @@ function scheduleSync() {
   })
 }
 
+function clearProgrammaticScroll() {
+  programmaticScrollTargetY = null
+  if (programmaticScrollTimer !== undefined) {
+    clearTimeout(programmaticScrollTimer)
+    programmaticScrollTimer = undefined
+  }
+}
+
+function markProgrammaticScroll(targetY: number) {
+  clearProgrammaticScroll()
+  programmaticScrollTargetY = targetY
+  programmaticScrollTimer = setTimeout(() => {
+    clearProgrammaticScroll()
+  }, PROGRAMMATIC_SCROLL_WINDOW_MS)
+}
+
+function isMatchingProgrammaticScroll(currentScrollY: number): boolean {
+  if (inProgrammaticScroll) {
+    return true
+  }
+  return (
+    programmaticScrollTargetY !== null &&
+    Math.abs(currentScrollY - programmaticScrollTargetY) <= PROGRAMMATIC_SCROLL_TOLERANCE_PX
+  )
+}
+
+function isTextInputTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') {
+    return false
+  }
+  const element = target as { tagName?: unknown; isContentEditable?: unknown }
+  if (element.isContentEditable === true) {
+    return true
+  }
+  const tagName = typeof element.tagName === 'string' ? element.tagName.toUpperCase() : ''
+  return tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT'
+}
+
 function handleUserScrollIntent() {
   clearScrollLock()
+  clearProgrammaticScroll()
   pendingInitialHashSection = null
   const maxScrollTop = Math.max(0, document.documentElement.scrollHeight - window.innerHeight)
   if (clampedSection === 'list' && maxScrollTop > 0 && window.scrollY < maxScrollTop - 24) {
@@ -196,8 +248,28 @@ function handleUserScrollIntent() {
   }
 }
 
+function handleKeyDownScrollIntent(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) {
+    return
+  }
+  if (!SCROLL_INTENT_KEYS.has(event.key) || isTextInputTarget(event.target)) {
+    return
+  }
+  handleUserScrollIntent()
+}
+
+function handleScroll() {
+  if (pendingInitialHashSection !== null && !isMatchingProgrammaticScroll(window.scrollY)) {
+    clearScrollLock()
+    clearProgrammaticScroll()
+    pendingInitialHashSection = null
+  }
+  scheduleSync()
+}
+
 function handleScrollEnd() {
   clearScrollLock()
+  clearProgrammaticScroll()
   scheduleSync()
 }
 
@@ -227,9 +299,22 @@ function scrollToSection(
     typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
   if (options.instant || prefersReducedMotion) {
     clearScrollLock()
-    target.scrollIntoView({ behavior: 'auto', block: 'start' })
+    const previousScrollY = window.scrollY
+    inProgrammaticScroll = true
+    try {
+      target.scrollIntoView({ behavior: 'auto', block: 'start' })
+    } finally {
+      inProgrammaticScroll = false
+    }
+    const settledScrollY = window.scrollY
+    if (pendingInitialHashSection !== null && settledScrollY !== previousScrollY) {
+      markProgrammaticScroll(settledScrollY)
+    } else {
+      clearProgrammaticScroll()
+    }
   } else {
     clearScrollLock()
+    clearProgrammaticScroll()
     lockedSection = section
     lockTimer = setTimeout(() => {
       clearScrollLock()
@@ -244,6 +329,7 @@ function scrollToSection(
 
 function navigateToSection(section: KnowledgeWorkspaceSection) {
   pendingInitialHashSection = null
+  clearProgrammaticScroll()
   scrollToSection(section, { focusHeading: true })
 }
 
@@ -275,6 +361,7 @@ watch(
       return
     }
     pendingInitialHashSection = null
+    clearProgrammaticScroll()
     void nextTick(() => {
       if (!disposed) {
         scrollToSection(targetSection, { focusHeading: true })
@@ -312,16 +399,17 @@ onMounted(() => {
     sectionObserver.observe(listSection.value)
   }
 
-  window.addEventListener('scroll', scheduleSync, { passive: true })
+  window.addEventListener('scroll', handleScroll, { passive: true })
   window.addEventListener('resize', scheduleSync, { passive: true })
   window.addEventListener('scrollend', handleScrollEnd, { passive: true })
   window.addEventListener('wheel', handleUserScrollIntent, { passive: true })
   window.addEventListener('touchstart', handleUserScrollIntent, { passive: true })
+  window.addEventListener('touchmove', handleUserScrollIntent, { passive: true })
+  window.addEventListener('keydown', handleKeyDownScrollIntent, { passive: true })
 
   const currentHash = route.hash || window.location.hash
   const initialHashSection = resolveWorkspaceHashSection(currentHash)
-  const initialLoadHandled = initialLoadHandledWindows.has(window)
-  initialLoadHandledWindows.add(window)
+  const initialLoadHandled = claimWorkspaceInitialLoadHandled(window)
 
   const shouldFollowInitialHash =
     initialHashSection !== null &&
@@ -365,17 +453,20 @@ onBeforeUnmount(() => {
   disposed = true
   pendingInitialHashSection = null
   clearScrollLock()
+  clearProgrammaticScroll()
   if (rafId !== undefined) {
     window.cancelAnimationFrame(rafId)
     rafId = undefined
   }
   stickyObserver?.disconnect()
   sectionObserver?.disconnect()
-  window.removeEventListener('scroll', scheduleSync)
+  window.removeEventListener('scroll', handleScroll)
   window.removeEventListener('resize', scheduleSync)
   window.removeEventListener('scrollend', handleScrollEnd)
   window.removeEventListener('wheel', handleUserScrollIntent)
   window.removeEventListener('touchstart', handleUserScrollIntent)
+  window.removeEventListener('touchmove', handleUserScrollIntent)
+  window.removeEventListener('keydown', handleKeyDownScrollIntent)
 })
 </script>
 

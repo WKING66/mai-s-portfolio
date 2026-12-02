@@ -25,9 +25,41 @@ const emit = defineEmits<{
 const docLabel = computed(() => props.doc.title || '未命名文档')
 const canRestore = computed(() => props.doc.status === 'OFFLINE' && Boolean(props.doc.hasPublished))
 const deletionBlocker = computed(() => blogDeletionBlocker(props.doc))
+function targetKeyOf(doc: KnowledgeDocumentIndex): string {
+  return `${doc.id}:${doc.blogId ?? 'none'}:${doc.revision}`
+}
+
 /** 绑定当前行文档身份与修订号，列表刷新或修订变化时自动关闭陈旧确认弹层。 */
-const confirmTargetKey = computed(
-  () => `${props.doc.id}:${props.doc.blogId ?? 'none'}:${props.doc.revision}`,
+const confirmTargetKey = computed(() => targetKeyOf(props.doc))
+
+/**
+ * 固化当前确认目标的文档快照与修订键；执行前再次校验当前行未发生身份或修订漂移，
+ * 避免陈旧确认回调误作用到新修订或其他文档。
+ */
+function createGuardedAction(
+  expectedDoc: KnowledgeDocumentIndex,
+  run: (doc: KnowledgeDocumentIndex) => Promise<boolean>,
+): () => Promise<boolean> {
+  const expectedKey = targetKeyOf(expectedDoc)
+  return () => {
+    if (targetKeyOf(props.doc) !== expectedKey) {
+      return Promise.resolve(false)
+    }
+    return run(expectedDoc)
+  }
+}
+
+const publishDraftAction = computed(() =>
+  createGuardedAction(props.doc, (doc) => props.transitionBlog(doc, 'publish')),
+)
+const restoreBlogAction = computed(() =>
+  createGuardedAction(props.doc, (doc) => props.transitionBlog(doc, 'restore')),
+)
+const unpublishBlogAction = computed(() =>
+  createGuardedAction(props.doc, (doc) => props.transitionBlog(doc, 'unpublish')),
+)
+const removeBlogAction = computed(() =>
+  createGuardedAction(props.doc, (doc) => props.removeBlog(doc)),
 )
 </script>
 
@@ -77,7 +109,7 @@ const confirmTargetKey = computed(
         description="将已保存的草稿作为公开正文，请确认内容和资源已经准备完成。"
         :reset-key="confirmTargetKey"
         :pending="pending"
-        :action="() => transitionBlog(doc, 'publish')"
+        :action="publishDraftAction"
       />
       <UiConfirmAction
         v-if="canRestore"
@@ -86,7 +118,7 @@ const confirmTargetKey = computed(
         description="恢复最近一次正式发布的公开正文并重新开放访问；若仍有工作草稿，草稿修改不会被发布。"
         :reset-key="confirmTargetKey"
         :pending="pending"
-        :action="() => transitionBlog(doc, 'restore')"
+        :action="restoreBlogAction"
       />
       <UiConfirmAction
         v-if="doc.status === 'PUBLISHED'"
@@ -95,7 +127,7 @@ const confirmTargetKey = computed(
         description="关闭公开入口并撤回 AI 检索授权，保留正式正文和工作草稿。"
         :reset-key="confirmTargetKey"
         :pending="pending"
-        :action="() => transitionBlog(doc, 'unpublish')"
+        :action="unpublishBlogAction"
       />
       <UiConfirmAction
         label="删除"
@@ -107,7 +139,7 @@ const confirmTargetKey = computed(
         :pending="pending"
         :disabled="Boolean(deletionBlocker)"
         :disabled-reason="deletionBlocker"
-        :action="() => removeBlog(doc)"
+        :action="removeBlogAction"
       />
     </template>
     <span v-else-if="doc.indexStatus !== 'FAILED'" class="text-xs text-muted"> 非博客文档 </span>

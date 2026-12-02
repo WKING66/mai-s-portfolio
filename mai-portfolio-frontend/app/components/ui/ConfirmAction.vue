@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 const props = withDefaults(
   defineProps<{
@@ -27,6 +27,7 @@ const props = withDefaults(
 const open = ref(false)
 const error = ref('')
 const confirming = ref(false)
+const busy = computed(() => confirming.value || props.pending || props.disabled)
 
 function close() {
   open.value = false
@@ -50,7 +51,7 @@ watch(open, (isOpen) => {
 })
 
 async function confirm() {
-  if (confirming.value || props.pending || props.disabled) {
+  if (!open.value || busy.value) {
     return
   }
   const submittedKey = props.resetKey
@@ -116,7 +117,7 @@ defineExpose({ open, error, close, confirm })
             color="neutral"
             variant="ghost"
             size="sm"
-            :disabled="confirming"
+            :disabled="confirming || !open"
             @click="open = false"
             >取消</UButton
           >
@@ -124,7 +125,7 @@ defineExpose({ open, error, close, confirm })
             :color="destructive ? 'error' : 'primary'"
             size="sm"
             :loading="confirming"
-            :disabled="pending || disabled"
+            :disabled="busy || !open"
             @click="confirm"
             >确认{{ label }}</UButton
           >
