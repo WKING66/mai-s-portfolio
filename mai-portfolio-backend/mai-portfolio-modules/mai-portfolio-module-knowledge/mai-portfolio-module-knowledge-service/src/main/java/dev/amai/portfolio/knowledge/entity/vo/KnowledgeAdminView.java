@@ -20,7 +20,13 @@ public final class KnowledgeAdminView {
         DISABLED, NOT_QUEUED, PENDING, DEFERRED, SYNCING, RETRYING, SYNCED, FAILED
     }
 
-    /** 文档摘要与队列状态。没有博客渠道、已登记任务或最近错误时，对应字段为空。 */
+    /**
+     * 文档摘要与队列状态。内容阶段独立于发布状态，已下架的文档仍可保有正式正文。
+     * 没有博客渠道、已登记任务或最近错误时，对应字段为空。
+     *
+     * @param hasDraft 是否存在工作草稿
+     * @param hasPublished 是否存在正式正文
+     */
     public record DocumentIndex(
             long id,
 
@@ -31,6 +37,10 @@ public final class KnowledgeAdminView {
             String summary,
 
             DocumentPublishStatus status,
+
+            boolean hasDraft,
+
+            boolean hasPublished,
 
             long revision,
 

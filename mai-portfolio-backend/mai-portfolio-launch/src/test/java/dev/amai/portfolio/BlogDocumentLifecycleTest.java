@@ -59,6 +59,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.awt.image.BufferedImage;
@@ -451,6 +452,38 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.visibilityLevel").value("L1"));
         assertThat(sequence(published.documentId())).isEqualTo(1);
+    }
+
+    @Test
+    void knowledgeDocumentsExposeDraftAndFormalContentIndependentlyOfPublicationStatus() throws Exception {
+        BlogVo draft = create("knowledge-draft", "Draft only", "# Draft", false);
+        BlogVo published = transition(create("knowledge-published", "Published", "# Formal", false),
+                BlogAction.PUBLISH);
+        BlogVo publishedWithDraft = transition(create("knowledge-working-draft", "Published", "# Formal", false),
+                BlogAction.PUBLISH);
+        publishedWithDraft = edit(publishedWithDraft, "knowledge-working-draft", "Working draft", "# Draft", false);
+        BlogVo offline = transition(create("knowledge-offline", "Offline", "# Formal", false), BlogAction.PUBLISH);
+        offline = transition(offline, BlogAction.UNPUBLISH);
+        AdminSession owner = loginKnowledgeOwner();
+
+        String path = "/api/v1/admin/knowledge/documents";
+        byte[] responseBody = mvc.perform(get(path).cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(4))
+                .andReturn().getResponse().getContentAsByteArray();
+        JsonNode response = json.readTree(responseBody);
+        assertThat(response.at("/data/items").values())
+                .extracting(row -> row.required("id").longValue(), row -> row.required("status").stringValue(),
+                        row -> row.required("hasDraft").booleanValue(), row -> row.required("hasPublished").booleanValue())
+                .containsExactlyInAnyOrder(
+                        tuple(draft.documentId(), "UNPUBLISHED", true, false),
+                        tuple(published.documentId(), "PUBLISHED", false, true),
+                        tuple(publishedWithDraft.documentId(), "PUBLISHED", true, true),
+                        tuple(offline.documentId(), "OFFLINE", false, true));
+        mvc.perform(get(path + "/{id}", offline.documentId()).cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.hasDraft").value(false))
+                .andExpect(jsonPath("$.data.hasPublished").value(true));
     }
 
     private AdminSession loginKnowledgeOwner() throws Exception {

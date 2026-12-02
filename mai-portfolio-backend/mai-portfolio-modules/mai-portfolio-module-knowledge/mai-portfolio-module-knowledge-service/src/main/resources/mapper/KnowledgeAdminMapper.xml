@@ -71,10 +71,16 @@
     </sql>
 
     <sql id="documentColumns">
+        <bind name="draftStage" value="@dev.amai.portfolio.document.enums.ContentStage@DRAFT.code()"/>
+        <bind name="publishedStage" value="@dev.amai.portfolio.document.enums.ContentStage@PUBLISHED.code()"/>
         SELECT id, blog_id, title, summary,
                CASE publish_status
                    WHEN 0 THEN 'UNPUBLISHED' WHEN 1 THEN 'PUBLISHED' WHEN 2 THEN 'OFFLINE'
                END AS status,
+               EXISTS (SELECT 1 FROM document_content c
+                       WHERE c.document_id = document_index.id AND c.stage = #{draftStage}) AS has_draft,
+               EXISTS (SELECT 1 FROM document_content c
+                       WHERE c.document_id = document_index.id AND c.stage = #{publishedStage}) AS has_published,
                revision, slug,
                CASE visibility_level WHEN 1 THEN 'L1' WHEN 2 THEN 'L2' WHEN 3 THEN 'L3' END AS visibility_level,
                ai_index_enabled, index_build_mode, index_status, failure_reason, index_updated_at AS updated_at

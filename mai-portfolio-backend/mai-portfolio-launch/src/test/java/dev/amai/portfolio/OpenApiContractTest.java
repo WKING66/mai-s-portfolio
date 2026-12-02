@@ -67,6 +67,8 @@ class OpenApiContractTest extends AuthKeyTestSupport {
         assertThat(schemas.at("/ReconcileRequest/additionalProperties").toString()).isEqualTo("false");
         assertThat(schemas.at("/BackfillRequest/additionalProperties").toString()).isEqualTo("false");
         assertThat(schemas.at("/FailedCleanup/properties").has("sourceDeleted")).isTrue();
+        assertThat(schemas.at("/DocumentIndex/properties/hasDraft/type").asText()).isEqualTo("boolean");
+        assertThat(schemas.at("/DocumentIndex/properties/hasPublished/type").asText()).isEqualTo("boolean");
         JsonNode properties = spec.at("/components/schemas/BlogPropertiesRequest/properties");
         assertThat(properties.has("visibilityLevel")).isTrue();
         assertThat(properties.has("aiIndexEnabled")).isTrue();
