@@ -67,6 +67,12 @@ export interface ClosestCapableElement<TNode = unknown> {
   querySelectorAll?(selector: string): Iterable<TNode>
 }
 
+/**
+ * 划词来源解析的路由与文档标题兜底上下文。
+ * 仅在选区祖先未标注 `data-assistant-source-type` 且不在 `.assistant-log` 内时生效：
+ * - `pathname` 用于识别 `/`（首页）、`/blog/:slug`（博客文章）、`/blog`（博客笔记）与 `/projects`（项目作品）；
+ * - `documentTitle` 用于在缺少实体标题标注时提取页面或文章主标题（自动剥离 ` · ` / ` - ` 站点后缀）。
+ */
 export interface SelectionSourceFallbackContext {
   pathname?: string
   documentTitle?: string
@@ -213,7 +219,16 @@ export function resolveSelectionSource<TNode>(
   }
 
   if (anchorElement.closest('.assistant-log')) {
-    return { type: 'assistant' }
+    if (anchorElement.closest('.assistant-answer-body')) {
+      return { type: 'assistant', title: 'AI对话回复' }
+    }
+    if (anchorElement.closest('.assistant-question')) {
+      return { type: 'assistant', title: '用户提问' }
+    }
+    if (anchorElement.closest('.assistant-welcome')) {
+      return { type: 'assistant', title: '向导欢迎语' }
+    }
+    return { type: 'assistant', title: '对话记录' }
   }
 
   const rawPath = fallback.pathname?.trim() ?? ''

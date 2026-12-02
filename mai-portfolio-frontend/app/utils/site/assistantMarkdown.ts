@@ -53,6 +53,11 @@ export interface AnswerHtmlPurifier {
   sanitize(source: string, config: Record<string, unknown>): string
 }
 
+/**
+ * `parseAnswerMarkdownNodes` 的可选解析参数。
+ * - `segments`：可选的预解析引用片段，传入时必须由同一份 `text` 与 `sources` 经 `parseAnswerCitationSegments` 生成，以复用分段结果并避免重复扫描；
+ * - `purifier`：可选的 DOMPurify 兼容消毒器注入点，缺省使用内置 `DOMPurify`，主要用于单测或特定运行时验证消毒契约。
+ */
 export interface ParseAnswerMarkdownOptions {
   segments?: readonly AnswerSegment[]
   purifier?: AnswerHtmlPurifier
@@ -146,9 +151,9 @@ const STRUCTURAL_CONTAINER_TAGS = new Set<AnswerMarkdownTag>([
   'tbody',
   'tr',
 ])
-const SAFE_EXTERNAL_PROTOCOL = /^https?:/i
+const INTERNAL_LINK_ORIGIN = 'https://assistant-link.invalid'
+const SAFE_EXTERNAL_URL_PREFIX = /^https?:\/\//i
 const SAFE_MAILTO_PROTOCOL = /^mailto:/i
-const SAFE_RELATIVE_HREF = /^(\/(?!\/)|#)/
 
 // 使用 Unicode 数学白方括号（Ps/Pe 标点类别）包裹占位符，既无 Markdown 语法含义，
 // 又能保持 CommonMark 对标点后加粗闭合（如 **能吃辣。**[1]）的 flanking 判定。
@@ -192,7 +197,8 @@ function restorePlaceholdersToText(value: string, placeholderRegex: RegExp): str
 
 /**
  * 校验并规范化回答 Markdown 链接地址。
- * 仅允许 http/https、mailto 与站内相对路径/锚点，阻断 javascript:/data:/vbscript:/协议相对地址。
+ * 统一按 WHATWG `URL` 规范解析：仅允许同源站内路径/锚点、`mailto:` 与显式 `http(s)://` 外链，
+ * 阻断 `javascript:`、`vbscript:`、`data:`、协议相对地址（`//...`）及反斜杠绕过（`/\...`、`\/...`、`\\...`）。
  */
 export function sanitizeAnswerHref(rawHref: string): { href: string; external: boolean } | null {
   // eslint-disable-next-line no-control-regex -- 显式剔除控制字符以阻断 `java\tscript:` 等混淆协议。
@@ -200,13 +206,39 @@ export function sanitizeAnswerHref(rawHref: string): { href: string; external: b
   if (!cleaned) {
     return null
   }
-  if (SAFE_RELATIVE_HREF.test(cleaned)) {
+  if (cleaned.startsWith('#')) {
     return { href: cleaned, external: false }
+  }
+  if (cleaned.startsWith('/') || cleaned.startsWith('\\')) {
+    // 统一拦截 `//`、`/\`、`\/`、`\\` 等跨站或反斜杠协议相对形式，再由 WHATWG URL 复核同源性。
+    if (/^[/\\]{2}/.test(cleaned) || cleaned.includes('\\')) {
+      return null
+    }
+    try {
+      const parsed = new URL(cleaned, INTERNAL_LINK_ORIGIN)
+      if (parsed.origin !== INTERNAL_LINK_ORIGIN) {
+        return null
+      }
+      return {
+        href: `${parsed.pathname}${parsed.search}${parsed.hash}`,
+        external: false,
+      }
+    } catch {
+      return null
+    }
   }
   if (SAFE_MAILTO_PROTOCOL.test(cleaned)) {
-    return { href: cleaned, external: false }
+    try {
+      const parsed = new URL(cleaned)
+      if (parsed.protocol === 'mailto:' && parsed.pathname.trim()) {
+        return { href: parsed.href, external: false }
+      }
+    } catch {
+      return null
+    }
+    return null
   }
-  if (SAFE_EXTERNAL_PROTOCOL.test(cleaned)) {
+  if (SAFE_EXTERNAL_URL_PREFIX.test(cleaned)) {
     try {
       const parsed = new URL(cleaned)
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
@@ -217,6 +249,36 @@ export function sanitizeAnswerHref(rawHref: string): { href: string; external: b
     }
   }
   return null
+}
+
+/** 从最终消毒后的 Markdown 渲染树中提取实际可见的脚注片段，供来源列表与正文严格对齐。 */
+export function collectAnswerMarkdownCitations(
+  nodes: readonly AnswerMarkdownNode[],
+  sources: readonly string[],
+): AnswerSegment[] {
+  const result: AnswerSegment[] = []
+  function visit(list: readonly AnswerMarkdownNode[]) {
+    for (const node of list) {
+      if (node.kind === 'citation') {
+        const slug =
+          Number.isSafeInteger(node.index) && node.index >= 1 ? sources[node.index - 1] : undefined
+        if (slug) {
+          result.push({
+            kind: 'citation',
+            index: node.index,
+            slug,
+            label: node.label,
+          })
+        }
+        continue
+      }
+      if (node.kind === 'element') {
+        visit(node.children)
+      }
+    }
+  }
+  visit(nodes)
+  return result
 }
 
 /** 使用 DOMPurify 消毒 Markdown 渲染产出的 HTML；无浏览器 DOM（如 SSR）时留待后续白名单树过滤。 */

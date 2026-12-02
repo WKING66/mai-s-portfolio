@@ -8,6 +8,7 @@ import {
   resolveCitationItems,
 } from '../../utils/site/assistantCitations'
 import {
+  collectAnswerMarkdownCitations,
   parseAnswerMarkdownNodes,
   type AnswerMarkdownNode,
   type AnswerMarkdownTag,
@@ -49,9 +50,16 @@ const segments = computed(() => parseAnswerCitationSegments(props.text, props.so
 const markdownNodes = computed(() =>
   parseAnswerMarkdownNodes(props.text, props.sources, { segments: segments.value }),
 )
+const renderedCitationSegments = computed(() =>
+  collectAnswerMarkdownCitations(markdownNodes.value, props.sources),
+)
 const citations = computed(() => resolveCitationItems(props.sources, props.titles))
 const visibleCitations = computed(() =>
-  filterReferencedCitations(segments.value, citations.value, Boolean(props.streaming)),
+  filterReferencedCitations(
+    renderedCitationSegments.value,
+    citations.value,
+    Boolean(props.streaming),
+  ),
 )
 const visibleCitationMap = computed(
   () => new Map(visibleCitations.value.map((item) => [item.index, item])),

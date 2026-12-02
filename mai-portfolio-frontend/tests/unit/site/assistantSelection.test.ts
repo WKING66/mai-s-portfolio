@@ -21,6 +21,7 @@ import {
   formatAssistantQuestion,
   formatAssistantQuoteSource,
   prepareAssistantQuote,
+  resolveAssistantQuoteLimit,
 } from '../../../app/utils/site/assistantQuestion'
 
 function fakeElement(
@@ -146,9 +147,37 @@ describe('划词摘录来源解析与格式化', () => {
       title: 'Mai Portfolio',
     })
 
-    const assistantLogNode = fakeElement(['.assistant-log'])
-    expect(resolveSelectionSource({ commonAncestorContainer: assistantLogNode })).toEqual({
+    const assistantReplyNode = fakeElement(['.assistant-log', '.assistant-answer-body'], [], {
+      'data-assistant-source-type': 'assistant',
+      'data-assistant-source-title': 'AI对话回复',
+    })
+    expect(resolveSelectionSource({ commonAncestorContainer: assistantReplyNode })).toEqual({
       type: 'assistant',
+      title: 'AI对话回复',
+    })
+
+    const assistantQuestionNode = fakeElement(['.assistant-log', '.assistant-question'], [], {
+      'data-assistant-source-type': 'assistant',
+      'data-assistant-source-title': '用户提问',
+    })
+    expect(resolveSelectionSource({ commonAncestorContainer: assistantQuestionNode })).toEqual({
+      type: 'assistant',
+      title: '用户提问',
+    })
+
+    const assistantWelcomeNode = fakeElement(['.assistant-log', '.assistant-welcome'], [], {
+      'data-assistant-source-type': 'assistant',
+      'data-assistant-source-title': '向导欢迎语',
+    })
+    expect(resolveSelectionSource({ commonAncestorContainer: assistantWelcomeNode })).toEqual({
+      type: 'assistant',
+      title: '向导欢迎语',
+    })
+
+    const crossRoleLogNode = fakeElement(['.assistant-log'])
+    expect(resolveSelectionSource({ commonAncestorContainer: crossRoleLogNode })).toEqual({
+      type: 'assistant',
+      title: '对话记录',
     })
 
     const plainPageNode = fakeElement(['[data-assistant-content]'])
@@ -182,7 +211,7 @@ describe('划词摘录来源解析与格式化', () => {
     })
   })
 
-  it('将精炼来源标识格式化进发送内容，并控制长标题与超长 slug 不挤爆 300 字预算', () => {
+  it('将精炼来源标识格式化进发送内容，完整保留 160 字符博客 slug 并按预算裁剪摘录与标题', () => {
     expect(
       formatAssistantQuoteSource({ type: 'blog', title: '喜欢的食物', slug: 'food-liked' }),
     ).toBe('博客文章《喜欢的食物》 / slug: food-liked')
@@ -190,7 +219,16 @@ describe('划词摘录来源解析与格式化', () => {
       '项目《个人作品集》',
     )
     expect(formatAssistantQuoteSource({ type: 'page', title: '首页' })).toBe('网页内容·首页')
-    expect(formatAssistantQuoteSource({ type: 'assistant' })).toBe('AI对话回复')
+    expect(formatAssistantQuoteSource({ type: 'assistant', title: 'AI对话回复' })).toBe(
+      'AI对话回复',
+    )
+    expect(formatAssistantQuoteSource({ type: 'assistant', title: '用户提问' })).toBe(
+      '对话记录·用户提问',
+    )
+    expect(formatAssistantQuoteSource({ type: 'assistant', title: '向导欢迎语' })).toBe(
+      '对话记录·向导欢迎语',
+    )
+    expect(formatAssistantQuoteSource({ type: 'assistant', title: '对话记录' })).toBe('对话记录')
 
     const blogQuote = prepareAssistantQuote('平时很能吃辣', {
       type: 'blog',
@@ -207,25 +245,27 @@ describe('划词摘录来源解析与格式化', () => {
       '参考以下摘录（博客文章《喜欢的食物》 / slug: food-liked）：\n平时很能吃辣\n\n解释这段',
     )
 
-    // 即使摘录打满 200 字且文章标题与 slug 接近上限，快捷动作依然不会超过 300 字限制。
-    const maxedQuote = prepareAssistantQuote('摘'.repeat(260), {
-      type: 'blog',
+    // 博客契约允许最长 160 字符 slug：完整保留 slug 不丢弃，通过收紧标题与摘录预算保证快捷动作不超过 300 码元。
+    const longSlug = 'long-slug-'.repeat(16)
+    expect(longSlug).toHaveLength(160)
+    const longSlugSource = {
+      type: 'blog' as const,
       title: '超长博客标题测试'.repeat(6),
-      slug: 'a'.repeat(40),
-    })
+      slug: longSlug,
+    }
+    const longSlugLabel = formatAssistantQuoteSource(longSlugSource)
+    expect(longSlugLabel).toContain(`/ slug: ${longSlug}`)
+    const dynamicLimit = resolveAssistantQuoteLimit(longSlugSource)
+    expect(dynamicLimit).toBeLessThan(200)
+    const maxedQuote = prepareAssistantQuote(
+      '摘'.repeat(dynamicLimit - 1) + '😀后续内容',
+      longSlugSource,
+    )
     expect(maxedQuote.truncated).toBe(true)
+    expect(maxedQuote.text).toBe('摘'.repeat(dynamicLimit - 1))
     expect(formatAssistantQuestion('解释这段', maxedQuote).length).toBeLessThanOrEqual(
       ASSISTANT_QUESTION_LIMIT,
     )
-
-    // 超出 40 字的 slug 不截断伪造，仅保留精炼标题。
-    expect(
-      formatAssistantQuoteSource({
-        type: 'blog',
-        title: '长地址文章',
-        slug: 'very-long-slug-'.repeat(4),
-      }),
-    ).toBe('博客文章《长地址文章》')
   })
 })
 
@@ -454,7 +494,7 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
 
     const vm = runInNewContext(
       compiled +
-        ';({ onSelectionChange, selectAction, selectedText, tools, quote, draft, quotedLength });',
+        ';({ onSelectionChange, selectAction, submit, selectedText, tools, quote, draft, quotedLength, actionError });',
       {
         computed,
         ref,
@@ -521,9 +561,9 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
         createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
         ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
-        ASSISTANT_QUOTE_LIMIT: assistantQuestionModule.ASSISTANT_QUOTE_LIMIT,
         formatAssistantQuestion: assistantQuestionModule.formatAssistantQuestion,
         prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,
+        resolveAssistantQuoteLimit: assistantQuestionModule.resolveAssistantQuoteLimit,
         computeSelectionToolsPosition: assistantSelectionModule.computeSelectionToolsPosition,
         DEFAULT_SELECTION_TOOLS_SIZE: assistantSelectionModule.DEFAULT_SELECTION_TOOLS_SIZE,
         isEligibleSelectionRange: assistantSelectionModule.isEligibleSelectionRange,
@@ -578,5 +618,22 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
     const expectedPayload =
       '参考以下摘录（博客文章《喜欢的食物》 / slug: food-liked）：\n我很喜欢吃辣\n\n具体喜欢哪些菜？'
     expect(vm.quotedLength.value).toBe(expectedPayload.length)
+
+    // 4. 含来源标签与补充平面字符（代理对 😀 占 2 个 UTF-16 码元）：恰好 300 码元放行，301 码元拦截。
+    const baseWithoutQuestionLength = formatAssistantQuestion('问', vm.quote.value).length - 1
+    const remainingBudget = ASSISTANT_QUESTION_LIMIT - baseWithoutQuestionLength
+    const emojiCount = Math.floor(remainingBudget / 2)
+    const exact300Question = '😀'.repeat(emojiCount) + '问'.repeat(remainingBudget - emojiCount * 2)
+    const exact300Payload = formatAssistantQuestion(exact300Question, vm.quote.value)
+    expect(exact300Payload).toHaveLength(ASSISTANT_QUESTION_LIMIT)
+
+    send.mockClear()
+    await vm.submit(exact300Question + '超', 'draft')
+    expect(send).not.toHaveBeenCalled()
+    expect(vm.actionError.value).toContain('301')
+
+    await vm.submit(exact300Question, 'draft')
+    expect(send).toHaveBeenCalledWith(exact300Payload, expect.any(Function))
+    expect(vm.actionError.value).toBe('')
   })
 })

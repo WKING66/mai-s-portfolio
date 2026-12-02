@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  collectAnswerMarkdownCitations,
   parseAnswerMarkdownNodes,
   sanitizeAnswerHref,
   sanitizeAnswerHtml,
@@ -71,6 +72,13 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(serialized).toContain('正文含字面量 ⟦AMAICITE0:1⟧ 与有效引用 {CITE:1}')
     expect(serialized).toContain('<pre><code>const arr = items[1]\n</code></pre>')
     expect(serialized).not.toContain('AMAICITE1')
+    expect(collectAnswerMarkdownCitations(nodes, ['doc-a']).map((item) => item.kind)).toEqual([
+      'citation',
+    ])
+
+    // 仅出现在四空格缩进代码块中的 [1] 不产生任何可见脚注节点。
+    const codeOnlyNodes = parseAnswerMarkdownNodes('示例：\n\n    const arr = items[1]', ['doc-a'])
+    expect(collectAnswerMarkdownCitations(codeOnlyNodes, ['doc-a'])).toEqual([])
   })
 
   it('流式输出期间未闭合的加粗、行内代码或代码块平滑渲染不抛错', () => {
@@ -97,8 +105,11 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
       '<a href="&#106;avascript:alert(6)">实体混淆链接</a>',
       '<a href="data:text/html,<script>alert(7)</script>">data链接</a>',
       '[协议相对](//evil.example/phish)',
+      '<a href="/\\evil.example/phish">反斜杠绕过</a>',
+      '<a href="\\/evil.example/phish">混合斜杠</a>',
+      '<a href="\\\\evil.example/phish">双反斜杠</a>',
       '[安全外链](https://example.com/docs "说明")',
-      '[站内文章](/blog/food-liked)',
+      '[站内文章](/blog/food-liked?tab=1#top)',
       '[邮件](mailto:test@example.com)',
     ].join('\n\n')
 
@@ -115,6 +126,9 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(serialized).toContain('实体混淆链接')
     expect(serialized).toContain('data链接')
     expect(serialized).toContain('协议相对')
+    expect(serialized).toContain('反斜杠绕过')
+    expect(serialized).toContain('混合斜杠')
+    expect(serialized).toContain('双反斜杠')
 
     const links: Array<Extract<AnswerMarkdownNode, { kind: 'element' }>> = []
     function collectLinks(list: readonly AnswerMarkdownNode[]) {
@@ -137,19 +151,22 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
       title: '说明',
     })
     expect(links[1]?.attrs).toEqual({
-      href: '/blog/food-liked',
+      href: '/blog/food-liked?tab=1#top',
     })
     expect(links[2]?.attrs).toEqual({
       href: 'mailto:test@example.com',
     })
   })
 
-  it('sanitizeAnswerHref 严格拦截控制字符混淆、vbscript、data 与协议相对地址', () => {
+  it('sanitizeAnswerHref 按 WHATWG URL 严格拦截反斜杠绕过、控制字符混淆、vbscript、data 与协议相对地址', () => {
     expect(sanitizeAnswerHref('https://example.com/a?x=1')).toEqual({
       href: 'https://example.com/a?x=1',
       external: true,
     })
-    expect(sanitizeAnswerHref('/blog/demo')).toEqual({ href: '/blog/demo', external: false })
+    expect(sanitizeAnswerHref('/blog/demo?page=2#sec')).toEqual({
+      href: '/blog/demo?page=2#sec',
+      external: false,
+    })
     expect(sanitizeAnswerHref('#section')).toEqual({ href: '#section', external: false })
     expect(sanitizeAnswerHref('mailto:hi@example.com')).toEqual({
       href: 'mailto:hi@example.com',
@@ -160,6 +177,12 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(sanitizeAnswerHref('vbscript:msgbox(1)')).toBeNull()
     expect(sanitizeAnswerHref('data:text/html,hi')).toBeNull()
     expect(sanitizeAnswerHref('//evil.example/x')).toBeNull()
+    expect(sanitizeAnswerHref('/\\evil.example/x')).toBeNull()
+    expect(sanitizeAnswerHref('\\/evil.example/x')).toBeNull()
+    expect(sanitizeAnswerHref('\\\\evil.example/x')).toBeNull()
+    expect(sanitizeAnswerHref('/blog\\..\\evil')).toBeNull()
+    expect(sanitizeAnswerHref('http:evil.example')).toBeNull()
+    expect(sanitizeAnswerHref('mailto:')).toBeNull()
   })
 
   it('浏览器支持 DOMPurify 时携带严格白名单配置调用消毒器', () => {

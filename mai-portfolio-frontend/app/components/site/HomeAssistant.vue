@@ -7,9 +7,9 @@ import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
 import { createCitationTitleMap } from '../../utils/site/assistantCitations'
 import {
   ASSISTANT_QUESTION_LIMIT,
-  ASSISTANT_QUOTE_LIMIT,
   formatAssistantQuestion,
   prepareAssistantQuote,
+  resolveAssistantQuoteLimit,
   type AssistantPreparedQuote,
   type AssistantQuoteSource,
 } from '../../utils/site/assistantQuestion'
@@ -176,6 +176,7 @@ function dismissInvitation() {
   inviting.value = false
 }
 const quote = ref<AssistantPreparedQuote>()
+const quoteLimit = computed(() => resolveAssistantQuoteLimit(quote.value?.source))
 const quotedLength = computed(() => formatAssistantQuestion(draft.value, quote.value).length)
 const selectedText = ref('')
 const selectedSource = ref<AssistantQuoteSource>()
@@ -643,15 +644,24 @@ onBeforeUnmount(() => {
           role="log"
           aria-label="AI 对话"
           data-assistant-source-type="assistant"
+          data-assistant-source-title="对话记录"
           @scroll="trackScroll"
         >
-          <div class="assistant-welcome">
+          <div
+            class="assistant-welcome"
+            data-assistant-source-type="assistant"
+            data-assistant-source-title="向导欢迎语"
+          >
             <span>✳</span>
             <h2>你好，想了解什么？</h2>
             <p>你可以继续追问。资料不足时，回答会说明限制。</p>
           </div>
           <article v-for="turn in turns" :key="turn.requestId" class="assistant-turn">
-            <div class="assistant-question">
+            <div
+              class="assistant-question"
+              data-assistant-source-type="assistant"
+              data-assistant-source-title="用户提问"
+            >
               {{ turn.question }}
             </div>
             <div class="assistant-answer">
@@ -661,20 +671,26 @@ onBeforeUnmount(() => {
                 :finished-phases="finishedProgress.get(turn)"
                 :status="turn.status"
               />
-              <AssistantTurnAnswer
-                :text="turn.text"
-                :sources="turn.sources ?? []"
-                :titles="citationTitles"
-                :streaming="isActiveTurnStatus(turn.status)"
-                :show-caret="
-                  Boolean(
-                    progress?.requestId === turn.requestId &&
-                    progress.phases.includes('output') &&
-                    turn.text,
-                  )
-                "
-                @navigate="close"
-              />
+              <div
+                class="assistant-answer-body"
+                data-assistant-source-type="assistant"
+                data-assistant-source-title="AI对话回复"
+              >
+                <AssistantTurnAnswer
+                  :text="turn.text"
+                  :sources="turn.sources ?? []"
+                  :titles="citationTitles"
+                  :streaming="isActiveTurnStatus(turn.status)"
+                  :show-caret="
+                    Boolean(
+                      progress?.requestId === turn.requestId &&
+                      progress.phases.includes('output') &&
+                      turn.text,
+                    )
+                  "
+                  @navigate="close"
+                />
+              </div>
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
                 已停止生成，已输出内容保留。
               </p>
@@ -696,9 +712,7 @@ onBeforeUnmount(() => {
                 quote.sourceLabel
               }}</span>
               <span class="assistant-quote-text">{{ quote.text }}</span>
-              <small v-if="quote.truncated"
-                >选区超过 {{ ASSISTANT_QUOTE_LIMIT }} 字，仅引用前段。</small
-              >
+              <small v-if="quote.truncated">选区超过 {{ quoteLimit }} 字，仅引用前段。</small>
             </div>
             <button aria-label="移除引用" @click="quote = undefined">×</button>
           </div>

@@ -370,6 +370,20 @@ describe('AssistantTurnAnswer 渲染与无障碍语义', () => {
     expect(completedHtml).not.toContain('href="/blog/rag-notes"')
     expect(completedHtml).not.toContain('**核心实践**')
   })
+
+  it('仅出现在四空格缩进代码块中的 [1] 保持纯代码文本，底部来源列表不误展示该来源', async () => {
+    const codeOnlyHtml = await renderAnswer({
+      text: '代码示例：\n\n    const item = list[1]',
+      sources: ['arch-guide'],
+      titles: { 'arch-guide': '全栈架构设计' },
+      streaming: false,
+      showCaret: false,
+    })
+    expect(codeOnlyHtml).toContain('<pre><code>const item = list[1]')
+    expect(codeOnlyHtml).not.toContain('<button')
+    expect(codeOnlyHtml).not.toContain('class="source-section"')
+    expect(codeOnlyHtml).not.toContain('href="/blog/arch-guide"')
+  })
 })
 
 describe('来源标题缓存、懒加载与撤回降级', () => {
