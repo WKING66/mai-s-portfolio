@@ -183,7 +183,10 @@ async function close() {
 
 function buildSubmissionPayload(): CanvasMetadata {
   return {
-    ...buildBlogPropertiesSubmission(fields, baseline.value, knowledgeDoc.value !== null),
+    ...buildBlogPropertiesSubmission(fields, baseline.value, knowledgeDoc.value !== null, {
+      documentStatus: knowledgeDoc.value?.status ?? null,
+      indexStatus: knowledgeDoc.value?.indexStatus ?? null,
+    }),
     remoteRightsConfirmed: fields.remoteRightsConfirmed,
   }
 }
@@ -250,6 +253,8 @@ onBeforeUnmount(() => {
             :knowledge-error="knowledgeError"
             :knowledge-index-status="knowledgeDoc?.indexStatus ?? null"
             :knowledge-document-status="knowledgeDoc?.status ?? null"
+            :baseline-visibility-level="baseline?.visibilityLevel"
+            :baseline-ai-index-enabled="baseline?.aiIndexEnabled"
             @update:model-value="Object.assign(fields, $event)"
             @retry-knowledge="retryKnowledge"
           />

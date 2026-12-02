@@ -1,14 +1,14 @@
-import { clearNuxtData, useNuxtApp } from '#app'
+import { useNuxtApp } from '#app'
 import { useAuthState } from '../composables/useAuthState'
 import { ApiRequestError } from './request'
 import { AUTH_ACCESS } from '../constants/auth'
 import type { KnowledgeBuildModeCode, KnowledgeVisibilityCode } from './knowledgeAdmin'
+import { invalidateBlogPublicCache } from '../utils/blog/publicCache'
 import {
   BLOG_DOWNLOAD_URL_RELEASE_DELAY_MS,
   BLOG_PAGE_SIZE,
   BLOG_FIRST_PAGE,
   BLOG_VIEW,
-  BLOG_PUBLIC_CACHE_PREFIX,
 } from '../constants/blogs'
 export const BLOG_PATH = '/api/v1/blogs'
 /** 资源引用的展示投影；resourceUrl/expiresAt 可刷新，key/assetId 才是稳定身份。 */
@@ -58,6 +58,10 @@ export interface Blog extends BlogCard {
 export interface BlogRevisionInput {
   revision: number
   requestId: string
+  /** 发布或恢复文章时可选指定单次构建调度时机（1=立即，2=离峰）。 */
+  indexBuildMode?: KnowledgeBuildModeCode
+  /** 下架文章时可选指定是否通过同步队列彻底清理历史向量。 */
+  purgeVectorPayload?: boolean
 }
 export interface BlogManageQuery {
   page?: number
@@ -129,7 +133,7 @@ export function useBlogApi() {
   }
   function invalidate() {
     // 写入后清理当前 Nuxt 应用的公开投影；不引入双请求或旧接口兼容层。
-    nuxtApp.runWithContext(() => clearNuxtData((key) => key.startsWith(BLOG_PUBLIC_CACHE_PREFIX)))
+    invalidateBlogPublicCache(nuxtApp)
   }
   async function create(body: BlogInput) {
     const blogPost = await request<Blog>(BLOG_PATH, {

@@ -1,9 +1,20 @@
 import type { FormError } from '@nuxt/ui'
 import type { BlogPropertiesInput } from '../../api/blogs'
+import type { KnowledgeDocumentStatus, KnowledgeIndexStatus } from '../../api/knowledgeAdmin'
 import { BLOG_INPUT_LIMITS } from '../../constants/blogs'
+import {
+  canPurgeOnPropertiesSave,
+  canScheduleBuildModeOnPropertiesSave,
+} from '../knowledge/presentation'
 import { blogSlugIssue } from './slug'
 
 export type BlogProperties = Omit<BlogPropertiesInput, 'revision' | 'requestId'>
+
+export interface BlogPropertiesSubmissionContext {
+  documentStatus?: KnowledgeDocumentStatus | null
+  indexStatus?: KnowledgeIndexStatus | null
+}
+
 export function sameBlogProperties(left: BlogProperties, right: BlogProperties) {
   return (
     left.title === right.title &&
@@ -17,6 +28,7 @@ export function sameBlogProperties(left: BlogProperties, right: BlogProperties) 
     JSON.stringify([...left.tagIds].sort()) === JSON.stringify([...right.tagIds].sort())
   )
 }
+
 export function validateBlogProperties(value: BlogProperties, savedSlug: string): FormError[] {
   const errors: FormError[] = []
   const issue = value.slug === savedSlug ? '' : blogSlugIssue(value.slug.trim() ? value.slug : '')
@@ -34,12 +46,15 @@ export function validateBlogProperties(value: BlogProperties, savedSlug: string)
 
 /**
  * 组装文章属性提交快照。
- * 仅在知识策略成功回显时附带可见等级与 AI 开关；单次构建时机与向量清理按本次实际改动条件发送。
+ * 与弹窗预期预览共用同一套资格、调度与清理规则：
+ * 1. 仅在本次保存确实会登记或调整未领取构建任务时附带 indexBuildMode；
+ * 2. 仅在本次保存处于不可索引状态（含已下架）且用户勾选时附带 purgeVectorPayload。
  */
 export function buildBlogPropertiesSubmission(
   fields: BlogProperties,
   baseline: BlogProperties | undefined,
   knowledgeLoaded: boolean,
+  context: BlogPropertiesSubmissionContext = {},
 ): BlogProperties {
   const payload: BlogProperties = {
     title: fields.title,
@@ -53,15 +68,32 @@ export function buildBlogPropertiesSubmission(
   }
   payload.visibilityLevel = fields.visibilityLevel
   payload.aiIndexEnabled = fields.aiIndexEnabled
+
+  const policyContext = {
+    visibilityLevel: fields.visibilityLevel,
+    aiIndexEnabled: fields.aiIndexEnabled,
+    documentStatus: context.documentStatus,
+    indexStatus: context.indexStatus,
+    baselineVisibilityLevel: baseline.visibilityLevel,
+    baselineAiIndexEnabled: baseline.aiIndexEnabled,
+  }
+
   const knowledgeStrategyChanged =
     fields.visibilityLevel !== baseline.visibilityLevel ||
     fields.aiIndexEnabled !== baseline.aiIndexEnabled ||
     fields.indexBuildMode !== baseline.indexBuildMode
-  if (knowledgeStrategyChanged && fields.indexBuildMode !== undefined) {
+
+  if (
+    knowledgeStrategyChanged &&
+    fields.indexBuildMode !== undefined &&
+    canScheduleBuildModeOnPropertiesSave(policyContext)
+  ) {
     payload.indexBuildMode = fields.indexBuildMode
   }
-  if (fields.purgeVectorPayload === true) {
+
+  if (fields.purgeVectorPayload === true && canPurgeOnPropertiesSave(policyContext)) {
     payload.purgeVectorPayload = true
   }
+
   return payload
 }

@@ -6,12 +6,24 @@ import {
   type KnowledgeDashboard,
   type KnowledgeDocumentIndex,
   type KnowledgeDocumentPage,
+  type KnowledgeFailedCleanupPage,
   type KnowledgeReconcileResult,
   type KnowledgeRetryResult,
   type KnowledgeVectorOverview,
   type KnowledgeVisibilityResult,
 } from '../../../app/api/knowledgeAdmin'
 import { AUTH_ACCESS } from '../../../app/constants/auth'
+import {
+  invalidateBlogPublicCache,
+  isBlogPublicCacheKey,
+} from '../../../app/utils/blog/publicCache'
+
+const clearNuxtDataMock = vi.hoisted(() => vi.fn())
+
+vi.mock('#app', () => ({
+  clearNuxtData: clearNuxtDataMock,
+  useNuxtApp: vi.fn(),
+}))
 
 vi.mock('../../../app/composables/useAuthState', () => ({
   useAuthState: vi.fn(),
@@ -48,6 +60,22 @@ describe('知识索引管理 API 封装', () => {
       failureReason: null,
       updatedAt: '2026-12-01T12:00:00Z',
     }
+    const failedCleanups: KnowledgeFailedCleanupPage = {
+      page: 1,
+      size: 12,
+      total: 1,
+      items: [
+        {
+          sourceId: 88,
+          sourceType: 'DOCUMENT',
+          action: 'PURGE',
+          sourceDeleted: true,
+          failureReason: 'VENDOR',
+          attemptCount: 3,
+          updatedAt: '2026-12-02T03:00:00Z',
+        },
+      ],
+    }
 
     const request = vi
       .fn()
@@ -56,6 +84,7 @@ describe('知识索引管理 API 封装', () => {
       .mockResolvedValueOnce(page)
       .mockResolvedValueOnce(page)
       .mockResolvedValueOnce(doc)
+      .mockResolvedValueOnce(failedCleanups)
 
     const api = createKnowledgeAdminApi(request)
 
@@ -117,9 +146,18 @@ describe('知识索引管理 API 封装', () => {
       AUTH_ACCESS.OWNER,
       expect.any(String),
     )
+
+    expect(await api.failedCleanups({ page: 2, size: 12 })).toEqual(failedCleanups)
+    expect(request).toHaveBeenNthCalledWith(
+      6,
+      `${KNOWLEDGE_ADMIN_PATH}/sync/failed-cleanups`,
+      { query: { page: 2, size: 12 } },
+      AUTH_ACCESS.OWNER,
+      expect.any(String),
+    )
   })
 
-  it('按契约发起可见等级更新、重试、对账与补录写请求', async () => {
+  it('按契约发起可见等级更新、重试、对账与补录写请求，并在修改可见等级成功后清理公开缓存', async () => {
     const visibilityResult: KnowledgeVisibilityResult = {
       id: 42,
       revision: 4,
@@ -136,11 +174,13 @@ describe('知识索引管理 API 封装', () => {
     const request = vi
       .fn()
       .mockResolvedValueOnce(visibilityResult)
+      .mockRejectedValueOnce(new Error('revision conflict'))
       .mockResolvedValueOnce(retryResult)
       .mockResolvedValueOnce(reconcileResult)
       .mockResolvedValueOnce(backfillResult)
 
-    const api = createKnowledgeAdminApi(request)
+    const onVisibilityUpdated = vi.fn()
+    const api = createKnowledgeAdminApi(request, { onVisibilityUpdated })
     const requestId = '41e842ae-242a-4e73-86ad-8734bbef38e5'
 
     expect(
@@ -153,11 +193,17 @@ describe('知识索引管理 API 封装', () => {
       AUTH_ACCESS.OWNER,
       expect.any(String),
     )
+    expect(onVisibilityUpdated).toHaveBeenCalledTimes(1)
 
-    expect(await api.retry(42)).toEqual(retryResult)
+    await expect(
+      api.updateVisibility(42, { revision: 3, requestId, visibilityLevel: 'L3' }),
+    ).rejects.toThrow('revision conflict')
+    expect(onVisibilityUpdated).toHaveBeenCalledTimes(1)
+
+    expect(await api.retry(88)).toEqual(retryResult)
     expect(request).toHaveBeenNthCalledWith(
-      2,
-      `${KNOWLEDGE_ADMIN_PATH}/documents/42/retry`,
+      3,
+      `${KNOWLEDGE_ADMIN_PATH}/documents/88/retry`,
       { method: 'POST' },
       AUTH_ACCESS.OWNER,
       expect.any(String),
@@ -165,7 +211,7 @@ describe('知识索引管理 API 封装', () => {
 
     expect(await api.reconcile({ dryRun: true })).toEqual(reconcileResult)
     expect(request).toHaveBeenNthCalledWith(
-      3,
+      4,
       `${KNOWLEDGE_ADMIN_PATH}/sync/reconcile`,
       { method: 'POST', body: { dryRun: true } },
       AUTH_ACCESS.OWNER,
@@ -174,12 +220,24 @@ describe('知识索引管理 API 封装', () => {
 
     expect(await api.backfill({ documentIds: [1, 2], dryRun: false })).toEqual(backfillResult)
     expect(request).toHaveBeenNthCalledWith(
-      4,
+      5,
       `${KNOWLEDGE_ADMIN_PATH}/sync/backfill`,
       { method: 'POST', body: { documentIds: [1, 2], dryRun: false } },
       AUTH_ACCESS.OWNER,
       expect.any(String),
     )
+  })
+
+  it('公开博客缓存失效逻辑准确匹配公开列表与公开文章详情键', () => {
+    clearNuxtDataMock.mockClear()
+    const runWithContext = vi.fn((callback: () => unknown) => callback())
+    invalidateBlogPublicCache({ runWithContext } as never)
+
+    expect(runWithContext).toHaveBeenCalledTimes(1)
+    expect(clearNuxtDataMock).toHaveBeenCalledWith(isBlogPublicCacheKey)
+    expect(isBlogPublicCacheKey('blogs:PUBLIC:article:hybrid-search')).toBe(true)
+    expect(isBlogPublicCacheKey('blogs:PUBLIC:list:1')).toBe(true)
+    expect(isBlogPublicCacheKey('projects:MANAGE:1')).toBe(false)
   })
 
   it('响应数据为空时抛出明确中文错误，不返回空对象伪装成功', async () => {

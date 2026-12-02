@@ -139,7 +139,7 @@ describe('shared article property rules', () => {
         ?.name,
     ).toBe('summary')
   })
-  it('detects knowledge policy diffs and builds single-shot scheduling and purge fields accurately', () => {
+  it('detects knowledge policy diffs and aligns scheduling and purge payload with document status', () => {
     const baseline = {
       ...properties,
       visibilityLevel: 1 as const,
@@ -150,32 +150,68 @@ describe('shared article property rules', () => {
     expect(sameBlogProperties(baseline, { ...baseline, visibilityLevel: 2 })).toBe(false)
     expect(sameBlogProperties(baseline, { ...baseline, purgeVectorPayload: true })).toBe(false)
 
+    // 1. 已发布且已同步，仅改标题：不发送单次构建时机与清理参数
     const onlyTitleChanged = buildBlogPropertiesSubmission(
-      { ...baseline, title: '新标题' },
+      { ...baseline, title: '新标题', indexBuildMode: 2 },
       baseline,
       true,
+      { documentStatus: 'PUBLISHED', indexStatus: 'SYNCED' },
     )
     expect(onlyTitleChanged.visibilityLevel).toBe(1)
     expect(onlyTitleChanged.aiIndexEnabled).toBe(true)
     expect(onlyTitleChanged.indexBuildMode).toBeUndefined()
     expect(onlyTitleChanged.purgeVectorPayload).toBeUndefined()
 
+    // 2. 已发布且尚未领取（DEFERRED），调整构建时机：附带 indexBuildMode
+    const deferredRescheduled = buildBlogPropertiesSubmission(
+      { ...baseline, indexBuildMode: 1 },
+      { ...baseline, indexBuildMode: 2 },
+      true,
+      { documentStatus: 'PUBLISHED', indexStatus: 'DEFERRED' },
+    )
+    expect(deferredRescheduled.indexBuildMode).toBe(1)
+    expect(deferredRescheduled.purgeVectorPayload).toBeUndefined()
+
+    // 3. 已下架（OFFLINE）且为 L1 + AI 开启，勾选清理：附带 purgeVectorPayload，不附带无效调度
+    const offlineWithPurge = buildBlogPropertiesSubmission(
+      { ...baseline, indexBuildMode: 2, purgeVectorPayload: true },
+      baseline,
+      true,
+      { documentStatus: 'OFFLINE', indexStatus: 'DISABLED' },
+    )
+    expect(offlineWithPurge.purgeVectorPayload).toBe(true)
+    expect(offlineWithPurge.indexBuildMode).toBeUndefined()
+
+    // 4. 未发布草稿：不附带单次构建时机，也不附带无意义的清理参数
+    const unpublishedDraft = buildBlogPropertiesSubmission(
+      { ...baseline, indexBuildMode: 2, purgeVectorPayload: true },
+      baseline,
+      true,
+      { documentStatus: 'UNPUBLISHED', indexStatus: 'DISABLED' },
+    )
+    expect(unpublishedDraft.indexBuildMode).toBeUndefined()
+    expect(unpublishedDraft.purgeVectorPayload).toBeUndefined()
+
+    // 5. 已发布切换为 L3 并勾选清理：附带 purgeVectorPayload，不附带构建时机
     const revokedWithPurge = buildBlogPropertiesSubmission(
       { ...baseline, visibilityLevel: 3, indexBuildMode: 2, purgeVectorPayload: true },
       baseline,
       true,
+      { documentStatus: 'PUBLISHED', indexStatus: 'SYNCED' },
     )
     expect(revokedWithPurge).toMatchObject({
       visibilityLevel: 3,
       aiIndexEnabled: true,
-      indexBuildMode: 2,
       purgeVectorPayload: true,
     })
+    expect(revokedWithPurge.indexBuildMode).toBeUndefined()
 
+    // 6. 知识策略未加载时不附带任何知识字段
     const withoutKnowledge = buildBlogPropertiesSubmission(
       { ...baseline, visibilityLevel: 3, purgeVectorPayload: true },
       baseline,
       false,
+      { documentStatus: 'PUBLISHED', indexStatus: 'SYNCED' },
     )
     expect(withoutKnowledge.visibilityLevel).toBeUndefined()
     expect(withoutKnowledge.purgeVectorPayload).toBeUndefined()

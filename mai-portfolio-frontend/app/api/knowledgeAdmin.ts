@@ -1,5 +1,7 @@
+import { useNuxtApp } from '#app'
 import { useAuthState } from '../composables/useAuthState'
 import { AUTH_ACCESS, type AuthAccess } from '../constants/auth'
+import { invalidateBlogPublicCache } from '../utils/blog/publicCache'
 
 export const KNOWLEDGE_ADMIN_PATH = '/api/v1/admin/knowledge'
 
@@ -24,6 +26,9 @@ export type KnowledgeIndexStatus =
 
 /** 同步队列记录的失败原因分类。 */
 export type KnowledgeFailureReason = 'TRANSPORT' | 'VENDOR' | 'PROJECTION' | 'LEASE_TIMEOUT'
+
+/** 失败清理任务对应的同步动作类型：WITHDRAW 撤回授权，PURGE 彻底清理向量。 */
+export type KnowledgeSyncAction = 'WITHDRAW' | 'PURGE'
 
 /** 同步队列真实任务状态键，缺失状态由后端补零。 */
 export type KnowledgeQueueStatus = 'PENDING' | 'LEASED' | 'RETRY' | 'COMPLETED' | 'TERMINAL'
@@ -133,6 +138,31 @@ export interface KnowledgeRetryResult {
   dueAt: string
 }
 
+/** 已终止的撤回或彻底清理任务投影；包含源文档已永久删除的孤儿清理任务。 */
+export interface KnowledgeFailedCleanup {
+  sourceId: number
+  sourceType: 'DOCUMENT'
+  action: KnowledgeSyncAction
+  sourceDeleted: boolean
+  failureReason: KnowledgeFailureReason | null
+  attemptCount: number
+  updatedAt: string
+}
+
+/** 已终止清理任务分页响应。 */
+export interface KnowledgeFailedCleanupPage {
+  page: number
+  size: number
+  total: number
+  items: KnowledgeFailedCleanup[]
+}
+
+/** 已终止清理任务分页查询参数。 */
+export interface KnowledgeFailedCleanupQuery {
+  page?: number
+  size?: number
+}
+
 /** 对账与补录操作的统一请求体。 */
 export interface KnowledgeSyncOperationInput {
   documentIds?: number[]
@@ -162,11 +192,19 @@ type KnowledgeRequester = <T>(
   fallbackMessage: string,
 ) => Promise<T | null>
 
+export interface KnowledgeAdminApiHooks {
+  /** 文档可见等级变更成功后触发，用于清理浏览器中的公开博客缓存。 */
+  onVisibilityUpdated?: () => void
+}
+
 /**
  * 构建站长知识索引管理 API 客户端。
  * 所有请求经统一认证拦截器发送，写操作自动附带会话 Cookie 与 CSRF 令牌。
  */
-export function createKnowledgeAdminApi(request: KnowledgeRequester) {
+export function createKnowledgeAdminApi(
+  request: KnowledgeRequester,
+  hooks: KnowledgeAdminApiHooks = {},
+) {
   async function requireData<T>(
     path: string,
     options: KnowledgeRequestOptions,
@@ -228,20 +266,31 @@ export function createKnowledgeAdminApi(request: KnowledgeRequester) {
         '读取文档索引属性失败，请重试。',
       ),
 
-    /** 快捷调整单篇文档的可见等级（L1 / L2 / L3）。 */
-    updateVisibility: (id: number, body: KnowledgeVisibilityInput) =>
-      requireData<KnowledgeVisibilityResult>(
+    /** 快捷调整单篇文档的可见等级（L1 / L2 / L3），成功后清理公开博客缓存。 */
+    updateVisibility: async (id: number, body: KnowledgeVisibilityInput) => {
+      const result = await requireData<KnowledgeVisibilityResult>(
         `${KNOWLEDGE_ADMIN_PATH}/documents/${id}/visibility`,
         { method: 'PATCH', body },
         '修改文档可见等级失败，请重试。',
-      ),
+      )
+      hooks.onVisibilityUpdated?.()
+      return result
+    },
 
-    /** 重新排队处于失败终止态的单篇同步任务。 */
+    /** 重新排队处于失败终止态的单篇同步或清理任务（支持已删除文档的 sourceId）。 */
     retry: (id: number) =>
       requireData<KnowledgeRetryResult>(
         `${KNOWLEDGE_ADMIN_PATH}/documents/${id}/retry`,
         { method: 'POST' },
         '重试同步任务失败，请重试。',
+      ),
+
+    /** 分页读取处于终止状态的撤回/彻底清理任务（含文档已永久删除的孤儿任务）。 */
+    failedCleanups: ({ page = 1, size = 12 }: KnowledgeFailedCleanupQuery = {}) =>
+      requireData<KnowledgeFailedCleanupPage>(
+        `${KNOWLEDGE_ADMIN_PATH}/sync/failed-cleanups`,
+        { query: { page, size } },
+        '读取失败清理任务列表失败，请重试。',
       ),
 
     /** 核对文档与同步队列目标一致性；dryRun 为 true 时仅预演不写入。 */
@@ -267,7 +316,12 @@ export type KnowledgeAdminApi = ReturnType<typeof createKnowledgeAdminApi>
 /** 绑定当前 Nuxt 应用会话的知识索引管理 API 入口。 */
 export function useKnowledgeAdminApi(): KnowledgeAdminApi {
   const authState = useAuthState()
-  return createKnowledgeAdminApi((path, options, access, fallbackMessage) =>
-    authState.request(path, options, access, fallbackMessage),
+  const nuxtApp = useNuxtApp()
+  return createKnowledgeAdminApi(
+    (path, options, access, fallbackMessage) =>
+      authState.request(path, options, access, fallbackMessage),
+    {
+      onVisibilityUpdated: () => invalidateBlogPublicCache(nuxtApp),
+    },
   )
 }

@@ -19,6 +19,10 @@ const {
   overviewError,
   vectorRefreshing,
   vectorError,
+  failedCleanupsPage,
+  failedCleanupsPending,
+  failedCleanupsError,
+  retryingCleanupIds,
   documentsPage,
   listPending,
   listError,
@@ -32,6 +36,7 @@ const {
   lastSyncResult,
   loadOverview,
   refreshVectorSpace,
+  loadFailedCleanups,
   loadDocuments,
   refreshAll,
   search,
@@ -39,6 +44,7 @@ const {
   changeSize,
   updateVisibility,
   retryDocument,
+  retryFailedCleanup,
   runReconcile,
   runBackfill,
   dismissSyncResult,
@@ -105,12 +111,19 @@ onMounted(() => {
           :error="overviewError"
           :vector-refreshing="vectorRefreshing"
           :vector-error="vectorError"
+          :failed-cleanups-page="failedCleanupsPage"
+          :failed-cleanups-pending="failedCleanupsPending"
+          :failed-cleanups-error="failedCleanupsError"
+          :retrying-cleanup-ids="retryingCleanupIds"
           :sync-pending="syncPending"
           :last-sync-result="lastSyncResult"
           :run-reconcile="runReconcile"
           :run-backfill="runBackfill"
           @retry-overview="loadOverview"
           @refresh-vector-space="refreshVectorSpace"
+          @refresh-failed-cleanups="loadFailedCleanups()"
+          @failed-cleanups-page-change="loadFailedCleanups"
+          @retry-failed-cleanup="retryFailedCleanup"
           @dismiss-sync-result="dismissSyncResult"
           @jump-to-list="scrollToSection('list')"
         />

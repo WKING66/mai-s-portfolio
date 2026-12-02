@@ -5,8 +5,11 @@ import {
   type KnowledgeDashboard,
   type KnowledgeDocumentIndex,
   type KnowledgeDocumentPage,
+  type KnowledgeFailedCleanup,
+  type KnowledgeFailedCleanupPage,
   type KnowledgeIndexStatus,
   type KnowledgeReconcileResult,
+  type KnowledgeVectorOverview,
   type KnowledgeVisibilityLevel,
 } from '../api/knowledgeAdmin'
 import { ApiRequestError } from '../api/request'
@@ -36,20 +39,28 @@ export type KnowledgeSyncActionSummary =
     }
 
 const FIRST_PAGE = 1
+const FAILED_CLEANUPS_PAGE_SIZE = 12
 
 /**
- * 协调 `/admin/knowledge` 总览统计、只读向量状态、同步队列运维和文档分页列表。
- * 所有写操作成功后均回源刷新统计与列表，避免在前端伪造异步队列结果。
+ * 协调 `/admin/knowledge` 总览统计、只读向量状态、失败清理任务、同步队列运维和文档分页列表。
+ * 总览刷新与独立向量刷新共用同一向量请求序号，防止迟到的总览响应覆盖较新的向量结果或 503 错误。
  */
 export function useAdminKnowledge() {
   const api = useKnowledgeAdminApi()
   const feedback = useFeedback()
 
   const dashboard = shallowRef<KnowledgeDashboard | null>(null)
+  const latestVectors = shallowRef<KnowledgeVectorOverview | null>(null)
   const overviewPending = ref(false)
   const overviewError = ref('')
   const vectorRefreshing = ref(false)
   const vectorError = ref('')
+
+  const failedCleanupsPage = shallowRef<KnowledgeFailedCleanupPage | null>(null)
+  const failedCleanupsPending = ref(false)
+  const failedCleanupsError = ref('')
+  const failedCleanupsPageNumber = ref(FIRST_PAGE)
+  const retryingCleanupIds = ref<number[]>([])
 
   const documentsPage = shallowRef<KnowledgeDocumentPage | null>(null)
   const listPending = ref(false)
@@ -70,7 +81,8 @@ export function useAdminKnowledge() {
   const lastSyncResult = shallowRef<KnowledgeSyncActionSummary | null>(null)
 
   let overviewGeneration = 0
-  let vectorGeneration = 0
+  let vectorSequence = 0
+  let failedCleanupsGeneration = 0
   let listGeneration = 0
 
   function addId(target: { value: number[] }, id: number) {
@@ -84,25 +96,36 @@ export function useAdminKnowledge() {
   }
 
   async function loadOverview() {
-    const current = ++overviewGeneration
+    const currentOverview = ++overviewGeneration
+    const currentVector = ++vectorSequence
     overviewPending.value = true
     overviewError.value = ''
     try {
       const result = await api.overview()
-      if (current !== overviewGeneration) {
+      if (currentOverview !== overviewGeneration) {
         return
       }
-      dashboard.value = result
-      if (result.vectors !== null) {
-        vectorError.value = ''
+      if (currentVector === vectorSequence) {
+        latestVectors.value = result.vectors
+        if (result.vectors !== null) {
+          vectorError.value = ''
+        }
+        dashboard.value = result
+      } else {
+        // 期间已有更新的向量刷新请求启动，仅更新 Java 侧文档与队列计数，保留较新的向量状态与错误。
+        dashboard.value = {
+          documents: result.documents,
+          queueCounts: result.queueCounts,
+          vectors: latestVectors.value,
+        }
       }
     } catch (cause) {
-      if (current !== overviewGeneration) {
+      if (currentOverview !== overviewGeneration) {
         return
       }
       overviewError.value = cause instanceof Error ? cause.message : '知识索引总览读取失败。'
     } finally {
-      if (current === overviewGeneration) {
+      if (currentOverview === overviewGeneration) {
         overviewPending.value = false
       }
     }
@@ -112,31 +135,58 @@ export function useAdminKnowledge() {
     if (vectorRefreshing.value) {
       return
     }
-    const current = ++vectorGeneration
+    const currentVector = ++vectorSequence
     vectorRefreshing.value = true
     vectorError.value = ''
     try {
       const vectors = await api.vectorSpace()
-      if (current !== vectorGeneration) {
+      if (currentVector !== vectorSequence) {
         return
       }
+      latestVectors.value = vectors
       if (dashboard.value) {
         dashboard.value = { ...dashboard.value, vectors }
       }
       feedback.success('向量空间状态已刷新。')
     } catch (cause) {
-      if (current !== vectorGeneration) {
+      if (currentVector !== vectorSequence) {
         return
       }
       const message = cause instanceof Error ? cause.message : '向量空间状态暂不可用，请稍后重试。'
       vectorError.value = message
+      latestVectors.value = null
       if (dashboard.value) {
         dashboard.value = { ...dashboard.value, vectors: null }
       }
       feedback.error(message)
     } finally {
-      if (current === vectorGeneration) {
-        vectorRefreshing.value = false
+      vectorRefreshing.value = false
+    }
+  }
+
+  async function loadFailedCleanups(nextPage = failedCleanupsPageNumber.value) {
+    const current = ++failedCleanupsGeneration
+    failedCleanupsPending.value = true
+    failedCleanupsPageNumber.value = nextPage
+    failedCleanupsError.value = ''
+    try {
+      const result = await api.failedCleanups({
+        page: nextPage,
+        size: FAILED_CLEANUPS_PAGE_SIZE,
+      })
+      if (current !== failedCleanupsGeneration) {
+        return
+      }
+      failedCleanupsPage.value = result
+    } catch (cause) {
+      if (current !== failedCleanupsGeneration) {
+        return
+      }
+      failedCleanupsError.value =
+        cause instanceof Error ? cause.message : '失败清理任务列表读取失败。'
+    } finally {
+      if (current === failedCleanupsGeneration) {
+        failedCleanupsPending.value = false
       }
     }
   }
@@ -172,7 +222,11 @@ export function useAdminKnowledge() {
   }
 
   async function refreshAll() {
-    await Promise.all([loadOverview(), loadDocuments(page.value)])
+    await Promise.all([
+      loadOverview(),
+      loadFailedCleanups(failedCleanupsPageNumber.value),
+      loadDocuments(page.value),
+    ])
   }
 
   async function search() {
@@ -252,6 +306,41 @@ export function useAdminKnowledge() {
     }
   }
 
+  async function retryFailedCleanup(item: KnowledgeFailedCleanup): Promise<boolean> {
+    if (retryingCleanupIds.value.includes(item.sourceId)) {
+      return false
+    }
+    const nextCleanupPage =
+      failedCleanupsPage.value?.items.length === 1 && failedCleanupsPageNumber.value > FIRST_PAGE
+        ? failedCleanupsPageNumber.value - 1
+        : failedCleanupsPageNumber.value
+    addId(retryingCleanupIds, item.sourceId)
+    try {
+      await api.retry(item.sourceId)
+      feedback.success(`已重新排队处理文档 #${item.sourceId} 的清理任务。`)
+      failedCleanupsPageNumber.value = nextCleanupPage
+      await refreshAll()
+      return true
+    } catch (cause) {
+      if (cause instanceof ApiRequestError && cause.code === 'SOURCE_NOT_QUEUED') {
+        feedback.info(`文档 #${item.sourceId} 的清理任务已完成或已移出队列，正在刷新列表。`)
+        failedCleanupsPageNumber.value = nextCleanupPage
+        await refreshAll()
+      } else if (cause instanceof ApiRequestError && cause.code === 'SOURCE_NOT_TERMINAL') {
+        feedback.info(`文档 #${item.sourceId} 的清理任务已在重新处理中，正在刷新列表。`)
+        await refreshAll()
+      } else {
+        feedback.error(cause, '重试清理任务失败，请重试。')
+        if (cause instanceof ApiRequestError && (cause.status === 404 || cause.status === 409)) {
+          await refreshAll()
+        }
+      }
+      return false
+    } finally {
+      removeId(retryingCleanupIds, item.sourceId)
+    }
+  }
+
   async function runReconcile(dryRun: boolean): Promise<boolean> {
     if (syncPending.value !== null) {
       return false
@@ -326,6 +415,10 @@ export function useAdminKnowledge() {
     overviewError,
     vectorRefreshing,
     vectorError,
+    failedCleanupsPage,
+    failedCleanupsPending,
+    failedCleanupsError,
+    retryingCleanupIds,
     documentsPage,
     listPending,
     listError,
@@ -340,6 +433,7 @@ export function useAdminKnowledge() {
     lastSyncResult,
     loadOverview,
     refreshVectorSpace,
+    loadFailedCleanups,
     loadDocuments,
     refreshAll,
     search,
@@ -347,6 +441,7 @@ export function useAdminKnowledge() {
     changeSize,
     updateVisibility,
     retryDocument,
+    retryFailedCleanup,
     runReconcile,
     runBackfill,
     dismissSyncResult,

@@ -2,6 +2,8 @@
 import { computed } from 'vue'
 import type {
   KnowledgeDashboard,
+  KnowledgeFailedCleanup,
+  KnowledgeFailedCleanupPage,
   KnowledgeSpaceConfiguration,
   KnowledgeStoredSpace,
 } from '../../api/knowledgeAdmin'
@@ -10,14 +12,17 @@ import type {
   KnowledgeSyncActionSummary,
 } from '../../composables/useAdminKnowledge'
 import {
+  areVectorSpacesAligned,
   formatKnowledgeTimestamp,
+  KNOWLEDGE_CLEANUP_ACTION_META,
+  KNOWLEDGE_FAILURE_REASON_LABELS,
   KNOWLEDGE_QUEUE_STATUS_ORDER,
-  KNOWLEDGE_VECTOR_STATUS_META,
+  resolveVectorStatusPresentation,
   shortVectorFingerprint,
 } from '../../utils/knowledge/presentation'
 
 /**
- * 知识索引总览屏（第一屏）：展示文档计数、真实同步队列与只读向量空间状态。
+ * 知识索引总览屏（第一屏）：展示文档计数、真实同步队列、已终止清理任务重试与只读向量空间状态。
  * 向量空间严格按只读契约渲染，不伪造未开放的重建进度条或切换按钮。
  */
 const props = defineProps<{
@@ -26,6 +31,10 @@ const props = defineProps<{
   error: string
   vectorRefreshing: boolean
   vectorError: string
+  failedCleanupsPage: KnowledgeFailedCleanupPage | null
+  failedCleanupsPending: boolean
+  failedCleanupsError: string
+  retryingCleanupIds: number[]
   syncPending: KnowledgeSyncActionKind | null
   lastSyncResult: KnowledgeSyncActionSummary | null
   runReconcile: (dryRun: boolean) => Promise<boolean>
@@ -35,31 +44,18 @@ const props = defineProps<{
 const emit = defineEmits<{
   retryOverview: []
   refreshVectorSpace: []
+  refreshFailedCleanups: []
+  failedCleanupsPageChange: [page: number]
+  retryFailedCleanup: [item: KnowledgeFailedCleanup]
   dismissSyncResult: []
   jumpToList: []
 }>()
 
 const vectors = computed(() => props.dashboard?.vectors ?? null)
 
-const vectorStatusMeta = computed(() => {
-  if (!vectors.value) {
-    return {
-      label: '向量服务暂不可用',
-      color: 'warning' as const,
-      description: '未能读取 AI 服务向量空间信息，文档计数与同步队列仍为实时状态。',
-    }
-  }
-  return KNOWLEDGE_VECTOR_STATUS_META[vectors.value.status]
-})
+const spacesAligned = computed(() => areVectorSpacesAligned(vectors.value))
 
-const spacesAligned = computed(() => {
-  const configured = vectors.value?.configuredSpace
-  const active = vectors.value?.activeSpace
-  if (!configured || !active) {
-    return false
-  }
-  return configured.fingerprint === active.fingerprint
-})
+const vectorStatusMeta = computed(() => resolveVectorStatusPresentation(vectors.value))
 
 const configuredBadge = computed(() => {
   const current = vectors.value
@@ -72,8 +68,33 @@ const configuredBadge = computed(() => {
   if (current.status === 'CONFIGURATION_CHANGED') {
     return { label: '配置已变更', color: 'warning' as const }
   }
+  if (current.status === 'AVAILABLE') {
+    return { label: '备用空间承接中', color: 'info' as const }
+  }
   return { label: '当前首选', color: 'info' as const }
 })
+
+const showFailedCleanupsPanel = computed(() => {
+  if (props.failedCleanupsError) {
+    return true
+  }
+  if ((props.failedCleanupsPage?.total ?? 0) > 0) {
+    return true
+  }
+  return props.failedCleanupsPending && (props.dashboard?.queueCounts.TERMINAL ?? 0) > 0
+})
+
+const failedCleanupsTotalPages = computed(() => {
+  const current = props.failedCleanupsPage
+  if (!current || current.size <= 0) {
+    return 1
+  }
+  return Math.max(1, Math.ceil(current.total / current.size))
+})
+
+function isRetryingCleanup(sourceId: number): boolean {
+  return props.retryingCleanupIds.includes(sourceId)
+}
 
 function spaceMetaRows(
   space: KnowledgeSpaceConfiguration,
@@ -176,7 +197,7 @@ function queueCountFor(key: (typeof KNOWLEDGE_QUEUE_STATUS_ORDER)[number]['key']
         </div>
       </UCard>
 
-      <!-- 索引同步队列与对账/补录 -->
+      <!-- 索引同步队列、失败清理重试与对账/补录 -->
       <UCard :ui="{ body: 'space-y-3 p-4 sm:p-4' }">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="space-y-2">
@@ -309,6 +330,132 @@ function queueCountFor(key: (typeof KNOWLEDGE_QUEUE_STATUS_ORDER)[number]['key']
               aria-label="收起操作结果"
               @click="emit('dismissSyncResult')"
             />
+          </div>
+        </div>
+
+        <!-- 失败清理任务区（含文档已永久删除的残留清理任务） -->
+        <div
+          v-if="showFailedCleanupsPanel"
+          class="space-y-2.5 rounded-lg border border-error/35 bg-error/5 p-3.5"
+          aria-label="待处理失败清理任务"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs font-semibold text-highlighted">失败的清理任务</span>
+              <UBadge color="error" variant="subtle" size="sm" class="tabular-nums">
+                共 {{ failedCleanupsPage?.total ?? 0 }} 条
+              </UBadge>
+              <span class="text-xs text-muted">
+                包含已永久删除文档的彻底清理任务，可在此直接重新排队
+              </span>
+            </div>
+            <UButton
+              color="neutral"
+              variant="outline"
+              size="xs"
+              icon="i-lucide-refresh-cw"
+              :loading="failedCleanupsPending"
+              :disabled="failedCleanupsPending"
+              @click="emit('refreshFailedCleanups')"
+            >
+              刷新清理项
+            </UButton>
+          </div>
+
+          <UAlert
+            v-if="failedCleanupsError"
+            color="error"
+            variant="subtle"
+            title="失败清理任务读取失败"
+            :description="failedCleanupsError"
+          />
+
+          <div
+            v-else-if="failedCleanupsPending && !failedCleanupsPage"
+            class="space-y-2"
+            role="status"
+            aria-label="正在读取失败清理任务"
+          >
+            <USkeleton v-for="idx in 2" :key="idx" class="h-12 w-full rounded-md" />
+          </div>
+
+          <ul v-else-if="failedCleanupsPage?.items.length" class="space-y-2">
+            <li
+              v-for="item in failedCleanupsPage.items"
+              :key="item.sourceId"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-default bg-default px-3 py-2 text-xs"
+            >
+              <div class="min-w-0 space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-semibold text-highlighted tabular-nums">
+                    文档 #{{ item.sourceId }}
+                  </span>
+                  <UBadge
+                    :color="KNOWLEDGE_CLEANUP_ACTION_META[item.action].color"
+                    variant="subtle"
+                    size="sm"
+                  >
+                    {{ KNOWLEDGE_CLEANUP_ACTION_META[item.action].label }}
+                  </UBadge>
+                  <UBadge
+                    :color="item.sourceDeleted ? 'error' : 'neutral'"
+                    variant="outline"
+                    size="sm"
+                  >
+                    {{ item.sourceDeleted ? '源文档已永久删除' : '源文档仍在库' }}
+                  </UBadge>
+                </div>
+                <p class="text-muted">
+                  {{
+                    item.failureReason
+                      ? KNOWLEDGE_FAILURE_REASON_LABELS[item.failureReason]
+                      : '清理任务已终止，可点击重试重新排队'
+                  }}
+                </p>
+                <p class="text-[11px] text-muted tabular-nums">
+                  累计尝试 {{ item.attemptCount }} 次 · 更新于
+                  {{ formatKnowledgeTimestamp(item.updatedAt) }}
+                </p>
+              </div>
+              <UButton
+                color="warning"
+                variant="soft"
+                size="xs"
+                icon="i-lucide-rotate-cw"
+                :loading="isRetryingCleanup(item.sourceId)"
+                :disabled="failedCleanupsPending || isRetryingCleanup(item.sourceId)"
+                @click="emit('retryFailedCleanup', item)"
+              >
+                重试清理
+              </UButton>
+            </li>
+          </ul>
+
+          <div
+            v-if="failedCleanupsPage && failedCleanupsTotalPages > 1"
+            class="flex items-center justify-end gap-2 text-xs text-muted tabular-nums"
+          >
+            <UButton
+              color="neutral"
+              variant="outline"
+              size="xs"
+              :disabled="failedCleanupsPending || failedCleanupsPage.page <= 1"
+              @click="emit('failedCleanupsPageChange', failedCleanupsPage.page - 1)"
+            >
+              上一页
+            </UButton>
+            <span>{{ failedCleanupsPage.page }} / {{ failedCleanupsTotalPages }}</span>
+            <UButton
+              color="neutral"
+              variant="outline"
+              size="xs"
+              :disabled="
+                failedCleanupsPending || failedCleanupsPage.page >= failedCleanupsTotalPages
+              "
+              @click="emit('failedCleanupsPageChange', failedCleanupsPage.page + 1)"
+            >
+              下一页
+            </UButton>
           </div>
         </div>
       </UCard>

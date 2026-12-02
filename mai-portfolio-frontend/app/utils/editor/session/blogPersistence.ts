@@ -4,8 +4,10 @@ import type {
   BlogInput,
   BlogContentInput,
   BlogPropertiesInput,
+  BlogRevisionInput,
   useBlogApi,
 } from '../../../api/blogs'
+import type { KnowledgeBuildModeCode } from '../../../api/knowledgeAdmin'
 import { ApiRequestError } from '../../../api/request'
 import { blogSlugIssue } from '../../blog/slug'
 import { BLOG_INPUT_LIMITS } from '../../../constants/blogs'
@@ -22,6 +24,13 @@ type Write =
   | { kind: 'properties'; id: number; body: BlogPropertiesInput; fingerprint: string }
 export type BlogSaveScope = Write['kind'] | 'transition'
 
+export interface BlogTransitionOptions {
+  /** 发布或恢复文章时指定的单次构建时机（1=立即，2=离峰）。 */
+  indexBuildMode?: KnowledgeBuildModeCode
+  /** 下架文章时是否彻底清理已有历史向量。 */
+  purgeVectorPayload?: boolean
+}
+
 /** 正文和属性独立提交；共享修订与请求队列，响应绝不替换正在编辑的文档。 */
 export function createBlogPersistence(
   api: BlogApi,
@@ -34,7 +43,7 @@ export function createBlogPersistence(
   const latest = shallowRef<Blog | null>(null)
   let pending: Write | undefined
   let pendingAction:
-    { action: Action; id: number; body: { revision: number; requestId: string } } | undefined
+    { action: Action; id: number; body: BlogRevisionInput; fingerprint: string } | undefined
   let queue: Promise<unknown> = Promise.resolve()
   function serial<T>(task: () => Promise<T>): Promise<T> {
     const result = queue.then(async () => {
@@ -261,18 +270,37 @@ export function createBlogPersistence(
         }
       })
     },
-    transition(action: Action) {
+    transition(action: Action, options?: BlogTransitionOptions) {
       return serial(async () => {
         if (!post.value || pending) {
           throw new Error('请先完成草稿保存，再操作发布状态。')
         }
-        if (pendingAction && pendingAction.action !== action) {
+        const actionExtras: Pick<BlogRevisionInput, 'indexBuildMode' | 'purgeVectorPayload'> = {}
+        if (
+          (action === 'publish' || action === 'restore') &&
+          options?.indexBuildMode !== undefined
+        ) {
+          actionExtras.indexBuildMode = options.indexBuildMode
+        }
+        if (action === 'unpublish' && options?.purgeVectorPayload === true) {
+          actionExtras.purgeVectorPayload = true
+        }
+        const fingerprint = JSON.stringify([action, actionExtras])
+        if (
+          pendingAction &&
+          (pendingAction.action !== action || pendingAction.fingerprint !== fingerprint)
+        ) {
           throw new Error('上次状态操作尚未确认，请先重试该操作。')
         }
         pendingAction ??= {
           action,
           id: post.value.id,
-          body: { revision: post.value.revision!, requestId: crypto.randomUUID() },
+          fingerprint,
+          body: {
+            revision: post.value.revision!,
+            requestId: crypto.randomUUID(),
+            ...actionExtras,
+          },
         }
         try {
           accept(await api.transition(pendingAction.id, action, pendingAction.body), 'transition')
