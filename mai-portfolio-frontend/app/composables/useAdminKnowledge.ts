@@ -170,12 +170,26 @@ export function useAdminKnowledge() {
     failedCleanupsPageNumber.value = nextPage
     failedCleanupsError.value = ''
     try {
-      const result = await api.failedCleanups({
+      let result = await api.failedCleanups({
         page: nextPage,
         size: FAILED_CLEANUPS_PAGE_SIZE,
       })
       if (current !== failedCleanupsGeneration) {
         return
+      }
+      // 并发处理或对账导致当前页落空且前序仍有数据时，仅回退重拉一次尾页，避免停在空页且无分页入口。
+      if (result.items.length === 0 && result.total > 0 && nextPage > FIRST_PAGE) {
+        const lastPage = Math.max(FIRST_PAGE, Math.ceil(result.total / FAILED_CLEANUPS_PAGE_SIZE))
+        if (lastPage < nextPage) {
+          failedCleanupsPageNumber.value = lastPage
+          result = await api.failedCleanups({
+            page: lastPage,
+            size: FAILED_CLEANUPS_PAGE_SIZE,
+          })
+          if (current !== failedCleanupsGeneration) {
+            return
+          }
+        }
       }
       failedCleanupsPage.value = result
     } catch (cause) {
@@ -197,15 +211,32 @@ export function useAdminKnowledge() {
     page.value = nextPage
     listError.value = ''
     try {
-      const result = await api.documents({
-        page: nextPage,
+      const baseQuery = {
         size: pageSize.value,
         keyword: appliedKeyword.value,
         ...(appliedVisibility.value === 'ALL' ? {} : { visibilityLevel: appliedVisibility.value }),
         ...(appliedIndexStatus.value === 'ALL' ? {} : { indexStatus: appliedIndexStatus.value }),
+      }
+      let result = await api.documents({
+        page: nextPage,
+        ...baseQuery,
       })
       if (current !== listGeneration) {
         return
+      }
+      // 筛选结果缩减导致当前页落空且仍有数据时，回退重拉一次尾页保持列表可见。
+      if (result.items.length === 0 && result.total > 0 && nextPage > FIRST_PAGE) {
+        const lastPage = Math.max(FIRST_PAGE, Math.ceil(result.total / pageSize.value))
+        if (lastPage < nextPage) {
+          page.value = lastPage
+          result = await api.documents({
+            page: lastPage,
+            ...baseQuery,
+          })
+          if (current !== listGeneration) {
+            return
+          }
+        }
       }
       documentsPage.value = result
     } catch (cause) {

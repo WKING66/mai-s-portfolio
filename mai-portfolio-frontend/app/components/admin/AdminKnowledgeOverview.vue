@@ -432,7 +432,9 @@ function queueCountFor(key: (typeof KNOWLEDGE_QUEUE_STATUS_ORDER)[number]['key']
           </ul>
 
           <div
-            v-if="failedCleanupsPage && failedCleanupsTotalPages > 1"
+            v-if="
+              failedCleanupsPage && (failedCleanupsTotalPages > 1 || failedCleanupsPage.page > 1)
+            "
             class="flex items-center justify-end gap-2 text-xs text-muted tabular-nums"
           >
             <UButton

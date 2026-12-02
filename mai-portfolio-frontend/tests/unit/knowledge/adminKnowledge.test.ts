@@ -220,6 +220,61 @@ describe('知识与索引管理状态协调', () => {
     expect(api.overview).toHaveBeenCalledTimes(3)
   })
 
+  it('第 2 页清理任务刷新落空或 409 刷新落空时自动回退并仅重拉一次尾页', async () => {
+    const page1Item = sampleCleanup({ sourceId: 101 })
+    const page2Item = sampleCleanup({ sourceId: 202 })
+    const knowledge = useAdminKnowledge()
+
+    // 1. 停留在第 2 页时点击刷新，服务端返回第 2 页为空但总数仍有 12 条 -> 自动回退重拉第 1 页一次
+    api.failedCleanups
+      .mockResolvedValueOnce(sampleCleanupsPage([], 2, 12))
+      .mockResolvedValueOnce(sampleCleanupsPage([page1Item], 1, 12))
+
+    await knowledge.loadFailedCleanups(2)
+    expect(api.failedCleanups).toHaveBeenNthCalledWith(1, { page: 2, size: 12 })
+    expect(api.failedCleanups).toHaveBeenNthCalledWith(2, { page: 1, size: 12 })
+    expect(knowledge.failedCleanupsPage.value?.page).toBe(1)
+    expect(knowledge.failedCleanupsPage.value?.items).toEqual([page1Item])
+
+    // 2. 再次进入第 2 页后，重试触发 409 SOURCE_NOT_TERMINAL，刷新返回第 2 页落空 -> 自动回退到第 1 页
+    api.failedCleanups.mockResolvedValueOnce(sampleCleanupsPage([page2Item], 2, 13))
+    await knowledge.loadFailedCleanups(2)
+
+    api.retry.mockRejectedValueOnce(
+      new ApiRequestError('任务已在处理中', 409, 'SOURCE_NOT_TERMINAL'),
+    )
+    api.failedCleanups
+      .mockResolvedValueOnce(sampleCleanupsPage([], 2, 12))
+      .mockResolvedValueOnce(sampleCleanupsPage([page1Item], 1, 12))
+
+    expect(await knowledge.retryFailedCleanup(page2Item)).toBe(false)
+    expect(knowledge.failedCleanupsPage.value?.page).toBe(1)
+    expect(knowledge.failedCleanupsPage.value?.items).toEqual([page1Item])
+
+    // 3. 即使尾页仍异常返回空数组，也只回退重拉一次，绝不死循环
+    const callsBefore = api.failedCleanups.mock.calls.length
+    api.failedCleanups
+      .mockResolvedValueOnce(sampleCleanupsPage([], 3, 12))
+      .mockResolvedValueOnce(sampleCleanupsPage([], 1, 12))
+    await knowledge.loadFailedCleanups(3)
+    expect(api.failedCleanups.mock.calls.length - callsBefore).toBe(2)
+    expect(knowledge.failedCleanupsPage.value?.page).toBe(1)
+  })
+
+  it('文档列表停留在空尾页且仍有数据时同样自动回退重拉尾页一次', async () => {
+    const firstPageDoc = sampleDoc({ id: 301 })
+    const knowledge = useAdminKnowledge()
+    api.documents
+      .mockResolvedValueOnce({ page: 2, size: 10, total: 10, items: [] })
+      .mockResolvedValueOnce({ page: 1, size: 10, total: 10, items: [firstPageDoc] })
+
+    await knowledge.loadDocuments(2)
+    expect(api.documents).toHaveBeenNthCalledWith(1, { page: 2, size: 10, keyword: '' })
+    expect(api.documents).toHaveBeenNthCalledWith(2, { page: 1, size: 10, keyword: '' })
+    expect(knowledge.page.value).toBe(1)
+    expect(knowledge.documentsPage.value?.items).toEqual([firstPageDoc])
+  })
+
   it('按关键词、可见等级与索引状态提交查询，支持分页尺寸切换与重置筛选', async () => {
     const knowledge = useAdminKnowledge()
     knowledge.keyword.value = '  检索  '
