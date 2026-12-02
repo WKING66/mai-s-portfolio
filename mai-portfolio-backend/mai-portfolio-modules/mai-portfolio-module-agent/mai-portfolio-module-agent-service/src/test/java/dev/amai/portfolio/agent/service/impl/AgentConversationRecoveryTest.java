@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -32,7 +34,9 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BiConsumer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -224,6 +228,29 @@ class AgentConversationRecoveryTest {
         assertEquals(List.of("z-first", "a-second"), cited.sources());
         assertEquals(List.of(), legacy.sources());
         assertEquals(cited, aiClient.snapshot(aiClient.json(cited)));
+    }
+
+    @Test
+    void relaysSourcesBeforeDeltaWithoutChangingJson() {
+        AgentTurn turn = boundTurn(11L);
+        String sources = "{\"sources\":[\"second-post\",\"first-post\"]}";
+        String delta = "{\"offset\":0,\"text\":\"正文[1]\"}";
+        doAnswer(invocation -> {
+            BiConsumer<String, String> receive = invocation.getArgument(1);
+            receive.accept("sources", sources);
+            receive.accept("delta", delta);
+            return null;
+        }).when(agentAiClient).events(eq("11"), any(), any());
+
+        List<String> events = new ArrayList<>();
+        List<String> payloads = new ArrayList<>();
+        agentConversationService.events(turn, (event, payload) -> {
+            events.add(event);
+            payloads.add(payload);
+        }, () -> {});
+
+        assertEquals(List.of("sources", "delta"), events);
+        assertEquals(List.of(sources, delta), payloads);
     }
 
     @Test

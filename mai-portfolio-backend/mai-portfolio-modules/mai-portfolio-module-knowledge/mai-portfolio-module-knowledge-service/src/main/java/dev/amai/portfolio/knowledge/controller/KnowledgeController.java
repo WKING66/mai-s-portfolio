@@ -1,7 +1,7 @@
 package dev.amai.portfolio.knowledge.controller;
 
 import dev.amai.portfolio.common.R;
-import dev.amai.portfolio.knowledge.component.CachedDocumentAuthSnapshot;
+import dev.amai.portfolio.knowledge.component.DocumentAuthSnapshot;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -216,13 +216,13 @@ public class KnowledgeController {
     @Schema(description = "批量引用授权响应")
     public record Authorization(
             @Schema(description = "与请求中候选顺序对应的授权判定")
-            List<CachedDocumentAuthSnapshot.Decision> items) {}
+            List<DocumentAuthSnapshot.Decision> items) {}
 
     private final KnowledgeSyncService knowledgeSyncService;
 
-    private final CachedDocumentAuthSnapshot auth;
+    private final DocumentAuthSnapshot auth;
 
-    public KnowledgeController(KnowledgeSyncService knowledgeSyncService, CachedDocumentAuthSnapshot auth) {
+    public KnowledgeController(KnowledgeSyncService knowledgeSyncService, DocumentAuthSnapshot auth) {
         this.knowledgeSyncService = knowledgeSyncService;
         this.auth = auth;
     }
@@ -326,7 +326,7 @@ public class KnowledgeController {
             @RequestBody
             AuthInput input) {
         return R.ok(new Authorization(auth.validate(input.items().stream()
-                .map(item -> new CachedDocumentAuthSnapshot.Candidate(item.sourceType(), item.sourceId(), item.changeSeq()))
+                .map(item -> new DocumentAuthSnapshot.Candidate(item.sourceType(), item.sourceId(), item.changeSeq()))
                 .toList())));
     }
 

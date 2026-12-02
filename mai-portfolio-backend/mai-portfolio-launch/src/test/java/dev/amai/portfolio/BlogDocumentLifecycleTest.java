@@ -10,6 +10,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import dev.amai.portfolio.asset.api.*;
+import dev.amai.portfolio.blog.api.BlogKnowledgeSource;
 import dev.amai.portfolio.blog.entity.request.BlogContentRequest;
 import dev.amai.portfolio.blog.entity.request.BlogPropertiesRequest;
 import dev.amai.portfolio.blog.entity.request.BlogRequest;
@@ -20,13 +21,15 @@ import dev.amai.portfolio.blog.service.BlogService;
 import dev.amai.portfolio.common.ContentListRequest;
 import dev.amai.portfolio.document.api.DocumentExportService;
 import dev.amai.portfolio.document.api.DocumentImportTaskService;
+import dev.amai.portfolio.document.api.DocumentKnowledgeSource;
 import dev.amai.portfolio.document.api.DocumentPublicationOptions;
 import dev.amai.portfolio.document.api.DocumentService;
 import dev.amai.portfolio.document.enums.DocumentPublishStatus;
 import dev.amai.portfolio.document.enums.ResourceStatus;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncAction;
-import dev.amai.portfolio.knowledge.component.CachedDocumentAuthSnapshot;
+import dev.amai.portfolio.knowledge.component.DocumentAuthSnapshot;
 import dev.amai.portfolio.knowledge.exception.LeaseExpiredException;
+import dev.amai.portfolio.knowledge.mapper.KnowledgeQueueMapper;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
 import dev.amai.portfolio.security.context.AccountContext;
 import java.util.concurrent.CountDownLatch;
@@ -96,7 +99,10 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     @Autowired org.springframework.test.web.servlet.MockMvc mvc;
     @Autowired javax.sql.DataSource dataSource;
     @Autowired KnowledgeSyncService sync;
-    @Autowired CachedDocumentAuthSnapshot authorization;
+    @Autowired DocumentAuthSnapshot authorization;
+    @Autowired DocumentKnowledgeSource documentKnowledgeSource;
+    @Autowired BlogKnowledgeSource blogKnowledgeSource;
+    @Autowired KnowledgeQueueMapper knowledgeQueueMapper;
     @Autowired PlatformTransactionManager transactions;
     private final Map<String, byte[]> objects = new HashMap<>();
     private long account;
@@ -410,6 +416,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThatThrownBy(() -> blogs.publicArticle("sync-state")).isInstanceOf(ApiException.class);
         assertThatThrownBy(() -> blogs.exportDocument(restoredBlog.id(), "PUBLIC")).isInstanceOf(ApiException.class);
         assertThat(decision(id, 4).authorized()).isTrue();
+        assertThat(decision(id, 4).slug()).isNull();
         BlogVo privateBlog = blogs.saveProperties(restoredBlog.id(), new BlogPropertiesRequest(restoredBlog.revision(),
                 requestId(), "Second", "summary", "sync-state", List.of(), true, 3, true, null, null));
         assertThat(decision(id, 5).authorized()).isFalse();
@@ -472,6 +479,32 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThat(withdrawalClaim.sourceId()).isEqualTo(id);
         assertThat(withdrawalClaim.action()).isEqualTo(KnowledgeSyncAction.WITHDRAW.code());
         assertThat(withdrawalClaim.changeSeq()).isEqualTo(2);
+    }
+
+    @Test
+    void separateAuthorizationInstanceReadsCommittedDowngradeAndWithdrawalWithoutLocalEvent() {
+        BlogVo publishedBlog = transition(create("separate-auth-instance", "Formal", "# Body", false), BlogAction.PUBLISH);
+        long id = documentId(publishedBlog);
+        // 手动创建第二个实例，模拟它没有收到当前 Spring 实例中的来源变更事件。
+        DocumentAuthSnapshot otherInstance = new DocumentAuthSnapshot(
+                knowledgeQueueMapper, documentKnowledgeSource, blogKnowledgeSource, transactions);
+        List<DocumentAuthSnapshot.Candidate> original = List.of(new DocumentAuthSnapshot.Candidate(1, id, 1));
+        assertThat(otherInstance.validate(original).getFirst().slug()).isEqualTo("separate-auth-instance");
+
+        blogs.saveProperties(publishedBlog.id(), new BlogPropertiesRequest(publishedBlog.revision(), requestId(),
+                "Formal", null, "separate-auth-instance", List.of(), false, 2, true, null, null));
+        assertThat(otherInstance.validate(original).getFirst().authorized()).isFalse();
+        List<DocumentAuthSnapshot.Candidate> downgraded = List.of(new DocumentAuthSnapshot.Candidate(1, id, 2));
+        DocumentAuthSnapshot.Decision background = otherInstance.validate(downgraded).getFirst();
+        assertThat(background.authorized()).isTrue();
+        assertThat(background.slug()).isNull();
+
+        new TransactionTemplate(transactions).executeWithoutResult(status ->
+                documents.changePublication(id, DocumentPublishStatus.UNPUBLISHED,
+                        new DocumentPublicationOptions(null, null, null, false)));
+        DocumentAuthSnapshot.Decision withdrawn = otherInstance.validate(downgraded).getFirst();
+        assertThat(withdrawn.authorized()).isFalse();
+        assertThat(withdrawn.slug()).isNull();
     }
 
     @Test
@@ -651,8 +684,8 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                 UUID.fromString(claim.leaseToken()));
     }
 
-    private CachedDocumentAuthSnapshot.Decision decision(long id, long seq) {
-        return authorization.validate(List.of(new CachedDocumentAuthSnapshot.Candidate(1, id, seq))).getFirst();
+    private DocumentAuthSnapshot.Decision decision(long id, long seq) {
+        return authorization.validate(List.of(new DocumentAuthSnapshot.Candidate(1, id, seq))).getFirst();
     }
 
     private long documentId(BlogVo blog) {

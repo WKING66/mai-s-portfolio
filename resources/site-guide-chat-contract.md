@@ -81,7 +81,9 @@ Chat 的思考开关在数据库 `model_config.config` 中保存为 `enable_thin
 
 ## SSE 事件和错误
 
-网站的发送 POST 先发 `accepted`，携带 `requestId`、`executionId` 和当前 `status`。随后同续订接口一样发送 `snapshot`，客户端以其正文覆盖本地累计内容。网站续订 GET 和 Python 订阅 GET 都直接以 `snapshot` 开始。`delta` 的 `offset` 按 UTF-16 代码单元计算，与 Java 和 JavaScript 字符串索引一致。偏移不符时重新订阅并应用下一份快照。`sources` 替换来源列表，M1 阶段为空。`terminal` 携带最终快照。
+网站的发送 POST 先发 `accepted`，携带 `requestId`、`executionId` 和当前 `status`。随后同续订接口一样发送 `snapshot`，客户端用其中的正文和来源覆盖本地状态。网站续订 GET 和 Python 订阅 GET 都直接以 `snapshot` 开始。`delta` 的 `offset` 按 UTF-16 代码单元计算，与 Java 和 JavaScript 字符串索引一致。偏移不符时重新订阅并应用下一份快照。`terminal` 携带最终快照。
+
+Python 首次读取到已提交的来源时，在发送对应正文增量前发出 `sources` 事件，Java 原样转发。载荷形如 `{"sources":["postgresql-notes"]}`，客户端用该数组替换当前轮次的来源列表。正文脚注 `[N]` 对应 `sources[N - 1]`。续订快照已包含的来源无需单独重发。
 
 首字前的 `progress` 只携带 `phase`。页面按实际收到的事件展示步骤，目录如下。
 
@@ -109,11 +111,14 @@ data: {"phase":"preparing"}
 event: progress
 data: {"phase":"thinking"}
 
+event: sources
+data: {"sources":["postgresql-notes"]}
+
 event: delta
-data: {"offset":0,"text":"项目使用 PostgreSQL。"}
+data: {"offset":0,"text":"项目使用 PostgreSQL[1]。"}
 
 event: terminal
-data: {"requestId":"5ee922be-e132-4efe-917b-d05fca53d836","executionId":"108","status":"completed","text":"项目使用 PostgreSQL。","sources":[],"error":null}
+data: {"requestId":"5ee922be-e132-4efe-917b-d05fca53d836","executionId":"108","status":"completed","text":"项目使用 PostgreSQL[1]。","sources":["postgresql-notes"],"error":null}
 ```
 
 主动停止保留已保存正文。停止已完成的执行时返回原完成快照。SSE 重连只读已有执行，不触发新生成。网站先提交最终消息和状态，再向浏览器发送终态。

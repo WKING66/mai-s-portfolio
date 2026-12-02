@@ -4,6 +4,7 @@ import os
 import sys
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -114,6 +115,20 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                         active_snapshot = await service.get(execution_id)
                         assert active_snapshot.text == "首"
                         assert active_snapshot.sources == ["z-first", "a-second"]
+                        if exit_path == "complete":
+                            async with aclosing(service.events(snapshot)) as events:
+                                assert (await anext(events))[0] == "snapshot"
+                                assert (await anext(events))[0] == "progress"
+                                event, payload = await anext(events)
+                                assert event == "sources"
+                                assert payload.model_dump() == {"sources": ["z-first", "a-second"]}
+                                event, payload = await anext(events)
+                                assert event == "delta"
+                                assert payload.model_dump() == {"offset": 0, "text": "首"}
+                            async with aclosing(service.events(active_snapshot)) as events:
+                                event, payload = await anext(events)
+                                assert event == "snapshot"
+                                assert payload.model_dump()["sources"] == ["z-first", "a-second"]
                         async with sessions() as session:
                             active = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
                             assert active.is_body_committed is True

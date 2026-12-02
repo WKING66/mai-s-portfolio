@@ -129,6 +129,10 @@ class Delta(WireModel):
     text: str
 
 
+class Sources(WireModel):
+    sources: list[str]
+
+
 ProgressPhase = Literal["queued", "preparing", "thinking"]
 
 
@@ -636,10 +640,13 @@ class Executions:
 
     async def events(
         self, initial: Snapshot
-    ) -> AsyncIterator[tuple[Literal["snapshot", "progress", "delta", "terminal"], Snapshot | Progress | Delta]]:
+    ) -> AsyncIterator[
+        tuple[Literal["snapshot", "progress", "sources", "delta", "terminal"], Snapshot | Progress | Sources | Delta]
+    ]:
         yield "snapshot", initial
         # 复用订阅轮询，只在正文到达前发送变化的阶段。重连会看到当前阶段。
         previous = initial.text
+        previous_sources = initial.sources
         phase: ProgressPhase | None = None
         snapshot = initial
         execution_id = int(initial.execution_id)
@@ -651,6 +658,10 @@ class Executions:
                     phase = observed
             await asyncio.sleep(0.25)
             snapshot = await self.get(execution_id)
+            # 来源与正文来自同一次已提交读取，先发来源，浏览器才能解析下一段的脚注。
+            if snapshot.sources != previous_sources:
+                yield "sources", Sources(sources=snapshot.sources)
+                previous_sources = snapshot.sources
             # 偏移按 UTF-16 计数，表情等字符也能与 Java 和浏览器的字符串索引对齐。
             if snapshot.text != previous:
                 delta = Delta(
