@@ -300,6 +300,53 @@ def embed_response(request: httpx.Request, batches: list[list[str]]) -> httpx.Re
     })
 
 
+def test_worker_embeds_all_new_chunks_within_provider_batch_limit(isolated_store) -> None:
+    async def scenario() -> None:
+        paragraphs = [f"段落 {index}" for index in range(23)]
+        batches: list[list[str]] = []
+        vectors = {f"标题\n\n{paragraph}": [1.0, float(index)] for index, paragraph in enumerate(paragraphs)}
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            inputs = body["input"]
+            batches.append(inputs)
+            if len(inputs) > 10:
+                return httpx.Response(400, json={"error": {"message": "Batch size exceeds 10."}})
+            return httpx.Response(200, json={
+                "object": "list", "model": body["model"],
+                "usage": {"prompt_tokens": len(inputs), "total_tokens": len(inputs)},
+                "data": [
+                    {"object": "embedding", "index": index, "embedding": vectors[chunk]}
+                    for index, chunk in enumerate(inputs)
+                ],
+            })
+
+        async def candidates() -> list[Candidate]:
+            return [CANDIDATE]
+
+        async with isolated_store() as store, httpx.AsyncClient(
+            transport=httpx.MockTransport(respond),
+        ) as provider:
+            worker = KnowledgeWorker(
+                KnowledgeClient(provider, "http://java", TOKEN), store, ModelRouting(provider),
+                candidates, lambda: 0, threshold=4, poll_seconds=1,
+            )
+            assert await worker.apply(claim(1, document("\n\n".join(paragraphs)))) == len(paragraphs)
+            assert len(batches) > 1
+            assert all(0 < len(batch) <= 10 for batch in batches)
+            assert [chunk for batch in batches for chunk in batch] == list(vectors)
+            async with store.engine.connect() as connection:
+                rows = (await connection.execute(text("""
+                    SELECT ordinal, chunk_text, embedding::text FROM knowledge_chunk
+                    WHERE source_id=42 AND change_seq=1 AND cleared_at IS NULL ORDER BY ordinal
+                """))).all()
+            assert [(ordinal, chunk, json.loads(vector)) for ordinal, chunk, vector in rows] == [
+                (ordinal, chunk, vector) for ordinal, (chunk, vector) in enumerate(vectors.items())
+            ]
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
 def test_reuse_retention_revocation_and_collision(isolated_store) -> None:
     async def scenario() -> None:
         batches: list[list[str]] = []
@@ -591,6 +638,7 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
         events: list[str] = []
         prompts: list[str] = []
         mode = "retry"
+        answer = ""
         seen = 0
         request_id = uuid4()
         space = ModelRouting.embedding_space(CANDIDATE)
@@ -606,7 +654,7 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             assert messages[1]["content"] == "旧消息中的来源卡"
             frame = {
                 "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "chat",
-                "choices": [{"index": 0, "delta": {"content": "回答"}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "delta": {"content": answer}, "finish_reason": "stop"}],
             }
             return httpx.Response(
                 200, content=f"data: {json.dumps(frame)}\n\ndata: [DONE]\n\n".encode(),
@@ -655,8 +703,9 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                      projection_chunks(source_id, data)],
                 )
 
-            await add(50, {"documentId": 50, "title": "Doc", "markdown": "verified-body", "tags": []}, space, [1, 0])
+            await add(50, {"documentId": 50, "title": "Doc", "markdown": "verified-body", "tags": []}, space, [3, 4])
             await add(51, {"documentId": 51, "title": "Other", "markdown": "wrong-space", "tags": []}, other, [1, 0, 0])
+            await add(52, {"documentId": 52, "title": "Far", "markdown": "unrelated-body", "tags": []}, space, [0, 1])
             async with store.engine.begin() as connection:
                 await connection.execute(text("""
                     INSERT INTO knowledge_source_state
@@ -675,20 +724,23 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             chat_candidate = replace(CANDIDATE, model_id=10, model_key="chat", config={})
             from app.workflow.chat_graph import HistoryEntry
 
-            async def run(question: str, expected_sources: list[str]) -> None:
+            async def run(question: str, expected_sources: list[str], reply: str = "回答") -> None:
+                nonlocal answer
+                answer = reply
                 configured = ConfiguredChat(routing, [chat_candidate], knowledge=rag)
                 state = ChatState(
                     execution_id=2, request_id=request_id, question=question, persona="",
                     history=[HistoryEntry(role="assistant", text="旧消息中的来源卡")],
                 )
-                assert [piece async for piece in configured.stream(state)] == ["回答"]
+                assert [piece async for piece in configured.stream(state)] == [reply]
                 assert configured.sources == expected_sources
 
-            await run("站内项目的数据库设计", ["verified-slug"])
+            await run("站内项目的数据库设计", ["verified-slug"], "回答 [1]")
             assert events == ["embed", "validate", "validate", "generate"]
             assert all(value in prompts[-1] for value in ("verified-body", "确认标题", '"citation": "[1]"'))
             assert "verified-slug" not in prompts[-1]
             assert "wrong-space" not in prompts[-1]
+            assert "unrelated-body" not in prompts[-1]
             for mode in ("timeout", "withdrawn", "stale", "invalid-envelope"):
                 events.clear()
                 await run("继续说一下数据库设计", [])
@@ -696,12 +748,17 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                 assert "verified-body" not in prompts[-1]
             mode = "authorized"
             events.clear()
-            await run("介绍一下站长", ["verified-slug"])
+            await run("介绍一下站长", ["verified-slug"], "回答 [1]")
             assert events == ["embed", "validate", "generate"] and "verified-body" in prompts[-1]
             events.clear()
             await run("你是谁？", [])
             assert events == ["generate"]
             await store.apply(claim(2, action=3, source_id=50))
+            events.clear()
+            await run("数据库设计", [])
+            assert events == ["embed", "generate"]
+            assert "unrelated-body" not in prompts[-1]
+            await store.apply(claim(2, action=3, source_id=52))
             assert await store.live_spaces() == {other.space_key}
             events.clear()
             await run("数据库设计", [])
@@ -713,7 +770,7 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                 await add(source_id, {
                     "documentId": source_id, "title": "Doc", "markdown": markdown, "tags": [],
                 }, space, [1, 0])
-            await run("数据库设计", ["z-first", "a-second"])
+            await run("数据库设计", ["z-first", "a-second"], "回答 [1] [2]")
             records = [json.loads(line) for line in prompts[-1].splitlines() if line.startswith("{")]
             assert [record["citation"] for record in records[:3]] == ["[1]", "[1]", "[2]"]
             assert records[-1]["text"].endswith("短文-65")

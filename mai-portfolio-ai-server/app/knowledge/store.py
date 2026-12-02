@@ -295,10 +295,13 @@ class KnowledgeStore:
             # 表约束保证活动来源具有向量空间。
             return {type_cast(bytes, space_key) for space_key in spaces}
 
-    async def retrieve(self, *, query: EmbeddingResult, limit: int = 6) -> list[Evidence]:
-        """按查询向量的余弦距离返回最多 limit 个文档切块候选。
+    async def retrieve(
+        self, *, query: EmbeddingResult, limit: int = 6, max_distance: float = 0.65,
+    ) -> list[Evidence]:
+        """返回余弦距离不超过 max_distance 的最近 limit 个文档切块候选。
 
-        limit 须为非负整数，读取或向量运算错误向上抛出，调用方负责复核授权。
+        默认要求余弦相似度至少为 0.35。limit 须为非负整数。
+        读取或向量运算错误向上抛出，调用方负责复核授权。
         """
         # 1. 仅检索活动文档水位指向的版本，并筛出与查询向量同空间、同维度的切块。
         # MATERIALIZED 确保优化器不会在维度过滤前计算余弦距离。
@@ -324,7 +327,7 @@ class KnowledgeStore:
             .cte("live")
             .prefix_with("MATERIALIZED", dialect="postgresql")
         )
-        # 2. 按余弦距离排序，并用来源和切块顺序稳定等距离结果。
+        # 2. 过滤低相似度切块，再按余弦距离、来源和切块顺序稳定排序。
         distance = matching.c.embedding.op("OPERATOR(public.<=>)", return_type=Float)(
             cast(literal(query.vector, KnowledgeChunk.embedding.type), KnowledgeChunk.embedding.type)
         )
@@ -333,6 +336,7 @@ class KnowledgeStore:
                 matching.c.source_type, matching.c.source_id, matching.c.change_seq,
                 matching.c.ordinal, matching.c.chunk_text,
             )
+            .where(distance <= max_distance)
             .order_by(distance, matching.c.source_type, matching.c.source_id, matching.c.ordinal)
             .limit(limit)
         )

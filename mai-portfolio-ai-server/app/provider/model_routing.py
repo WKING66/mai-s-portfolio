@@ -16,6 +16,7 @@ from openai import (
     APIError,
     APIStatusError,
     AsyncOpenAI,
+    BadRequestError,
     RateLimitError,
 )
 from pydantic import PrivateAttr, SecretStr, ValidationError
@@ -372,6 +373,9 @@ class ModelRouting:
                         ]
                         self.retry_at.pop(candidate.revision_key, None)
                         return results
+            except BadRequestError:
+                # 当前输入或参数遭拒时继续尝试后备候选，保留该模型接收其他请求的能力。
+                continue
             except (TimeoutError, APIConnectionError, APIStatusError) as error:
                 self.cool_down(candidate, error)
         raise ExecutionRejected(503, "EMBEDDING_UNAVAILABLE", "向量服务暂不可用。")

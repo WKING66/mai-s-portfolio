@@ -34,7 +34,7 @@ async def retrieve_knowledge(
 ) -> list[Evidence]:
     """按 route 从 store 获取本地候选，语义检索使用 question 与模型候选。
 
-    语义检索需要与活动文档兼容的向量空间，无匹配时返回空列表。
+    语义检索需要与活动文档兼容的向量空间，沿用存储层的距离阈值，无匹配时返回空列表。
     模型或数据库异常向上抛出。返回的候选须经 Java 授权后才能使用。
     """
     if route == "direct" or not candidates:

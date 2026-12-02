@@ -417,25 +417,30 @@ class Executions:
     ) -> bool:
         trace = graph.diagnostics if graph is not None else diagnostics
         attempts = trace.snapshot() if trace is not None else []
-        async with self.sessions.begin() as session:
-            updated = await session.scalar(
-                update(Execution)
-                .where(
-                    col(Execution.id) == execution_id,
-                    col(Execution.status).in_(ACTIVE_CODES),
-                )
-                .values(
-                    status=status,
-                    error=error,
-                    finish_reason=reason,
-                    attempts=attempts,
-                    input_tokens=graph.input_tokens if graph else None,
-                    output_tokens=graph.output_tokens if graph else None,
-                    usage_status=graph.usage_status if graph else 3,
-                    finished_at=func.now(),
-                )
-                .returning(col(Execution.id))
+        statement = (
+            update(Execution)
+            .where(
+                col(Execution.id) == execution_id,
+                col(Execution.status).in_(ACTIVE_CODES),
             )
+            .values(
+                status=status,
+                error=error,
+                finish_reason=reason,
+                attempts=attempts,
+                input_tokens=graph.input_tokens if graph else None,
+                output_tokens=graph.output_tokens if graph else None,
+                usage_status=graph.usage_status if graph else 3,
+                finished_at=func.now(),
+            )
+        )
+        if status == ExecutionCode.COMPLETED and graph is not None:
+            # 完成状态、裁剪后的来源与重编号正文必须由同一次提交对外可见。
+            statement = statement.values(sources=graph.sources)
+            if graph.final_text is not None:
+                statement = statement.values(text=graph.final_text)
+        async with self.sessions.begin() as session:
+            updated = await session.scalar(statement.returning(col(Execution.id)))
             return updated is not None
 
     async def stop(self, execution_id: int) -> Snapshot:
@@ -584,7 +589,7 @@ class Executions:
                     timing.running_committed_ms = timing.elapsed_ms()
                 # 2. 首块立即保存，后续合批；订阅者只读取已提交的正文。
                 await self.stream_body(execution_id, request, graph, persona, body)
-                # 3. 全部正文保存后再发布完成，终态快照因此包含最终正文。
+                # 3. 全部正文保存后，原子提交完成状态与对齐后的引用。
                 if not body.committed:
                     await self.finish(
                         execution_id, ExecutionCode.FAILED, FinishReason.EMPTY_BODY,
@@ -658,6 +663,11 @@ class Executions:
                     phase = observed
             await asyncio.sleep(0.25)
             snapshot = await self.get(execution_id)
+            if snapshot.status == "completed" and (
+                snapshot.sources != previous_sources or not snapshot.text.startswith(previous)
+            ):
+                # 引用变化可能改写已发正文，交给终态快照同时替换正文与来源。
+                break
             # 来源与正文来自同一次已提交读取，先发来源，浏览器才能解析下一段的脚注。
             if snapshot.sources != previous_sources:
                 yield "sources", Sources(sources=snapshot.sources)

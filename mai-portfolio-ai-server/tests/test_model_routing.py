@@ -45,6 +45,34 @@ def stream_data(model: str, text: str, finish_reason: str | None = None) -> byte
     return f"data: {json.dumps(chunk)}\n\n".encode()
 
 
+def test_embedding_bad_request_falls_back_without_retry_or_cooldown() -> None:
+    primary = replace(candidate(1, "primary"), config={"dimensions": 2})
+    fallback = replace(candidate(2, "fallback"), config={"dimensions": 2})
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        model, inputs = body["model"], body["input"]
+        requests.append((model, inputs))
+        if model == "primary" and inputs == ["invalid"]:
+            return httpx.Response(400, json={"error": {"message": "Invalid input."}})
+        return httpx.Response(200, json={
+            "object": "list", "model": model, "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}],
+        })
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            used_fallback = await routing.embed([primary, fallback], "invalid")
+            used_primary = await routing.embed([primary, fallback], "valid")
+            assert used_fallback.space == routing.embedding_space(fallback)
+            assert used_primary.space == routing.embedding_space(primary)
+            assert requests == [("primary", ["invalid"]), ("fallback", ["invalid"]), ("primary", ["valid"])]
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize(
     ("body", "finish_signal", "expected"),
     [

@@ -3,6 +3,7 @@ import json
 from importlib import import_module
 from os import getenv
 from sys import platform
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -16,7 +17,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.routes.model_catalog import router
 from app.knowledge.client import SourceVersion
-from app.knowledge.rag import VerifiedEvidence
+from app.knowledge.rag import KnowledgeRag, VerifiedEvidence
 from app.knowledge.store import Evidence
 from app.provider.model_routing import Candidate, ModelRouting
 from app.service.prompt_catalog import (
@@ -91,8 +92,58 @@ def test_citations_follow_kept_public_sources_and_reuse_numbers_for_chunks() -> 
         ("空 Slug 资料", background),
     ]
     assert "只使用本轮资料给出的编号，不编造编号，不输出资料的原始链接或 slug" in prompt
+    assert "只有结论确实依据本轮带编号的公开资料时" in prompt
+    assert "与问题无关或未实际用于回答的资料不添加脚注" in prompt
     assert all(slug not in prompt for slug in (*sources, "cut-by-budget"))
     assert "[9]" not in prompt
+
+
+@pytest.mark.parametrize(("parts", "final_text", "sources"), [
+    (["只引用 [1]"], "只引用 [1]", ["first"]),
+    (["只引用 [", "2]"], "只引用 [1]", ["second"]),
+    (["先 [2]，后 [1]，再 [2]"], "先 [1]，后 [2]，再 [1]", ["second", "first"]),
+    (["普通 [text]、[9]、[01]、[0]"], "普通 [text]、[9]、[01]、[0]", []),
+    (["混合 [text]、[2]、[99]、[１]"], "混合 [text]、[1]、[99]、[１]", ["second"]),
+])
+def test_stream_aligns_footnotes_only_after_generation(
+    parts: list[str], final_text: str, sources: list[str],
+) -> None:
+    knowledge = Mock(spec=KnowledgeRag)
+    knowledge.evidence.return_value = [
+        VerifiedEvidence(Evidence(SourceVersion(source_type=1, source_id=index, change_seq=1), 0, slug), slug, slug)
+        for index, slug in enumerate(("first", "second"), start=1)
+    ]
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        frames = []
+        for index, part in enumerate(parts):
+            chunk = {
+                "id": "test", "created": 0, "model": "fixture", "choices": [{
+                    "index": 0, "delta": {"role": "assistant", "content": part},
+                    "finish_reason": "stop" if index == len(parts) - 1 else None,
+                }],
+            }
+            frames.append(f"data: {json.dumps(chunk)}\n\n")
+        return httpx.Response(
+            200, content="".join(frames) + "data: [DONE]\n\n",
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            candidate = Candidate(1, 0, 0, "fixture", "https://example.test/v1", SecretStr("fixture"), {})
+            chat = ConfiguredChat(ModelRouting(http), [candidate], knowledge=knowledge)
+            streamed = []
+            async for part in chat.stream({
+                "execution_id": 1, "question": "站长做了什么？", "history": [], "persona": "",
+            }):
+                assert chat.sources == ["first", "second"]
+                streamed.append(part)
+            assert streamed == parts
+            assert (chat.final_text if chat.final_text is not None else "".join(streamed)) == final_text
+            assert chat.sources == sources
+
+    asyncio.run(check())
 
 
 def test_public_model_question_reaches_model_unchanged() -> None:
