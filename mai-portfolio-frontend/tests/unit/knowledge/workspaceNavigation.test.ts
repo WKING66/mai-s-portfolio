@@ -1004,5 +1004,38 @@ describe('知识与索引工作台滚动高亮、锚点导航与焦点管理', (
     expect(undisturbedCase.win.scrollY).toBe(1255)
     expect(undisturbedCase.listHeading.focus).toHaveBeenCalledTimes(1)
     undisturbedCase.unmount()
+
+    // 场景 D：首次定位后用户改变滚动位置（如拖动滚动条或按 Ctrl+Home），但 scroll 事件尚未派发前接口先返回
+    let resolveSlowRefreshD!: () => void
+    const slowRefreshD = new Promise<void>((resolve) => {
+      resolveSlowRefreshD = resolve
+    })
+    let overviewGrowthD = 0
+    const preEventDriftCase = mountWorkspaceScript({
+      hash: '#knowledge-list',
+      historyState: { scroll: null },
+      navigationType: 'navigate',
+      innerHeight: 800,
+      scrollHeight: 2000,
+      listTopAt: (scrollY) => 1100 + overviewGrowthD - scrollY,
+      refreshAllPromise: slowRefreshD,
+    })
+
+    await nextTick()
+    expect(preEventDriftCase.listEl.scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(preEventDriftCase.win.scrollY).toBe(955)
+
+    // 仅修改 win.scrollY，不派发 scroll / wheel / keydown 事件，随后接口先返回
+    preEventDriftCase.win.scrollY = 600
+    overviewGrowthD = 300
+    preEventDriftCase.doc.documentElement.scrollHeight = 2300
+    resolveSlowRefreshD()
+    await slowRefreshD
+    await flushAsync()
+    preEventDriftCase.flushRaf()
+
+    expect(preEventDriftCase.listEl.scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(preEventDriftCase.win.scrollY).toBe(600)
+    preEventDriftCase.unmount()
   })
 })

@@ -93,6 +93,7 @@ const propertiesBlogId = ref<number | null>(null)
 let lockedSection: KnowledgeWorkspaceSection | null = null
 let clampedSection: KnowledgeWorkspaceSection | null = null
 let pendingInitialHashSection: KnowledgeWorkspaceSection | null = null
+let pendingInitialHashExpectedScrollY: number | null = null
 let inProgrammaticScroll = false
 let programmaticScrollTargetY: number | null = null
 let programmaticScrollTimer: ReturnType<typeof setTimeout> | undefined
@@ -238,10 +239,15 @@ function isTextInputTarget(target: EventTarget | null): boolean {
   return tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT'
 }
 
+function clearPendingInitialHash() {
+  pendingInitialHashSection = null
+  pendingInitialHashExpectedScrollY = null
+}
+
 function handleUserScrollIntent() {
   clearScrollLock()
   clearProgrammaticScroll()
-  pendingInitialHashSection = null
+  clearPendingInitialHash()
   const maxScrollTop = Math.max(0, document.documentElement.scrollHeight - window.innerHeight)
   if (clampedSection === 'list' && maxScrollTop > 0 && window.scrollY < maxScrollTop - 24) {
     clampedSection = null
@@ -249,10 +255,16 @@ function handleUserScrollIntent() {
 }
 
 function handleKeyDownScrollIntent(event: KeyboardEvent) {
-  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) {
+  if (event.defaultPrevented || event.altKey || isTextInputTarget(event.target)) {
     return
   }
-  if (!SCROLL_INTENT_KEYS.has(event.key) || isTextInputTarget(event.target)) {
+  const isJumpTopOrBottomShortcut =
+    (event.ctrlKey && !event.metaKey && (event.key === 'Home' || event.key === 'End')) ||
+    (event.metaKey && !event.ctrlKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))
+  if (
+    !isJumpTopOrBottomShortcut &&
+    (event.ctrlKey || event.metaKey || !SCROLL_INTENT_KEYS.has(event.key))
+  ) {
     return
   }
   handleUserScrollIntent()
@@ -262,7 +274,7 @@ function handleScroll() {
   if (pendingInitialHashSection !== null && !isMatchingProgrammaticScroll(window.scrollY)) {
     clearScrollLock()
     clearProgrammaticScroll()
-    pendingInitialHashSection = null
+    clearPendingInitialHash()
   }
   scheduleSync()
 }
@@ -328,7 +340,7 @@ function scrollToSection(
 }
 
 function navigateToSection(section: KnowledgeWorkspaceSection) {
-  pendingInitialHashSection = null
+  clearPendingInitialHash()
   clearProgrammaticScroll()
   scrollToSection(section, { focusHeading: true })
 }
@@ -360,7 +372,7 @@ watch(
       scheduleSync()
       return
     }
-    pendingInitialHashSection = null
+    clearPendingInitialHash()
     clearProgrammaticScroll()
     void nextTick(() => {
       if (!disposed) {
@@ -424,10 +436,24 @@ onMounted(() => {
 
   if (shouldFollowInitialHash && initialHashSection) {
     pendingInitialHashSection = initialHashSection
+    pendingInitialHashExpectedScrollY = window.scrollY
     setSection(initialHashSection)
     void nextTick(() => {
       if (!disposed && pendingInitialHashSection === initialHashSection) {
+        if (
+          pendingInitialHashExpectedScrollY !== null &&
+          Math.abs(window.scrollY - pendingInitialHashExpectedScrollY) >
+            PROGRAMMATIC_SCROLL_TOLERANCE_PX
+        ) {
+          clearPendingInitialHash()
+          clearProgrammaticScroll()
+          scheduleSync()
+          return
+        }
         scrollToSection(initialHashSection, { instant: true, focusHeading: true })
+        if (pendingInitialHashSection === initialHashSection) {
+          pendingInitialHashExpectedScrollY = window.scrollY
+        }
       }
     })
   } else {
@@ -440,8 +466,17 @@ onMounted(() => {
       return
     }
     if (pendingInitialHashSection !== null) {
+      const drifted =
+        pendingInitialHashExpectedScrollY !== null &&
+        Math.abs(window.scrollY - pendingInitialHashExpectedScrollY) >
+          PROGRAMMATIC_SCROLL_TOLERANCE_PX
       const targetSection = pendingInitialHashSection
-      pendingInitialHashSection = null
+      clearPendingInitialHash()
+      if (drifted) {
+        clearProgrammaticScroll()
+        scheduleSync()
+        return
+      }
       scrollToSection(targetSection, { instant: true, focusHeading: false })
       return
     }
@@ -451,7 +486,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
-  pendingInitialHashSection = null
+  clearPendingInitialHash()
   clearScrollLock()
   clearProgrammaticScroll()
   if (rafId !== undefined) {
