@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, shallowRef } from 'vue'
 import { AgentChatError, type createAgentChatApi } from '../../../app/api/agentChat'
@@ -70,6 +71,8 @@ afterEach(() => {
   lifecycle.unmount?.()
   scope.stop()
   vi.unstubAllGlobals()
+  vi.useRealTimers()
+  vi.restoreAllMocks()
 })
 
 const oldTurn = {
@@ -210,7 +213,8 @@ describe('回答进度', () => {
     expect(chat.finishedProgress.get(chat.latest.value!)).toBeUndefined()
   })
 
-  it('续读舍弃旧阶段，从新快照与进度恢复，已有正文直接进入输出', async () => {
+  it('断流后读取会话并续接，阶段从新快照恢复', async () => {
+    vi.useFakeTimers()
     const chat = setup()
     await lifecycle.mount?.()
     api.submit.mockImplementation(async (_id, body, receive) => {
@@ -238,8 +242,14 @@ describe('回答进度', () => {
       expect(chat.progress.value?.phases).toEqual(['thinking', 'output'])
       receive({ kind: 'terminal', value: { ...snapshot, status: 'completed', text: '答案' } })
     })
-    chat.resume()
-    await vi.waitFor(() => expect(chat.latest.value?.status).toBe('completed'))
+    api.read.mockResolvedValue({
+      turns: [{ ...chat.latest.value!, status: 'running' }],
+    })
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(api.read).toHaveBeenCalledWith('12', expect.any(AbortSignal))
+    expect(api.submit).toHaveBeenCalledOnce()
+    expect(api.resume).toHaveBeenCalledOnce()
+    expect(chat.latest.value?.status).toBe('completed')
     expect(chat.progress.value).toBeUndefined()
   })
 })
@@ -257,32 +267,41 @@ describe('带引用的提问', () => {
     expect(formatAssistantQuestion('😀'.repeat(150)).length).toBe(300)
   })
 
-  it('受理事件丢失后用同一请求号续读，只通知一次', async () => {
+  it('503 后只读退避，查到执行编号就续接且只通知一次', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0)
     const chat = setup()
     await lifecycle.mount?.()
     const notify = vi.fn()
-    let originalId = ''
-    api.submit.mockImplementationOnce(async (_id, body, receive) => {
-      originalId = body.requestId
-      receive({ kind: 'progress', value: { phase: 'queued' } })
-      throw new AgentChatError('连接中断', 503)
-    })
+    api.submit.mockRejectedValueOnce(new AgentChatError('连接中断', 503))
+
     await chat.send('原问题', notify)
     expect(notify).not.toHaveBeenCalled()
-
-    api.submit.mockImplementationOnce(async (_id, body, receive) => {
-      expect(body.requestId).toBe(originalId)
-      receive({
-        kind: 'snapshot',
-        value: { requestId: body.requestId, executionId: '27', status: 'running', text: '答' },
-      })
+    expect(chat.error.value).toBe('')
+    const pending = chat.latest.value!
+    api.read
+      .mockRejectedValueOnce(new TypeError('网络超时'))
+      .mockResolvedValueOnce({ turns: [pending] })
+      .mockResolvedValueOnce({ turns: [{ ...pending, executionId: '27', status: 'accepted' }] })
+    api.resume.mockImplementationOnce(async (_id, receive) => {
       receive({
         kind: 'terminal',
-        value: { requestId: body.requestId, executionId: '27', status: 'completed', text: '答案' },
+        value: { requestId: pending.requestId, executionId: '27', status: 'completed', text: '答案' },
       })
     })
-    chat.resume()
-    await vi.waitFor(() => expect(chat.latest.value?.status).toBe('completed'))
+
+    await vi.advanceTimersByTimeAsync(1_499)
+    expect(api.read).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(api.read).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(api.read).toHaveBeenCalledTimes(2)
+    expect(api.resume).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(api.read).toHaveBeenCalledTimes(3)
+    expect(api.resume).toHaveBeenCalledWith('27', expect.any(Function), expect.any(AbortSignal))
+    expect(api.submit).toHaveBeenCalledOnce()
+    expect(chat.latest.value?.text).toBe('答案')
     expect(notify).toHaveBeenCalledOnce()
   })
 
@@ -622,5 +641,108 @@ describe('聊天短时繁忙', () => {
     await chat.send('问题')
     expect(api.submit).toHaveBeenCalledTimes(1)
     expect(chat.turns.value[0]?.status).toBe('failed')
+  })
+})
+
+describe('静默恢复会话', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+  })
+
+  it('会话详情到达失败终态后，以服务端正文结束本轮，并允许直接发下一问', async () => {
+    const chat = setup()
+    await lifecycle.mount?.()
+    api.submit.mockRejectedValueOnce(new AgentChatError('暂不可用', 503))
+    await chat.send('问题')
+    expect(chat.recoverable.value).toBe(true)
+
+    api.read.mockResolvedValueOnce({
+      turns: [
+        {
+          ...chat.latest.value!,
+          status: 'failed',
+          text: '已保存部分',
+          errorMes: '这次发送未受理，请重新发送。',
+        },
+      ],
+    })
+    await vi.advanceTimersByTimeAsync(1_500)
+
+    expect(chat.latest.value).toMatchObject({ status: 'failed', text: '已保存部分' })
+    expect(chat.error.value).toBe('')
+    expect(chat.progress.value).toBeUndefined()
+    expect(chat.recoverable.value).toBe(false)
+    expect(api.resume).not.toHaveBeenCalled()
+    await chat.send('下一问')
+    expect(api.submit).toHaveBeenCalledTimes(2)
+  })
+
+  it('打开保存的待确认会话只查详情，轮询窗口到期后停止后台请求', async () => {
+    const pending = { ...oldTurn, executionId: null, status: 'pending' } as const
+    values.set(ANONYMOUS_CONVERSATION_KEY, '12')
+    api.read.mockResolvedValue({ turns: [pending] })
+    const chat = setup()
+    await lifecycle.mount?.()
+
+    await vi.advanceTimersByTimeAsync(120_000)
+    const readCount = api.read.mock.calls.length
+    expect(readCount).toBeGreaterThan(1)
+    expect(api.submit).not.toHaveBeenCalled()
+    expect(api.resume).not.toHaveBeenCalled()
+    expect(chat.error.value).toBe('暂时无法确认本轮状态。')
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(api.read).toHaveBeenCalledTimes(readCount)
+  })
+
+  it.each(['切换会话', '新建会话', '切换账号', '卸载组件'])('%s立即中止在途详情请求', async (action) => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    const chat = setup()
+    await lifecycle.mount?.()
+    api.submit.mockRejectedValueOnce(new AgentChatError('暂不可用', 503))
+    await chat.send('问题')
+    const original = chat.latest.value!
+    let readSignal: AbortSignal | undefined
+    let finishRead: ((value: Awaited<ReturnType<ChatApi['read']>>) => void) | undefined
+    api.read.mockImplementationOnce((_conversation, signal) => {
+      readSignal = signal
+      return new Promise((resolve) => {
+        finishRead = resolve
+      })
+    })
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(readSignal?.aborted).toBe(false)
+
+    switch (action) {
+      case '切换会话':
+        await chat.open('55')
+        break
+      case '新建会话':
+        api.create.mockResolvedValueOnce({ conversationId: '55' })
+        await chat.newConversation()
+        break
+      case '切换账号':
+        session.value = { loggedIn: true, username: 'bob', csrfToken: 'csrf' }
+        break
+      case '卸载组件':
+        lifecycle.unmount?.()
+        break
+    }
+
+    expect(readSignal?.aborted).toBe(true)
+    finishRead?.({ turns: [{ ...original, executionId: '27', status: 'running' }] })
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(api.resume).not.toHaveBeenCalled()
+    expect(api.submit).toHaveBeenCalledOnce()
+  })
+
+  it('助手模板只保留停止生成和取消等待入口', () => {
+    const source = readFileSync(
+      new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url),
+      'utf8',
+    )
+    expect(source).toContain('停止生成')
+    expect(source).toContain('取消等待')
+    expect(source).not.toContain('继续读取本轮')
   })
 })

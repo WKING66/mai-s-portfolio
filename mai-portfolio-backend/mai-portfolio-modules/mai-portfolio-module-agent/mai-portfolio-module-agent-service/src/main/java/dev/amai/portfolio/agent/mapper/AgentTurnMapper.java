@@ -96,8 +96,16 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
                 .in(AgentTurn::getStatus, AgentTurnState.activeCodes()));
     }
 
-    default List<AgentTurn> unfinished(int limit) {
+    /**
+     * 按轮次主键从上次补偿位置继续读活动轮次。例如从 0 开始读取第一批。
+     *
+     * @param afterId 已扫描到的轮次主键
+     * @param limit 本批最多读取的轮次数
+     * @return 递增排列的活动轮次，空列表表示已到当前扫描范围末尾
+     */
+    default List<AgentTurn> unfinished(long afterId, int limit) {
         return selectList(new Page<>(1, limit, false), Wrappers.lambdaQuery(AgentTurn.class)
+                .gt(AgentTurn::getId, afterId)
                 .in(AgentTurn::getStatus, AgentTurnState.activeCodes())
                 .orderByAsc(AgentTurn::getId));
     }

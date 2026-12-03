@@ -31,7 +31,6 @@ const {
   canClearContent,
   clearContent,
   newConversation,
-  resume,
   open: openConversation,
   loadHistory,
 } = useSiteAssistant()
@@ -473,7 +472,9 @@ onBeforeUnmount(() => {
               >
                 正在发送或确认受理。
               </p>
-              <p v-if="turn.status === 'failed'" class="assistant-status">模型服务暂不可用。</p>
+              <p v-if="turn.status === 'failed'" class="assistant-status">
+                {{ turn.errorMes || '模型服务暂不可用。' }}
+              </p>
             </div>
           </article>
         </div>
@@ -494,9 +495,6 @@ onBeforeUnmount(() => {
           <button v-if="canStop" class="stop-button" @click="stop">■ 停止生成</button>
           <button v-else-if="canCancelWait" class="stop-button" type="button" @click="stop">
             取消等待
-          </button>
-          <button v-if="recoverable && !generating" type="button" @click="resume">
-            继续读取本轮
           </button>
           <form class="assistant-form" @submit.prevent="submit(draft, 'draft')">
             <input

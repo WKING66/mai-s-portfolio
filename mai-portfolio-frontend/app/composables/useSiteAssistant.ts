@@ -14,6 +14,23 @@ import {
 } from '../utils/site/assistantStorage'
 
 export type DisplayPhase = ChatProgressPhase | 'output'
+
+const RECOVERY_WINDOW_MS = 120_000
+const RECOVERY_DELAYS_MS = [1_500, 3_000, 5_000, 8_000] as const
+const RECOVERY_READ_TIMEOUT_MS = 8_000
+
+interface RecoveryWindow {
+  deadline: number
+  attempt: number
+}
+
+function definiteRejection(failure: unknown): failure is AgentChatError {
+  return (
+    failure instanceof AgentChatError &&
+    !failure.retryableBusy &&
+    [400, 403, 404, 409, 422, 429].includes(failure.status)
+  )
+}
 const active = (status: SavedTurn['status']) =>
   status === 'pending' || status === 'accepted' || status === 'running'
 
@@ -64,6 +81,7 @@ export function useSiteAssistant() {
   )
   const pendingAcceptance = new Map<string, () => void>()
   let controller: AbortController | undefined
+  let recoveryController: AbortController | undefined
   let loaded = false
   let generation = 0
   let openSequence = 0
@@ -94,7 +112,108 @@ export function useSiteAssistant() {
     progress.value = undefined
   }
 
-  async function run(turn: SavedTurn) {
+  function markAccepted(turn: SavedTurn) {
+    const notify = pendingAcceptance.get(turn.requestId)
+    pendingAcceptance.delete(turn.requestId)
+    notify?.()
+  }
+
+  function failTurn(turn: SavedTurn, failure: AgentChatError) {
+    error.value = failure.message
+    turn.status = 'failed'
+    pendingAcceptance.delete(turn.requestId)
+    finishProgress(turn)
+    if (failure.status === 404 && !loggedIn.value) {
+      conversationId.value = undefined
+      rememberAnonymousConversation()
+    }
+  }
+
+  async function recover(
+    conversation: string,
+    turn: SavedTurn,
+    recoveryWindow: RecoveryWindow = { deadline: performance.now() + RECOVERY_WINDOW_MS, attempt: 0 },
+  ) {
+    recoveryController?.abort()
+    const recovery = new AbortController()
+    recoveryController = recovery
+    let missing = false
+    try {
+      while (!recovery.signal.aborted && active(turn.status)) {
+        const step = Math.min(recoveryWindow.attempt, RECOVERY_DELAYS_MS.length - 1)
+        const backoff = RECOVERY_DELAYS_MS[step]!
+        const delay = backoff + Math.random() * backoff * 0.15
+        if (performance.now() + delay >= recoveryWindow.deadline) {
+          if (missing) {
+            failTurn(turn, new AgentChatError('这次发送未受理，请重新发送。', 0))
+          } else {
+            error.value = '暂时无法确认本轮状态。'
+          }
+          return
+        }
+        await waitForRetry(delay, recovery.signal)
+        const remaining = Math.ceil(recoveryWindow.deadline - performance.now())
+        if (remaining <= 0) {
+          error.value = '暂时无法确认本轮状态。'
+          return
+        }
+        recoveryWindow.attempt++
+        let result: Awaited<ReturnType<typeof api.read>>
+        try {
+          const readDeadline = AbortSignal.timeout(Math.min(remaining, RECOVERY_READ_TIMEOUT_MS))
+          result = await api.read(conversation, AbortSignal.any([recovery.signal, readDeadline]))
+        } catch (failure) {
+          if (
+            !recovery.signal.aborted &&
+            failure instanceof AgentChatError &&
+            [403, 404].includes(failure.status)
+          ) {
+            failTurn(turn, failure)
+            return
+          }
+          missing = false
+          continue
+        }
+        if (recovery.signal.aborted || !active(turn.status)) {
+          return
+        }
+        // 详情只用于确认当前请求。运行中先保留已展示正文，续接流会提供最新快照。
+        const saved = result.turns.find((item) => item.requestId === turn.requestId)
+        missing = !saved && !turn.executionId
+        if (!saved) {
+          continue
+        }
+        if (saved.executionId) {
+          markAccepted(turn)
+        }
+        if (!active(saved.status)) {
+          apply(turn, saved)
+          turn.errorMes = saved.errorMes
+          pendingAcceptance.delete(turn.requestId)
+          finishProgress(turn)
+          error.value = ''
+          return
+        }
+        if (saved.executionId && saved.status !== 'pending') {
+          turn.executionId = saved.executionId
+          turn.status = saved.status
+          error.value = ''
+          void run(turn, recoveryWindow)
+          return
+        }
+      }
+    } catch (failure) {
+      if (!recovery.signal.aborted) {
+        error.value = failure instanceof Error ? failure.message : '暂时无法确认本轮状态。'
+      }
+    } finally {
+      if (recoveryController === recovery) {
+        recoveryController = undefined
+      }
+    }
+  }
+
+  async function run(turn: SavedTurn, recoveryWindow?: RecoveryWindow) {
     if (!conversationId.value) {
       return
     }
@@ -109,18 +228,13 @@ export function useSiteAssistant() {
       }
     }
     error.value = ''
-    const markAccepted = () => {
-      const notify = pendingAcceptance.get(turn.requestId)
-      pendingAcceptance.delete(turn.requestId)
-      notify?.()
-    }
     const receive: Parameters<typeof api.resume>[1] = (event) => {
-      if (controller !== runController) {
+      if (controller !== runController || runController.signal.aborted) {
         return
       }
       switch (event.kind) {
         case 'accepted':
-          markAccepted()
+          markAccepted(turn)
           turn.executionId = event.value.executionId
           turn.status = event.value.status
           remember()
@@ -133,7 +247,10 @@ export function useSiteAssistant() {
         case 'snapshot':
         case 'terminal':
           if (event.value.executionId) {
-            markAccepted()
+            markAccepted(turn)
+          }
+          if (event.value.text.length > turn.text.length) {
+            recoveryWindow = undefined
           }
           apply(turn, event.value)
           if (event.kind === 'terminal' || !active(turn.status)) {
@@ -148,10 +265,12 @@ export function useSiteAssistant() {
             break
           }
           if (turn.text.length !== event.value.offset) {
-            throw new AgentChatError('回答进度已变化，请继续读取。', 0)
+            throw new AgentChatError('回答连接需要恢复。', 0)
           }
           turn.text += event.value.text
           if (event.value.text.length) {
+            // 收到新的正文才结束上一次断线的恢复窗口，避免重复空流重置预算。
+            recoveryWindow = undefined
             recordPhase('output')
           }
           break
@@ -159,6 +278,7 @@ export function useSiteAssistant() {
     }
     const conversation = conversationId.value
     const retryDeadline = performance.now() + 40_000
+    let interrupted = false
     try {
       for (let retries = 0; ; retries++) {
         try {
@@ -172,6 +292,7 @@ export function useSiteAssistant() {
               runController.signal,
             )
           }
+          interrupted = active(turn.status)
           break
         } catch (failure) {
           if (!(failure instanceof AgentChatError) || !failure.retryableBusy || retries >= 2) {
@@ -185,29 +306,22 @@ export function useSiteAssistant() {
         }
       }
     } catch (failure) {
-      if (!runController.signal.aborted && controller === runController) {
-        error.value = failure instanceof Error ? failure.message : '模型服务暂不可用。'
-        // 明确的输入拒绝不需要再查，网络或依赖故障则保留编号供续读。
-        if (
-          failure instanceof AgentChatError &&
-          !failure.retryableBusy &&
-          [400, 403, 404, 409, 422, 429].includes(failure.status)
-        ) {
-          turn.status = 'failed'
-          pendingAcceptance.delete(turn.requestId)
-          finishProgress(turn)
-          if (failure.status === 404 && !loggedIn.value) {
-            conversationId.value = undefined
-            rememberAnonymousConversation()
-          }
+      if (controller === runController && active(turn.status)) {
+        if (!runController.signal.aborted && definiteRejection(failure)) {
+          failTurn(turn, failure)
+        } else {
+          interrupted = true
         }
-        remember()
       }
     } finally {
       if (controller === runController) {
         controller = undefined
         progress.value = undefined
         generating.value = false
+        if (interrupted && active(turn.status)) {
+          // 受理不确定时只读会话。发现执行编号后才重新订阅，避免重放发送。
+          void recover(conversation, turn, recoveryWindow)
+        }
       }
     }
   }
@@ -220,6 +334,7 @@ export function useSiteAssistant() {
     if (!target) {
       return
     }
+    recoveryController?.abort()
     const owner = generation
     const sequence = ++openSequence
     opening.value = true
@@ -228,12 +343,16 @@ export function useSiteAssistant() {
       if (owner !== generation || sequence !== openSequence) {
         return
       }
+      pendingAcceptance.clear()
+      error.value = ''
       conversationId.value = target
       turns.value = result.turns
       remember()
-      const pending = turns.value.find((turn) => active(turn.status))
-      if (pending) {
-        void run(pending)
+      const current = turns.value.find((turn) => active(turn.status))
+      if (current?.executionId) {
+        void run(current)
+      } else if (current) {
+        void recover(target, current)
       }
     } finally {
       if (owner === generation && sequence === openSequence) {
@@ -316,12 +435,19 @@ export function useSiteAssistant() {
     }
     const owner = generation
     const stoppedController = controller
+    const stoppedRecovery = recoveryController
     try {
       const stopped = await api.stop(turn.executionId)
       if (owner === generation && turns.value.includes(turn)) {
         apply(turn, stopped)
         if (controller === stoppedController && !active(turn.status)) {
           finishProgress(turn)
+        }
+        if (!active(turn.status)) {
+          stoppedRecovery?.abort()
+          if (progress.value?.requestId === turn.requestId) {
+            controller?.abort()
+          }
         }
         stoppedController?.abort()
       }
@@ -332,19 +458,13 @@ export function useSiteAssistant() {
     }
   }
 
-  function resume() {
-    const turn = turns.value.find((item) => active(item.status))
-    if (turn && !generating.value && !clearing.value) {
-      void run(turn)
-    }
-  }
-
   async function clearContent() {
     const id = conversationId.value
     if (!id || !canClearContent.value) {
       return false
     }
     const owner = generation
+    recoveryController?.abort()
     clearing.value = true
     try {
       const result = await api.clearContent(id)
@@ -381,6 +501,7 @@ export function useSiteAssistant() {
     if (!loggedIn.value || generating.value || restoring.value || opening.value || clearing.value) {
       return
     }
+    recoveryController?.abort()
     const owner = generation
     generating.value = true
     try {
@@ -388,6 +509,8 @@ export function useSiteAssistant() {
       if (owner !== generation) {
         return
       }
+      pendingAcceptance.clear()
+      error.value = ''
       conversationId.value = created.conversationId
       turns.value = []
       await loadHistory()
@@ -480,30 +603,37 @@ export function useSiteAssistant() {
       }
     }
   })
-  watch(key, () => {
-    if (!loaded) {
-      return
-    }
-    generation++
-    pendingAcceptance.clear()
-    controller?.abort()
-    controller = undefined
-    progress.value = undefined
-    opening.value = false
-    clearing.value = false
-    restoring.value = false
-    generating.value = false
-    conversationId.value = undefined
-    turns.value = []
-    histories.value = []
-    nextCursor.value = null
-    error.value = ''
-    void initialize()
-  })
+  watch(
+    key,
+    () => {
+      if (!loaded) {
+        return
+      }
+      generation++
+      pendingAcceptance.clear()
+      controller?.abort()
+      controller = undefined
+      recoveryController?.abort()
+      progress.value = undefined
+      opening.value = false
+      clearing.value = false
+      restoring.value = false
+      generating.value = false
+      conversationId.value = undefined
+      turns.value = []
+      histories.value = []
+      nextCursor.value = null
+      error.value = ''
+      void initialize()
+    },
+    { flush: 'sync' },
+  )
   onBeforeUnmount(() => {
     generation++
     pendingAcceptance.clear()
     controller?.abort()
+    controller = undefined
+    recoveryController?.abort()
   })
 
   return {
@@ -535,7 +665,6 @@ export function useSiteAssistant() {
     canClearContent,
     clearContent,
     newConversation,
-    resume,
     open,
     loadHistory,
   }

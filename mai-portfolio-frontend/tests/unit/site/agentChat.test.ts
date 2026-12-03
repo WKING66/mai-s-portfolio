@@ -101,3 +101,26 @@ describe('网站聊天流', () => {
     expect(fetcher.mock.calls[1]?.[1].method).toBe('GET')
   })
 })
+
+it('通过读取会话的 AbortSignal 取消 HTTP 请求', async () => {
+  const controller = new AbortController()
+  const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+    const signal = init?.signal
+    return new Promise((_, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  try {
+    const reading = createAgentChatApi(() => '').read('12', controller.signal)
+    const aborted = expect(reading).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/agent/v1/conversations/12',
+      expect.objectContaining({ method: 'GET', signal: controller.signal }),
+    )
+    controller.abort()
+    await aborted
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
