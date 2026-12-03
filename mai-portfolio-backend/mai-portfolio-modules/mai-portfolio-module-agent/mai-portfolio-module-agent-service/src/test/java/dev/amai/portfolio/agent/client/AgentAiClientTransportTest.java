@@ -7,8 +7,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -99,6 +104,37 @@ class AgentAiClientTransportTest {
     }
 
     @Test
+    @Timeout(12)
+    void closedIdleControlConnectionIsReplacedWithoutRetry() throws Exception {
+        CountDownLatch closeFirstConnection = new CountDownLatch(1);
+        CountDownLatch firstConnectionClosed = new CountDownLatch(1);
+        try (var listener = new ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"));
+                var executor = Executors.newVirtualThreadPerTaskExecutor();
+                AgentAiClient client = connectTo(listener.getLocalPort())) {
+            listener.setSoTimeout(4_000);
+            Future<Void> server = executor.submit(() -> {
+                try (Socket first = listener.accept()) {
+                    writeKeepAliveSnapshot(first, "first");
+                    assertTrue(closeFirstConnection.await(4, TimeUnit.SECONDS));
+                }
+                firstConnectionClosed.countDown();
+                try (Socket second = listener.accept()) {
+                    writeKeepAliveSnapshot(second, "second");
+                }
+                return null;
+            });
+
+            assertEquals("first", client.get("31").text());
+            // 在校验阈值之后关闭 HTTP 对端，确保它没有用 Connection: close 提前通知客户端。
+            Thread.sleep(Duration.ofMillis(1_250));
+            closeFirstConnection.countDown();
+            assertTrue(firstConnectionClosed.await(2, TimeUnit.SECONDS));
+            assertEquals("second", client.get("31").text());
+            server.get(2, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     @Timeout(85)
     void controlsTimeOutAtEightSecondsWhileHeartbeatsKeepStreamsAlivePastSixty() throws Exception {
         HttpServer python = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -139,7 +175,11 @@ class AgentAiClientTransportTest {
     }
 
     private static AgentAiClient connectTo(HttpServer python) {
-        return new AgentAiClient("http://127.0.0.1:" + python.getAddress().getPort(), "test-token",
+        return connectTo(python.getAddress().getPort());
+    }
+
+    private static AgentAiClient connectTo(int port) {
+        return new AgentAiClient("http://127.0.0.1:" + port, "test-token",
                 JsonMapper.builder().build());
     }
 
@@ -154,6 +194,23 @@ class AgentAiClientTransportTest {
             exchange.sendResponseHeaders(status, body.length);
             exchange.getResponseBody().write(body);
         }
+    }
+
+    private static void writeKeepAliveSnapshot(Socket socket, String text) throws IOException {
+        socket.setSoTimeout(2_000);
+        var request = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
+        assertEquals("GET " + PATH + "/31 HTTP/1.1", request.readLine());
+        String header;
+        do {
+            header = request.readLine();
+        } while (header != null && !header.isEmpty());
+        String body = "{\"executionId\":\"31\",\"status\":\"accepted\",\"text\":\"" + text + "\"}";
+        String response = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: application/json\r\n"
+                + "Connection: keep-alive\r\n"
+                + "Content-Length: " + body.length() + "\r\n\r\n"
+                + body;
+        socket.getOutputStream().write(response.getBytes(StandardCharsets.US_ASCII));
     }
 
     private static void serveTricklingControl(HttpExchange exchange) throws IOException {

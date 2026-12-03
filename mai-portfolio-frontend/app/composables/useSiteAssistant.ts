@@ -138,23 +138,29 @@ export function useSiteAssistant() {
     const recovery = new AbortController()
     recoveryController = recovery
     let missing = false
+
+    function finishRecoveryWindow() {
+      if (missing) {
+        failTurn(turn, new AgentChatError('这次发送未受理，请重新发送。', 0))
+      } else {
+        error.value = '暂时无法确认本轮状态。'
+      }
+    }
+
     try {
       while (!recovery.signal.aborted && active(turn.status)) {
         const step = Math.min(recoveryWindow.attempt, RECOVERY_DELAYS_MS.length - 1)
         const backoff = RECOVERY_DELAYS_MS[step]!
         const delay = backoff + Math.random() * backoff * 0.15
         if (performance.now() + delay >= recoveryWindow.deadline) {
-          if (missing) {
-            failTurn(turn, new AgentChatError('这次发送未受理，请重新发送。', 0))
-          } else {
-            error.value = '暂时无法确认本轮状态。'
-          }
+          finishRecoveryWindow()
           return
         }
         await waitForRetry(delay, recovery.signal)
         const remaining = Math.ceil(recoveryWindow.deadline - performance.now())
         if (remaining <= 0) {
-          error.value = '暂时无法确认本轮状态。'
+          // 后台标签页可能在截止后才唤醒，仍按最后一次会话详情结束等待。
+          finishRecoveryWindow()
           return
         }
         recoveryWindow.attempt++

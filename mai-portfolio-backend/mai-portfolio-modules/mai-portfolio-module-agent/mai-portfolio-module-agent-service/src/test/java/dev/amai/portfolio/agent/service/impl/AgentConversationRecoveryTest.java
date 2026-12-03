@@ -210,11 +210,11 @@ class AgentConversationRecoveryTest {
 
     @Test
     void publicProgressDiscardsProviderDetailsAndUnknownPhases() {
-        var client = new AgentAiClient("http://localhost", "", JsonMapper.builder().build());
-
-        assertEquals("{\"phase\":\"thinking\"}", client.publicProgress(
-                "{\"phase\":\"thinking\",\"reasoning_content\":\"private fixture\",\"model\":\"fixture\"}"));
-        assertNull(client.publicProgress("{\"phase\":\"unknown\"}"));
+        try (var client = new AgentAiClient("http://localhost", "", JsonMapper.builder().build())) {
+            assertEquals("{\"phase\":\"thinking\"}", client.publicProgress(
+                    "{\"phase\":\"thinking\",\"reasoning_content\":\"private fixture\",\"model\":\"fixture\"}"));
+            assertNull(client.publicProgress("{\"phase\":\"unknown\"}"));
+        }
     }
 
     @Test

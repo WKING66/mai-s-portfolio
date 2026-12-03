@@ -678,6 +678,28 @@ describe('静默恢复会话', () => {
     expect(api.submit).toHaveBeenCalledTimes(2)
   })
 
+  it('退避唤醒晚于截止时间时，查无轮次则结束等待并解锁输入', async () => {
+    const chat = setup()
+    await lifecycle.mount?.()
+    api.submit.mockRejectedValueOnce(new AgentChatError('暂不可用', 503))
+    await chat.send('问题')
+
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(api.read).toHaveBeenCalledOnce()
+    expect(chat.recoverable.value).toBe(true)
+
+    // 下一次退避已经开始，模拟后台标签页让定时器在截止后才唤醒。
+    vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 120_000)
+    await vi.advanceTimersByTimeAsync(3_000)
+
+    expect(api.read).toHaveBeenCalledOnce()
+    expect(chat.latest.value?.status).toBe('failed')
+    expect(chat.error.value).toBe('这次发送未受理，请重新发送。')
+    expect(chat.recoverable.value).toBe(false)
+    await chat.send('下一问')
+    expect(api.submit).toHaveBeenCalledTimes(2)
+  })
+
   it('打开保存的待确认会话只查详情，轮询窗口到期后停止后台请求', async () => {
     const pending = { ...oldTurn, executionId: null, status: 'pending' } as const
     values.set(ANONYMOUS_CONVERSATION_KEY, '12')

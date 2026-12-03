@@ -34,6 +34,7 @@ import org.apache.hc.core5.http.ContentType;
 import org.apache.hc.core5.http.io.entity.ByteArrayEntity;
 import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.apache.hc.core5.io.CloseMode;
+import org.apache.hc.core5.util.TimeValue;
 import org.apache.hc.core5.util.Timeout;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
@@ -110,6 +111,8 @@ public class AgentAiClient implements AutoCloseable {
                         .setDefaultConnectionConfig(ConnectionConfig.custom()
                                 .setConnectTimeout(Timeout.of(CONNECT_TIMEOUT))
                                 .setSocketTimeout(Timeout.of(readTimeout))
+                                // 租用前检查已闲置的连接，避免把新请求发给已关闭连接的上游。
+                                .setValidateAfterInactivity(TimeValue.ofSeconds(1))
                                 .build())
                         // 业务并发由网站的流执行器控制，客户端连接池不另设更低的上限。
                         .setMaxConnTotal(Integer.MAX_VALUE)
@@ -119,6 +122,9 @@ public class AgentAiClient implements AutoCloseable {
                         .setConnectionRequestTimeout(Timeout.of(CONNECT_TIMEOUT))
                         .setResponseTimeout(Timeout.of(readTimeout))
                         .build())
+                // 空闲驱逐阈值低于上游 5 秒的 Keep-Alive，且保持控制请求只发送一次。
+                .evictExpiredConnections()
+                .evictIdleConnections(TimeValue.ofSeconds(3))
                 .disableAutomaticRetries()
                 .disableRedirectHandling()
                 .build();
@@ -237,6 +243,14 @@ public class AgentAiClient implements AutoCloseable {
         return lookup(request, requestId, budget);
     }
 
+    /**
+     * 按执行编号核对上游状态，例如补偿已绑定执行的轮次。
+     *
+     * @param executionId 网站已绑定的执行编号
+     * @param budget 本次允许使用的剩余预算
+     * @return 执行快照，仅在上游明确返回 HTTP 404 且错误码为 EXECUTION_NOT_FOUND 时返回 {@code null}
+     * @throws RestClientException 网络故障、网关错误或其他无法确认执行状态的响应
+     */
     public AgentExecutionSnapshot findExecution(String executionId, Duration budget) {
         return lookup(request(HttpMethod.GET, PATH + "/{id}", executionId), null, budget);
     }
