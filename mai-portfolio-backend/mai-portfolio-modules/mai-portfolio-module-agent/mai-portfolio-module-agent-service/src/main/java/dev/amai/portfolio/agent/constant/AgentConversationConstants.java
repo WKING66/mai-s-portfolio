@@ -10,7 +10,10 @@ public final class AgentConversationConstants {
     public static final int MESSAGE_LENGTH_LIMIT = 300;
     public static final int ACCEPTANCE_WINDOW_SECONDS = 45;
     public static final int BUSY_RETRY_AFTER_SECONDS = 2;
+    public static final int SUBMISSION_BUDGET_SECONDS = 15;
     public static final int RECOVERY_BATCH_SIZE = 12;
+    public static final int RECOVERY_BUDGET_SECONDS = 8;
+    public static final int MAX_RECOVERY_SKIP_ROUNDS = 6;
     public static final long RECOVERY_DELAY_MILLIS = 10_000;
 
     public static final String ROLE_USER = "user";
@@ -23,6 +26,8 @@ public final class AgentConversationConstants {
     public static final String EVENT_TERMINAL = "terminal";
     public static final String EVENT_DELTA = "delta";
     public static final String EVENT_SOURCES = "sources";
+    public static final String CAPACITY_EXHAUSTED = "CAPACITY_EXHAUSTED";
+    public static final String REQUEST_CONFLICT = "REQUEST_CONFLICT";
     public static final String ACCEPTANCE_EXPIRED = "ACCEPTANCE_EXPIRED";
     public static final String EXECUTION_NOT_FOUND = "EXECUTION_NOT_FOUND";
     public static final String EXECUTION_TEXT_EXPIRED = "EXECUTION_TEXT_EXPIRED";

@@ -4,6 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Response
 from fastapi.sse import EventSourceResponse, ServerSentEvent
+from pydantic import AwareDatetime
 
 from app.api.dependencies import ExecutionService, require_server
 from app.service.execution import Accepted, Snapshot, SubmitExecution
@@ -22,8 +23,9 @@ async def submit(body: SubmitExecution, executions: ExecutionService) -> Snapsho
 async def find(
     request_id: Annotated[UUID, Query(alias="requestId")],
     executions: ExecutionService,
+    accept_before: Annotated[AwareDatetime | None, Query(alias="acceptBefore")] = None,
 ) -> Snapshot:
-    return await executions.get(request_id=request_id)
+    return await executions.get_by_request(request_id, accept_before)
 
 
 @router.get("/{execution_id}")

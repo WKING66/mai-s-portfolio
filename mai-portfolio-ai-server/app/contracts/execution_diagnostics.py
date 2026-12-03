@@ -1,4 +1,4 @@
-from asyncio import Event
+from asyncio import CancelledError, Event, get_running_loop
 from enum import IntEnum
 from time import monotonic
 from typing import Annotated, Literal
@@ -60,11 +60,18 @@ class ExecutionDiagnostics:
     def __init__(self) -> None:
         self.dispatch_allowed = Event()
         self.dispatch_allowed.set()
+        self.dispatch_deadline: float | None = None
         self.finish_reason: FinishReason | None = None
         self.attempts: list[Attempt] = []
         self._started_at = 0.0
         self._body_seen_ms: int | None = None
         self._first_chunk_ms: int | None = None
+
+    async def wait_for_dispatch(self) -> None:
+        """在显式停止期间暂停派发，触及进程租约截止点时禁止新的供应商调用。"""
+        await self.dispatch_allowed.wait()
+        if self.dispatch_deadline is not None and get_running_loop().time() >= self.dispatch_deadline:
+            raise CancelledError
 
     def start(self, model_id: int, revision: int) -> None:
         previous_n = self.attempts[-1].n if self.attempts else 0
