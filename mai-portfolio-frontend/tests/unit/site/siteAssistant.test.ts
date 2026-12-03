@@ -650,6 +650,17 @@ describe('静默恢复会话', () => {
     vi.spyOn(Math, 'random').mockReturnValue(0)
   })
 
+  async function openAfterRecoveryTimeout() {
+    api.read
+      .mockResolvedValueOnce({ turns: [{ ...oldTurn, status: 'accepted' }] })
+      .mockRejectedValue(new AgentChatError('暂不可用', 503))
+    api.resume.mockResolvedValueOnce(undefined)
+    const chat = setup()
+    await chat.open('12')
+    await vi.advanceTimersByTimeAsync(120_000)
+    return chat
+  }
+
   it('会话详情到达失败终态后，以服务端正文结束本轮，并允许直接发下一问', async () => {
     const chat = setup()
     await lifecycle.mount?.()
@@ -796,6 +807,45 @@ describe('静默恢复会话', () => {
     expect(chat.canRetryRecovery.value).toBe(false)
   })
 
+  it('恢复超时后停止生成成功时清除旧错误', async () => {
+    const chat = await openAfterRecoveryTimeout()
+    expect(chat.error.value).toBe('暂时无法确认本轮状态。')
+    api.stop.mockResolvedValueOnce({ ...oldTurn, status: 'interrupted' })
+
+    await chat.stop()
+
+    expect(api.stop).toHaveBeenCalledExactlyOnceWith(oldTurn.executionId)
+    expect(chat.latest.value?.status).toBe('interrupted')
+    expect(chat.error.value).toBe('')
+  })
+
+  it('停止生成成功时中止等待停止响应期间启动的重新确认请求', async () => {
+    const chat = await openAfterRecoveryTimeout()
+    const stopResponse = Promise.withResolvers<Awaited<ReturnType<ChatApi['stop']>>>()
+    const readResponse = Promise.withResolvers<Awaited<ReturnType<ChatApi['read']>>>()
+    api.stop.mockReturnValueOnce(stopResponse.promise)
+    api.read.mockReturnValueOnce(readResponse.promise)
+
+    const stopping = chat.stop()
+    chat.retryRecovery()
+    const signal = api.read.mock.lastCall?.[1]
+    expect(signal?.aborted).toBe(false)
+    expect(chat.recovering.value).toBe(true)
+
+    stopResponse.resolve({ ...oldTurn, status: 'interrupted' })
+    await stopping
+    expect(signal?.aborted).toBe(true)
+    expect(chat.recovering.value).toBe(false)
+    expect(chat.latest.value?.status).toBe('interrupted')
+    expect(chat.error.value).toBe('')
+
+    readResponse.reject(new AgentChatError('不可读取', 403))
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(chat.latest.value?.status).toBe('interrupted')
+    expect(chat.error.value).toBe('')
+    expect(api.resume).toHaveBeenCalledOnce()
+  })
+
   it.each(['切换会话', '新建会话', '切换账号', '卸载组件'])('%s立即中止在途详情请求', async (action) => {
     session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
     const chat = setup()
@@ -845,7 +895,7 @@ describe('静默恢复会话', () => {
     expect(source).toContain('停止生成')
     expect(source).toContain('取消等待')
     expect(source).toMatch(
-      /<button\s+v-if="canRetryRecovery"[^>]*@click="retryRecovery">\s*重新确认状态\s*<\/button>/,
+      /<button\s+v-if="canRetryRecovery"[^>]*@click="retryRecovery"\s*>\s*重新确认状态\s*<\/button>/,
     )
     expect(source).not.toContain('继续读取本轮')
   })

@@ -499,13 +499,22 @@ onBeforeUnmount(() => {
           <p v-if="actionError || error" role="alert" class="assistant-status">
             {{ actionError || error }}
           </p>
-          <button v-if="canStop" class="stop-button" @click="stop">■ 停止生成</button>
-          <button v-else-if="canCancelWait" class="stop-button" type="button" @click="stop">
-            取消等待
-          </button>
-          <button v-if="canRetryRecovery" class="stop-button" type="button" @click="retryRecovery">
-            重新确认状态
-          </button>
+          <div v-if="canStop || canCancelWait || canRetryRecovery" class="assistant-actions">
+            <button v-if="canStop" class="stop-button" type="button" @click="stop">
+              ■ 停止生成
+            </button>
+            <button v-else-if="canCancelWait" class="stop-button" type="button" @click="stop">
+              取消等待
+            </button>
+            <button
+              v-if="canRetryRecovery"
+              class="stop-button"
+              type="button"
+              @click="retryRecovery"
+            >
+              重新确认状态
+            </button>
+          </div>
           <form class="assistant-form" @submit.prevent="submit(draft, 'draft')">
             <input
               ref="input"
@@ -861,6 +870,12 @@ onBeforeUnmount(() => {
   color: var(--site-muted);
   text-align: center;
   margin-top: 8px;
+}
+.assistant-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
 }
 .assistant-quote {
   display: flex;

@@ -92,6 +92,7 @@ export function useSiteAssistant() {
   const pendingAcceptance = new Map<string, () => void>()
   let controller: AbortController | undefined
   let recoveryController: AbortController | undefined
+  let recoveryRequestId: string | undefined
   let loaded = false
   let generation = 0
   let openSequence = 0
@@ -139,6 +140,13 @@ export function useSiteAssistant() {
     }
   }
 
+  function abortRecovery() {
+    recoveryController?.abort()
+    recoveryController = undefined
+    recoveryRequestId = undefined
+    recovering.value = false
+  }
+
   async function recover(
     conversation: string,
     turn: SavedTurn,
@@ -148,9 +156,10 @@ export function useSiteAssistant() {
     },
     immediate = false,
   ) {
-    recoveryController?.abort()
+    abortRecovery()
     const recovery = new AbortController()
     recoveryController = recovery
+    recoveryRequestId = turn.requestId
     recovering.value = true
     let missing = false
 
@@ -173,6 +182,9 @@ export function useSiteAssistant() {
             return
           }
           await waitForRetry(delay, recovery.signal)
+          if (recovery.signal.aborted || !active(turn.status)) {
+            return
+          }
         }
         const remaining = Math.ceil(recoveryWindow.deadline - performance.now())
         if (remaining <= 0) {
@@ -186,11 +198,10 @@ export function useSiteAssistant() {
           const readDeadline = AbortSignal.timeout(Math.min(remaining, RECOVERY_READ_TIMEOUT_MS))
           result = await api.read(conversation, AbortSignal.any([recovery.signal, readDeadline]))
         } catch (failure) {
-          if (
-            !recovery.signal.aborted &&
-            failure instanceof AgentChatError &&
-            [403, 404].includes(failure.status)
-          ) {
+          if (recovery.signal.aborted || !active(turn.status)) {
+            return
+          }
+          if (failure instanceof AgentChatError && [403, 404].includes(failure.status)) {
             failTurn(turn, failure)
             return
           }
@@ -226,13 +237,12 @@ export function useSiteAssistant() {
         }
       }
     } catch (failure) {
-      if (!recovery.signal.aborted) {
+      if (!recovery.signal.aborted && active(turn.status)) {
         error.value = failure instanceof Error ? failure.message : '暂时无法确认本轮状态。'
       }
     } finally {
       if (recoveryController === recovery) {
-        recoveryController = undefined
-        recovering.value = false
+        abortRecovery()
       }
     }
   }
@@ -376,7 +386,7 @@ export function useSiteAssistant() {
     if (!target) {
       return
     }
-    recoveryController?.abort()
+    abortRecovery()
     const owner = generation
     const sequence = ++openSequence
     opening.value = true
@@ -477,16 +487,22 @@ export function useSiteAssistant() {
     }
     const owner = generation
     const stoppedController = controller
-    const stoppedRecovery = recoveryController
     try {
       const stopped = await api.stop(turn.executionId)
       if (owner === generation && turns.value.includes(turn)) {
+        const wasActive = active(turn.status)
         apply(turn, stopped)
-        if (controller === stoppedController && !active(turn.status)) {
-          finishProgress(turn)
-        }
         if (!active(turn.status)) {
-          stoppedRecovery?.abort()
+          if (wasActive) {
+            error.value = ''
+          }
+          if (controller === stoppedController) {
+            finishProgress(turn)
+          }
+          // 等待停止响应期间可能已启动新的状态确认，按轮次编号中止。
+          if (recoveryRequestId === turn.requestId) {
+            abortRecovery()
+          }
           if (progress.value?.requestId === turn.requestId) {
             controller?.abort()
           }
@@ -506,7 +522,7 @@ export function useSiteAssistant() {
       return false
     }
     const owner = generation
-    recoveryController?.abort()
+    abortRecovery()
     clearing.value = true
     try {
       const result = await api.clearContent(id)
@@ -543,7 +559,7 @@ export function useSiteAssistant() {
     if (!loggedIn.value || generating.value || restoring.value || opening.value || clearing.value) {
       return
     }
-    recoveryController?.abort()
+    abortRecovery()
     const owner = generation
     generating.value = true
     try {
@@ -655,13 +671,12 @@ export function useSiteAssistant() {
       pendingAcceptance.clear()
       controller?.abort()
       controller = undefined
-      recoveryController?.abort()
+      abortRecovery()
       progress.value = undefined
       opening.value = false
       clearing.value = false
       restoring.value = false
       generating.value = false
-      recovering.value = false
       conversationId.value = undefined
       turns.value = []
       histories.value = []
@@ -676,8 +691,7 @@ export function useSiteAssistant() {
     pendingAcceptance.clear()
     controller?.abort()
     controller = undefined
-    recoveryController?.abort()
-    recovering.value = false
+    abortRecovery()
   })
 
   return {
