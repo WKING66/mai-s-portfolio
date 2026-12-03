@@ -17,6 +17,7 @@ export interface ChatSnapshot {
 /** 会话历史中的单轮问答记录，旧记录未携带 sources 时在入口兜底为空数组。 */
 export interface SavedTurn extends ChatSnapshot {
   question: string
+  errorMes?: string | null
 }
 
 export interface ConversationSummary {
@@ -119,8 +120,13 @@ export function createAgentChatApi(csrfToken: () => string) {
     return response
   }
 
-  async function json<T>(path: string, method?: string, body?: unknown): Promise<T> {
-    const response = await request(path, method, body)
+  async function json<T>(
+    path: string,
+    method?: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const response = await request(path, method, body, signal)
     const envelope = await response.json()
     if (envelope.code !== 'OK' || !envelope.data) {
       throw new AgentChatError('数字人服务响应不完整。', response.status)
@@ -181,7 +187,7 @@ export function createAgentChatApi(csrfToken: () => string) {
         }
       }
       if (!terminal) {
-        throw new AgentChatError('连接中断，可继续读取本轮。', 0)
+        throw new AgentChatError('回答连接已中断。', 0)
       }
     } finally {
       await reader.cancel().catch(() => undefined)
@@ -197,8 +203,13 @@ export function createAgentChatApi(csrfToken: () => string) {
       json<{ items: ConversationSummary[]; nextCursor: string | null }>(
         cursor ? `/conversations?cursor=${encodeURIComponent(cursor)}` : '/conversations',
       ),
-    read: async (id: string) => {
-      const details = await json<{ turns: SavedTurn[] }>(`/conversations/${id}`)
+    read: async (id: string, signal?: AbortSignal) => {
+      const details = await json<{ turns: SavedTurn[] }>(
+        `/conversations/${encodeURIComponent(id)}`,
+        'GET',
+        undefined,
+        signal,
+      )
       return {
         ...details,
         turns: details.turns.map(normalizeSnapshot),

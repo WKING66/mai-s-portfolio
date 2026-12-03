@@ -2,39 +2,42 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
+from random import uniform
 from typing import Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from openai import APIError
 from pydantic import AwareDatetime
 from pydantic import Field as ValidationField
 from sqlalchemy import (
     BigInteger,
+    ColumnElement,
     DateTime,
     SmallInteger,
     Text,
+    any_,
+    bindparam,
     case,
     false,
     func,
+    insert,
+    literal_column,
     update,
 )
-from sqlalchemy import (
-    text as sql_text,
-)
+from sqlalchemy import text as sql_text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlmodel import Field, SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlmodel.sql.expression import Select
 
 from app.chat_timing import ChatTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
 from app.contracts.wire import ExecutionRejected, WireModel
-from app.storage.database import Sessions
+from app.storage.database import CONTROL_TIMEOUT, Sessions, short_transaction
 from app.workflow.chat_graph import ConfiguredChat, HistoryEntry
 
 logger = logging.getLogger(__name__)
@@ -50,6 +53,13 @@ class ExecutionCode(IntEnum):
 
 ACTIVE_CODES = (ExecutionCode.ACCEPTED, ExecutionCode.RUNNING)
 ACTIVE = ("accepted", "running")
+LEASE_SECONDS = 120.0
+RENEW_INTERVAL = 20.0
+LEASE_MARGIN = 5.0
+SWEEP_INTERVAL = 60.0
+SWEEP_BATCH_SIZE = 100
+SHUTDOWN_GRACE = 10.0
+SSE_FAILURE_BUDGET = 8.0
 
 
 async def lock_submission(session: AsyncSession, request_id: UUID) -> None:
@@ -57,6 +67,22 @@ async def lock_submission(session: AsyncSession, request_id: UUID) -> None:
     await session.exec(
         select(func.pg_advisory_xact_lock(317342, func.hashtext(str(request_id))))
     )
+
+
+def database_unavailable(operation: str, error: BaseException) -> ExecutionRejected:
+    """将数据库或等待超时映射为可重试的控制面错误，不记录 SQL 参数。"""
+    sqlstate = getattr(error.orig, "sqlstate", None) if isinstance(error, DBAPIError) else None
+    logger.warning("execution_db_unavailable operation=%s type=%s sqlstate=%s", operation, type(error).__name__, sqlstate)
+    return ExecutionRejected(503, "DEPENDENCY_UNAVAILABLE", "Chat storage is unavailable.")
+
+
+@asynccontextmanager
+async def control_budget(operation: str) -> AsyncIterator[None]:
+    try:
+        async with asyncio.timeout(CONTROL_TIMEOUT):
+            yield
+    except (SQLAlchemyError, TimeoutError) as error:
+        raise database_unavailable(operation, error) from error
 
 
 class SubmitExecution(WireModel):
@@ -114,6 +140,8 @@ class Execution(SQLModel, table=True):
         sa_column_kwargs={"server_default": func.now()},
     )
     finished_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
+    worker_id: UUID | None = Field(default=None)
+    lease_expires_at: datetime | None = Field(default=None, sa_type=DateTime(timezone=True))
 
 
 class Snapshot(ExecutionFields):
@@ -147,17 +175,29 @@ BODY_FLUSH_BYTES = 256
 @dataclass
 class BodyBatch:
     timing: ChatTiming | None
-    diagnostics: ExecutionDiagnostics
+    graph: ConfiguredChat
     sources: list[str] = field(default_factory=list)
+    status: ExecutionCode = ExecutionCode.ACCEPTED
+    lease_deadline: float = 0.0
+    renew_after: float = 0.0
+    lease_timer: asyncio.TimerHandle | None = None
+    lost: bool = False
     committed: bool = False
+    persisted_length: int = 0
     changed: asyncio.Condition = field(default_factory=asyncio.Condition)
     parts: list[str] = field(default_factory=list)
     size: int = 0
     deadline: float = 0.0
     closed: bool = False
 
+    @property
+    def diagnostics(self) -> ExecutionDiagnostics:
+        return self.graph.diagnostics
+
 
 class Executions:
+    """受理并执行本实例拥有的对话，持久化快照供任意实例读取。"""
+
     def __init__(
         self,
         sessions: Sessions,
@@ -168,52 +208,59 @@ class Executions:
         chat_timing_enabled: bool = False,
     ) -> None:
         self.sessions = sessions
-        self.worker_available = True
+        self.worker_id = uuid4()
+        self.accepting = True
         self.build_configured = build_configured
         self.capacity = concurrency + queue_limit
         self.chat_timing_enabled = chat_timing_enabled
         self.workers = asyncio.Semaphore(concurrency)
         self.submissions = asyncio.Lock()
+        self.submission_waiters = 0
+        self.submission_limit = max(4, min(self.capacity * 2, 32))
         self.tasks: dict[int, asyncio.Task[None]] = {}
         self.body_batches: dict[int, BodyBatch] = {}
         self.thinking: set[int] = set()
 
-    # 重启只中断遗留执行并保留部分正文。上次请求可能已收费，不能自动重放。
-    async def recover(self) -> None:
-        async with self.sessions.begin() as session:
-            await session.exec(
-                update(Execution)
-                .where(col(Execution.status).in_(ACTIVE_CODES))
-                .values(
-                    status=ExecutionCode.INTERRUPTED, usage_status=3, finished_at=func.now(),
-                    finish_reason=FinishReason.WORKER_LOST, attempts=None,
-                )
-            )
-
     async def close(self) -> None:
-        tasks = tuple((task, self.body_batches[execution_id]) for execution_id, task in self.tasks.items())
-        for task, body in tasks:
-            # 避免在数据库提交途中取消。任务退出时刷完尾段，再恢复遗留状态。
-            async with body.changed:
-                if not task.cancelling():
-                    body.closed = True
-                    body.changed.notify()
+        """拒绝新受理，留出宽限期完成当前执行及本实例余下任务的尾段。"""
+        self.accepting = False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SHUTDOWN_GRACE
+        finalize_budget = min(2.0, SHUTDOWN_GRACE / 2)
+        # 已在提交中的请求可完成登记，随后一起进入宽限期。
+        async with self.submissions:
+            tasks = tuple(self.tasks.values())
+        if not tasks:
+            return
+        try:
+            _, pending = await asyncio.wait(tasks, timeout=max(0, deadline - finalize_budget - loop.time()))
+            if not pending:
+                return
+            async with asyncio.timeout_at(deadline):
+                await asyncio.gather(*(
+                    self.interrupt_owned(execution_id, self.body_batches[execution_id], FinishReason.WORKER_LOST)
+                    for execution_id, task in self.tasks.items() if task in pending
+                ), return_exceptions=True)
+        except TimeoutError:
+            logger.warning("execution_shutdown_grace_expired pending=%s", len(self.tasks))
+        finally:
+            # 未能写入的记录保留已确认快照，之后由到期收尾处理。
+            for task in self.tasks.values():
+                if not task.done() and not task.cancelling():
                     task.cancel()
-        await asyncio.gather(*(task for task, _ in tasks), return_exceptions=True)
-        if self.worker_available:
-            await self.recover()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def expire_answers(self) -> None:
-        # AI 的正文及来源都只用于短期恢复。请求标识和账本独立保留，避免清理后重复收费。
+        # AI 的正文及来源只用于短期恢复。请求标识和账本独立保留，避免清理后重复收费。
         cutoff = datetime.now(UTC) - timedelta(days=1)
         batch_size = 500
         for _ in range(20):
-            async with self.sessions.begin() as session:
+            async with short_transaction(self.sessions, "expire_answers") as session:
                 ids = (
                     select(col(Execution.id))
                     .where(
                         col(Execution.finished_at) < cutoff,
-                        # 固定谓词与 0014 的部分索引一致，准备语句也能使用该索引。
+                        # 固定谓词与 0015 的部分索引一致，准备语句也能使用该索引。
                         sql_text("(text <> '' OR cardinality(sources) > 0)"),
                     )
                     .order_by(col(Execution.finished_at), col(Execution.id))
@@ -237,262 +284,428 @@ class Executions:
             if count < batch_size:
                 return
 
-    def require_worker(self) -> None:
-        if not self.worker_available:
-            raise ExecutionRejected(
-                503, "WORKER_UNAVAILABLE", "Chat worker is unavailable."
-            )
+    @asynccontextmanager
+    async def submission_slot(self) -> AsyncIterator[None]:
+        """限制等待受理的请求数和排队时间，查询不占用此锁。"""
+        if not self.accepting or self.submission_waiters >= self.submission_limit:
+            logger.warning("execution_submission_unavailable waiters=%s", self.submission_waiters)
+            raise ExecutionRejected(503, "DEPENDENCY_UNAVAILABLE", "Chat acceptance is unavailable.")
+        self.submission_waiters += 1
+        try:
+            async with asyncio.timeout(0.75):
+                await self.submissions.acquire()
+            try:
+                if not self.accepting:
+                    raise ExecutionRejected(503, "DEPENDENCY_UNAVAILABLE", "Chat acceptance is unavailable.")
+                yield
+            finally:
+                self.submissions.release()
+        finally:
+            self.submission_waiters -= 1
+
+    @staticmethod
+    async def check_acceptance(session: AsyncSession, accept_before: datetime) -> None:
+        # clock_timestamp 按实际时间判断，包含等待咨询锁和读取配置的耗时。
+        if await session.scalar(select(func.clock_timestamp() >= accept_before)):
+            raise ExecutionRejected(409, "ACCEPTANCE_EXPIRED", "Submission expired.")
+
+    @staticmethod
+    def lease_expiry() -> ColumnElement[datetime]:
+        return func.now() + timedelta(seconds=LEASE_SECONDS)
+
+    def renewed_expiry(self) -> ColumnElement[datetime]:
+        # 正文追加和心跳事务可以并发，较早开始的事务不能缩短已确认的数据库租期。
+        return func.greatest(col(Execution.lease_expires_at), self.lease_expiry())
 
     async def submit(self, request: SubmitExecution) -> Snapshot:
-        # 1. 去重比较问题和历史。截止时间可随重试更新，业务输入不能变。
+        """在请求锁内去重并提交租约，随后才调度本实例的任务。"""
         payload = request.model_dump_json(exclude={"request_id", "accept_before"})
         input_hash = hashlib.sha256(payload.encode()).hexdigest()
-        async with self.submissions:
-            self.require_worker()
-            async with self.sessions.begin() as session:
+        loop = asyncio.get_running_loop()
+        async with control_budget("submit"), self.submission_slot():
+            started = loop.time()
+            async with short_transaction(self.sessions, "submit") as session:
+                # 1. 先查已受理记录。过期后的合法重试也必须取到原记录。
                 await lock_submission(session, request.request_id)
-                previous = await self.find(session, request_id=request.request_id)
-                # 先查已受理记录，确保截止后的合法重试仍能找到原执行。
+                previous = (await session.exec(
+                    select(Execution).where(col(Execution.request_id) == request.request_id)
+                )).one_or_none()
                 if previous is not None:
-                    snapshot, saved_hash = previous
-                    # 同一标识绑定一份输入。问题或历史变更时客户端须使用新标识。
-                    if saved_hash != input_hash:
-                        raise ExecutionRejected(
-                            409, "REQUEST_CONFLICT", "Request ID is in use."
-                        )
-                    return snapshot
-                # 2. 截止后禁止首次受理，网站才能确认丢失回包的旧请求不会再开始。
-                if datetime.now(UTC) >= request.accept_before:
-                    raise ExecutionRejected(
-                        409, "ACCEPTANCE_EXPIRED", "Submission expired."
-                    )
+                    if previous.input_hash != input_hash:
+                        raise ExecutionRejected(409, "REQUEST_CONFLICT", "Request ID is in use.")
+                    return self.snapshot(previous)
+
+                # 2. 固定受理时的模型及 Persona。读配置耗时计入同一受理窗口。
+                await self.check_acceptance(session, request.accept_before)
                 configured = await self.build_configured(session)
-                # 模型未配置时拒绝受理，避免给网站留下无法运行的队列记录。
+                await self.check_acceptance(session, request.accept_before)
                 if configured is None:
-                    raise ExecutionRejected(
-                        503, "MODEL_UNAVAILABLE", "Chat is unavailable."
-                    )
-                # 容量耗尽时返回繁忙，避免无限积压已受理的请求。
+                    raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "Chat is unavailable.")
                 if len(self.tasks) >= self.capacity:
                     raise ExecutionRejected(429, "CAPACITY_EXHAUSTED", "Chat is busy.")
                 graph, persona = configured
-                # 3. 固定受理时的 Persona，之后的设置更新只影响新请求。
-                execution = Execution(
-                    request_id=request.request_id,
-                    input_hash=input_hash,
-                    status=ExecutionCode.ACCEPTED,
+                execution_id = await session.scalar(
+                    insert(Execution).values(
+                        request_id=request.request_id,
+                        input_hash=input_hash,
+                        status=ExecutionCode.ACCEPTED,
+                        worker_id=self.worker_id,
+                        lease_expires_at=self.lease_expiry(),
+                    ).returning(col(Execution.id))
                 )
-                session.add(execution)
-                await session.flush()
-                assert execution.id is not None
-                execution_id = execution.id
-            # 4. 受理记录提交后才调度。订阅必须始终能读到对应的持久记录。
+                assert execution_id is not None
+
+            # 3. 只有提交得到确认才允许派发。回包丢失后的重试可按请求编号找到记录。
             timing = ChatTiming(request.request_id, execution_id) if self.chat_timing_enabled else None
-            body = BodyBatch(timing, graph.diagnostics)
+            body = BodyBatch(timing, graph)
             self.body_batches[execution_id] = body
-            task = asyncio.create_task(self.run(execution_id, request, graph, persona, body))
+            task = asyncio.create_task(self.run(execution_id, request, persona, body))
             self.tasks[execution_id] = task
+            self.confirm_lease(execution_id, body, started)
 
             def on_done(finished: asyncio.Task[None]) -> None:
+                if body.lease_timer is not None:
+                    body.lease_timer.cancel()
                 self.tasks.pop(execution_id, None)
                 self.body_batches.pop(execution_id, None)
                 if timing is not None:
                     timing.log_finished(finished.cancelled())
+                if not finished.cancelled() and (error := finished.exception()) is not None:
+                    logger.error("execution_task_exited id=%s type=%s", execution_id, type(error).__name__)
 
             task.add_done_callback(on_done)
         return Snapshot(
-            request_id=request.request_id,
-            execution_id=str(execution_id),
-            status="accepted",
-            text="",
+            request_id=request.request_id, execution_id=str(execution_id), status="accepted", text="",
         )
 
-    async def find(
-        self,
-        session: AsyncSession,
-        *,
-        execution_id: int | None = None,
-        request_id: UUID | None = None,
-    ) -> tuple[Snapshot, str] | None:
-        condition = col(Execution.id) == execution_id
-        if request_id is not None:
-            condition = col(Execution.request_id) == request_id
-        statement = select(col(Execution.id), col(Execution.request_id)).add_columns(
-            col(Execution.status), col(Execution.text), col(Execution.sources), col(Execution.error),
-            col(Execution.input_tokens), col(Execution.output_tokens), col(Execution.usage_status),
-            col(Execution.input_hash),
-        ).where(condition)
-        # add_columns 保留 SQLModel Select 子类，SQLAlchemy 的返回类型仅标注其基类。
-        projection = cast(
-            Select[int, UUID, int, str, list[str], str | None, int | None, int | None, int, str],
-            statement,
-        )
-        row = (await session.exec(projection)).one_or_none()
-        # 缺少记录由查询入口返回 404，查询路径始终不创建执行。
-        if row is None:
-            return None
-        (
-            row_id, row_request_id, status, text, sources, error_code,
-            input_tokens, output_tokens, usage_status, input_hash,
-        ) = row
+    @staticmethod
+    def snapshot(row: Execution) -> Snapshot:
         error = None
-        # 只返回稳定错误码。供应商异常可能包含密钥或会话正文。
-        if error_code:
-            error = ExecutionError(
-                code=error_code,
-                message="Chat could not finish.",
-                request_id=row_request_id,
-            )
+        if row.error:
+            error = ExecutionError(code=row.error, message="Chat could not finish.", request_id=row.request_id)
         return Snapshot(
-            execution_id=str(row_id),
-            request_id=row_request_id,
-            status=cast(ExecutionStatus, ExecutionCode(status).name.lower()),
-            text=text,
-            sources=sources,
+            execution_id=str(row.id),
+            request_id=row.request_id,
+            status=cast(ExecutionStatus, ExecutionCode(row.status).name.lower()),
+            text=row.text,
+            sources=row.sources,
             error=error,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            usage_status=usage_status,
-        ), input_hash
+            input_tokens=row.input_tokens,
+            output_tokens=row.output_tokens,
+            usage_status=row.usage_status,
+        )
 
-    async def get(
-        self,
-        execution_id: int | None = None,
-        *,
-        request_id: UUID | None = None,
-    ) -> Snapshot:
-        self.require_worker()
-        if request_id is None:
-            # SSE 按执行编号读取已提交快照。只有活动记录找不到本地任务时才与受理互斥复查。
-            async with self.sessions() as session:
-                result = await self.find(session, execution_id=execution_id)
-            if result is None:
+    async def get(self, execution_id: int) -> Snapshot:
+        """按主键只读取已提交快照，供普通查询与 SSE 订阅使用。"""
+        async with control_budget("get"), short_transaction(self.sessions, "get") as session:
+            row = await session.get(Execution, execution_id)
+            if row is None:
                 raise ExecutionRejected(404, "EXECUTION_NOT_FOUND", "Execution not found.")
-            snapshot, _ = result
-            if snapshot.status not in ACTIVE or int(snapshot.execution_id) in self.tasks:
-                return snapshot
-        async with self.submissions, self.sessions.begin() as session:
-            self.require_worker()
-            if request_id is not None:
-                await lock_submission(session, request_id)
-            result = await self.find(
-                session, execution_id=execution_id, request_id=request_id
-            )
-            # 短暂断库可能让终态保存失败。任务退出后，重连可原子恢复这条记录。
-            if result is not None:
-                snapshot, _ = result
-                if (
-                    snapshot.status in ACTIVE
-                    and int(snapshot.execution_id) not in self.tasks
-                ):
-                    recovered = await session.scalar(
-                        update(Execution)
-                        .where(
-                            col(Execution.id) == int(snapshot.execution_id),
-                            col(Execution.status).in_(ACTIVE_CODES),
-                        )
-                        .values(
-                            status=ExecutionCode.INTERRUPTED, usage_status=3, finished_at=func.now(),
-                            finish_reason=FinishReason.WORKER_LOST, attempts=None,
-                        )
-                        .returning(col(Execution.id))
-                    )
-                    if recovered is not None:
-                        snapshot.status = "interrupted"
-                        snapshot.usage_status = 3
-                    else:
-                        result = await self.find(
-                            session, execution_id=int(snapshot.execution_id)
-                        )
-        # 订阅只读取已受理执行，缺少记录时直接拒绝。
-        if result is None:
-            raise ExecutionRejected(404, "EXECUTION_NOT_FOUND", "Execution not found.")
-        return result[0]
+            return self.snapshot(row)
 
-    # 只允许活动执行进入终态。迟到的停止或失败不能覆盖已有结果。
-    async def finish(
-        self, execution_id: int, status: ExecutionCode, reason: FinishReason,
-        error: str | None = None, graph: ConfiguredChat | None = None,
-        *, diagnostics: ExecutionDiagnostics | None = None,
+    async def get_by_request(self, request_id: UUID, accept_before: datetime | None = None) -> Snapshot:
+        """在主库受理锁内读取执行。负查可按同一数据库时钟确认受理窗口结束。"""
+        async with control_budget("get_by_request"), short_transaction(self.sessions, "get_by_request") as session:
+            await lock_submission(session, request_id)
+            result = (await session.exec(select(Execution, self.lease_expired()).where(
+                col(Execution.request_id) == request_id,
+            ))).one_or_none()
+            if result is not None:
+                row, expired = result
+                if row.status in ACTIVE_CODES and expired:
+                    row = await self.settle_orphan(session, row)
+                return self.snapshot(row)
+            if accept_before is not None:
+                await self.check_acceptance(session, accept_before)
+            raise ExecutionRejected(404, "EXECUTION_NOT_FOUND", "Execution not found.")
+
+    @staticmethod
+    def lease_expired() -> ColumnElement[bool]:
+        return col(Execution.lease_expires_at) <= func.now()
+
+    @staticmethod
+    def active_status() -> ColumnElement[bool]:
+        # 与部分索引使用同一固定谓词，PostgreSQL 通用计划也能识别。
+        return col(Execution.status).in_((literal_column("0"), literal_column("1")))
+
+    def owned_lease(self) -> tuple[ColumnElement[bool], ...]:
+        # now() 固定在事务开始。锁等待后也要拒绝恰好到期的写入。
+        return (
+            col(Execution.worker_id) == self.worker_id,
+            col(Execution.lease_expires_at) > func.now(),
+            col(Execution.lease_expires_at) > func.clock_timestamp(),
+        )
+
+    def owned_execution(self, execution_id: int, status: ExecutionCode) -> tuple[ColumnElement[bool], ...]:
+        return (col(Execution.id) == execution_id, col(Execution.status) == status, *self.owned_lease())
+
+    @staticmethod
+    def orphan_values() -> dict[str, object]:
+        return {
+            "status": ExecutionCode.INTERRUPTED,
+            "error": "WORKER_LOST",
+            "finish_reason": FinishReason.WORKER_LOST,
+            "finished_at": func.now(),
+            "worker_id": None,
+            "lease_expires_at": None,
+            # 只结束仍待汇总的记账状态，已有 Token 和诊断原样保留。
+            "usage_status": case((col(Execution.usage_status) == 0, 3), else_=col(Execution.usage_status)),
+        }
+
+    async def settle_orphan(self, session: AsyncSession, row: Execution) -> Execution:
+        """仅收尾租约已过期的活动记录，竞争失败时重新读取持久化结果。"""
+        updated = (await session.exec(
+            update(Execution)
+            .where(col(Execution.id) == row.id, self.active_status(), self.lease_expired())
+            .values(**self.orphan_values())
+            .returning(Execution)
+            .execution_options(populate_existing=True, synchronize_session=False)
+        )).scalars().one_or_none()
+        if updated is not None:
+            return updated
+        await session.refresh(row)
+        return row
+
+    async def sweep_expired(self) -> None:
+        """低频分批中断已过期执行，其他实例持锁的记录留给后续循环。"""
+        while True:
+            await asyncio.sleep(SWEEP_INTERVAL)
+            try:
+                async with short_transaction(self.sessions, "sweep_expired") as session:
+                    ids = (
+                        select(col(Execution.id))
+                        .where(self.active_status(), self.lease_expired())
+                        .order_by(col(Execution.lease_expires_at), col(Execution.id))
+                        .limit(SWEEP_BATCH_SIZE)
+                        .with_for_update(skip_locked=True)
+                    )
+                    interrupted = (await session.exec(
+                        update(Execution).where(col(Execution.id).in_(ids))
+                        .values(**self.orphan_values()).returning(col(Execution.id))
+                    )).scalars().all()
+                if interrupted:
+                    logger.info("execution_orphan_sweep interrupted=%s", len(interrupted))
+            except (SQLAlchemyError, TimeoutError) as error:
+                database_unavailable("sweep_expired", error)
+
+    def confirm_lease(self, execution_id: int, body: BodyBatch, started: float) -> None:
+        """只以已确认事务的发起时刻推算本地租约，排除借池、SQL 及提交耗时。"""
+        if body.lost or body.status not in ACTIVE_CODES:
+            return
+        loop = asyncio.get_running_loop()
+        if body.lease_deadline and loop.time() >= body.lease_deadline:
+            self.lose_ownership(execution_id, body, "lease_confirmation_late")
+            return
+        deadline = started + LEASE_SECONDS - LEASE_MARGIN
+        if deadline <= body.lease_deadline:
+            return
+        body.lease_deadline = deadline
+        body.renew_after = started + RENEW_INTERVAL
+        body.diagnostics.dispatch_deadline = body.lease_deadline
+        if body.lease_timer is not None:
+            body.lease_timer.cancel()
+        body.lease_timer = loop.call_at(
+            body.lease_deadline, self.lose_ownership, execution_id, body, "local_deadline",
+        )
+
+    def lose_ownership(self, execution_id: int, body: BodyBatch, reason: str) -> None:
+        if body.lost or body.status not in ACTIVE_CODES:
+            return
+        body.lost = True
+        body.closed = True
+        body.diagnostics.dispatch_allowed.clear()
+        logger.warning("execution_ownership_lost id=%s reason=%s", execution_id, reason)
+        task = self.tasks.get(execution_id)
+        if task is not None and task is not asyncio.current_task() and not task.cancelling():
+            task.cancel()
+
+    async def keep_leases(self) -> None:
+        """合批续租待续的队列和运行任务。闲置时不会借用数据库连接。"""
+        loop = asyncio.get_running_loop()
+        delay = RENEW_INTERVAL
+        retry_delay = 1.0
+        execution_ids = bindparam("execution_ids", type_=ARRAY(BigInteger()))
+        while True:
+            await asyncio.sleep(delay)
+            delay = RENEW_INTERVAL
+            started = loop.time()
+            due = {
+                execution_id: self.body_batches[execution_id]
+                for execution_id in self.tasks
+                if not self.body_batches[execution_id].lost
+                and self.body_batches[execution_id].status in ACTIVE_CODES
+                and self.body_batches[execution_id].renew_after <= started < self.body_batches[execution_id].lease_deadline
+            }
+            if not due:
+                retry_delay = 1.0
+                continue
+            try:
+                async with short_transaction(self.sessions, "renew_leases") as session:
+                    renewed = set((await session.exec(
+                        update(Execution)
+                        .where(col(Execution.id) == any_(execution_ids), self.active_status(), *self.owned_lease())
+                        .values(lease_expires_at=self.renewed_expiry())
+                        .returning(col(Execution.id)),
+                        params={"execution_ids": list(due)},
+                    )).scalars().all())
+            except (SQLAlchemyError, TimeoutError) as error:
+                logger.warning("execution_lease_renew_failed count=%s type=%s", len(due), type(error).__name__)
+                # 本地逐任务截止计时器独立于数据库重试，即使续租卡住也会停上游。
+                delay = uniform(retry_delay / 2, retry_delay)
+                retry_delay = min(5, retry_delay * 2)
+                continue
+            retry_delay = 1.0
+            for execution_id, body in due.items():
+                if execution_id in renewed:
+                    self.confirm_lease(execution_id, body, started)
+                else:
+                    # 终态提交同时会从续租结果消失。等本地终态发布后再判断。
+                    async with body.changed:
+                        self.lose_ownership(execution_id, body, "renew_rejected")
+
+    async def finish_owned(
+        self, execution_id: int, body: BodyBatch, status: ExecutionCode, reason: FinishReason,
+        error: str | None = None,
     ) -> bool:
-        trace = graph.diagnostics if graph is not None else diagnostics
-        attempts = trace.snapshot() if trace is not None else []
+        """以调用方持有正文锁时的状态完成执行，原子释放数据库租约。"""
+        if body.lost or body.status not in ACTIVE_CODES:
+            return False
+        graph = body.graph
         statement = (
             update(Execution)
-            .where(
-                col(Execution.id) == execution_id,
-                col(Execution.status).in_(ACTIVE_CODES),
-            )
+            .where(*self.owned_execution(execution_id, body.status))
             .values(
                 status=status,
                 error=error,
                 finish_reason=reason,
-                attempts=attempts,
-                input_tokens=graph.input_tokens if graph else None,
-                output_tokens=graph.output_tokens if graph else None,
-                usage_status=graph.usage_status if graph else 3,
+                attempts=body.diagnostics.snapshot(),
+                input_tokens=graph.input_tokens,
+                output_tokens=graph.output_tokens,
+                usage_status=graph.usage_status,
                 finished_at=func.now(),
+                worker_id=None,
+                lease_expires_at=None,
             )
         )
-        if status == ExecutionCode.COMPLETED and graph is not None:
-            # 完成状态、裁剪后的来源与重编号正文必须由同一次提交对外可见。
+        if status == ExecutionCode.COMPLETED:
+            # 同一笔租约内的提交发布完成状态、重编号正文和裁剪后的来源。
             statement = statement.values(sources=graph.sources)
             if graph.final_text is not None:
                 statement = statement.values(text=graph.final_text)
-        async with self.sessions.begin() as session:
+        async with short_transaction(self.sessions, "finish") as session:
             updated = await session.scalar(statement.returning(col(Execution.id)))
-            return updated is not None
+        if updated is None:
+            self.lose_ownership(execution_id, body, "finish_rejected")
+            return False
+        body.status = status
+        return True
+
+    async def interrupt_owned(self, execution_id: int, body: BodyBatch, reason: FinishReason) -> None:
+        """暂停新派发，依次提交末段和中断，再取消本实例的上游。"""
+        async with body.changed:
+            if body.lost or body.status not in ACTIVE_CODES:
+                return
+            body.diagnostics.dispatch_allowed.clear()
+            try:
+                if await self.flush_body(execution_id, body) and await self.finish_owned(
+                    execution_id, body, ExecutionCode.INTERRUPTED, reason,
+                    "WORKER_LOST" if reason == FinishReason.WORKER_LOST else None,
+                ):
+                    body.closed = True
+                    body.changed.notify()
+                    task = self.tasks.get(execution_id)
+                    if task is not None and not task.cancelling():
+                        task.cancel()
+            except (SQLAlchemyError, TimeoutError, asyncio.CancelledError):
+                # 中断结果可能已经提交，不能在结果未知时恢复派发。
+                self.lose_ownership(execution_id, body, "stop_unconfirmed")
+                raise
+            finally:
+                if not body.lost and body.status in ACTIVE_CODES:
+                    body.diagnostics.dispatch_allowed.set()
 
     async def stop(self, execution_id: int) -> Snapshot:
-        self.require_worker()
-        body = self.body_batches.get(execution_id)
-        if body is None:
-            await self.finish(execution_id, ExecutionCode.INTERRUPTED, FinishReason.USER_STOPPED)
-        else:
-            # 序列化正文追加与停止。中断提交前保存已接收的正文，终态后不再追加。
-            async with body.changed:
-                # 停止事务进行期间允许当前上游读取返回，但拦住下一次模型调用。
-                body.diagnostics.dispatch_allowed.clear()
-                try:
-                    await self.flush_body(execution_id, body)
-                    if await self.finish(
-                        execution_id, ExecutionCode.INTERRUPTED, FinishReason.USER_STOPPED,
-                        diagnostics=body.diagnostics,
-                    ):
-                        body.closed = True
-                        task = self.tasks.get(execution_id)
-                        if task is not None:
-                            task.cancel()
-                finally:
-                    body.diagnostics.dispatch_allowed.set()
-        return await self.get(execution_id)
+        """停止本实例活动执行或收尾已过期记录，其他实例的活租约返回 503。"""
+        async with control_budget("stop"):
+            body = self.body_batches.get(execution_id)
+            if body is not None:
+                await self.interrupt_owned(execution_id, body, FinishReason.USER_STOPPED)
+            async with short_transaction(self.sessions, "stop") as session:
+                result = (await session.exec(select(Execution, self.lease_expired()).where(
+                    col(Execution.id) == execution_id,
+                ))).one_or_none()
+                if result is None:
+                    raise ExecutionRejected(404, "EXECUTION_NOT_FOUND", "Execution not found.")
+                row, expired = result
+                if row.status in ACTIVE_CODES and expired:
+                    row = await self.settle_orphan(session, row)
+                if row.status in ACTIVE_CODES:
+                    raise ExecutionRejected(503, "DEPENDENCY_UNAVAILABLE", "Chat owner is unavailable for stop.")
+                return self.snapshot(row)
 
     async def flush_body(self, execution_id: int, body: BodyBatch) -> bool:
+        """在正文锁内追加一批字符，提交结果未知时先读回长度再决定是否重试。"""
+        if body.lost or body.status not in ACTIVE_CODES:
+            return False
         if not body.parts:
             return True
         text = "".join(body.parts)
         visible = bool(text.strip())
+        expected = body.persisted_length
+        appended = expected + len(text)
         statement = (
             update(Execution)
-            .where(col(Execution.id) == execution_id, col(Execution.status) == ExecutionCode.RUNNING)
-            .values(text=col(Execution.text) + text)
+            .where(
+                *self.owned_execution(execution_id, ExecutionCode.RUNNING),
+                func.char_length(col(Execution.text)) == expected,
+            )
+            .values(text=col(Execution.text) + text, lease_expires_at=self.renewed_expiry())
+            .returning(col(Execution.id))
         )
         if visible and not body.committed:
             # 首段可见正文与本轮来源一起提交，中断和重连读取同一份已保存结果。
             statement = statement.values(is_body_committed=True, sources=body.sources)
-        async with self.sessions.begin() as session:
-            saved = await session.scalar(statement.returning(col(Execution.id)))
+        loop = asyncio.get_running_loop()
+        saved = False
+        started = loop.time()
+        try:
+            async with asyncio.timeout_at(min(body.lease_deadline, started + CONTROL_TIMEOUT)):
+                for attempt in range(2):
+                    started = loop.time()
+                    try:
+                        async with short_transaction(self.sessions, "flush_body", seconds=2.5) as session:
+                            updated = await session.scalar(statement)
+                        saved = updated is not None
+                        break
+                    except (SQLAlchemyError, TimeoutError) as error:
+                        logger.warning("execution_flush_unconfirmed id=%s type=%s", execution_id, type(error).__name__)
+                        # 锁行读回等前一笔事务提交或回滚。长度按数据库字符数计算，与 SSE 的 UTF-16 无关。
+                        async with short_transaction(self.sessions, "confirm_body") as session:
+                            length = await session.scalar(
+                                select(func.char_length(col(Execution.text)))
+                                .where(*self.owned_execution(execution_id, ExecutionCode.RUNNING))
+                                .with_for_update()
+                            )
+                        if length == appended:
+                            saved = True
+                            break
+                        if length != expected or attempt == 1:
+                            break
+        except (SQLAlchemyError, TimeoutError) as error:
+            logger.warning("execution_flush_confirmation_failed id=%s type=%s", execution_id, type(error).__name__)
+        if not saved:
+            self.lose_ownership(execution_id, body, "flush_rejected_or_unconfirmed")
+            return False
+        self.confirm_lease(execution_id, body, started)
+        body.persisted_length = appended
         body.parts.clear()
         body.size = 0
-        body.deadline = asyncio.get_running_loop().time() + BODY_FLUSH_INTERVAL
-        if saved is None:
-            body.closed = True
-            return False
+        body.deadline = loop.time() + BODY_FLUSH_INTERVAL
         body.committed = body.committed or visible
         timing = body.timing
         if timing is not None and timing.first_body_committed_ms is None and visible:
             timing.first_body_committed_ms = timing.elapsed_ms()
-        return True
+        return not body.lost
 
     async def flush_body_on_deadline(self, execution_id: int, body: BodyBatch) -> None:
         loop = asyncio.get_running_loop()
@@ -554,7 +767,10 @@ class Executions:
                 async with body.changed:
                     body.closed = True
                     body.changed.notify()
-                    await self.flush_body(execution_id, body)
+                    # 停止入口负责提交尾段，失权或强制取消时保留最后一次已确认快照。
+                    task = asyncio.current_task()
+                    if task is not None and not task.cancelling():
+                        await self.flush_body(execution_id, body)
         if stream_error is not None:
             raise stream_error
 
@@ -562,7 +778,6 @@ class Executions:
         self,
         execution_id: int,
         request: SubmitExecution,
-        graph: ConfiguredChat,
         persona: str,
         body: BodyBatch,
     ) -> None:
@@ -572,45 +787,35 @@ class Executions:
             async with self.workers:
                 if timing is not None:
                     timing.slot_acquired_ms = timing.elapsed_ms()
-                async with self.sessions.begin() as session:
-                    started = await session.scalar(
-                        update(Execution)
-                        .where(
-                            col(Execution.id) == execution_id,
-                            col(Execution.status) == ExecutionCode.ACCEPTED,
-                        )
-                        .values(status=ExecutionCode.RUNNING)
-                        .returning(col(Execution.id))
-                    )
-                    # 排队期间已停止时跳过生成，避免中断后开始收费。
-                    if started is None:
+                async with body.changed:
+                    if body.lost or body.status != ExecutionCode.ACCEPTED:
                         return
+                    async with short_transaction(self.sessions, "start") as session:
+                        started = await session.scalar(
+                            update(Execution)
+                            .where(*self.owned_execution(execution_id, ExecutionCode.ACCEPTED))
+                            .values(status=ExecutionCode.RUNNING)
+                            .returning(col(Execution.id))
+                        )
+                    if started is None:
+                        self.lose_ownership(execution_id, body, "start_rejected")
+                        return
+                    body.status = ExecutionCode.RUNNING
                 if timing is not None:
                     timing.running_committed_ms = timing.elapsed_ms()
                 # 2. 首块立即保存，后续合批；订阅者只读取已提交的正文。
-                await self.stream_body(execution_id, request, graph, persona, body)
+                await self.stream_body(execution_id, request, body.graph, persona, body)
                 # 3. 全部正文保存后，原子提交完成状态与对齐后的引用。
-                if not body.committed:
-                    await self.finish(
-                        execution_id, ExecutionCode.FAILED, FinishReason.EMPTY_BODY,
-                        "MODEL_UNAVAILABLE", graph,
-                    )
-                    return
-                await self.finish(
-                    execution_id, ExecutionCode.COMPLETED, FinishReason.COMPLETED,
-                    graph=graph,
-                )
-        except ExecutionRejected as error:
-            reason = body.diagnostics.finish_reason
-            if reason is None:
-                reason = (FinishReason.STREAM_INTERRUPTED
-                          if body.committed and error.code == "MODEL_STREAM_INTERRUPTED"
-                          else FinishReason.INTERNAL_ERROR)
-            if reason == FinishReason.STREAM_INTERRUPTED and not body.committed:
-                reason = FinishReason.UNAVAILABLE
-            await self.finish(
-                execution_id, ExecutionCode.FAILED, reason, error.code, graph,
-            )
+                async with body.changed:
+                    if body.committed:
+                        await self.finish_owned(execution_id, body, ExecutionCode.COMPLETED, FinishReason.COMPLETED)
+                    else:
+                        await self.finish_owned(
+                            execution_id, body, ExecutionCode.FAILED, FinishReason.EMPTY_BODY, "MODEL_UNAVAILABLE",
+                        )
+        except (SQLAlchemyError, TimeoutError) as error:
+            database_unavailable("run", error)
+            self.lose_ownership(execution_id, body, "transition_unconfirmed")
         except Exception as error:  # noqa: BLE001 - 任务边界统一脱敏
             # 只记录异常类型链，区分 DNS 超时和传输失败，避免输出密钥、请求体或供应商响应。
             cause = error.__cause__
@@ -624,15 +829,25 @@ class Executions:
                 type(error).__name__,
                 " -> ".join(causes) or "-",
             )
-            try:
-                await self.finish(
-                    execution_id, ExecutionCode.FAILED,
-                    (body.diagnostics.finish_reason or FinishReason.UNAVAILABLE)
-                    if isinstance(error, APIError) else FinishReason.INTERNAL_ERROR,
-                    "EXECUTION_FAILED", graph,
+            reason = FinishReason.INTERNAL_ERROR
+            error_code = "EXECUTION_FAILED"
+            if isinstance(error, ExecutionRejected):
+                error_code = error.code
+                reason = body.diagnostics.finish_reason or (
+                    FinishReason.STREAM_INTERRUPTED
+                    if body.committed and error_code == "MODEL_STREAM_INTERRUPTED"
+                    else FinishReason.INTERNAL_ERROR
                 )
-            except SQLAlchemyError:
-                logger.error("could not persist execution failure id=%s", execution_id)
+                if reason == FinishReason.STREAM_INTERRUPTED and not body.committed:
+                    reason = FinishReason.UNAVAILABLE
+            elif isinstance(error, APIError):
+                reason = body.diagnostics.finish_reason or FinishReason.UNAVAILABLE
+            try:
+                async with body.changed:
+                    await self.finish_owned(execution_id, body, ExecutionCode.FAILED, reason, error_code)
+            except (SQLAlchemyError, TimeoutError) as finish_error:
+                database_unavailable("finish_failure", finish_error)
+                self.lose_ownership(execution_id, body, "failure_unconfirmed")
         finally:
             self.thinking.discard(execution_id)
 
@@ -655,20 +870,40 @@ class Executions:
         phase: ProgressPhase | None = None
         snapshot = initial
         execution_id = int(initial.execution_id)
+        loop = asyncio.get_running_loop()
+        retry_deadline: float | None = None
+        delay = 0.25
         while snapshot.status in ACTIVE:
             if not snapshot.text and phase != 'thinking':
                 observed = self.progress_phase(snapshot)
                 if observed != phase:
                     yield "progress", Progress(phase=observed)
                     phase = observed
-            await asyncio.sleep(0.25)
-            snapshot = await self.get(execution_id)
+            await asyncio.sleep(delay)
+            deadline = retry_deadline if retry_deadline is not None else loop.time() + SSE_FAILURE_BUDGET
+            try:
+                async with asyncio.timeout_at(deadline):
+                    snapshot = await self.get(execution_id)
+            except ExecutionRejected as error:
+                if error.status != 503:
+                    return
+                retry_deadline = deadline
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    logger.warning("execution_sse_poll_budget_expired id=%s", execution_id)
+                    return
+                delay = min(delay * 2, 1.25, remaining)
+                continue
+            except TimeoutError:
+                logger.warning("execution_sse_poll_budget_expired id=%s", execution_id)
+                return
+            retry_deadline = None
+            delay = 0.25
             if snapshot.status == "completed" and (
                 snapshot.sources != previous_sources or not snapshot.text.startswith(previous)
             ):
                 # 引用变化可能改写已发正文，交给终态快照同时替换正文与来源。
                 break
-            # 来源与正文来自同一次已提交读取，先发来源，浏览器才能解析下一段的脚注。
             if snapshot.sources != previous_sources:
                 yield "sources", Sources(sources=snapshot.sources)
                 previous_sources = snapshot.sources

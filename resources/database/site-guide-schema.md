@@ -205,7 +205,7 @@ COMMENT ON TABLE prompt_version IS '不可覆盖的 Prompt 正文版本，可被
 
 ### model_execution
 
-Python 保存执行状态和用于断线恢复的临时正文。Alembic `0014` 增加 `sources`，存量执行默认为空数组。当前轮的公开文档 Slug 随首段可见正文提交。终态正文和来源保留一天，到期一起清空。正式问答统一由网站持久化。
+Python 保存执行状态和用于断线恢复的临时正文。Alembic `0014` 增加活动执行的进程所有权和租约，`0015` 增加 `sources`，存量执行默认为空数组。当前轮的公开文档 Slug 随首段可见正文提交。终态正文和来源保留一天，到期一起清空。正式问答统一由网站持久化。
 
 ```sql
 CREATE TABLE model_execution (

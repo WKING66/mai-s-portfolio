@@ -180,7 +180,9 @@ class ConfiguredChat:
         evidence = []
         request_id = state.get("request_id")
         if self.knowledge is not None:
-            evidence = await self.knowledge.evidence(self.routing, state["question"], request_id)
+            evidence = await self.knowledge.evidence(
+                self.routing, state["question"], request_id, before_dispatch=self.diagnostics.wait_for_dispatch,
+            )
         started = monotonic()
         outcome = "interrupted"
         try:
