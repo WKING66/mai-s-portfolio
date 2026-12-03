@@ -86,3 +86,69 @@ def test_migration_backfills_history_and_preserves_diagnostics_on_rollback() -> 
             assert rows == [(1, 0, True, None), (2**62 + 11, 10, True, [])]
         finally:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+@pytest.mark.skipif(not TEST_DATABASE, reason="Requires isolated PostgreSQL.")
+@pytest.mark.parametrize("prior_revision", [None, "0013"])
+def test_execution_lease_migration_from_empty_or_0013(prior_revision: str | None) -> None:
+    assert TEST_DATABASE
+    schema = f"execution_lease_{uuid4().hex}"
+    env = {
+        **os.environ,
+        "DATABASE_URL": TEST_DATABASE,
+        "AI_DB_SCHEMA": schema,
+        "AI_SERVER_TOKEN": "migration-test-only-aaaaaaaaaaaaaaaa",
+    }
+
+    def upgrade(revision: str) -> None:
+        subprocess.run(
+            [sys.executable, "-m", "alembic", "upgrade", revision],
+            cwd=Path(__file__).resolve().parents[1], env=env, check=True, timeout=90,
+        )
+
+    with Connection.connect(TEST_DATABASE, autocommit=True) as connection:
+        connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        try:
+            if prior_revision is not None:
+                upgrade(prior_revision)
+                connection.execute("""
+                    INSERT INTO model_execution (
+                        request_id, input_hash, status, text, input_tokens, output_tokens,
+                        usage_status, finish_reason, finished_at, is_body_committed, attempts
+                    )
+                    VALUES (%s, 'fixture', 1, '尾段🙂', 12, NULL, 2, NULL, NULL, true, NULL),
+                           (%s, 'fixture', 2, '终态', 5, 4, 1, 1, now(), true, '[]')
+                """, (uuid4(), uuid4()))
+            upgrade("0014")
+            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0014",)
+            rows = connection.execute("""
+                SELECT status, error, finish_reason, text, usage_status, input_tokens, output_tokens,
+                       worker_id, lease_expires_at, attempts
+                FROM model_execution ORDER BY id
+            """).fetchall()
+            if prior_revision is not None:
+                assert rows == [
+                    (4, "WORKER_LOST", 10, "尾段🙂", 2, 12, None, None, None, None),
+                    (2, None, 1, "终态", 1, 5, 4, None, None, []),
+                ]
+            else:
+                assert rows == []
+            with pytest.raises(CheckViolation, match="ck_execution_owner"):
+                connection.execute(
+                    "INSERT INTO model_execution (request_id, input_hash) VALUES (%s, 'fixture')", (uuid4(),),
+                )
+            with pytest.raises(CheckViolation, match="ck_execution_owner"):
+                connection.execute("""
+                    INSERT INTO model_execution (request_id, input_hash, status, finish_reason, finished_at, worker_id)
+                    VALUES (%s, 'fixture', 4, 10, now(), %s)
+                """, (uuid4(), uuid4()))
+            connection.execute("SET enable_seqscan TO off")
+            plan = connection.execute("""
+                EXPLAIN (COSTS OFF)
+                SELECT id FROM model_execution WHERE status IN (0, 1) AND lease_expires_at <= now()
+                ORDER BY lease_expires_at, id LIMIT 100 FOR UPDATE SKIP LOCKED
+            """).fetchall()
+            assert any("model_execution_active_lease_idx" in step for (step,) in plan)
+        finally:
+            connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

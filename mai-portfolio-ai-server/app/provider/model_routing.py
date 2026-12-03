@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from time import monotonic
@@ -191,7 +191,7 @@ class ModelRouting:
             )
             model.track_thinking(on_thinking)
             for attempt_number in range(1, MAX_ATTEMPTS + 1):
-                await diagnostics.dispatch_allowed.wait()
+                await diagnostics.wait_for_dispatch()
                 diagnostics.start(candidate.model_id, candidate.model_revision)
                 probe = (
                     ModelAttemptTiming(timing, candidate.model_id, attempt_number)
@@ -335,11 +335,14 @@ class ModelRouting:
             raise InvalidEmbedding("No available embedding space has configured dimensions.")
         return options
 
-    async def embed(self, candidates: list[Candidate], text: str) -> EmbeddingResult:
-        return (await self.embed_batch(candidates, [text]))[0]
+    async def embed(
+        self, candidates: list[Candidate], text: str, *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    ) -> EmbeddingResult:
+        return (await self.embed_batch(candidates, [text], before_dispatch=before_dispatch))[0]
 
     async def embed_batch(
-        self, candidates: list[Candidate], texts: list[str],
+        self, candidates: list[Candidate], texts: list[str], *,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> list[EmbeddingResult]:
         for candidate, space in self.embedding_options(candidates):
             model = AsyncOpenAI(
@@ -356,6 +359,8 @@ class ModelRouting:
                     reraise=True,
                 ):
                     with attempt:
+                        if before_dispatch is not None:
+                            await before_dispatch()
                         async with asyncio.timeout(MODEL_RESPONSE_TIMEOUT):
                             response = await model.embeddings.create(
                                 model=candidate.model_key, input=texts,
