@@ -60,6 +60,8 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
     database_url = TEST_DATABASE
     if exit_path != "deadline":
         monkeypatch.setattr("app.service.execution.BODY_FLUSH_INTERVAL", 10.0)
+    if exit_path == "shutdown":
+        monkeypatch.setattr("app.service.execution.SHUTDOWN_GRACE", 0.8)
 
     async def check() -> None:
         engine = create_database(database_url, os.getenv("AI_TEST_DB_SCHEMA", "site_guide_test"))
@@ -75,7 +77,7 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
 
         async def chunks() -> AsyncGenerator[str]:
             yield ""
-            yield "首"
+            yield "首😀"
             reached_first.set()
             await release_first.wait()
             yield partial
@@ -105,7 +107,8 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                     execution_id = int(snapshot.execution_id)
                     try:
                         await reached_first.wait()
-                        assert (await service.get(execution_id)).text == "首"
+                        first = await service.get(execution_id)
+                        assert first.text == "首😀"
                         async with sessions() as session:
                             active = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
                             assert active.is_body_committed is True
@@ -115,22 +118,29 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                         if exit_path == "deadline":
                             # 上游停在事件门，定时刷库不依赖下一块到达。
                             async with asyncio.timeout(3):
-                                while (await service.get(execution_id)).text == "首":
+                                while (await service.get(execution_id)).text == first.text:
                                     await asyncio.sleep(0.01)
-                            assert (await service.get(execution_id)).text == "首" + partial
+                            assert (await service.get(execution_id)).text == first.text + partial
+                            subscriber = service.events(first)
+                            try:
+                                assert (await anext(subscriber))[0] == "snapshot"
+                                kind, delta = await anext(subscriber)
+                                assert kind == "delta" and delta.offset == 3 and delta.text == partial
+                            finally:
+                                await subscriber.aclose()
                             assert not reached_threshold.is_set()
                         else:
-                            assert (await service.get(execution_id)).text == "首"
+                            assert (await service.get(execution_id)).text == first.text
                         release_partial.set()
                         await reached_threshold.wait()
                         if exit_path != "deadline":
-                            assert (await service.get(execution_id)).text == "首" + partial + "a"
+                            assert (await service.get(execution_id)).text == first.text + partial + "a"
                         release_threshold.set()
                         await reached_tail.wait()
                         if exit_path == "stop":
                             stopped = await service.stop(execution_id)
                             assert stopped.status == "interrupted"
-                            assert stopped.text == "首" + partial + "a尾"
+                            assert stopped.text == first.text + partial + "a尾"
                         elif exit_path == "shutdown":
                             await service.close()
                         elif exit_path == "race":
@@ -143,7 +153,7 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             release_tail.set()
                             await service.tasks[execution_id]
                         terminal = await service.get(execution_id)
-                        assert terminal.text == "首" + partial + "a尾"
+                        assert terminal.text == first.text + partial + "a尾"
                         if exit_path == "failure":
                             assert terminal.status == "failed"
                             assert terminal.error is not None
@@ -165,11 +175,10 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                         if exit_path == "race" and terminal.status == "interrupted":
                             expected_reason = FinishReason.USER_STOPPED
                         assert row.finish_reason == expected_reason
-                        if exit_path == "shutdown":
-                            assert row.attempts is None
-                        elif exit_path == "stop":
+                        assert row.worker_id is None and row.lease_expires_at is None
+                        if exit_path in ("stop", "shutdown"):
                             assert row.attempts is not None and row.attempts[0]["outcome"] == 13
-                        assert not await service.finish(execution_id, ExecutionCode.INTERRUPTED, FinishReason.USER_STOPPED)
+                        assert await service.stop(execution_id) == terminal
                     finally:
                         await service.close()
         finally:
@@ -196,7 +205,7 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
         try:
             async with sessions.begin() as session:
                 await lock_submission(session, request_id)
-                lookup = asyncio.create_task(service.get(request_id=request_id))
+                lookup = asyncio.create_task(service.get_by_request(request_id))
                 # 并发负查必须等受理事务结束，不能在未提交时报告不存在。
                 done, _ = await asyncio.wait({lookup}, timeout=0.1)
                 assert not done
@@ -205,6 +214,8 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
                     status=ExecutionCode.RUNNING,
                     text="partial answer",
                     input_hash="fixture",
+                    worker_id=uuid4(),
+                    lease_expires_at=datetime.now(UTC) - timedelta(seconds=1),
                 )
                 session.add(execution)
                 await session.flush()
@@ -232,7 +243,7 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
                     )
                 )
             await service.expire_answers()
-            expired = await service.get(request_id=request_id)
+            expired = await service.get_by_request(request_id)
             assert expired.execution_id == str(execution_id)
             assert expired.text == ""
             assert expired.status == "completed"
@@ -242,18 +253,30 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
                 expired_row = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
                 assert expired_row.finish_reason == FinishReason.COMPLETED
                 assert expired_row.is_body_committed is True and expired_row.attempts == []
-            # 无所属任务、尚未派发的执行也可以显式停止，保留已知零次尝试。
+            # 无本地任务的活租约不能被其他实例停止。
             async with sessions.begin() as session:
-                pending = Execution(request_id=pending_request_id, status=ExecutionCode.ACCEPTED, input_hash="fixture")
+                pending = Execution(
+                    request_id=pending_request_id, status=ExecutionCode.ACCEPTED, input_hash="fixture",
+                    worker_id=uuid4(), lease_expires_at=datetime.now(UTC) + timedelta(seconds=60),
+                )
                 session.add(pending)
                 await session.flush()
                 pending_id = pending.id
             assert pending_id is not None
-            assert (await service.stop(pending_id)).status == "interrupted"
+            with pytest.raises(ExecutionRejected) as rejected:
+                await service.stop(pending_id)
+            assert rejected.value.status == 503
             async with sessions() as session:
                 stopped = (await session.exec(select(Execution).where(col(Execution.id) == pending_id))).one()
-                assert stopped.finish_reason == FinishReason.USER_STOPPED
-                assert stopped.is_body_committed is False and stopped.attempts == []
+                assert stopped.finish_reason is None and stopped.status == ExecutionCode.ACCEPTED
+                assert stopped.is_body_committed is False and stopped.attempts is None
+            async with sessions.begin() as session:
+                await session.exec(
+                    update_rows(Execution).where(col(Execution.id) == pending_id)
+                    .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1))
+                )
+            orphan_stop = await service.stop(pending_id)
+            assert orphan_stop.status == "interrupted" and orphan_stop.error.code == "WORKER_LOST"
         finally:
             async with sessions.begin() as session:
                 await session.exec(

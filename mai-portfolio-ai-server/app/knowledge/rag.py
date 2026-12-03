@@ -30,7 +30,7 @@ def route_question(question: str) -> QuestionRoute:
 
 async def retrieve_knowledge(
     store: KnowledgeStore, routing: ModelRouting, candidates: list[Candidate],
-    route: QuestionRoute, question: str,
+    route: QuestionRoute, question: str, *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
 ) -> list[Evidence]:
     """按 route 从 store 获取本地候选，语义检索使用 question 与模型候选。
 
@@ -46,7 +46,7 @@ async def retrieve_knowledge(
     ] if live else []
     if not matched:
         return []
-    return await store.retrieve(query=await routing.embed(matched, question.strip()))
+    return await store.retrieve(query=await routing.embed(matched, question.strip(), before_dispatch=before_dispatch))
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +101,8 @@ class KnowledgeRag:
     candidates: Callable[[], Awaitable[list[Candidate]]]
 
     async def evidence(
-        self, routing: ModelRouting, question: str, request_id: UUID | None,
+        self, routing: ModelRouting, question: str, request_id: UUID | None, *,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> list[VerifiedEvidence]:
         """对 question 获取可进入模型上下文的授权证据，request_id 用于关联阶段日志。
 
@@ -113,7 +114,9 @@ class KnowledgeRag:
         try:
             async with asyncio.timeout(2):
                 candidates = await self.candidates() if route == "semantic" else []
-                retrieved = await retrieve_knowledge(self.store, routing, candidates, route, question)
+                retrieved = await retrieve_knowledge(
+                    self.store, routing, candidates, route, question, before_dispatch=before_dispatch,
+                )
         except Exception as error:  # noqa: BLE001 - 检索故障时保留原聊天路径
             log_stage(request_id, "retrieve", started, type(error).__name__)
             return []

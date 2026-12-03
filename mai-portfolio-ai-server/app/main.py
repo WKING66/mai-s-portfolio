@@ -2,13 +2,12 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from random import uniform
 
 import httpx
 from fastapi import FastAPI
-from sqlalchemy import func, text
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncConnection
-from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.errors import EXCEPTION_HANDLERS
@@ -25,42 +24,43 @@ from app.provider.provider_http import provider_http_client
 from app.service.execution import Executions
 from app.service.model_catalog import load_candidates
 from app.service.prompt_catalog import active_persona
-from app.storage.database import Sessions, create_database
+from app.storage.database import Sessions, create_database, short_transaction
 from app.workflow.chat_graph import ConfiguredChat
 
 logger = logging.getLogger(__name__)
+REQUIRED_REVISION = "0014"
+STARTUP_TIMEOUT = 15.0
 
 
-async def monitor_worker(
-    connection: AsyncConnection, executions: Executions, knowledge_task: asyncio.Task[None] | None,
-) -> None:
-    while True:
+async def wait_for_database(sessions: Sessions) -> None:
+    """冷启动短暂不可连时退避重试，版本不足时立即报错。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + STARTUP_TIMEOUT
+    delay = 0.25
+    attempts = 0
+    while loop.time() < deadline:
+        attempts += 1
         try:
-            # 锁和探活使用同一连接。失去会话后停止受理，不能用新连接假装仍持锁。
-            async with asyncio.timeout(3):
-                await connection.scalar(select(1))
-                await connection.commit()
-        except (SQLAlchemyError, TimeoutError) as error:
-            executions.worker_available = False
-            if knowledge_task is not None:
-                knowledge_task.cancel()
-            logger.error(
-                "AI worker lost its database session type=%s invalidated=%s; restart required.",
-                type(error).__name__,
-                connection.invalidated,
-            )
-            await executions.close()
+            async with short_transaction(sessions, "startup", seconds=min(3, deadline - loop.time())) as session:
+                version_table = await session.scalar(text("SELECT to_regclass('alembic_version')"))
+                current = await session.scalar(text("SELECT version_num FROM alembic_version")) if version_table else None
+                if current is None or current < REQUIRED_REVISION:
+                    raise RuntimeError(f"AI execution migration {REQUIRED_REVISION} is required (found {current}).")
             return
-        await asyncio.sleep(1)
+        except (SQLAlchemyError, TimeoutError) as error:
+            logger.warning("ai_db_startup_retry attempt=%s type=%s", attempts, type(error).__name__)
+            await asyncio.sleep(min(uniform(delay / 2, delay), max(0, deadline - loop.time())))
+            delay = min(2, delay * 2)
+    raise RuntimeError("AI database unavailable within startup budget.")
 
 
 async def clean_expired_answers(executions: Executions) -> None:
-    # 清理在独立任务中运行，数据库扫描较慢时仍能及时检查执行锁。
-    while executions.worker_available:
+    """独立清理过期正文，暂时断库时延迟到下一次循环。"""
+    while True:
         try:
             await executions.expire_answers()
-        except SQLAlchemyError:
-            logger.warning("AI answer cleanup deferred.")
+        except (SQLAlchemyError, TimeoutError) as error:
+            logger.warning("ai_answer_cleanup_deferred type=%s", type(error).__name__)
             await asyncio.sleep(60)
         else:
             await asyncio.sleep(3600)
@@ -76,6 +76,7 @@ def create_app(settings: Settings) -> FastAPI:
         routing = ModelRouting(provider_client)
         knowledge: KnowledgeRag | None = None
         try:
+            await wait_for_database(sessions)
 
             async def configured_chat(session: AsyncSession) -> tuple[ConfiguredChat, str] | None:
                 candidates = await load_candidates(session, settings, RouteType.CHAT_REPLY)
@@ -99,63 +100,39 @@ def create_app(settings: Settings) -> FastAPI:
                 queue_limit=settings.execution_queue_limit,
                 chat_timing_enabled=settings.chat_timing_enabled,
             )
-            # 会话锁保证单执行进程，避免第二个进程启动时误把正在运行的问答标为中断。
-            async with engine.connect() as connection:
-                current = await connection.scalar(text("SELECT version_num FROM alembic_version"))
-                if current is None or current < "0008":
-                    raise RuntimeError("AI execution migration 0008 is required.")
-                lock = await connection.scalar(
-                    select(func.pg_try_advisory_lock(317341, 2))
+            app.state.executions = executions
+            app.state.sessions = sessions
+            backgrounds = [
+                asyncio.create_task(executions.keep_leases(), name="execution-lease-renewal"),
+                asyncio.create_task(executions.sweep_expired(), name="execution-orphan-sweep"),
+                asyncio.create_task(clean_expired_answers(executions), name="execution-answer-cleanup"),
+            ]
+            if settings.java_base_url and (settings.knowledge_rag_enabled or settings.knowledge_sync_enabled):
+                client = KnowledgeClient(
+                    java_http, str(settings.java_base_url), settings.ai_server_token.get_secret_value(),
                 )
-                # 已有执行进程时拒绝启动，保证其活动任务状态不被恢复流程覆盖。
-                if not lock:
-                    raise RuntimeError("An AI execution worker is already active.")
-                await connection.commit()
-                try:
-                    await executions.recover()
-                    app.state.executions = executions
-                    app.state.sessions = sessions
-                    knowledge_task = None
-                    if settings.java_base_url and (
-                        settings.knowledge_rag_enabled or settings.knowledge_sync_enabled
-                    ):
-                        if current >= "0013":
-                            client = KnowledgeClient(
-                                java_http, str(settings.java_base_url),
-                                settings.ai_server_token.get_secret_value(),
-                            )
-                            store = KnowledgeStore(engine)
-                            if settings.knowledge_rag_enabled:
-                                knowledge = KnowledgeRag(store, client, embedding_candidates)
-                            if settings.knowledge_sync_enabled:
-                                worker = KnowledgeWorker(
-                                    client, store, routing, embedding_candidates,
-                                    lambda: len(executions.tasks),
-                                    threshold=settings.knowledge_sync_chat_threshold,
-                                    poll_seconds=settings.knowledge_sync_poll_seconds,
-                                )
-                                knowledge_task = asyncio.create_task(worker.run())
-                        else:
-                            logger.warning("Knowledge features require migration 0013.")
-                    monitor = asyncio.create_task(
-                        monitor_worker(connection, executions, knowledge_task)
+                store = KnowledgeStore(engine)
+                if settings.knowledge_rag_enabled:
+                    knowledge = KnowledgeRag(store, client, embedding_candidates)
+                if settings.knowledge_sync_enabled:
+                    worker = KnowledgeWorker(
+                        client, store, routing, embedding_candidates, lambda: len(executions.tasks),
+                        threshold=settings.knowledge_sync_chat_threshold,
+                        poll_seconds=settings.knowledge_sync_poll_seconds,
                     )
-                    cleanup = asyncio.create_task(clean_expired_answers(executions))
-                    try:
-                        yield
-                    finally:
-                        tasks = [monitor, cleanup]
-                        if knowledge_task is not None:
-                            tasks.append(knowledge_task)
-                        for task in tasks:
-                            task.cancel()
-                        await asyncio.gather(*tasks, return_exceptions=True)
-                        await executions.close()
+                    backgrounds.append(asyncio.create_task(worker.run(), name="knowledge-worker"))
+            for task in backgrounds:
+                task.add_done_callback(log_background_exit)
+            try:
+                yield
+            finally:
+                try:
+                    # 收尾期间保留续租。只有服务停机才停止知识工作器。
+                    await executions.close()
                 finally:
-                    if executions.worker_available and not connection.invalidated:
-                        await connection.scalar(
-                            select(func.pg_advisory_unlock(317341, 2))
-                        )
+                    for task in backgrounds:
+                        task.cancel()
+                    await asyncio.gather(*backgrounds, return_exceptions=True)
         finally:
             try:
                 await asyncio.gather(provider_client.aclose(), java_http.aclose())
@@ -172,6 +149,15 @@ def create_app(settings: Settings) -> FastAPI:
     app.state.settings = settings
     app.include_router(router)
     return app
+
+
+def log_background_exit(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        error = task.exception()
+        logger.error(
+            "ai_background_exited name=%s type=%s",
+            task.get_name(), type(error).__name__ if error else "returned",
+        )
 
 
 def app_factory() -> FastAPI:
