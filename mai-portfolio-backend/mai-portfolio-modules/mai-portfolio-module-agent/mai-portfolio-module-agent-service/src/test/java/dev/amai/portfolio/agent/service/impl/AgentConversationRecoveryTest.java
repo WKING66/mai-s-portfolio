@@ -7,9 +7,11 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -33,6 +35,8 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.LongStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -40,6 +44,7 @@ import org.redisson.client.RedisException;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.client.RestClientException;
 import tools.jackson.databind.json.JsonMapper;
 
 class AgentConversationRecoveryTest {
@@ -50,9 +55,11 @@ class AgentConversationRecoveryTest {
     private final TransactionTemplate transactionTemplate = mock(TransactionTemplate.class);
     private final AgentSiteSettingsService agentSiteSettingsService = mock(AgentSiteSettingsService.class);
     private final RedisRateLimiter redisRateLimiter = mock(RedisRateLimiter.class);
+    private final AtomicLong nanoTime = new AtomicLong();
+
     private final AgentConversationServiceImpl agentConversationService = new AgentConversationServiceImpl(
             agentConversationMapper, agentTurnMapper, agentAiClient, transactionTemplate, agentSiteSettingsService,
-            new AgentGlobalQuota(agentTurnMapper, mock(AgentSiteSettingsMapper.class), redisRateLimiter));
+            new AgentGlobalQuota(agentTurnMapper, mock(AgentSiteSettingsMapper.class), redisRateLimiter), nanoTime::get);
 
     @BeforeEach
     void executeTransactions() {
@@ -68,13 +75,13 @@ class AgentConversationRecoveryTest {
         var missing = boundTurn(1L);
         var completed = boundTurn(2L);
         var expired = boundTurn(3L);
-        when(agentTurnMapper.unfinished(12)).thenReturn(List.of(missing, completed, expired));
+        when(agentTurnMapper.unfinished(0L, 12)).thenReturn(List.of(missing, completed, expired));
         when(agentTurnMapper.byRequestId(missing.getRequestId())).thenReturn(missing);
         when(agentTurnMapper.byRequestId(completed.getRequestId())).thenReturn(completed);
         when(agentTurnMapper.byRequestId(expired.getRequestId())).thenReturn(expired);
-        when(agentAiClient.findExecution(completed.getExecutionId().toString())).thenReturn(new AgentExecutionSnapshot(
+        when(agentAiClient.findExecution(eq(completed.getExecutionId().toString()), any())).thenReturn(new AgentExecutionSnapshot(
                 completed.getRequestId(), completed.getExecutionId().toString(), "completed", "回答", List.of(), null));
-        when(agentAiClient.findExecution(expired.getExecutionId().toString())).thenReturn(new AgentExecutionSnapshot(
+        when(agentAiClient.findExecution(eq(expired.getExecutionId().toString()), any())).thenReturn(new AgentExecutionSnapshot(
                 expired.getRequestId(), expired.getExecutionId().toString(), "completed", "", List.of(),
                 new AgentExecutionSnapshot.ExecutionError("EXECUTION_TEXT_EXPIRED", "正文已过期", expired.getRequestId())));
 
@@ -96,8 +103,9 @@ class AgentConversationRecoveryTest {
         var deadline = OffsetDateTime.now(ZoneOffset.UTC).plusSeconds(1);
         var pending = new AgentTurn(IdUtil.randomUUID(), 1L, null, "问题", "", AgentTurnState.PENDING, null,
                 deadline);
-        when(agentTurnMapper.unfinished(12)).thenReturn(List.of(pending));
-        when(agentAiClient.byRequest(pending.getRequestId())).thenAnswer(invocation -> {
+        pending.setId(1L);
+        when(agentTurnMapper.unfinished(0L, 12)).thenReturn(List.of(pending));
+        when(agentAiClient.byRequest(pending.getRequestId(), deadline, Duration.ofSeconds(8))).thenAnswer(invocation -> {
             while (OffsetDateTime.now(ZoneOffset.UTC).isBefore(deadline)) {
                 Thread.sleep(10);
             }
@@ -106,7 +114,7 @@ class AgentConversationRecoveryTest {
 
         agentConversationService.recoverUnfinished();
 
-        verify(agentAiClient).byRequest(pending.getRequestId());
+        verify(agentAiClient).byRequest(pending.getRequestId(), deadline, Duration.ofSeconds(8));
         verify(agentTurnMapper, never()).failUnbound(
                 pending.getRequestId(), "这次发送未受理，请重新发送。");
     }
@@ -141,7 +149,7 @@ class AgentConversationRecoveryTest {
         order.verify(agentTurnMapper).countOwnerQuotaSince("visitor:7", ADMISSION_TIME.minusHours(24));
         order.verify(redisRateLimiter).acquireSlidingWindow("site-guide:chat", "request", Duration.ofHours(2), 3);
         verify(agentTurnMapper, never()).insertPending(any());
-        verify(agentAiClient, never()).submit(any());
+        verify(agentAiClient, never()).submit(any(), any());
     }
 
     @Test
@@ -155,7 +163,7 @@ class AgentConversationRecoveryTest {
 
         assertEquals("站点对话暂不可用，请稍后重试。", error.getMessage());
         verify(agentTurnMapper, never()).insertPending(any());
-        verify(agentAiClient, never()).submit(any());
+        verify(agentAiClient, never()).submit(any(), any());
     }
 
     @Test
@@ -202,11 +210,11 @@ class AgentConversationRecoveryTest {
 
     @Test
     void publicProgressDiscardsProviderDetailsAndUnknownPhases() {
-        var client = new AgentAiClient("http://localhost", "", JsonMapper.builder().build());
-
-        assertEquals("{\"phase\":\"thinking\"}", client.publicProgress(
-                "{\"phase\":\"thinking\",\"reasoning_content\":\"private fixture\",\"model\":\"fixture\"}"));
-        assertNull(client.publicProgress("{\"phase\":\"unknown\"}"));
+        try (var client = new AgentAiClient("http://localhost", "", JsonMapper.builder().build())) {
+            assertEquals("{\"phase\":\"thinking\"}", client.publicProgress(
+                    "{\"phase\":\"thinking\",\"reasoning_content\":\"private fixture\",\"model\":\"fixture\"}"));
+            assertNull(client.publicProgress("{\"phase\":\"unknown\"}"));
+        }
     }
 
     @Test
@@ -217,7 +225,7 @@ class AgentConversationRecoveryTest {
         when(agentTurnMapper.insertPending(any())).thenReturn(1);
         when(redisRateLimiter.acquireSlidingWindow("site-guide:chat", "request", Duration.ofHours(2), 3))
                 .thenReturn(RedisRateLimiter.SlidingWindowResult.ALLOWED);
-        when(agentAiClient.submit(any())).thenThrow(new AgentAiClient.CapacityRejected(new IllegalStateException()));
+        when(agentAiClient.submit(any(), any())).thenThrow(new AgentAiClient.CapacityRejected(new IllegalStateException()));
 
         var error = assertThrows(ApiException.class, () ->
                 agentConversationService.submit(1L, "account:7", false, "request", "问题"));
@@ -227,7 +235,7 @@ class AgentConversationRecoveryTest {
         var pending = ArgumentCaptor.forClass(AgentTurn.class);
         verify(agentTurnMapper).insertPending(pending.capture());
         assertEquals(now, pending.getValue().getQuotaAt());
-        verify(agentAiClient).byRequest("request");
+        verify(agentAiClient).byRequest("request", now.plusSeconds(45), Duration.ofSeconds(15));
         verify(agentTurnMapper, never()).failUnbound(anyString(), anyString());
     }
 
@@ -238,14 +246,225 @@ class AgentConversationRecoveryTest {
         when(agentTurnMapper.insertPending(any())).thenReturn(1);
         when(redisRateLimiter.acquireSlidingWindow("site-guide:chat", "request", Duration.ofHours(2), 3))
                 .thenReturn(RedisRateLimiter.SlidingWindowResult.ALLOWED);
-        when(agentAiClient.submit(any())).thenThrow(new AgentAiClient.CapacityRejected(new IllegalStateException()));
+        when(agentAiClient.submit(any(), any())).thenThrow(new AgentAiClient.CapacityRejected(new IllegalStateException()));
         var linked = boundTurn(11L);
         when(agentTurnMapper.byRequestId("request")).thenReturn(null, linked);
-        when(agentAiClient.byRequest("request")).thenReturn(
+        when(agentAiClient.byRequest(eq("request"), any(), any())).thenReturn(
                 new AgentExecutionSnapshot("request", "11", "accepted", "", List.of(), null));
 
         assertSame(linked, agentConversationService.submit(1L, "account:7", false, "request", "问题"));
         verify(agentTurnMapper).attach("request", 11L);
+    }
+
+    @Test
+    void recoveryContinuesAfterTransientFailureAndWrapsAfterThirteenthTurn() {
+        List<AgentTurn> firstBatch = LongStream.rangeClosed(1, 12)
+                .mapToObj(AgentConversationRecoveryTest::boundTurn)
+                .toList();
+        AgentTurn last = boundTurn(13);
+        when(agentTurnMapper.unfinished(0L, 12)).thenReturn(firstBatch);
+        when(agentTurnMapper.unfinished(12L, 12)).thenReturn(List.of(last));
+        for (AgentTurn turn : firstBatch) {
+            when(agentAiClient.findExecution(turn.getExecutionId().toString(), Duration.ofSeconds(8)))
+                    .thenReturn(snapshot(turn, "running"));
+        }
+        when(agentAiClient.findExecution("1", Duration.ofSeconds(8)))
+                .thenThrow(new RestClientException("gateway HTML 404"));
+        when(agentAiClient.findExecution("13", Duration.ofSeconds(8))).thenReturn(snapshot(last, "completed"));
+        when(agentTurnMapper.byRequestId(last.getRequestId())).thenReturn(last);
+
+        agentConversationService.recoverUnfinished();
+        agentConversationService.recoverUnfinished();
+        agentConversationService.recoverUnfinished();
+
+        verify(agentAiClient, times(2)).findExecution("2", Duration.ofSeconds(8));
+        verify(agentTurnMapper).saveTerminal(last.getRequestId(), 13L, "", AgentTurnState.COMPLETED,
+                null, null, null, 3);
+        var scans = inOrder(agentTurnMapper);
+        scans.verify(agentTurnMapper).unfinished(0L, 12);
+        scans.verify(agentTurnMapper).unfinished(12L, 12);
+        scans.verify(agentTurnMapper).unfinished(0L, 12);
+    }
+
+    @Test
+    void recoveryUsesRemainingBudgetAndContinuesAtCursorAfterTimeout() {
+        AgentTurn first = boundTurn(1);
+        AgentTurn second = boundTurn(2);
+        AgentTurn third = boundTurn(3);
+        when(agentTurnMapper.unfinished(0L, 12)).thenReturn(List.of(first, second, third));
+        when(agentTurnMapper.unfinished(2L, 12)).thenReturn(List.of(third));
+        when(agentAiClient.findExecution("1", Duration.ofSeconds(8))).thenAnswer(invocation -> {
+            nanoTime.set(Duration.ofSeconds(6).toNanos());
+            return snapshot(first, "running");
+        });
+        when(agentAiClient.findExecution("2", Duration.ofSeconds(2))).thenAnswer(invocation -> {
+            nanoTime.set(Duration.ofSeconds(8).toNanos());
+            throw new RestClientException("control request timed out");
+        });
+        when(agentAiClient.findExecution("3", Duration.ofSeconds(8))).thenReturn(snapshot(third, "running"));
+
+        agentConversationService.recoverUnfinished();
+        verify(agentAiClient, never()).findExecution(eq("3"), any());
+        agentConversationService.recoverUnfinished();
+
+        verify(agentTurnMapper).unfinished(2L, 12);
+        verify(agentAiClient).findExecution("3", Duration.ofSeconds(8));
+    }
+
+    @Test
+    void failedRecoveryRoundsBackOffExponentiallyAndSuccessResetsBackoff() {
+        AgentTurn turn = boundTurn(1);
+        when(agentTurnMapper.unfinished(0L, 12)).thenReturn(List.of(turn));
+        when(agentAiClient.findExecution("1", Duration.ofSeconds(8)))
+                .thenThrow(new RestClientException("unavailable"), new RestClientException("unavailable"))
+                .thenReturn(snapshot(turn, "running"))
+                .thenThrow(new RestClientException("unavailable"));
+
+        agentConversationService.recoverUnfinished();
+        agentConversationService.recoverUnfinished();
+        verify(agentTurnMapper).unfinished(0L, 12);
+
+        agentConversationService.recoverUnfinished();
+        agentConversationService.recoverUnfinished();
+        agentConversationService.recoverUnfinished();
+        verify(agentTurnMapper, times(2)).unfinished(0L, 12);
+
+        agentConversationService.recoverUnfinished();
+        agentConversationService.recoverUnfinished();
+        agentConversationService.recoverUnfinished();
+        verify(agentTurnMapper, times(4)).unfinished(0L, 12);
+        agentConversationService.recoverUnfinished();
+        verify(agentTurnMapper, times(5)).unfinished(0L, 12);
+    }
+
+    @Test
+    void recoveryRejectsAuthoritativeExpirationBeforeLocalDeadline() {
+        AgentTurn pending = pendingTurn();
+        when(agentTurnMapper.unfinished(0L, 12)).thenReturn(List.of(pending));
+        when(agentAiClient.byRequest(pending.getRequestId(), pending.getAcceptBefore(), Duration.ofSeconds(8)))
+                .thenThrow(new AgentAiClient.AcceptanceExpired(null));
+        when(agentTurnMapper.failUnbound(pending.getRequestId(), "这次发送未受理，请重新发送。")).thenReturn(1);
+
+        agentConversationService.recoverUnfinished();
+
+        verify(agentTurnMapper).failUnbound(pending.getRequestId(), "这次发送未受理，请重新发送。");
+        verify(agentConversationMapper).touch(pending.getConversationId());
+    }
+
+    @Test
+    void submissionLookupAndPostShareOneDeadline() {
+        AgentTurn pending = pendingTurn();
+        givenExistingPending(pending);
+        when(agentAiClient.byRequest(pending.getRequestId(), pending.getAcceptBefore(), Duration.ofSeconds(15)))
+                .thenAnswer(invocation -> {
+                    nanoTime.set(Duration.ofSeconds(8).toNanos());
+                    return null;
+                });
+        when(agentAiClient.submit(any(), eq(Duration.ofSeconds(7))))
+                .thenThrow(new RestClientException("timed out"));
+
+        ApiException error = assertThrows(ApiException.class, () -> submitExisting(pending));
+
+        assertEquals(ApiErrorCode.AGENT_UNAVAILABLE, error.code());
+        verify(agentAiClient).submit(any(), eq(Duration.ofSeconds(7)));
+        verify(agentTurnMapper, never()).failUnbound(anyString(), anyString());
+    }
+
+    @Test
+    void exhaustedSubmissionBudgetDoesNotSendPost() {
+        AgentTurn pending = pendingTurn();
+        givenExistingPending(pending);
+        when(agentTurnMapper.recentCompleted(1L, 5)).thenAnswer(invocation -> {
+            nanoTime.set(Duration.ofSeconds(15).toNanos());
+            return List.of();
+        });
+
+        ApiException error = assertThrows(ApiException.class, () -> submitExisting(pending));
+
+        assertEquals(ApiErrorCode.AGENT_UNAVAILABLE, error.code());
+        verify(agentAiClient, never()).submit(any(), any());
+    }
+
+    @Test
+    void expiredSubmissionReturnsConflictAndRereadsConcurrentBinding() {
+        AgentTurn pending = pendingTurn();
+        givenExistingPending(pending);
+        when(agentAiClient.byRequest(pending.getRequestId(), pending.getAcceptBefore(), Duration.ofSeconds(15)))
+                .thenThrow(new AgentAiClient.AcceptanceExpired(null));
+
+        ApiException error = assertThrows(ApiException.class, () -> submitExisting(pending));
+        assertEquals(ApiErrorCode.DATA_CONFLICT, error.code());
+        assertEquals("发送已超时，请重新发送。", error.getMessage());
+
+        AgentTurn attached = boundTurn(1);
+        when(agentTurnMapper.byRequestId(pending.getRequestId())).thenReturn(pending, attached);
+        assertSame(attached, submitExisting(pending));
+        verify(agentTurnMapper, times(2)).failUnbound(pending.getRequestId(), "这次发送未受理，请重新发送。");
+        verify(agentAiClient, never()).submit(any(), any());
+    }
+
+    @Test
+    void expiredLocalDeadlineWithUnavailableUpstreamStillKeepsPending() {
+        AgentTurn pending = pendingTurn();
+        pending.setAcceptBefore(OffsetDateTime.now(ZoneOffset.UTC).minusSeconds(1));
+        givenExistingPending(pending);
+        when(agentAiClient.byRequest(pending.getRequestId(), pending.getAcceptBefore(), Duration.ofSeconds(15)))
+                .thenThrow(new RestClientException("503"));
+
+        ApiException error = assertThrows(ApiException.class, () -> submitExisting(pending));
+
+        assertEquals(ApiErrorCode.AGENT_UNAVAILABLE, error.code());
+        verify(agentTurnMapper, never()).failUnbound(anyString(), anyString());
+        verify(agentAiClient, never()).submit(any(), any());
+    }
+
+    @Test
+    void legacyNotFoundAfterDeadlineClosesUnboundTurn() {
+        AgentTurn pending = pendingTurn();
+        pending.setAcceptBefore(OffsetDateTime.now(ZoneOffset.UTC).minusSeconds(1));
+        givenExistingPending(pending);
+
+        ApiException error = assertThrows(ApiException.class, () -> submitExisting(pending));
+
+        assertEquals(ApiErrorCode.DATA_CONFLICT, error.code());
+        verify(agentAiClient).byRequest(pending.getRequestId(), pending.getAcceptBefore(), Duration.ofSeconds(15));
+        verify(agentTurnMapper).failUnbound(pending.getRequestId(), "这次发送未受理，请重新发送。");
+        verify(agentAiClient, never()).submit(any(), any());
+    }
+
+    @Test
+    void authoritativePostExpirationClosesUnboundTurn() {
+        AgentTurn pending = pendingTurn();
+        givenExistingPending(pending);
+        when(agentAiClient.submit(any(), eq(Duration.ofSeconds(15))))
+                .thenThrow(new AgentAiClient.AcceptanceExpired(null));
+
+        ApiException error = assertThrows(ApiException.class, () -> submitExisting(pending));
+
+        assertEquals(ApiErrorCode.DATA_CONFLICT, error.code());
+        verify(agentTurnMapper).failUnbound(pending.getRequestId(), "这次发送未受理，请重新发送。");
+    }
+
+    private void givenExistingPending(AgentTurn pending) {
+        givenOwnedConversation(pending.getConversationId(), "account:7");
+        when(agentTurnMapper.byRequestId(pending.getRequestId())).thenReturn(pending);
+    }
+
+    private AgentTurn submitExisting(AgentTurn pending) {
+        return agentConversationService.submit(
+                pending.getConversationId(), "account:7", false, pending.getRequestId(), pending.getQuestion());
+    }
+
+    private static AgentExecutionSnapshot snapshot(AgentTurn turn, String status) {
+        return new AgentExecutionSnapshot(turn.getRequestId(), turn.getExecutionId().toString(), status,
+                "", List.of(), null);
+    }
+
+    private static AgentTurn pendingTurn() {
+        var turn = new AgentTurn(IdUtil.randomUUID(), 1L, null, "问题", "", AgentTurnState.PENDING, null,
+                OffsetDateTime.now(ZoneOffset.UTC).plusSeconds(45));
+        turn.setId(1L);
+        return turn;
     }
 
     private void givenOwnedConversation(Long id, String owner) {
@@ -254,7 +473,9 @@ class AgentConversationRecoveryTest {
     }
 
     private static AgentTurn boundTurn(long executionId) {
-        return new AgentTurn(IdUtil.randomUUID(), 1L, executionId, "问题", "", AgentTurnState.ACCEPTED, null,
+        var turn = new AgentTurn(IdUtil.randomUUID(), 1L, executionId, "问题", "", AgentTurnState.ACCEPTED, null,
                 OffsetDateTime.now(ZoneOffset.UTC).minusMinutes(1));
+        turn.setId(executionId);
+        return turn;
     }
 }
