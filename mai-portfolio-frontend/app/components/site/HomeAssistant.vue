@@ -13,12 +13,14 @@ const {
   enabled,
   turns,
   generating,
+  recovering,
   progress,
   finishedProgress,
   restoring,
   latest,
   error,
   recoverable,
+  canRetryRecovery,
   canStop,
   canCancelWait,
   histories,
@@ -27,6 +29,7 @@ const {
   loggedIn,
   send,
   stop,
+  retryRecovery,
   clearing,
   canClearContent,
   clearContent,
@@ -467,7 +470,11 @@ onBeforeUnmount(() => {
                 已停止生成，已输出内容保留。
               </p>
               <p
-                v-if="turn.status === 'pending' && !progress?.phases.length"
+                v-if="
+                  turn.status === 'pending' &&
+                  !progress?.phases.length &&
+                  (generating || recovering)
+                "
                 class="assistant-status"
               >
                 正在发送或确认受理。
@@ -495,6 +502,9 @@ onBeforeUnmount(() => {
           <button v-if="canStop" class="stop-button" @click="stop">■ 停止生成</button>
           <button v-else-if="canCancelWait" class="stop-button" type="button" @click="stop">
             取消等待
+          </button>
+          <button v-if="canRetryRecovery" class="stop-button" type="button" @click="retryRecovery">
+            重新确认状态
           </button>
           <form class="assistant-form" @submit.prevent="submit(draft, 'draft')">
             <input

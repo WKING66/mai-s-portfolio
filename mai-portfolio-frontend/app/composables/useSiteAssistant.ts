@@ -55,6 +55,7 @@ export function useSiteAssistant() {
   const enabled = ref(false)
   const turns = ref<SavedTurn[]>([])
   const generating = ref(false)
+  const recovering = ref(false)
   const progress = ref<{ requestId: string; phases: DisplayPhase[] }>()
   // A timeline belongs to its displayed turn and is not persisted as conversation data.
   const finishedProgress = reactive(new WeakMap<SavedTurn, ChatProgressPhase[]>())
@@ -62,6 +63,15 @@ export function useSiteAssistant() {
   const restoring = ref(false)
   const opening = ref(false)
   const clearing = ref(false)
+  const canRetryRecovery = computed(
+    () =>
+      !generating.value &&
+      !recovering.value &&
+      !restoring.value &&
+      !opening.value &&
+      !clearing.value &&
+      turns.value.some((turn) => active(turn.status)),
+  )
   const canClearContent = computed(
     () =>
       Boolean(conversationId.value) &&
@@ -132,11 +142,16 @@ export function useSiteAssistant() {
   async function recover(
     conversation: string,
     turn: SavedTurn,
-    recoveryWindow: RecoveryWindow = { deadline: performance.now() + RECOVERY_WINDOW_MS, attempt: 0 },
+    recoveryWindow: RecoveryWindow = {
+      deadline: performance.now() + RECOVERY_WINDOW_MS,
+      attempt: 0,
+    },
+    immediate = false,
   ) {
     recoveryController?.abort()
     const recovery = new AbortController()
     recoveryController = recovery
+    recovering.value = true
     let missing = false
 
     function finishRecoveryWindow() {
@@ -149,14 +164,16 @@ export function useSiteAssistant() {
 
     try {
       while (!recovery.signal.aborted && active(turn.status)) {
-        const step = Math.min(recoveryWindow.attempt, RECOVERY_DELAYS_MS.length - 1)
-        const backoff = RECOVERY_DELAYS_MS[step]!
-        const delay = backoff + Math.random() * backoff * 0.15
-        if (performance.now() + delay >= recoveryWindow.deadline) {
-          finishRecoveryWindow()
-          return
+        if (!immediate || recoveryWindow.attempt > 0) {
+          const step = Math.min(recoveryWindow.attempt, RECOVERY_DELAYS_MS.length - 1)
+          const backoff = RECOVERY_DELAYS_MS[step]!
+          const delay = backoff + Math.random() * backoff * 0.15
+          if (performance.now() + delay >= recoveryWindow.deadline) {
+            finishRecoveryWindow()
+            return
+          }
+          await waitForRetry(delay, recovery.signal)
         }
-        await waitForRetry(delay, recovery.signal)
         const remaining = Math.ceil(recoveryWindow.deadline - performance.now())
         if (remaining <= 0) {
           // 后台标签页可能在截止后才唤醒，仍按最后一次会话详情结束等待。
@@ -215,8 +232,27 @@ export function useSiteAssistant() {
     } finally {
       if (recoveryController === recovery) {
         recoveryController = undefined
+        recovering.value = false
       }
     }
+  }
+
+  /** 重新确认当前轮次的状态，复用恢复流程避免重复发送问题。 */
+  function retryRecovery() {
+    if (!conversationId.value || !canRetryRecovery.value) {
+      return
+    }
+    const turn = turns.value.find((turn) => active(turn.status))
+    if (!turn) {
+      return
+    }
+    error.value = ''
+    void recover(
+      conversationId.value,
+      turn,
+      { deadline: performance.now() + RECOVERY_WINDOW_MS, attempt: 0 },
+      true,
+    )
   }
 
   async function run(turn: SavedTurn, recoveryWindow?: RecoveryWindow) {
@@ -625,6 +661,7 @@ export function useSiteAssistant() {
       clearing.value = false
       restoring.value = false
       generating.value = false
+      recovering.value = false
       conversationId.value = undefined
       turns.value = []
       histories.value = []
@@ -640,6 +677,7 @@ export function useSiteAssistant() {
     controller?.abort()
     controller = undefined
     recoveryController?.abort()
+    recovering.value = false
   })
 
   return {
@@ -647,6 +685,7 @@ export function useSiteAssistant() {
     restoring: computed(() => restoring.value || opening.value),
     turns,
     generating,
+    recovering,
     progress,
     finishedProgress,
     error,
@@ -656,6 +695,7 @@ export function useSiteAssistant() {
     loggedIn,
     latest: computed(() => turns.value.at(-1)),
     recoverable: computed(() => turns.value.some((turn) => active(turn.status))),
+    canRetryRecovery,
     canStop: computed(() => turns.value.some((turn) => active(turn.status) && turn.executionId)),
     canCancelWait: computed(() =>
       turns.value.some(
@@ -667,6 +707,7 @@ export function useSiteAssistant() {
     ),
     send,
     stop,
+    retryRecovery,
     clearing,
     canClearContent,
     clearContent,

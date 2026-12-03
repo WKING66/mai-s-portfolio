@@ -700,21 +700,100 @@ describe('静默恢复会话', () => {
     expect(api.submit).toHaveBeenCalledTimes(2)
   })
 
-  it('打开保存的待确认会话只查详情，轮询窗口到期后停止后台请求', async () => {
+  it('详情持续失败时允许立即重新确认，读到终态后可发送下一问', async () => {
+    const chat = setup()
+    await lifecycle.mount?.()
+    api.submit.mockImplementationOnce(async (_conversation, input, receive) => {
+      receive({
+        kind: 'accepted',
+        value: { requestId: input.requestId, executionId: '27', status: 'accepted' },
+      })
+    })
+    api.read.mockRejectedValue(new AgentChatError('暂不可用', 503))
+    await chat.send('问题')
+    expect(chat.recovering.value).toBe(true)
+    expect(chat.canRetryRecovery.value).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(120_000)
+    const readCount = api.read.mock.calls.length
+    expect(readCount).toBeGreaterThan(1)
+    expect(chat.recovering.value).toBe(false)
+    expect(chat.canStop.value).toBe(true)
+    expect(chat.canRetryRecovery.value).toBe(true)
+    expect(chat.error.value).toBe('暂时无法确认本轮状态。')
+
+    api.read.mockResolvedValueOnce({
+      turns: [{ ...chat.latest.value!, status: 'completed', text: '已保存答案' }],
+    })
+    chat.retryRecovery()
+    expect(api.read).toHaveBeenCalledTimes(readCount + 1)
+    expect(api.read).toHaveBeenLastCalledWith('12', expect.any(AbortSignal))
+    expect(api.submit).toHaveBeenCalledOnce()
+    expect(chat.error.value).toBe('')
+    expect(chat.recovering.value).toBe(true)
+    expect(chat.canRetryRecovery.value).toBe(false)
+    chat.retryRecovery()
+    expect(api.read).toHaveBeenCalledTimes(readCount + 1)
+
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chat.latest.value).toMatchObject({ status: 'completed', text: '已保存答案' })
+    expect(chat.recovering.value).toBe(false)
+    expect(chat.canRetryRecovery.value).toBe(false)
+    expect(api.resume).not.toHaveBeenCalled()
+    await chat.send('下一问')
+    expect(api.submit).toHaveBeenCalledTimes(2)
+    expect(api.submit.mock.lastCall?.[1].question).toBe('下一问')
+  })
+
+  it('持续返回未绑定轮次时保留重新确认入口，查到执行编号后续接回答流', async () => {
     const pending = { ...oldTurn, executionId: null, status: 'pending' } as const
     values.set(ANONYMOUS_CONVERSATION_KEY, '12')
     api.read.mockResolvedValue({ turns: [pending] })
     const chat = setup()
     await lifecycle.mount?.()
+    expect(chat.recovering.value).toBe(true)
+    expect(chat.canRetryRecovery.value).toBe(false)
 
     await vi.advanceTimersByTimeAsync(120_000)
     const readCount = api.read.mock.calls.length
     expect(readCount).toBeGreaterThan(1)
     expect(api.submit).not.toHaveBeenCalled()
     expect(api.resume).not.toHaveBeenCalled()
+    expect(chat.latest.value).toMatchObject({ status: 'pending', executionId: null })
+    expect(chat.recovering.value).toBe(false)
+    expect(chat.canRetryRecovery.value).toBe(true)
     expect(chat.error.value).toBe('暂时无法确认本轮状态。')
     await vi.advanceTimersByTimeAsync(120_000)
     expect(api.read).toHaveBeenCalledTimes(readCount)
+
+    api.read
+      .mockResolvedValueOnce({ turns: [pending] })
+      .mockResolvedValueOnce({ turns: [{ ...pending, executionId: '27', status: 'accepted' }] })
+    api.resume.mockImplementationOnce(async (executionId, receive) => {
+      receive({
+        kind: 'terminal',
+        value: { requestId: pending.requestId, executionId, status: 'completed', text: '续接答案' },
+      })
+    })
+    chat.retryRecovery()
+    expect(api.read).toHaveBeenCalledTimes(readCount + 1)
+    expect(chat.error.value).toBe('')
+    expect(chat.recovering.value).toBe(true)
+    expect(chat.canRetryRecovery.value).toBe(false)
+    await vi.advanceTimersByTimeAsync(2_999)
+    expect(api.read).toHaveBeenCalledTimes(readCount + 1)
+    expect(api.resume).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+
+    expect(api.resume).toHaveBeenCalledExactlyOnceWith(
+      '27',
+      expect.any(Function),
+      expect.any(AbortSignal),
+    )
+    expect(api.submit).not.toHaveBeenCalled()
+    expect(chat.latest.value).toMatchObject({ status: 'completed', text: '续接答案' })
+    expect(chat.recovering.value).toBe(false)
+    expect(chat.canRetryRecovery.value).toBe(false)
   })
 
   it.each(['切换会话', '新建会话', '切换账号', '卸载组件'])('%s立即中止在途详情请求', async (action) => {
@@ -758,13 +837,16 @@ describe('静默恢复会话', () => {
     expect(api.submit).toHaveBeenCalledOnce()
   })
 
-  it('助手模板只保留停止生成和取消等待入口', () => {
+  it('助手模板提供独立的重新确认状态入口', () => {
     const source = readFileSync(
       new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url),
       'utf8',
     )
     expect(source).toContain('停止生成')
     expect(source).toContain('取消等待')
+    expect(source).toMatch(
+      /<button\s+v-if="canRetryRecovery"[^>]*@click="retryRecovery">\s*重新确认状态\s*<\/button>/,
+    )
     expect(source).not.toContain('继续读取本轮')
   })
 })
