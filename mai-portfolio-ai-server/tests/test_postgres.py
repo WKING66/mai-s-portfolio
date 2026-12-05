@@ -518,6 +518,17 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
                 path, json={**payload, "question": "Different"}
             )
             assert conflict.status_code == 409
+            quoted = {
+                **payload, "requestId": str(uuid4()), "quote": "摘录",
+                "source": {"type": "blog", "title": "公开页面", "slug": "first"},
+            }
+            quote_response = await client.post(path, json=quoted)
+            assert quote_response.status_code == 202, quote_response.text
+            quote_replay = await client.post(path, json=quoted)
+            assert quote_replay.json()["executionId"] == quote_response.json()["executionId"]
+            for changed in ({"quote": "另一段摘录"}, {"source": {**quoted["source"], "slug": "other"}}):
+                changed_response = await client.post(path, json={**quoted, **changed})
+                assert changed_response.status_code == 409, changed_response.text
             lookup = await client.get(path, params={"requestId": request_id})
             stopped = await client.post(f"{execution_path}/stop")
             assert lookup.json() == stopped.json()

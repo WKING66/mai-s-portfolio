@@ -26,10 +26,18 @@
         <groups>!slow</groups>
         <!-- 编译期工具版本与 processor path 共用来源，供 Maven 及 IDE 导入器直接解析。 -->
         <mapstruct.version>1.6.3</mapstruct.version>
+        <spring-ai.version>2.0.1</spring-ai.version>
         <lombok-mapstruct-binding.version>0.2.0</lombok-mapstruct-binding.version>
     </properties>
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.springframework.ai</groupId>
+                <artifactId>spring-ai-bom</artifactId>
+                <version>${spring-ai.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>dev.amai</groupId>
                 <artifactId>mai-portfolio-dependencies</artifactId>

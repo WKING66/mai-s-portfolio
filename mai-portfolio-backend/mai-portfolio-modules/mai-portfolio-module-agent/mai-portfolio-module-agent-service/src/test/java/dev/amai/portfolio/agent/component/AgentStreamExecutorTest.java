@@ -21,6 +21,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import dev.amai.portfolio.agent.controller.AgentConversationController;
 import dev.amai.portfolio.agent.entity.AgentTurn;
+import dev.amai.portfolio.agent.entity.request.SubmitRequest;
 import dev.amai.portfolio.agent.service.AgentConversationService;
 import dev.amai.portfolio.web.advice.GlobalExceptionHandler;
 import java.nio.charset.StandardCharsets;
@@ -47,7 +48,7 @@ class AgentStreamExecutorTest {
         when(owners.resolve(any(), eq(null))).thenReturn(new AgentConversationOwnerResolver.Owner("user:1", false));
         var active = mock(AgentTurn.class);
         var resumed = mock(AgentTurn.class);
-        when(service.submit(42L, "user:1", false, FIRST_ID, "问题")).thenReturn(active);
+        when(service.submit(42L, "user:1", false, new SubmitRequest(FIRST_ID, "问题", null, null))).thenReturn(active);
         when(service.receipt(active)).thenReturn(new AgentConversationService.Receipt(FIRST_ID, "23", "accepted"));
         when(service.ownedExecution(23L, "user:1")).thenReturn(resumed);
         var forwarding = new CountDownLatch(1);
@@ -73,7 +74,7 @@ class AgentStreamExecutorTest {
                     .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                     .andExpect(jsonPath("$.code").value("CHAT_STREAM_BUSY"))
                     .andExpect(header().string("Retry-After", "2"));
-            verify(service, never()).submit(42L, "user:1", false, SECOND_ID, "问题");
+            verify(service, never()).submit(42L, "user:1", false, new SubmitRequest(SECOND_ID, "问题", null, null));
 
             var resume = mvc.perform(get("/api/agent/v1/executions/23/events")
                             .accept(MediaType.TEXT_EVENT_STREAM))

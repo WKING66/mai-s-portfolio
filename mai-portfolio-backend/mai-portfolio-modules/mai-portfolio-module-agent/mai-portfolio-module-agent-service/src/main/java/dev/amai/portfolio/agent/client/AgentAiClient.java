@@ -7,7 +7,9 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.REQUE
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.SSE_DATA_PREFIX;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.SSE_EVENT_PREFIX;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
+import dev.amai.portfolio.agent.entity.request.QuoteSource;
 import jakarta.annotation.PreDestroy;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -429,6 +431,12 @@ public class AgentAiClient implements AutoCloseable {
             String requestId,
 
             String question,
+
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            String quote,
+
+            @JsonInclude(JsonInclude.Include.NON_NULL)
+            QuoteSource source,
 
             List<History> history,
 

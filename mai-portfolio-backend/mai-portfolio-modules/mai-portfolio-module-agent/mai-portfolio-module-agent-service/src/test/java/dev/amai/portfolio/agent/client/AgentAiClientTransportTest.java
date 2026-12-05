@@ -188,7 +188,7 @@ class AgentAiClientTransportTest {
     }
 
     private static AgentAiClient.Submission submission() {
-        return new AgentAiClient.Submission(REQUEST_ID, "问题", List.of(), ACCEPT_BEFORE);
+        return new AgentAiClient.Submission(REQUEST_ID, "问题", null, null, List.of(), ACCEPT_BEFORE);
     }
 
     private static void respond(HttpExchange exchange, int status, String content) throws IOException {

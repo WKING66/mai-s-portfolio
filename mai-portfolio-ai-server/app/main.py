@@ -27,6 +27,7 @@ from app.service.model_catalog import load_candidates
 from app.service.prompt_catalog import active_persona
 from app.storage.database import Sessions, create_database, short_transaction
 from app.workflow.chat_graph import ConfiguredChat
+from app.workflow.portfolio_mcp import PortfolioMcp
 
 logger = logging.getLogger(__name__)
 REQUIRED_REVISION = "0015"
@@ -73,8 +74,12 @@ def create_app(settings: Settings) -> FastAPI:
         engine = create_database(str(settings.ai_database_url), settings.ai_db_schema)
         sessions = Sessions(engine, class_=AsyncSession)
         provider_client = provider_http_client()
-        java_http = httpx.AsyncClient(follow_redirects=False, trust_env=False)
+        java_http = httpx.AsyncClient(
+            headers={"Authorization": "Bearer " + settings.ai_server_token.get_secret_value()},
+            follow_redirects=False, trust_env=False,
+        )
         routing = ModelRouting(provider_client)
+        portfolio = PortfolioMcp(java_http, str(settings.java_base_url)) if settings.java_base_url else None
         knowledge: KnowledgeRag | None = None
         try:
             await wait_for_database(sessions)
@@ -86,7 +91,7 @@ def create_app(settings: Settings) -> FastAPI:
                 if not routing.available(candidates):
                     raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
                 return (
-                    ConfiguredChat(routing, candidates, knowledge=knowledge),
+                    ConfiguredChat(routing, candidates, knowledge=knowledge, portfolio=portfolio),
                     await active_persona(session),
                 )
 

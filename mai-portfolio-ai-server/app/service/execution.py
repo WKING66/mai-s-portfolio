@@ -11,7 +11,7 @@ from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from openai import APIError
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, field_validator, model_validator
 from pydantic import Field as ValidationField
 from sqlalchemy import (
     BigInteger,
@@ -36,6 +36,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat_timing import ChatTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
+from app.contracts.quote import QuoteSource
 from app.contracts.wire import ExecutionRejected, WireModel
 from app.storage.database import CONTROL_TIMEOUT, Sessions, short_transaction
 from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, align_citations
@@ -93,8 +94,24 @@ async def control_budget(operation: str) -> AsyncIterator[None]:
 class SubmitExecution(WireModel):
     request_id: UUID
     question: str = ValidationField(min_length=1, max_length=300, pattern=r"\S")
+    quote: str | None = ValidationField(default=None, max_length=200)
+    source: QuoteSource | None = None
     history: list[HistoryEntry] = ValidationField(max_length=10)
     accept_before: AwareDatetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_source_without_quote(cls, data: object) -> object:
+        if isinstance(data, dict):
+            quote = data.get("quote")
+            if quote is None or (isinstance(quote, str) and not quote.strip()):
+                return {**data, "source": None}
+        return data
+
+    @field_validator("quote")
+    @classmethod
+    def normalize_quote(cls, quote: str | None) -> str | None:
+        return quote.replace("\r\n", "\n").replace("\r", "\n") if quote and quote.strip() else None
 
 
 class ExecutionError(WireModel):
@@ -324,7 +341,8 @@ class Executions:
 
     async def submit(self, request: SubmitExecution) -> Snapshot:
         """在请求锁内去重并提交租约，随后才调度本实例的任务。"""
-        payload = request.model_dump_json(exclude={"request_id", "accept_before"})
+        # 无摘录的旧请求继续使用原散列，可恢复升级前已受理的执行。
+        payload = request.model_dump_json(exclude={"request_id", "accept_before"}, exclude_none=True)
         input_hash = hashlib.sha256(payload.encode()).hexdigest()
         loop = asyncio.get_running_loop()
         async with control_budget("submit"), self.submission_slot():
@@ -753,6 +771,8 @@ class Executions:
                             "execution_id": execution_id,
                             "request_id": request.request_id,
                             "question": request.question,
+                            "quote": request.quote,
+                            "source": request.source,
                             "history": request.history,
                             "persona": persona,
                         },

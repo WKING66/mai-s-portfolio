@@ -2,6 +2,7 @@ package dev.amai.portfolio.agent.service;
 
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
 import dev.amai.portfolio.agent.entity.AgentTurn;
+import dev.amai.portfolio.agent.entity.request.SubmitRequest;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.function.BiConsumer;
@@ -19,7 +20,8 @@ public interface AgentConversationService {
 
     ConversationDetails clear(Long id, String owner);
 
-    AgentTurn submit(Long conversation, String owner, boolean anonymous, String requestId, String question);
+    /** 受理已通过入口校验的提问及可选摘录，使用原请求号恢复同一问题。 */
+    AgentTurn submit(Long conversation, String owner, boolean anonymous, SubmitRequest input);
 
     /**
      * 按请求号取消当前所有者会话中的轮次。未知请求返回 {@code not_found}，已结束轮次返回原终态。
