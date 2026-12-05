@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import aclosing
 from importlib import import_module
 from os import getenv
 from sys import platform
@@ -154,8 +155,9 @@ def test_align_citations_skips_unclosed_fenced_code(fence: str) -> None:
     (["混合 [text]、[2]、[99]、[１]"], "混合 [text]、[1]、[99]、[１]", ["second"]),
     (["`items[2]` ", "https://example.com?ids[1]=2"], "`items[2]` https://example.com?ids[1]=2", []),
 ])
+@pytest.mark.parametrize("close_stream", [False, True])
 def test_stream_aligns_footnotes_only_after_generation(
-    parts: list[str], final_text: str, sources: list[str],
+    parts: list[str], final_text: str, sources: list[str], close_stream: bool,
 ) -> None:
     knowledge = Mock(spec=KnowledgeRag)
     knowledge.evidence.return_value = [
@@ -183,11 +185,14 @@ def test_stream_aligns_footnotes_only_after_generation(
             candidate = Candidate(1, 0, 0, "fixture", "https://example.test/v1", SecretStr("fixture"), {})
             chat = ConfiguredChat(ModelRouting(http), [candidate], knowledge=knowledge)
             streamed = []
-            async for part in chat.stream({
+            async with aclosing(chat.stream({
                 "execution_id": 1, "question": "站长做了什么？", "history": [], "persona": "",
-            }):
-                assert chat.sources == ["first", "second"]
-                streamed.append(part)
+            })) as output:
+                async for part in output:
+                    assert chat.sources == ["first", "second"]
+                    streamed.append(part)
+                    if close_stream and len(streamed) == len(parts):
+                        break
             assert streamed == parts
             assert chat.final_text == (None if final_text == "".join(parts) else final_text)
             assert chat.sources == sources

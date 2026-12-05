@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -39,7 +40,7 @@ class AgentAiClientCapacityTest {
                 JsonMapper.builder().build())) {
             var submission = new AgentAiClient.Submission("46abe276-08b6-4d59-8d3d-7822920dcfac", "问题",
                     List.of(), OffsetDateTime.now().plusSeconds(45));
-            assertThrows(expected, () -> client.submit(submission));
+            assertThrows(expected, () -> client.submit(submission, Duration.ofSeconds(8)));
         } finally {
             python.stop(0);
         }

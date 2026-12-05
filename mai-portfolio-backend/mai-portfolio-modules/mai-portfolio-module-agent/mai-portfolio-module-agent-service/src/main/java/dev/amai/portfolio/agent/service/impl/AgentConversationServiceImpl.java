@@ -185,6 +185,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             // 清空与发送共用个人锁，防止检查空闲后插入新的生成轮次。
             agentTurnMapper.lockOwner(owner);
             var conversation = requireFound(agentConversationMapper.findOwned(id, owner));
+            agentTurnMapper.failExpiredUnbound(id);
             if (agentTurnMapper.active(id)) {
                 throw new ApiException(ApiErrorCode.DATA_CONFLICT, "请先停止当前生成，再清空聊天内容。");
             }
@@ -207,6 +208,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         StoredSubmission submission = transactionTemplate.execute(transaction -> {
             OffsetDateTime quotaAt = agentTurnMapper.lockOwner(owner);
             requireFound(agentConversationMapper.findOwned(conversation, owner));
+            agentTurnMapper.failExpiredUnbound(conversation);
             AgentTurn existing = agentTurnMapper.byRequestId(requestId);
             // 回包丢失时用原请求号、原会话和原问题恢复。换问题必须用新编号，否则会串到旧答复。
             if (existing != null) {
@@ -247,7 +249,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             if (!submission.firstAttempt() || acceptanceExpired(turn)) {
                 PendingLookup prior = lookupPending(turn, deadline);
                 if (prior.snapshot() != null) {
-                    return attach(turn, prior.snapshot().executionId());
+                    return attach(turn, prior.snapshot().executionId(), deadline);
                 }
                 if (prior.expired()) {
                     return rejectExpiredSubmission(turn);
@@ -282,12 +284,12 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             AgentAiClient.Accepted accepted = agentAiClient.submit(
                     new AgentAiClient.Submission(turn.getRequestId(), turn.getQuestion(), history, turn.getAcceptBefore()),
                     remainingBudget(deadline));
-            return attach(turn, accepted.executionId());
+            return attach(turn, accepted.executionId(), deadline);
         } catch (AgentAiClient.CapacityRejected busy) {
             // 这次 POST 未受理，但并发的同编号请求可能已受理。先用剩余预算查回执行。
             PendingLookup prior = lookupPending(turn, deadline);
             if (prior.snapshot() != null) {
-                return attach(turn, prior.snapshot().executionId());
+                return attach(turn, prior.snapshot().executionId(), deadline);
             }
             if (prior.expired()) {
                 return rejectExpiredSubmission(turn);
@@ -320,6 +322,41 @@ public class AgentConversationServiceImpl implements AgentConversationService {
 
     public Receipt receipt(AgentTurn turn) {
         return new Receipt(turn.getRequestId(), executionIdText(turn), turn.getStatus().getApiValue());
+    }
+
+    @Override
+    public Cancellation cancel(Long conversationId, String owner, String requestId) {
+        AgentTurn turn = transactionTemplate.execute(transaction -> {
+            // 1. 与发送、清空和归属转移共用个人锁，只读取当前会话中仍可见的请求。
+            agentTurnMapper.lockOwner(owner);
+            requireFound(agentConversationMapper.findOwned(conversationId, owner));
+            AgentTurn current = agentTurnMapper.byRequestId(conversationId, requestId);
+            if (current != null && current.getStatus() == AgentTurnState.PENDING
+                    && current.getExecutionId() == null) {
+                // 2. 未绑定请求在库内直接中断。条件更新失败时读回并发绑定后的状态。
+                if (agentTurnMapper.finishUnbound(requestId, AgentTurnState.INTERRUPTED, null) == 1) {
+                    agentConversationMapper.touch(conversationId);
+                }
+                return agentTurnMapper.byRequestId(conversationId, requestId);
+            }
+            return current;
+        });
+        if (turn == null) {
+            return new Cancellation("not_found", null);
+        }
+        // 3. 已绑定的活动执行在释放个人锁后停止，由原有链路保存 AI 返回的终态。
+        if (turn.getExecutionId() != null && !turn.getStatus().isTerminal()) {
+            try {
+                AgentExecutionSnapshot stopped = stop(turn);
+                return new Cancellation(stopped.status(), stopped.executionId());
+            } catch (ApiException error) {
+                if (error.code() != ApiErrorCode.AGENT_UNAVAILABLE) {
+                    throw error;
+                }
+                // 上游暂不可达时返回网站已知状态，原执行仍可读回或交由恢复任务收尾。
+            }
+        }
+        return new Cancellation(turn.getStatus().getApiValue(), executionIdText(turn));
     }
 
     public AgentTurn ownedExecution(Long execution, String owner) {
@@ -441,7 +478,10 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         PendingLookup prior = lookupPending(turn, deadline);
         if (prior.snapshot() != null) {
             AgentExecutionSnapshot snapshot = prior.snapshot();
-            reconcile(attach(turn, snapshot.executionId()), snapshot);
+            AgentTurn current = attach(turn, snapshot.executionId(), deadline);
+            if (current.getExecutionId() != null) {
+                reconcile(current, snapshot);
+            }
         } else if (prior.expired()) {
             rejectUnbound(turn);
         }
@@ -482,14 +522,24 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         return !OffsetDateTime.now(ZoneOffset.UTC).isBefore(turn.getAcceptBefore());
     }
 
-    private AgentTurn attach(AgentTurn turn, String execution) {
+    private AgentTurn attach(AgentTurn turn, String execution, long deadline) {
         agentTurnMapper.attach(turn.getRequestId(), Long.valueOf(execution));
-        return agentTurnMapper.byRequestId(turn.getRequestId());
+        AgentTurn current = agentTurnMapper.byRequestId(turn.getRequestId());
+        if (current.getExecutionId() == null && current.getStatus().isTerminal()) {
+            // 取消或过期释放先于上游回包时，保留本地终态，在原预算内尽力停止迟到的执行。
+            try {
+                agentAiClient.stop(execution, remainingBudget(deadline));
+            } catch (RestClientException error) {
+                LOG.debug("未能确认迟到的 AI 执行已停止，executionId={}", execution);
+            }
+        }
+        return current;
     }
 
     private AgentTurn rejectUnbound(AgentTurn turn) {
         return transactionTemplate.execute(transaction -> {
-            if (agentTurnMapper.failUnbound(turn.getRequestId(), "这次发送未受理，请重新发送。") == 1) {
+            if (agentTurnMapper.finishUnbound(
+                    turn.getRequestId(), AgentTurnState.FAILED, "这次发送未受理，请重新发送。") == 1) {
                 agentConversationMapper.touch(turn.getConversationId());
             }
             return agentTurnMapper.byRequestId(turn.getRequestId());

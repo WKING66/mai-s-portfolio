@@ -146,7 +146,7 @@ def align_citations(text: str, sources: list[str]) -> tuple[str, list[str]]:
 class ConfiguredChat:
     """一次受理固定候选和 Prompt，管理页随后改动只影响新执行。
 
-    sources 流式期间保留候选，正常结束后仅保留实际引用。
+    sources 流式期间保留候选，退出生成后仅保留实际引用。
     final_text 仅在脚注重编号改写正文时提供替换文本。
     """
 
@@ -185,9 +185,9 @@ class ConfiguredChat:
             )
         started = monotonic()
         outcome = "interrupted"
+        parts: list[str] = []
         try:
             messages, self.sources = chat_messages(state, evidence)
-            parts: list[str] = []
             async with aclosing(self.generate_answer(
                 messages, on_thinking=on_thinking, timing=timing,
             )) as chunks:
@@ -195,14 +195,14 @@ class ConfiguredChat:
                     if self.sources:
                         parts.append(chunk)
                     yield chunk
+            outcome = "completed"
+        finally:
             if self.sources:
-                # 流式期间保留候选编号，正常结束后再根据完整正文裁剪并对齐引用。
+                # 流式期间沿用候选编号，退出时只保留已生成正文中使用的来源。
                 text = "".join(parts)
                 aligned, self.sources = align_citations(text, self.sources)
                 if aligned != text:
                     self.final_text = aligned
-            outcome = "completed"
-        finally:
             if self.knowledge is not None:
                 log_stage(request_id, "generate", started, outcome)
 

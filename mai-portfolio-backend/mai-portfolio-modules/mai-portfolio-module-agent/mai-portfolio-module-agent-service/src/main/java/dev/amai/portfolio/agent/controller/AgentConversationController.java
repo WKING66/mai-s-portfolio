@@ -2,6 +2,7 @@ package dev.amai.portfolio.agent.controller;
 
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.API_PATH;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT_ACCEPTED;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.IDENTIFIER_PATTERN;
 
 import cn.dev33.satoken.annotation.SaCheckLogin;
 import dev.amai.portfolio.agent.component.AgentConversationOwnerResolver;
@@ -20,6 +21,7 @@ import dev.amai.portfolio.web.exception.ApiException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Pattern;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -27,9 +29,11 @@ import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.transaction.TransactionException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -117,6 +121,21 @@ public class AgentConversationController {
         return output -> streams.runSubmission(() -> stream(output, response, true, requestStart,
                 () -> agentConversationService.submit(conversationId, owner.key(), owner.anonymous(),
                         input.requestId().toLowerCase(Locale.ROOT), input.question())));
+    }
+
+    /** 通过原请求号停止本会话的发送，供浏览器尚未收到执行编号时使用。 */
+    @PostMapping("/conversations/{id}/turns/{requestId}/cancel")
+    @AnonymousConversation
+    public R<AgentConversationService.Cancellation> cancel(
+            @PathVariable String id, @PathVariable @Pattern(regexp = IDENTIFIER_PATTERN) String requestId,
+            HttpServletRequest request) {
+        AgentConversationOwnerResolver.Owner owner = agentConversationOwnerResolver.resolve(request, null);
+        try {
+            return R.success(agentConversationService.cancel(
+                    positiveId(id), owner.key(), requestId.toLowerCase(Locale.ROOT)));
+        } catch (DataAccessException | TransactionException error) {
+            throw new ApiException(ApiErrorCode.AGENT_UNAVAILABLE, "暂时无法确认取消结果，请稍后重试。");
+        }
     }
 
     @GetMapping("/executions/{id}")

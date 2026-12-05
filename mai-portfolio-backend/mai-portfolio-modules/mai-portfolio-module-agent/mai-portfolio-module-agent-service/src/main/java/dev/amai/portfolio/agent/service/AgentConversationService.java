@@ -21,6 +21,17 @@ public interface AgentConversationService {
 
     AgentTurn submit(Long conversation, String owner, boolean anonymous, String requestId, String question);
 
+    /**
+     * 按请求号取消当前所有者会话中的轮次。未知请求返回 {@code not_found}，已结束轮次返回原终态。
+     *
+     * @param conversationId 会话编号，非当前所有者的会话返回 404
+     * @param owner 当前访客或账号的所有者键
+     * @param requestId 已校验并转为小写的原轮次请求号
+     * @return 轮次状态和可选执行编号，例如未绑定轮次取消后返回 {@code interrupted} 和空编号。
+     *         已绑定且上游停止无法确认时，返回网站已知的活动状态。
+     */
+    Cancellation cancel(Long conversationId, String owner, String requestId);
+
     Receipt receipt(AgentTurn turn);
 
     AgentTurn ownedExecution(Long execution, String owner);
@@ -30,6 +41,11 @@ public interface AgentConversationService {
     AgentExecutionSnapshot stop(AgentTurn turn);
 
     void events(AgentTurn turn, BiConsumer<String, String> output, Runnable keepAlive);
+
+    record Cancellation(
+            String status,
+
+            String executionId) {}
 
     record Receipt(
             String requestId,
