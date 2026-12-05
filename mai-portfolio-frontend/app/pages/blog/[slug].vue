@@ -1,32 +1,42 @@
 <script setup lang="ts">
-import { BLOG_PATH, useBlogApi, type Blog } from '../../api/blogs'
-import type { ApiResponse } from '../../api/types'
+import {
+  publicBlogCacheKey,
+  toPublicBlogVisibilityError,
+  useBlogApi,
+  usePublicBlogArticle,
+} from '../../api/blogs'
 import { useAssetUrlRefresh } from '../../composables/useAssetUrlRefresh'
-import { assetUrlsFresh } from '../../utils/assets/urls'
-import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
+import { usePortfolioStore } from '../../stores/portfolio'
+import { SEO_SITE_NAME } from '#shared/utils/seo'
 import BlogArticle from '../../components/blog/BlogArticle.vue'
+
 const route = useRoute()
+const portfolioStore = usePortfolioStore()
+const siteDisplayName = computed(
+  () =>
+    portfolioStore.profile?.data?.displayName?.trim() ||
+    SEO_SITE_NAME.split('·')[0]?.trim() ||
+    '站长',
+)
 const articleSlug = computed(() => String(route.params.slug))
-// 1. SSR 与浏览器共享公开投影；签名地址过期则重新读取，正文引用不改写。
+// 1. SSR 首次水合复用公开投影；客户端再次进入文章页时复核公开可见性，已下架文章立即走 404/403。
 const {
   data: blogResponse,
   error: blogError,
   refresh: refreshBlogPost,
-} = await useFetch<ApiResponse<Blog>>(
-  () => BLOG_PATH + '/by-slug/' + encodeURIComponent(articleSlug.value),
-  {
-    key: () => BLOG_PUBLIC_CACHE_PREFIX + 'article:' + articleSlug.value,
-    getCachedData: (cacheKey, nuxtApp) => {
-      const cachedBlogResponse = nuxtApp.payload.data[cacheKey] ?? nuxtApp.static.data[cacheKey]
-      return cachedBlogResponse && assetUrlsFresh(cachedBlogResponse)
-        ? cachedBlogResponse
-        : undefined
-    },
-  },
-)
-if (blogError.value?.statusCode === 404) {
-  throw createError({ statusCode: 404, statusMessage: '文章不存在或未公开', fatal: true })
+} = await usePublicBlogArticle(articleSlug)
+const initialVisibilityError = toPublicBlogVisibilityError(blogError.value)
+if (initialVisibilityError) {
+  clearNuxtData(publicBlogCacheKey(articleSlug.value))
+  throw createError(initialVisibilityError)
 }
+watch(blogError, (currentError) => {
+  const visibilityError = toPublicBlogVisibilityError(currentError)
+  if (visibilityError) {
+    clearNuxtData(publicBlogCacheKey(articleSlug.value))
+    showError(createError(visibilityError))
+  }
+})
 const blogPost = computed(() => blogResponse.value?.data)
 const feedback = useFeedback()
 const blogApi = useBlogApi()
@@ -68,7 +78,13 @@ async function downloadBlogPost() {
 }
 </script>
 <template>
-  <main class="site-container site-page blog-reading-page blog-editorial-page">
+  <main
+    class="site-container site-page blog-reading-page blog-editorial-page"
+    data-assistant-content
+    data-assistant-source-type="blog"
+    :data-assistant-source-title="blogPost?.title || undefined"
+    :data-assistant-source-slug="blogPost?.slug || articleSlug || undefined"
+  >
     <NuxtLink to="/blog" class="article-back text-accent">← 博客笔记</NuxtLink>
     <BlogArticle
       v-if="blogPost && !blogError"
@@ -98,6 +114,7 @@ async function downloadBlogPost() {
         <span class="text-xs text-muted">需要登录。仅正文中的资源链接有有效期。</span>
       </div>
     </BlogArticle>
+    <SiteHomeAssistant :name="siteDisplayName" :show-home-ask="false" />
   </main>
 </template>
 

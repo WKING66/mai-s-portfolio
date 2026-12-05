@@ -1,14 +1,96 @@
 <script setup lang="ts">
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
-import { useSiteAssistant } from '../../composables/useSiteAssistant'
+import AssistantTurnAnswer from './AssistantTurnAnswer.vue'
+import { useAssistantCitations } from '../../composables/useAssistantCitations'
+import { isActiveTurnStatus, useSiteAssistant } from '../../composables/useSiteAssistant'
+import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
+import { createCitationTitleMap } from '../../utils/site/assistantCitations'
 import {
   ASSISTANT_QUESTION_LIMIT,
-  ASSISTANT_QUOTE_LIMIT,
   formatAssistantQuestion,
   prepareAssistantQuote,
+  resolveAssistantQuoteLimit,
+  type AssistantPreparedQuote,
+  type AssistantQuoteSource,
 } from '../../utils/site/assistantQuestion'
+import {
+  computeSelectionToolsPosition,
+  DEFAULT_SELECTION_TOOLS_SIZE,
+  isEligibleSelectionRange,
+  resolveSelectionSource,
+  resolveSelectionViewport,
+  type SelectionToolsPosition,
+} from '../../utils/site/assistantSelection'
 
-defineProps<{ name: string }>()
+const props = withDefaults(
+  defineProps<{
+    name?: string
+    showHomeAsk?: boolean
+  }>(),
+  {
+    name: '站长',
+    showHomeAsk: true,
+  },
+)
+const assistantDisplayName = computed(() => props.name.trim() || '站长')
+const nuxtApp = useNuxtApp()
+
+function collectCachedPublicBlogTitles(): Record<string, string> {
+  const titles = createCitationTitleMap()
+  const cacheSources = [nuxtApp.payload?.data, nuxtApp.static?.data]
+  for (const bucket of cacheSources) {
+    if (!bucket) {
+      continue
+    }
+    for (const [cacheKey, value] of Object.entries(bucket)) {
+      if (!cacheKey.startsWith(BLOG_PUBLIC_CACHE_PREFIX) || !value || typeof value !== 'object') {
+        continue
+      }
+      const data = (value as { data?: unknown }).data
+      if (!data || typeof data !== 'object') {
+        continue
+      }
+      const items = (data as { items?: unknown }).items
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          if (!item || typeof item !== 'object') {
+            continue
+          }
+          const slug =
+            typeof (item as { slug?: unknown }).slug === 'string'
+              ? (item as { slug: string }).slug.trim()
+              : ''
+          const title =
+            typeof (item as { title?: unknown }).title === 'string'
+              ? (item as { title: string }).title.trim()
+              : ''
+          if (slug && title) {
+            titles[slug] = title
+          }
+        }
+        continue
+      }
+      const slug =
+        typeof (data as { slug?: unknown }).slug === 'string'
+          ? (data as { slug: string }).slug.trim()
+          : ''
+      const title =
+        typeof (data as { title?: unknown }).title === 'string'
+          ? (data as { title: string }).title.trim()
+          : ''
+      if (slug && title) {
+        titles[slug] = title
+      }
+    }
+  }
+  return titles
+}
+
+const drawerOpen = ref(false)
+const { titles: citationTitles, ensureTitles: ensureCitationTitles } = useAssistantCitations({
+  initialTitles: collectCachedPublicBlogTitles(),
+  active: drawerOpen,
+})
 const {
   enabled,
   turns,
@@ -71,6 +153,7 @@ function toggleHistory() {
 const dialog = useTemplateRef<HTMLDialogElement>('drawer')
 const log = useTemplateRef<HTMLElement>('log')
 const input = useTemplateRef<HTMLInputElement>('input')
+const selectionToolsElement = useTemplateRef<HTMLElement>('selectionTools')
 const draft = ref('')
 const homeQuestion = ref('')
 let draftRevision = 0
@@ -94,15 +177,19 @@ const inviting = ref(false)
 function dismissInvitation() {
   inviting.value = false
 }
-const quote = ref<ReturnType<typeof prepareAssistantQuote>>()
-const quotedLength = computed(() => formatAssistantQuestion(draft.value, quote.value?.text).length)
+const quote = ref<AssistantPreparedQuote>()
+const quoteLimit = computed(() => resolveAssistantQuoteLimit(quote.value?.source))
+const quotedLength = computed(() => formatAssistantQuestion(draft.value, quote.value).length)
 const selectedText = ref('')
-const tools = ref<{ x: number; y: number } | null>(null)
+const selectedSource = ref<AssistantQuoteSource>()
+const tools = ref<SelectionToolsPosition | null>(null)
 const drawerWidth = ref(940)
 const follow = ref(true)
 let previousOverflow = ''
 let opener: HTMLElement | null = null
 let selectionFrame = 0
+let selectionSequence = 0
+let measuredToolsSize: { width: number; height: number } = { ...DEFAULT_SELECTION_TOOLS_SIZE }
 
 function open() {
   dismissInvitation()
@@ -112,15 +199,18 @@ function open() {
     document.body.style.overflow = 'hidden'
     dialog.value?.showModal()
   }
+  drawerOpen.value = true
   input.value?.focus()
 }
 function close() {
+  drawerOpen.value = false
   dialog.value?.close()
 }
 function afterClose() {
+  drawerOpen.value = false
   clearTarget.value = undefined
   document.body.style.overflow = previousOverflow
-  tools.value = null
+  hideTools()
   opener?.focus({ preventScroll: true })
 }
 function jumpToLatest() {
@@ -145,7 +235,7 @@ async function submit(question: string, source?: 'draft' | 'home') {
   }
   open()
   const contextQuote = quote.value
-  const payload = formatAssistantQuestion(question, contextQuote?.text)
+  const payload = formatAssistantQuestion(question, contextQuote)
   if (payload.length > ASSISTANT_QUESTION_LIMIT) {
     actionError.value = `问题和引用合计 ${payload.length} 字，最多 ${ASSISTANT_QUESTION_LIMIT} 字（含提示语和换行）。请缩短问题或移除引用。`
     return
@@ -166,12 +256,30 @@ async function submit(question: string, source?: 'draft' | 'home') {
     }
   })
 }
-watch([() => latest.value?.text, () => progress.value?.phases.length], async () => {
-  await nextTick()
-  if (follow.value) {
-    jumpToLatest()
-  }
-})
+const citationSlugKey = computed(() =>
+  [...new Set(turns.value.flatMap((turn) => turn.sources ?? []))].join('\0'),
+)
+watch(
+  citationSlugKey,
+  (joined) => {
+    void ensureCitationTitles(joined ? joined.split('\0') : [])
+  },
+  { immediate: true },
+)
+watch(
+  [
+    () => latest.value?.text,
+    () => latest.value?.sources?.join('\0'),
+    () => latest.value?.status,
+    () => progress.value?.phases.length,
+  ],
+  async () => {
+    await nextTick()
+    if (follow.value) {
+      jumpToLatest()
+    }
+  },
+)
 function startConversation() {
   void manage(newConversation)
   quote.value = undefined
@@ -216,40 +324,94 @@ function resizeKey(event: KeyboardEvent) {
     )
   }
 }
+function currentViewportSize() {
+  return resolveSelectionViewport(window, {
+    width: document.documentElement.clientWidth,
+    height: document.documentElement.clientHeight,
+  })
+}
+function readActiveSelection(): {
+  text: string
+  range: Range
+  source?: AssistantQuoteSource
+} | null {
+  const selection = window.getSelection()
+  if (!selection || selection.isCollapsed || !selection.rangeCount) {
+    return null
+  }
+  const range = selection.getRangeAt(0)
+  if (!isEligibleSelectionRange(range)) {
+    return null
+  }
+  const text = selection.toString().trim()
+  if (!text) {
+    return null
+  }
+  const source = resolveSelectionSource(range, {
+    pathname: window.location?.pathname,
+    documentTitle: document.title,
+  })
+  return { text, range, source }
+}
+function hideTools() {
+  selectionSequence++
+  cancelAnimationFrame(selectionFrame)
+  tools.value = null
+}
 function inspectSelection() {
   cancelAnimationFrame(selectionFrame)
+  const sequence = ++selectionSequence
   selectionFrame = requestAnimationFrame(() => {
-    const selection = window.getSelection()
-    if (!selection || selection.isCollapsed || !selection.rangeCount) {
+    if (sequence !== selectionSequence) {
+      return
+    }
+    const activeSelection = readActiveSelection()
+    if (!activeSelection) {
       tools.value = null
       return
     }
-    const range = selection.getRangeAt(0)
-    const node = range.commonAncestorContainer
-    const element = node instanceof Element ? node : node.parentElement
-    if (
-      !element?.closest('[data-home-content], .assistant-log') ||
-      element.closest('button,input,textarea')
-    ) {
-      tools.value = null
+    selectedText.value = activeSelection.text
+    selectedSource.value = activeSelection.source
+    const rect = activeSelection.range.getBoundingClientRect()
+    const viewport = currentViewportSize()
+    const nextPosition = computeSelectionToolsPosition(rect, viewport, measuredToolsSize)
+    tools.value = nextPosition
+    if (!nextPosition) {
       return
     }
-    selectedText.value = selection.toString().trim()
-    const rect = range.getBoundingClientRect()
-    tools.value = selectedText.value
-      ? {
-          x: Math.max(8, Math.min(rect.left, innerWidth - 290)),
-          y: Math.max(8, Math.min(rect.bottom + 8, innerHeight - 60)),
-        }
-      : null
+    void nextTick(() => {
+      if (sequence !== selectionSequence || !tools.value || !selectionToolsElement.value) {
+        return
+      }
+      const measured = selectionToolsElement.value.getBoundingClientRect()
+      if (measured.width > 0 && measured.height > 0) {
+        measuredToolsSize = { width: measured.width, height: measured.height }
+        const freshSelection = readActiveSelection()
+        const currentRect = freshSelection ? freshSelection.range.getBoundingClientRect() : rect
+        tools.value = computeSelectionToolsPosition(
+          currentRect,
+          currentViewportSize(),
+          measuredToolsSize,
+        )
+      }
+    })
   })
 }
 function selectAction(action: string) {
   if (generating.value || restoring.value || recoverable.value || clearing.value) {
     return
   }
-  quote.value = prepareAssistantQuote(selectedText.value)
-  tools.value = null
+  const liveSelection = readActiveSelection()
+  const quoteText = liveSelection?.text || selectedText.value
+  const quoteSource = liveSelection ? liveSelection.source : selectedSource.value
+  if (!quoteText) {
+    hideTools()
+    return
+  }
+  selectedText.value = quoteText
+  selectedSource.value = quoteSource
+  quote.value = prepareAssistantQuote(quoteText, quoteSource)
+  hideTools()
   window.getSelection()?.removeAllRanges()
   open()
   if (action !== '就这段提问') {
@@ -261,8 +423,23 @@ function onPointerUp(event: PointerEvent) {
     inspectSelection()
   }
 }
-function hideTools() {
-  tools.value = null
+function onSelectionChange() {
+  const selection = window.getSelection()
+  if (!selection || selection.isCollapsed || !selection.rangeCount) {
+    hideTools()
+    return
+  }
+  inspectSelection()
+}
+function onKeyDown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && tools.value) {
+    hideTools()
+  }
+}
+function onKeyUp(event: KeyboardEvent) {
+  if (event.shiftKey && event.key.startsWith('Arrow')) {
+    inspectSelection()
+  }
 }
 function onResize() {
   setWidth(drawerWidth.value)
@@ -272,14 +449,24 @@ onMounted(() => {
   // 浮动入口短暂邀请一次，交互后停止；不循环提醒。
   inviting.value = !matchMedia('(prefers-reduced-motion: reduce)').matches
   document.addEventListener('pointerup', onPointerUp)
+  document.addEventListener('selectionchange', onSelectionChange)
+  document.addEventListener('keydown', onKeyDown)
+  document.addEventListener('keyup', onKeyUp)
   document.addEventListener('scroll', hideTools, true)
   window.addEventListener('resize', onResize)
+  window.visualViewport?.addEventListener('resize', hideTools)
+  window.visualViewport?.addEventListener('scroll', hideTools)
 })
 onBeforeUnmount(() => {
-  cancelAnimationFrame(selectionFrame)
+  hideTools()
   document.removeEventListener('pointerup', onPointerUp)
+  document.removeEventListener('selectionchange', onSelectionChange)
+  document.removeEventListener('keydown', onKeyDown)
+  document.removeEventListener('keyup', onKeyUp)
   document.removeEventListener('scroll', hideTools, true)
   window.removeEventListener('resize', onResize)
+  window.visualViewport?.removeEventListener('resize', hideTools)
+  window.visualViewport?.removeEventListener('scroll', hideTools)
   if (dialog.value?.open) {
     document.body.style.overflow = previousOverflow
   }
@@ -288,7 +475,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section
-    v-if="enabled"
+    v-if="enabled && showHomeAsk"
     class="home-ask"
     aria-labelledby="home-ask-title"
     @focusin="dismissInvitation"
@@ -315,6 +502,7 @@ onBeforeUnmount(() => {
         <button
           v-for="question in ['介绍一下站主', '做过哪些项目？', '推荐一篇文章']"
           :key="question"
+          type="button"
           :disabled="generating || restoring || recoverable"
           @click="submit(question)"
         >
@@ -325,6 +513,7 @@ onBeforeUnmount(() => {
   </section>
   <button
     v-if="enabled"
+    type="button"
     class="assistant-launch"
     :class="{ 'is-inviting': inviting }"
     @click="open"
@@ -338,16 +527,23 @@ onBeforeUnmount(() => {
   </button>
   <Teleport v-if="enabled" to="body">
     <div
-      v-if="tools && !dialog?.open"
+      v-if="tools && !drawerOpen"
+      ref="selectionTools"
       class="selection-tools"
       role="toolbar"
       aria-label="选区 AI 操作"
-      :style="{ left: tools.x + 'px', top: tools.y + 'px' }"
+      :data-placement="tools.placement"
+      :style="{
+        left: tools.x + 'px',
+        top: tools.y + 'px',
+        maxInlineSize: tools.maxWidth + 'px',
+      }"
       @pointerdown.prevent
     >
       <button
         v-for="action in ['解释这段', '展开讲讲', '就这段提问']"
         :key="action"
+        type="button"
         @click="selectAction(action)"
       >
         {{ action }}
@@ -378,14 +574,21 @@ onBeforeUnmount(() => {
       <div class="assistant-chat">
         <header class="assistant-head">
           <div>
-            <strong id="assistant-title">{{ name }}的 AI 向导</strong><small>站长数字人</small>
+            <strong id="assistant-title">{{ assistantDisplayName }}的 AI 向导</strong
+            ><small>站长数字人</small>
           </div>
           <div class="assistant-head-actions">
-            <button v-if="loggedIn" :aria-expanded="showHistory" @click="toggleHistory">
+            <button
+              v-if="loggedIn"
+              type="button"
+              :aria-expanded="showHistory"
+              @click="toggleHistory"
+            >
               历史
             </button>
             <button
               v-if="loggedIn"
+              type="button"
               :disabled="generating || restoring || clearing"
               @click="startConversation"
             >
@@ -399,7 +602,7 @@ onBeforeUnmount(() => {
             >
               {{ clearing ? '正在清空…' : '清空聊天内容' }}
             </button>
-            <button aria-label="关闭 AI 向导" @click="close">×</button>
+            <button type="button" aria-label="关闭 AI 向导" @click="close">×</button>
           </div>
         </header>
         <div
@@ -437,14 +640,30 @@ onBeforeUnmount(() => {
           </button>
           <button v-if="nextCursor" @click="manage(() => loadHistory(true))">加载更多</button>
         </div>
-        <div ref="log" class="assistant-log" role="log" aria-label="AI 对话" @scroll="trackScroll">
-          <div class="assistant-welcome">
+        <div
+          ref="log"
+          class="assistant-log"
+          role="log"
+          aria-label="AI 对话"
+          data-assistant-source-type="assistant"
+          data-assistant-source-title="对话记录"
+          @scroll="trackScroll"
+        >
+          <div
+            class="assistant-welcome"
+            data-assistant-source-type="assistant"
+            data-assistant-source-title="向导欢迎语"
+          >
             <span>✳</span>
             <h2>你好，想了解什么？</h2>
             <p>你可以继续追问。资料不足时，回答会说明限制。</p>
           </div>
           <article v-for="turn in turns" :key="turn.requestId" class="assistant-turn">
-            <div class="assistant-question">
+            <div
+              class="assistant-question"
+              data-assistant-source-type="assistant"
+              data-assistant-source-title="用户提问"
+            >
               {{ turn.question }}
             </div>
             <div class="assistant-answer">
@@ -454,18 +673,20 @@ onBeforeUnmount(() => {
                 :finished-phases="finishedProgress.get(turn)"
                 :status="turn.status"
               />
-              <p class="stream-content">
-                {{ turn.text
-                }}<span
-                  v-if="
+              <AssistantTurnAnswer
+                :text="turn.text"
+                :sources="turn.sources ?? []"
+                :titles="citationTitles"
+                :streaming="isActiveTurnStatus(turn.status)"
+                :show-caret="
+                  Boolean(
                     progress?.requestId === turn.requestId &&
                     progress.phases.includes('output') &&
-                    turn.text
-                  "
-                  class="stream-caret"
-                  aria-hidden="true"
-                />
-              </p>
+                    turn.text,
+                  )
+                "
+                @navigate="close"
+              />
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
                 已停止生成，已输出内容保留。
               </p>
@@ -489,10 +710,11 @@ onBeforeUnmount(() => {
         <div class="assistant-bottom">
           <div v-if="quote" class="assistant-quote">
             <div class="assistant-quote-content">
-              <span>{{ quote.text }}</span>
-              <small v-if="quote.truncated"
-                >选区超过 {{ ASSISTANT_QUOTE_LIMIT }} 字，仅引用前段。</small
-              >
+              <span v-if="quote.sourceLabel" class="assistant-quote-source">{{
+                quote.sourceLabel
+              }}</span>
+              <span class="assistant-quote-text">{{ quote.text }}</span>
+              <small v-if="quote.truncated">选区超过 {{ quoteLimit }} 字，仅引用前段。</small>
             </div>
             <button aria-label="移除引用" @click="quote = undefined">×</button>
           </div>
@@ -540,16 +762,23 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div
-        v-if="tools"
+        v-if="tools && drawerOpen"
+        ref="selectionTools"
         class="selection-tools"
         role="toolbar"
         aria-label="选区 AI 操作"
-        :style="{ left: tools.x + 'px', top: tools.y + 'px' }"
+        :data-placement="tools.placement"
+        :style="{
+          left: tools.x + 'px',
+          top: tools.y + 'px',
+          maxInlineSize: tools.maxWidth + 'px',
+        }"
         @pointerdown.prevent
       >
         <button
           v-for="action in ['解释这段', '展开讲讲', '就这段提问']"
           :key="action"
+          type="button"
           @click="selectAction(action)"
         >
           {{ action }}
@@ -759,9 +988,14 @@ onBeforeUnmount(() => {
   display: flex;
   animation: drawer-in 0.23s ease-out;
 }
+.assistant-drawer:modal {
+  overscroll-behavior: contain;
+}
 .assistant-drawer::backdrop {
   background: #0006;
   backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 .assistant-chat {
   display: flex;
@@ -838,29 +1072,6 @@ onBeforeUnmount(() => {
   font-size: 10px;
   color: var(--site-accent);
 }
-.stream-content {
-  white-space: pre-wrap;
-  line-height: 1.9;
-  margin: 12px 0;
-}
-.stream-caret {
-  display: inline-block;
-  width: 2px;
-  height: 1em;
-  margin-left: 3px;
-  vertical-align: -0.1em;
-  background: var(--site-accent);
-  animation: caret-blink 1s steps(2) infinite;
-}
-.assistant-source {
-  display: block;
-  padding: 10px 12px;
-  border: 1px solid var(--site-line);
-  border-radius: 7px;
-  margin-top: 9px;
-  font-size: 12px;
-  background: var(--site-surface);
-}
 .assistant-bottom {
   padding: 16px 24px 20px;
   border-top: 1px solid var(--site-line);
@@ -892,7 +1103,15 @@ onBeforeUnmount(() => {
   flex: 1;
   gap: 4px;
 }
-.assistant-quote-content span {
+.assistant-quote-source {
+  font-size: 11px;
+  color: var(--site-accent);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.assistant-quote-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 80px;
@@ -967,7 +1186,10 @@ onBeforeUnmount(() => {
 .selection-tools {
   position: fixed;
   z-index: 60;
+  box-sizing: border-box;
   display: flex;
+  flex-wrap: wrap;
+  max-inline-size: calc(100% - 16px);
   padding: 4px;
   border: 1px solid var(--site-line);
   border-radius: 8px;
@@ -976,11 +1198,19 @@ onBeforeUnmount(() => {
   box-shadow: var(--site-shadow);
 }
 .selection-tools button {
+  min-inline-size: 24px;
+  min-block-size: 24px;
   font-size: 12px;
   padding: 8px 10px;
+  border-radius: 6px;
 }
-.selection-tools button:hover {
+.selection-tools button:hover,
+.selection-tools button:focus-visible {
   background: var(--site-bg-muted);
+}
+.selection-tools button:focus-visible {
+  outline: 2px solid var(--site-accent);
+  outline-offset: 2px;
 }
 @keyframes drawer-in {
   from {
@@ -990,11 +1220,6 @@ onBeforeUnmount(() => {
   to {
     opacity: 1;
     transform: translateX(0);
-  }
-}
-@keyframes caret-blink {
-  50% {
-    opacity: 0;
   }
 }
 @media (max-width: 800px) {

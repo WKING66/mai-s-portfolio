@@ -64,7 +64,12 @@ const displayDate = useBlogDate()
 </script>
 
 <template>
-  <main class="site-container home-page" data-home-content>
+  <main
+    class="site-container home-page"
+    data-home-content
+    data-assistant-source-type="page"
+    data-assistant-source-title="首页"
+  >
     <UButton
       v-if="profileError"
       class="my-10"

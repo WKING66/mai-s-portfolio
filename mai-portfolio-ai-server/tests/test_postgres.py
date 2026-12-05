@@ -1,14 +1,18 @@
 import asyncio
+import json
 import os
 import sys
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from pydantic import PostgresDsn, SecretStr
+from langchain_core.messages import BaseMessage
+from pydantic import AnyHttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import delete
 from sqlalchemy import update as update_rows
 from sqlmodel import col, select
@@ -18,6 +22,9 @@ from app.chat_timing import ChatTiming
 from app.config import Settings
 from app.contracts.execution_diagnostics import FinishReason
 from app.contracts.wire import ExecutionRejected
+from app.knowledge.client import SourceVersion
+from app.knowledge.rag import KnowledgeRag, VerifiedEvidence
+from app.knowledge.store import Evidence
 from app.main import create_app
 from app.provider.model_routing import ModelRouting
 from app.service.execution import (
@@ -36,6 +43,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def citation_evidence() -> list[VerifiedEvidence]:
+    return [
+        VerifiedEvidence(
+            Evidence(SourceVersion(source_type=1, source_id=source_id, change_seq=1), 0, "正文"),
+            f"文档 {source_id}", slug,
+        )
+        for source_id, slug in ((11, "z-first"), (12, "a-second"))
+    ]
+
+
 class ScriptedChat(ConfiguredChat):
     def __init__(self, http: httpx.AsyncClient, chunks: Callable[[], AsyncGenerator[str]]) -> None:
         super().__init__(ModelRouting(http), [])
@@ -52,7 +69,25 @@ class ScriptedChat(ConfiguredChat):
         self.diagnostics.end(FinishReason.COMPLETED)
 
 
-@pytest.mark.parametrize("exit_path", ["complete", "failure", "stop", "shutdown", "deadline", "race"])
+class CitedScriptedChat(ConfiguredChat):
+    def __init__(self, http: httpx.AsyncClient, chunks: Callable[[], AsyncGenerator[str]]) -> None:
+        knowledge = Mock(spec=KnowledgeRag)
+        knowledge.evidence.return_value = citation_evidence()
+        super().__init__(ModelRouting(http), [], knowledge=knowledge)
+        self.chunks = chunks
+
+    async def generate_answer(
+        self, messages: list[BaseMessage], *, on_thinking: Callable[[], None] | None,
+        timing: ChatTiming | None,
+    ) -> AsyncGenerator[str]:
+        self.diagnostics.start(1, 0)
+        async for text in self.chunks():
+            self.diagnostics.observe(bool(text.strip()))
+            yield text
+        self.diagnostics.end(FinishReason.COMPLETED)
+
+
+@pytest.mark.parametrize("exit_path", ["complete", "no-citations", "failure", "stop", "shutdown", "deadline", "race"])
 def test_execution_commits_first_chunk_batches_and_flushes_tail(
     exit_path: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -73,11 +108,12 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
             asyncio.Event() for _ in range(4)
         )
         request_id = uuid4()
+        first = "首 `items[2]`" if exit_path == "no-citations" else "首😀 [2]"
         partial = "你" * 85  # 255 字节，追加一个 ASCII 字节时触发阈值。
 
         async def chunks() -> AsyncGenerator[str]:
             yield ""
-            yield "首😀"
+            yield first
             reached_first.set()
             await release_first.wait()
             yield partial
@@ -94,8 +130,10 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
 
         try:
             async with httpx.AsyncClient() as http:
+                chat = CitedScriptedChat(http, chunks)
+
                 async def configure(_: AsyncSession) -> tuple[ConfiguredChat, str]:
-                    return ScriptedChat(http, chunks), ""
+                    return chat, ""
 
                 service = Executions(sessions, configure, concurrency=1, queue_limit=0)
                 request = SubmitExecution(
@@ -104,11 +142,27 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                 )
                 async with asyncio.timeout(8):
                     snapshot = await service.submit(request)
+                    assert snapshot.sources == []
                     execution_id = int(snapshot.execution_id)
                     try:
                         await reached_first.wait()
-                        first = await service.get(execution_id)
-                        assert first.text == "首😀"
+                        active_snapshot = await service.get(execution_id)
+                        assert active_snapshot.text == first
+                        assert active_snapshot.sources == ["z-first", "a-second"]
+                        if exit_path == "complete":
+                            async with aclosing(service.events(snapshot)) as events:
+                                assert (await anext(events))[0] == "snapshot"
+                                assert (await anext(events))[0] == "progress"
+                                event, payload = await anext(events)
+                                assert event == "sources"
+                                assert payload.model_dump() == {"sources": ["z-first", "a-second"]}
+                                event, payload = await anext(events)
+                                assert event == "delta"
+                                assert payload.model_dump() == {"offset": 0, "text": first}
+                            async with aclosing(service.events(active_snapshot)) as events:
+                                event, payload = await anext(events)
+                                assert event == "snapshot"
+                                assert payload.model_dump()["sources"] == ["z-first", "a-second"]
                         async with sessions() as session:
                             active = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
                             assert active.is_body_committed is True
@@ -118,29 +172,26 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                         if exit_path == "deadline":
                             # 上游停在事件门，定时刷库不依赖下一块到达。
                             async with asyncio.timeout(3):
-                                while (await service.get(execution_id)).text == first.text:
+                                while (await service.get(execution_id)).text == first:
                                     await asyncio.sleep(0.01)
-                            assert (await service.get(execution_id)).text == first.text + partial
-                            subscriber = service.events(first)
-                            try:
+                            assert (await service.get(execution_id)).text == first + partial
+                            async with aclosing(service.events(active_snapshot)) as subscriber:
                                 assert (await anext(subscriber))[0] == "snapshot"
                                 kind, delta = await anext(subscriber)
-                                assert kind == "delta" and delta.offset == 3 and delta.text == partial
-                            finally:
-                                await subscriber.aclose()
+                                assert kind == "delta" and delta.offset == 7 and delta.text == partial
                             assert not reached_threshold.is_set()
                         else:
-                            assert (await service.get(execution_id)).text == first.text
+                            assert (await service.get(execution_id)).text == first
                         release_partial.set()
                         await reached_threshold.wait()
                         if exit_path != "deadline":
-                            assert (await service.get(execution_id)).text == first.text + partial + "a"
+                            assert (await service.get(execution_id)).text == first + partial + "a"
                         release_threshold.set()
                         await reached_tail.wait()
                         if exit_path == "stop":
                             stopped = await service.stop(execution_id)
                             assert stopped.status == "interrupted"
-                            assert stopped.text == first.text + partial + "a尾"
+                            assert stopped.text == first + partial + "a尾"
                         elif exit_path == "shutdown":
                             await service.close()
                         elif exit_path == "race":
@@ -153,7 +204,20 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             release_tail.set()
                             await service.tasks[execution_id]
                         terminal = await service.get(execution_id)
-                        assert terminal.text == first.text + partial + "a尾"
+                        if exit_path == "no-citations":
+                            assert chat.final_text is None
+                            assert terminal.text == first + partial + "a尾"
+                            assert terminal.sources == []
+                        elif terminal.status == "completed":
+                            assert terminal.text == "首😀 [1]" + partial + "a尾"
+                            assert terminal.sources == ["a-second"]
+                        else:
+                            assert terminal.text == first + partial + "a尾"
+                            assert terminal.sources == ["z-first", "a-second"]
+                        if exit_path in ("complete", "no-citations"):
+                            assert [event async for event in service.events(active_snapshot)] == [
+                                ("snapshot", active_snapshot), ("terminal", terminal),
+                            ]
                         if exit_path == "failure":
                             assert terminal.status == "failed"
                             assert terminal.error is not None
@@ -166,6 +230,7 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             assert terminal.status == "completed"
                         async with sessions() as session:
                             row = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
+                        assert (row.text, row.sources) == (terminal.text, terminal.sources)
                         assert row.is_body_committed is True
                         expected_reason = {
                             "failure": FinishReason.STREAM_INTERRUPTED,
@@ -300,7 +365,7 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             200,
             content=(
                 'data: {"id":"fixture","created":0,"model":"fixture","choices":[{"index":0,'
-                '"delta":{"role":"assistant","content":"回答"}}]}\n\n'
+                '"delta":{"role":"assistant","content":"回答 [2]"}}]}\n\n'
                 'data: {"id":"fixture","created":0,"model":"fixture","choices":[],'
                 '"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n'
                 'data: [DONE]\n\n'
@@ -312,12 +377,24 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
         "app.main.provider_http_client",
         lambda: httpx.AsyncClient(transport=httpx.MockTransport(reply)),
     )
+
+    async def evidence(
+        _rag: KnowledgeRag, _routing: ModelRouting, _question: str, _request_id: UUID | None,
+        *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
+    ) -> list[VerifiedEvidence]:
+        assert before_dispatch is not None
+        return citation_evidence()
+
+    monkeypatch.setattr(KnowledgeRag, "evidence", evidence)
     server_token = "e" * 32
     settings = Settings(
         ai_database_url=PostgresDsn(TEST_DATABASE),
         ai_db_schema="site_guide_test",
         ai_server_token=SecretStr(server_token),
         config_encryption_key=SecretStr(urlsafe_b64encode(bytes(32)).decode()),
+        java_base_url=AnyHttpUrl("http://java.test"),
+        knowledge_rag_enabled=True,
+        knowledge_sync_enabled=False,
     )
     app = create_app(settings)
 
@@ -375,9 +452,20 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             response = await client.get(f"{execution_path}/events")
             assert response.headers["content-type"].startswith("text/event-stream")
             assert "no-store" in response.headers["cache-control"]
-            assert "event: snapshot" in response.text
-            assert "event: terminal" in response.text
-            assert "回答" in response.text
+            frames = {
+                event.removeprefix("event: "): json.loads(data.removeprefix("data: "))
+                for frame in response.text.replace("\r\n", "\n").strip().split("\n\n")
+                for event, data in [frame.splitlines()]
+            }
+            assert "snapshot" in frames
+            assert frames["terminal"]["text"] == "回答 [1]"
+            sources = ["a-second"]
+            assert frames["terminal"]["sources"] == sources
+            execution = await client.get(execution_path)
+            assert execution.json() == frames["terminal"]
+            replay = await client.get(f"{execution_path}/events")
+            assert "event: snapshot" in replay.text
+            assert json.loads(replay.text.splitlines()[1].removeprefix("data: "))["sources"] == sources
             duplicate = await client.post(path, json=payload)
             assert duplicate.json()["executionId"] == execution_path.rsplit("/", 1)[-1]
             conflict = await client.post(
@@ -390,10 +478,12 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             assert stopped.json()["status"] == "completed"
             assert (stopped.json()["inputTokens"], stopped.json()["outputTokens"]) == (5, 2)
             assert stopped.json()["usageStatus"] == 1
-            async with app.state.executions.sessions() as session:
+            service: Executions = app.state.executions
+            async with service.sessions() as session:
                 row = (await session.exec(select(Execution).where(col(Execution.request_id) == UUID(request_id)))).one()
                 assert row.finish_reason == FinishReason.COMPLETED
                 assert row.is_body_committed is True
+                assert (row.text, row.sources) == ("回答 [1]", sources)
                 assert row.attempts is not None and len(row.attempts) == 1
                 assert row.attempts[0]["outcome"] == FinishReason.COMPLETED
             assert set(stopped.json()) == {
@@ -407,6 +497,21 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
                 "outputTokens",
                 "usageStatus",
             }
+            # 模拟正文与来源须清理，以及正文已为空但来源仍需清理的记录。
+            for stored_text in ("回答", ""):
+                async with service.sessions.begin() as session:
+                    await session.exec(
+                        update_rows(Execution)
+                        .where(col(Execution.request_id) == UUID(request_id))
+                        .values(
+                            text=stored_text, sources=sources, finished_at=datetime.now(UTC) - timedelta(days=2),
+                        )
+                    )
+                await service.expire_answers()
+                expired = (await client.get(execution_path)).json()
+                assert expired["text"] == ""
+                assert expired["sources"] == []
+                assert expired["error"]["code"] == "EXECUTION_TEXT_EXPIRED"
             await client.put(catalog + "/routes/1", json={
                 "expectedModelIds": selected, "modelIds": original,
             })

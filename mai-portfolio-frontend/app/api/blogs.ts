@@ -1,16 +1,79 @@
-import { useNuxtApp } from '#app'
+import { useFetch, useNuxtApp } from '#app'
+import { toValue, type MaybeRefOrGetter } from 'vue'
 import { useAuthState } from '../composables/useAuthState'
 import { ApiRequestError } from './request'
+import type { ApiResponse } from './types'
 import { AUTH_ACCESS } from '../constants/auth'
 import type { KnowledgeBuildModeCode, KnowledgeVisibilityCode } from './knowledgeAdmin'
 import { invalidateBlogPublicCache } from '../utils/blog/publicCache'
+import { assetUrlsFresh } from '../utils/assets/urls'
 import {
   BLOG_DOWNLOAD_URL_RELEASE_DELAY_MS,
   BLOG_PAGE_SIZE,
   BLOG_FIRST_PAGE,
   BLOG_VIEW,
+  BLOG_PUBLIC_CACHE_PREFIX,
 } from '../constants/blogs'
 export const BLOG_PATH = '/api/v1/blogs'
+
+/** 公开文章缓存校验所需的最小 Nuxt 上下文。 */
+export interface PublicBlogCacheContext {
+  isHydrating?: boolean
+  payload: { data: Record<string, unknown> }
+  static: { data: Record<string, unknown> }
+}
+
+/** 公开文章详情的 Nuxt 缓存键。 */
+export function publicBlogCacheKey(slug: string): string {
+  return BLOG_PUBLIC_CACHE_PREFIX + 'article:' + slug
+}
+
+/**
+ * 仅在首次 SSR 水合且签名资源仍有效时复用公开文章缓存；
+ * 客户端再次导航进入文章页时返回 undefined，强制向公开接口复核文章可见性，
+ * 避免已下架或撤回的历史来源继续展示旧正文。
+ */
+export function getPublicBlogCachedData(
+  cacheKey: string,
+  nuxtApp: PublicBlogCacheContext,
+  now?: number,
+): ApiResponse<Blog> | undefined {
+  if (!nuxtApp.isHydrating) {
+    return undefined
+  }
+  const cachedBlogResponse = (nuxtApp.payload.data[cacheKey] ?? nuxtApp.static.data[cacheKey]) as
+    ApiResponse<Blog> | undefined
+  return cachedBlogResponse && assetUrlsFresh(cachedBlogResponse, now)
+    ? cachedBlogResponse
+    : undefined
+}
+
+/** 公开文章详情返回 404/403 时生成对应的致命路由错误配置。 */
+export function toPublicBlogVisibilityError(
+  error: { statusCode?: number } | null | undefined,
+): { statusCode: 403 | 404; statusMessage: string; fatal: true } | null {
+  if (error?.statusCode === 404) {
+    return { statusCode: 404, statusMessage: '文章不存在或未公开', fatal: true }
+  }
+  if (error?.statusCode === 403) {
+    return { statusCode: 403, statusMessage: '你没有访问此文章的权限', fatal: true }
+  }
+  return null
+}
+
+/**
+ * 读取公开博客正文。
+ * 保留首次 SSR 水合的数据复用；客户端再次访问时向公开接口重新校验可见性。
+ */
+export function usePublicBlogArticle(articleSlug: MaybeRefOrGetter<string>) {
+  return useFetch<ApiResponse<Blog>>(
+    () => BLOG_PATH + '/by-slug/' + encodeURIComponent(toValue(articleSlug)),
+    {
+      key: () => publicBlogCacheKey(toValue(articleSlug)),
+      getCachedData: (cacheKey, nuxtApp) => getPublicBlogCachedData(cacheKey, nuxtApp),
+    },
+  )
+}
 /** 资源引用的展示投影；resourceUrl/expiresAt 可刷新，key/assetId 才是稳定身份。 */
 export interface DocumentResource {
   key: string

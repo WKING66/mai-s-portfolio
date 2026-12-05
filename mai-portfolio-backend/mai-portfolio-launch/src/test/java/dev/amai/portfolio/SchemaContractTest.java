@@ -2,7 +2,16 @@ package dev.amai.portfolio;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import dev.amai.portfolio.agent.client.AgentAiClient;
+import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
+import dev.amai.portfolio.agent.entity.AgentTurn;
+import dev.amai.portfolio.agent.enums.AgentTurnState;
+import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
+import dev.amai.portfolio.agent.service.AgentConversationService;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -10,6 +19,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.annotation.Transactional;
 
 @SpringBootTest(properties = "portfolio.bootstrap.enabled=false")
 @ActiveProfiles("dev")
@@ -17,6 +27,49 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 class SchemaContractTest extends AuthKeyTestSupport {
     @MockitoBean org.redisson.api.RedissonClient redisson;
     @Autowired JdbcTemplate jdbc;
+
+    @Autowired AgentTurnMapper agentTurnMapper;
+
+    @Autowired AgentConversationService agentConversationService;
+
+    @Autowired AgentAiClient agentAiClient;
+
+    @Test
+    @Transactional
+    void agentTurnSourcesRoundTripThroughHistoryAndExecutionReplay() {
+        String requestId = UUID.randomUUID().toString();
+        String owner = "visitor:" + requestId;
+        Long conversationId = Long.valueOf(agentConversationService.create(owner, true));
+        long executionId = Long.MAX_VALUE - conversationId;
+        AgentTurn pending = new AgentTurn(requestId, conversationId, null, "问题", "", AgentTurnState.PENDING,
+                null, OffsetDateTime.now().plusMinutes(1));
+        assertThat(agentTurnMapper.insertPending(pending)).isOne();
+        assertThat(agentTurnMapper.byRequestId(requestId).getSources()).isEmpty();
+        assertThat(agentTurnMapper.attach(requestId, executionId)).isOne();
+
+        List<String> sources = List.of("z-first", "a-second");
+        assertThat(agentTurnMapper.saveTerminal(requestId, executionId, "回答", sources,
+                AgentTurnState.COMPLETED, null, 2L, 3L, 1)).isOne();
+        assertThat(agentTurnMapper.saveTerminal(requestId, executionId, "迟到的回答", List.of(),
+                AgentTurnState.INTERRUPTED, null, null, null, 3)).isZero();
+
+        AgentTurn saved = agentConversationService.ownedExecution(executionId, owner);
+        assertThat(saved.getSources()).containsExactlyElementsOf(sources);
+        assertThat(agentConversationService.snapshot(saved).sources()).containsExactlyElementsOf(sources);
+        assertThat(agentConversationService.details(conversationId, owner).turns().getFirst().sources())
+                .containsExactlyElementsOf(sources);
+        List<String> events = new ArrayList<>();
+        List<AgentExecutionSnapshot> snapshots = new ArrayList<>();
+        agentConversationService.events(saved, (event, eventJson) -> {
+            events.add(event);
+            snapshots.add(agentAiClient.snapshot(eventJson));
+        }, () -> {});
+        assertThat(events).containsExactly("snapshot", "terminal");
+        assertThat(snapshots).allSatisfy(snapshot -> {
+            assertThat(snapshot.text()).isEqualTo("回答");
+            assertThat(snapshot.sources()).containsExactlyElementsOf(sources);
+        });
+    }
 
     @Test
     void allBusinessTablesUseIdentityPrimaryKeys() {

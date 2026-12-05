@@ -61,4 +61,9 @@ describe.each(['light', 'dark'] as const)('Site theme %s readability', (theme) =
       contrast(variables['--site-primary-hover'], variables['--ui-text-inverted']),
     ).toBeGreaterThanOrEqual(4.5)
   })
+  it('keeps citation footnote accent readable on canvas and surface', () => {
+    for (const background of [palette.background, palette.surface]) {
+      expect(contrast(variables['--site-cite'], background)).toBeGreaterThanOrEqual(4.5)
+    }
+  })
 })

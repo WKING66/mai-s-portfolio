@@ -75,9 +75,113 @@ describe('网站聊天流', () => {
       { kind: 'progress', value: { phase: 'queued' } },
       { kind: 'progress', value: { phase: 'preparing' } },
       { kind: 'progress', value: { phase: 'thinking' } },
-      { kind: 'terminal', value: final },
+      { kind: 'terminal', value: { ...final, sources: [] } },
     ]
     expect(receive.mock.calls.map(([event]) => event)).toEqual([...expected, ...expected])
+  })
+
+  it('SSE 快照/终态与历史/停止接口规范化 sources 并在缺省时兜底空数组', async () => {
+    const withSources = {
+      ...final,
+      sources: [' arch-guide ', '', 'rag-notes', 'arch-guide'],
+    }
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        stream(
+          `event: snapshot\ndata: ${JSON.stringify({ ...receipt, text: '片段 [1]', sources: ['arch-guide'] })}\n\n`,
+          `event: terminal\ndata: ${JSON.stringify(withSources)}\n\n`,
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 'OK',
+            data: {
+              turns: [
+                { ...final, question: '旧记录' },
+                { ...final, question: '新记录', sources: ['rag-notes'] },
+              ],
+            },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 'OK',
+            data: { ...final, status: 'interrupted', sources: ['arch-guide'] },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        ),
+      )
+    vi.stubGlobal('fetch', fetcher)
+    const api = createAgentChatApi(() => 'csrf')
+    const received: unknown[] = []
+    await api.resume(executionId, (event) => received.push(event), new AbortController().signal)
+    expect(received).toEqual([
+      {
+        kind: 'snapshot',
+        value: { ...receipt, text: '片段 [1]', sources: ['arch-guide'] },
+      },
+      {
+        kind: 'terminal',
+        value: { ...final, sources: ['arch-guide', 'rag-notes'] },
+      },
+    ])
+
+    const conversation = await api.read('12')
+    expect(conversation.turns.map((turn) => turn.sources)).toEqual([[], ['rag-notes']])
+
+    const stopped = await api.stop(executionId)
+    expect(stopped.sources).toEqual(['arch-guide'])
+  })
+
+  it('流式解析提前到达的 sources 事件并忽略非法 sources 载荷', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(
+        stream(
+          `event: snapshot\ndata: ${JSON.stringify({ ...receipt, status: 'running', text: '', sources: [] })}\n\n`,
+          'event: sources\ndata: {"sources":[" postgresql-notes ","","postgresql-notes","arch-guide"]}\n\n',
+          'event: sources\ndata: {"sources":"invalid"}\n\n',
+          'event: sources\ndata: not-json\n\n',
+          'event: delta\ndata: {"offset":0,"text":"项目使用 PostgreSQL[1]。"}\n\n',
+          `event: terminal\ndata: ${JSON.stringify({ ...final, text: '项目使用 PostgreSQL[1]。', sources: ['postgresql-notes', 'arch-guide'] })}\n\n`,
+        ),
+      )
+    vi.stubGlobal('fetch', fetcher)
+    const api = createAgentChatApi(() => 'csrf')
+    const received: unknown[] = []
+    await api.submit(
+      '12',
+      { requestId, question: '数据库选型' },
+      (event) => received.push(event),
+      new AbortController().signal,
+    )
+    expect(received).toEqual([
+      {
+        kind: 'snapshot',
+        value: { ...receipt, status: 'running', text: '', sources: [] },
+      },
+      {
+        kind: 'sources',
+        value: { sources: ['postgresql-notes', 'arch-guide'] },
+      },
+      {
+        kind: 'delta',
+        value: { offset: 0, text: '项目使用 PostgreSQL[1]。' },
+      },
+      {
+        kind: 'terminal',
+        value: {
+          ...final,
+          text: '项目使用 PostgreSQL[1]。',
+          sources: ['postgresql-notes', 'arch-guide'],
+        },
+      },
+    ])
   })
 
   it('无终态的断流仍可按同一执行编号订阅恢复', async () => {

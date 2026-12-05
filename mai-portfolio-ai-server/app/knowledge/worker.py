@@ -22,7 +22,7 @@ from app.knowledge.projection import (
     projection_hash,
 )
 from app.knowledge.store import KnowledgeStore, PreparedChunk, StaleSequenceError
-from app.provider.embedding import InvalidEmbedding
+from app.provider.embedding import EmbeddingSpace, InvalidEmbedding
 from app.provider.model_routing import Candidate, ModelRouting
 
 logger = logging.getLogger(__name__)
@@ -30,7 +30,8 @@ CLAIM_BACKOFF_LIMIT = 30.0
 RENEW_INTERVAL = 40.0
 RENEW_RETRY_INTERVAL = 5.0
 RENEW_SAFETY_MARGIN = 15.0
-BATCH_SIZE = 12
+# DashScope text-embedding-v4 的 OpenAI 兼容接口每批最多接收 10 条文本。
+BATCH_SIZE = 10
 YIELD_INTERVAL = 0.25
 
 
@@ -225,12 +226,27 @@ class KnowledgeWorker:
         if committed is not None:
             return committed
 
-        # 3. 固定本次构建的向量空间，逐批复用已有向量并补齐缺失项。
+        # 3. 每个候选独立构建整篇文档的向量，服务拒绝时丢弃该空间的部分结果。
         await self.yield_to_chat()
         options = self.routing.embedding_options(await self.candidates())
-        if not options:
-            raise ExecutionRejected(503, "EMBEDDING_UNAVAILABLE", "Embedding is unavailable.")
-        candidate, space = options[0]
+        last_error = ExecutionRejected(503, "EMBEDDING_UNAVAILABLE", "Embedding is unavailable.")
+        for candidate, space in options:
+            try:
+                vectors = await self._embed_chunks(claim, unique, candidate, space)
+            except ExecutionRejected as error:
+                last_error = error
+                continue
+            # 4. 恢复原始切块顺序后原子提交，同一正文在不同位置可共用向量。
+            await self.yield_to_chat()
+            return await self.store.apply(
+                claim, space, [PreparedChunk(chunk, vectors[chunk.content_hash]) for chunk in chunks],
+            )
+        raise last_error
+
+    async def _embed_chunks(
+        self, claim: Claim, unique: dict[bytes, Chunk], candidate: Candidate, space: EmbeddingSpace,
+    ) -> dict[bytes, Vector]:
+        """在指定候选的向量空间内逐批复用已有向量并补齐缺失项。"""
         vectors: dict[bytes, Vector] = {}
         for hashes in batched(unique, BATCH_SIZE):
             await self.yield_to_chat()
@@ -243,8 +259,4 @@ class KnowledgeWorker:
                     if result.space != space:
                         raise InvalidEmbedding("Embedding space changed during knowledge build.")
                     vectors[digest] = result.vector
-        # 4. 恢复原始切块顺序后原子提交，同一正文在不同位置可共用已生成的向量。
-        await self.yield_to_chat()
-        return await self.store.apply(
-            claim, space, [PreparedChunk(chunk, vectors[chunk.content_hash]) for chunk in chunks],
-        )
+        return vectors

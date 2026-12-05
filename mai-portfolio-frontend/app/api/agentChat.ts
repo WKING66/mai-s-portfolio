@@ -1,16 +1,20 @@
 import { CSRF_HEADER } from '../constants/auth'
+import { normalizeCitationSources } from '../utils/site/assistantCitations'
 
 const base = '/api/agent/v1'
 
 export type TurnStatus = 'pending' | 'accepted' | 'running' | 'completed' | 'failed' | 'interrupted'
 
+/** 单次问答执行的快照；sources 为按正文脚注顺序排列的已授权公开文档 Slug。 */
 export interface ChatSnapshot {
   requestId: string
   executionId: string | null
   status: TurnStatus
   text: string
+  sources?: string[]
 }
 
+/** 会话历史中的单轮问答记录，旧记录未携带 sources 时在入口兜底为空数组。 */
 export interface SavedTurn extends ChatSnapshot {
   question: string
   errorMes?: string | null
@@ -43,11 +47,34 @@ function readProgress(data: string): ChatProgressPhase | undefined {
   }
 }
 
+function readSources(data: string): string[] | undefined {
+  try {
+    const parsed: unknown = JSON.parse(data)
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray((parsed as { sources?: unknown }).sources)
+    ) {
+      return normalizeCitationSources((parsed as { sources: unknown }).sources)
+    }
+  } catch {
+    // 无效来源帧不中断正文流，最终仍以终态快照兜底。
+  }
+}
+
 type ChatEvent =
   | { kind: 'progress'; value: { phase: ChatProgressPhase } }
+  | { kind: 'sources'; value: { sources: string[] } }
   | { kind: 'accepted'; value: Pick<ChatSnapshot, 'requestId' | 'executionId' | 'status'> }
   | { kind: 'snapshot' | 'terminal'; value: ChatSnapshot }
   | { kind: 'delta'; value: { offset: number; text: string } }
+
+function normalizeSnapshot<T extends ChatSnapshot>(snapshot: T): T {
+  return {
+    ...snapshot,
+    sources: normalizeCitationSources(snapshot.sources),
+  }
+}
 
 export class AgentChatError extends Error {
   constructor(
@@ -145,12 +172,16 @@ export function createAgentChatApi(csrfToken: () => string) {
             if (phase) {
               receive({ kind, value: { phase } })
             }
-          } else if (
-            data &&
-            (kind === 'accepted' || kind === 'snapshot' || kind === 'terminal' || kind === 'delta')
-          ) {
-            receive({ kind, value: JSON.parse(data) })
+          } else if (data && kind === 'sources') {
+            const sources = readSources(data)
+            if (sources) {
+              receive({ kind, value: { sources } })
+            }
+          } else if (data && (kind === 'snapshot' || kind === 'terminal')) {
+            receive({ kind, value: normalizeSnapshot(JSON.parse(data) as ChatSnapshot) })
             terminal ||= kind === 'terminal'
+          } else if (data && (kind === 'accepted' || kind === 'delta')) {
+            receive({ kind, value: JSON.parse(data) })
           }
           boundary = /\r?\n\r?\n/.exec(buffered)
         }
@@ -172,10 +203,28 @@ export function createAgentChatApi(csrfToken: () => string) {
       json<{ items: ConversationSummary[]; nextCursor: string | null }>(
         cursor ? `/conversations?cursor=${encodeURIComponent(cursor)}` : '/conversations',
       ),
-    read: (id: string, signal?: AbortSignal) =>
-      json<{ turns: SavedTurn[] }>(`/conversations/${encodeURIComponent(id)}`, 'GET', undefined, signal),
-    clearContent: (id: string) =>
-      json<ConversationDetails>(`/conversations/${encodeURIComponent(id)}/clear`, 'POST'),
+    read: async (id: string, signal?: AbortSignal) => {
+      const details = await json<{ turns: SavedTurn[] }>(
+        `/conversations/${encodeURIComponent(id)}`,
+        'GET',
+        undefined,
+        signal,
+      )
+      return {
+        ...details,
+        turns: details.turns.map(normalizeSnapshot),
+      }
+    },
+    clearContent: async (id: string) => {
+      const details = await json<ConversationDetails>(
+        `/conversations/${encodeURIComponent(id)}/clear`,
+        'POST',
+      )
+      return {
+        ...details,
+        turns: details.turns.map(normalizeSnapshot),
+      }
+    },
     submit: (
       id: string,
       body: { requestId: string; question: string },
@@ -184,6 +233,7 @@ export function createAgentChatApi(csrfToken: () => string) {
     ) => events(`/conversations/${id}/turns`, receive, signal, body),
     resume: (id: string, receive: (event: ChatEvent) => void, signal: AbortSignal) =>
       events(`/executions/${id}/events`, receive, signal),
-    stop: (id: string) => json<ChatSnapshot>(`/executions/${id}/stop`, 'POST', {}),
+    stop: async (id: string) =>
+      normalizeSnapshot(await json<ChatSnapshot>(`/executions/${id}/stop`, 'POST', {})),
   }
 }

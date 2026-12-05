@@ -221,7 +221,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
                 removePurgedQueueRow(source, currentQueueRow);
                 return true;
             }
-            // 源记录有变更时仍发布 KnowledgeSourceChanged，提交后使授权快照缓存失效，供下次读取时刷新。
+            // 源记录有变更时仍发布事件，让本实例重新复核正在读取的授权快照。
             if (changed) {
                 events.publishEvent(new KnowledgeSourceChanged(source, id));
             }

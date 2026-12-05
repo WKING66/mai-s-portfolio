@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { effectScope, nextTick, shallowRef } from 'vue'
+import { effectScope, nextTick, ref, shallowRef, type Ref } from 'vue'
 import { AgentChatError, type createAgentChatApi } from '../../../app/api/agentChat'
-import { useSiteAssistant } from '../../../app/composables/useSiteAssistant'
+import { isActiveTurnStatus, useSiteAssistant } from '../../../app/composables/useSiteAssistant'
 import {
   formatAssistantQuestion,
   prepareAssistantQuote,
@@ -14,6 +14,7 @@ const lifecycle = vi.hoisted(() => ({
   mount: undefined as (() => Promise<void>) | undefined,
   unmount: undefined as (() => void) | undefined,
 }))
+const nuxtStates = vi.hoisted(() => new Map<string, Ref<unknown>>())
 const api = vi.hoisted(() => ({
   status: vi.fn<ChatApi['status']>(),
   claim: vi.fn<ChatApi['claim']>(),
@@ -24,6 +25,16 @@ const api = vi.hoisted(() => ({
   submit: vi.fn<ChatApi['submit']>(),
   resume: vi.fn<ChatApi['resume']>(),
   stop: vi.fn<ChatApi['stop']>(),
+}))
+vi.mock('#app', () => ({
+  useState: <T>(key: string, init?: () => T) => {
+    let state = nuxtStates.get(key) as Ref<T> | undefined
+    if (!state) {
+      state = ref(init ? init() : undefined) as Ref<T>
+      nuxtStates.set(key, state as Ref<unknown>)
+    }
+    return state
+  },
 }))
 vi.mock('vue', async (original) => ({
   ...(await original<typeof import('vue')>()),
@@ -50,6 +61,7 @@ function setup() {
 }
 beforeEach(() => {
   vi.resetAllMocks()
+  nuxtStates.clear()
   session.value = { loggedIn: false, username: '', csrfToken: 'csrf' }
   values = new Map()
   vi.stubGlobal('localStorage', {
@@ -80,6 +92,7 @@ const oldTurn = {
   executionId: '27',
   question: '旧问题',
   text: '旧回复',
+  sources: [] as string[],
   status: 'completed',
 } as const
 const cleared = {
@@ -644,6 +657,268 @@ describe('聊天短时繁忙', () => {
   })
 })
 
+describe('回答来源状态流转', () => {
+  it('流式快照、终态与历史旧记录均保持 sources 一致且缺省兜底空数组', async () => {
+    values.set(ANONYMOUS_CONVERSATION_KEY, '12')
+    api.read.mockResolvedValueOnce({
+      turns: [
+        {
+          requestId: 'legacy-1',
+          executionId: '10',
+          question: '历史旧问题',
+          text: '历史无 sources 字段',
+          status: 'completed',
+        },
+        {
+          requestId: 'hist-2',
+          executionId: '11',
+          question: '带来源历史问题',
+          text: '参考架构设计 [1]。',
+          sources: ['arch-guide'],
+          status: 'completed',
+        },
+      ],
+    })
+    const chat = setup()
+    await lifecycle.mount?.()
+
+    expect(chat.turns.value[0]?.sources).toEqual([])
+    expect(chat.turns.value[1]?.sources).toEqual(['arch-guide'])
+
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'snapshot',
+        value: {
+          requestId: body.requestId,
+          executionId: '30',
+          status: 'running',
+          text: '正在回答 [1]',
+          sources: ['arch-guide'],
+        },
+      })
+      expect(chat.latest.value?.sources).toEqual(['arch-guide'])
+      receive({
+        kind: 'delta',
+        value: { offset: '正在回答 [1]'.length, text: ' 和 [2]。' },
+      })
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: body.requestId,
+          executionId: '30',
+          status: 'completed',
+          text: '正在回答 [1] 和 [2]。',
+          sources: ['arch-guide', 'rag-notes'],
+        },
+      })
+    })
+    await chat.send('新问题')
+    expect(chat.latest.value?.sources).toEqual(['arch-guide', 'rag-notes'])
+  })
+
+  it('停止生成时保留停止快照返回的来源列表', async () => {
+    let finishSubmit!: () => void
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'accepted',
+        value: { requestId: body.requestId, executionId: '31', status: 'accepted' },
+      })
+      await new Promise<void>((resolve) => {
+        finishSubmit = resolve
+      })
+    })
+    api.stop.mockResolvedValueOnce({
+      requestId: 'ignored',
+      executionId: '31',
+      status: 'interrupted',
+      text: '已输出片段 [1]',
+      sources: ['arch-guide'],
+    })
+    const chat = setup()
+    await lifecycle.mount?.()
+
+    const sending = chat.send('中断测试')
+    await vi.waitFor(() => expect(chat.canStop.value).toBe(true))
+    await chat.stop()
+    finishSubmit()
+    await sending
+
+    expect(chat.latest.value?.status).toBe('interrupted')
+    expect(chat.latest.value?.sources).toEqual(['arch-guide'])
+  })
+
+  it('在 delta 之前消费 SSE sources 事件即时更新来源，并忽略终态后的迟到 sources', async () => {
+    const chat = setup()
+    await lifecycle.mount?.()
+
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'snapshot',
+        value: {
+          requestId: body.requestId,
+          executionId: '32',
+          status: 'running',
+          text: '',
+          sources: [],
+        },
+      })
+      expect(chat.latest.value?.sources).toEqual([])
+      receive({
+        kind: 'sources',
+        value: { sources: ['postgresql-notes'] },
+      })
+      expect(chat.latest.value?.sources).toEqual(['postgresql-notes'])
+      receive({
+        kind: 'delta',
+        value: { offset: 0, text: '项目使用 PostgreSQL[1]。' },
+      })
+      expect(chat.latest.value?.text).toBe('项目使用 PostgreSQL[1]。')
+      expect(chat.latest.value?.sources).toEqual(['postgresql-notes'])
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: body.requestId,
+          executionId: '32',
+          status: 'completed',
+          text: '项目使用 PostgreSQL[1]。',
+          sources: ['postgresql-notes'],
+        },
+      })
+      receive({
+        kind: 'sources',
+        value: { sources: ['late-ignored'] },
+      })
+    })
+
+    await chat.send('数据库')
+    expect(chat.latest.value?.sources).toEqual(['postgresql-notes'])
+  })
+
+  it('可恢复断流时 progress 清空但轮次仍处于运行态，避免来源列表提前闪现', async () => {
+    expect(isActiveTurnStatus('pending')).toBe(true)
+    expect(isActiveTurnStatus('accepted')).toBe(true)
+    expect(isActiveTurnStatus('running')).toBe(true)
+    expect(isActiveTurnStatus('completed')).toBe(false)
+    expect(isActiveTurnStatus('interrupted')).toBe(false)
+    expect(isActiveTurnStatus('failed')).toBe(false)
+
+    const chat = setup()
+    await lifecycle.mount?.()
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'snapshot',
+        value: {
+          requestId: body.requestId,
+          executionId: '33',
+          status: 'running',
+          text: '部分回答 [1]',
+          sources: ['arch-guide', 'unused-candidate'],
+        },
+      })
+      throw new AgentChatError('连接中断', 0)
+    })
+
+    await chat.send('断流验证')
+    expect(chat.progress.value).toBeUndefined()
+    expect(chat.recoverable.value).toBe(true)
+    expect(chat.latest.value?.status).toBe('running')
+    expect(isActiveTurnStatus(chat.latest.value!.status)).toBe(true)
+  })
+})
+
+describe('跨公开页跳转保留登录会话 ID', () => {
+  it('同一登录身份从首页跳转到博客详情页后仍恢复刚才选中的会话而非重置回历史第一条', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValue({
+      items: [
+        { conversationId: 'conv-latest', title: '最新会话', updatedAt: '2026-12-02T10:00:00Z' },
+        { conversationId: 'conv-older', title: '更早会话', updatedAt: '2026-12-01T10:00:00Z' },
+      ],
+      nextCursor: null,
+    })
+    api.read.mockImplementation(async (id) => ({
+      turns: [{ ...oldTurn, requestId: `req-${id}`, text: `来自 ${id}` }],
+    }))
+
+    // 1. 首页挂载默认恢复最新会话，随后用户切到历史中的更早会话。
+    const homeChat = setup()
+    await lifecycle.mount?.()
+    expect(homeChat.conversationId.value).toBe('conv-latest')
+    await homeChat.open('conv-older')
+    expect(homeChat.conversationId.value).toBe('conv-older')
+
+    // 2. 模拟点击引用来源跳转到 /blog/[slug]：旧组件卸载，新组件挂载并共享 Nuxt useState。
+    lifecycle.unmount?.()
+    scope.stop()
+    api.list.mockClear()
+    api.read.mockClear()
+
+    const articleChat = setup()
+    await lifecycle.mount?.()
+    expect(articleChat.conversationId.value).toBe('conv-older')
+    expect(articleChat.turns.value[0]?.text).toBe('来自 conv-older')
+    expect(api.read).toHaveBeenCalledWith('conv-older')
+    expect(api.list).not.toHaveBeenCalled()
+  })
+
+  it('新建会话跨页保留；若已记忆会话失效(404)则清理并回退到最新历史会话', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValue({
+      items: [{ conversationId: 'conv-1', title: '旧会话', updatedAt: '2026-12-01T10:00:00Z' }],
+      nextCursor: null,
+    })
+    api.create.mockResolvedValueOnce({ conversationId: 'conv-fresh' })
+    api.read.mockResolvedValue({ turns: [] })
+
+    const firstPage = setup()
+    await lifecycle.mount?.()
+    await firstPage.newConversation()
+    expect(firstPage.conversationId.value).toBe('conv-fresh')
+
+    lifecycle.unmount?.()
+    scope.stop()
+    api.read.mockRejectedValueOnce(new AgentChatError('Not found', 404))
+    api.read.mockResolvedValueOnce({ turns: [oldTurn] })
+
+    const nextPage = setup()
+    await lifecycle.mount?.()
+    expect(nextPage.conversationId.value).toBe('conv-1')
+    expect(nextPage.turns.value).toEqual([oldTurn])
+  })
+
+  it('登出或切换账号时清理已记忆的会话 ID，不跨身份串用', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValueOnce({
+      items: [{ conversationId: 'alice-conv', title: 'Alice', updatedAt: '2026-12-02T10:00:00Z' }],
+      nextCursor: null,
+    })
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+
+    const chat = setup()
+    await lifecycle.mount?.()
+    expect(chat.conversationId.value).toBe('alice-conv')
+
+    // 切换为 bob：清理 alice 记忆并读取 bob 自己的历史。
+    api.list.mockResolvedValueOnce({
+      items: [{ conversationId: 'bob-conv', title: 'Bob', updatedAt: '2026-12-02T10:00:00Z' }],
+      nextCursor: null,
+    })
+    session.value = { loggedIn: true, username: 'bob', csrfToken: 'csrf' }
+    await vi.waitFor(() => expect(chat.conversationId.value).toBe('bob-conv'))
+
+    // 登出后重新挂载新页面：不会读取任何账号的记忆会话。
+    lifecycle.unmount?.()
+    scope.stop()
+    session.value = { loggedIn: false, username: '', csrfToken: 'csrf' }
+    api.read.mockClear()
+
+    const guestPage = setup()
+    await lifecycle.mount?.()
+    expect(guestPage.conversationId.value).toBeUndefined()
+    expect(api.read).not.toHaveBeenCalled()
+  })
+})
+
 describe('静默恢复会话', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
@@ -734,7 +1009,14 @@ describe('静默恢复会话', () => {
     expect(chat.error.value).toBe('暂时无法确认本轮状态。')
 
     api.read.mockResolvedValueOnce({
-      turns: [{ ...chat.latest.value!, status: 'completed', text: '已保存答案' }],
+      turns: [
+        {
+          ...chat.latest.value!,
+          status: 'completed',
+          text: '已保存答案 [1]',
+          sources: ['postgresql-notes'],
+        },
+      ],
     })
     chat.retryRecovery()
     expect(api.read).toHaveBeenCalledTimes(readCount + 1)
@@ -747,7 +1029,11 @@ describe('静默恢复会话', () => {
     expect(api.read).toHaveBeenCalledTimes(readCount + 1)
 
     await vi.advanceTimersByTimeAsync(0)
-    expect(chat.latest.value).toMatchObject({ status: 'completed', text: '已保存答案' })
+    expect(chat.latest.value).toMatchObject({
+      status: 'completed',
+      text: '已保存答案 [1]',
+      sources: ['postgresql-notes'],
+    })
     expect(chat.recovering.value).toBe(false)
     expect(chat.canRetryRecovery.value).toBe(false)
     expect(api.resume).not.toHaveBeenCalled()

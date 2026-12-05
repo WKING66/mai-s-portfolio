@@ -156,17 +156,25 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         });
     }
 
+    /**
+     * 读取当前所有者的会话及按时间排列的问答历史，来源来自该轮保存的快照。
+     *
+     * @param id 会话编号
+     * @param owner 当前会话所有者
+     * @return 会话信息与最近轮次，未知编号与他人会话统一返回不存在
+     */
     public ConversationDetails details(Long id, String owner) {
-        // 会话详情只对当前所有者开放，未知编号与他人会话统一返回不存在。
-        var conversation = agentConversationMapper.findOwned(id, owner);
+        // 1. 先校验会话归属。
+        AgentConversation conversation = agentConversationMapper.findOwned(id, owner);
         if (conversation == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "会话或执行不存在。");
         }
-        var rows = agentTurnMapper.turns(id, CONVERSATION_TURN_LIMIT);
-        var turns = rows.reversed().stream()
-                .map(turn -> new TurnView(turn.getRequestId(), executionIdText(turn), turn.getQuestion(), turn.getAnswer(),
-                        turn.getStatus().getApiValue(), turn.getErrorMes(), turn.getInputTokens(),
-                        turn.getOutputTokens(), turn.getUsageStatus()))
+        // 2. 按问答顺序返回已落库内容。历史来源保留发送时的结果。
+        List<AgentTurn> recentTurns = agentTurnMapper.turns(id, CONVERSATION_TURN_LIMIT);
+        List<TurnView> turns = recentTurns.reversed().stream()
+                .map(turn -> new TurnView(turn.getRequestId(), executionIdText(turn), turn.getQuestion(),
+                        turn.getAnswer(), turn.getSources(), turn.getStatus().getApiValue(), turn.getErrorMes(),
+                        turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus()))
                 .toList();
         return new ConversationDetails(id.toString(), conversation.getTitle(), conversation.getCreatedAt(), turns);
     }
@@ -340,6 +348,13 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         }
     }
 
+    /**
+     * 转发当前轮次的执行事件。已落库的终态直接重放，活动轮次的终态须持久化成功后再发送。
+     *
+     * @param turn 已校验归属的问答轮次
+     * @param output 事件名称与 JSON 的输出回调
+     * @param keepAlive 上游空闲时保持当前连接的回调
+     */
     public void events(AgentTurn turn, BiConsumer<String, String> output, Runnable keepAlive) {
         if (turn.getStatus().isTerminal()) {
             String value = agentAiClient.json(persisted(turn));
@@ -347,18 +362,21 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             output.accept(EVENT_TERMINAL, value);
             return;
         }
-        agentAiClient.events(executionIdText(turn), (event, data) -> {
+        agentAiClient.events(executionIdText(turn), (event, eventJson) -> {
             if (EVENT_TERMINAL.equals(event)) {
                 // 先提交网站正式结果。持久化失败时关闭流，浏览器按原执行编号恢复。
-                var saved = reconcile(turn, agentAiClient.snapshot(data));
+                AgentExecutionSnapshot saved = reconcile(turn, agentAiClient.snapshot(eventJson));
                 output.accept(event, agentAiClient.json(saved));
+            } else if (EVENT_SNAPSHOT.equals(event)) {
+                AgentExecutionSnapshot snapshot = agentAiClient.snapshot(eventJson);
+                output.accept(event, agentAiClient.json(snapshot));
             } else if (EVENT_PROGRESS.equals(event)) {
-                String progressJson = agentAiClient.publicProgress(data);
+                String progressJson = agentAiClient.publicProgress(eventJson);
                 if (progressJson != null) {
                     output.accept(EVENT_PROGRESS, progressJson);
                 }
-            } else if (EVENT_SNAPSHOT.equals(event) || EVENT_DELTA.equals(event) || EVENT_SOURCES.equals(event)) {
-                output.accept(event, data);
+            } else if (EVENT_DELTA.equals(event) || EVENT_SOURCES.equals(event)) {
+                output.accept(event, eventJson);
             }
         }, keepAlive);
     }
@@ -480,9 +498,10 @@ public class AgentConversationServiceImpl implements AgentConversationService {
 
     private AgentExecutionSnapshot reconcile(AgentTurn turn, AgentExecutionSnapshot snapshot) {
         String code = snapshot.error() == null ? null : snapshot.error().code();
+        boolean textExpired = EXECUTION_TEXT_EXPIRED.equals(code);
         // 上游已经清理正文时，网站不能保存一条成功的空答复。
         AgentTurnState terminal = switch (snapshot.status()) {
-            case "completed" -> EXECUTION_TEXT_EXPIRED.equals(code) ? AgentTurnState.FAILED : AgentTurnState.COMPLETED;
+            case "completed" -> textExpired ? AgentTurnState.FAILED : AgentTurnState.COMPLETED;
             case "failed" -> AgentTurnState.FAILED;
             case "interrupted" -> AgentTurnState.INTERRUPTED;
             default -> null;
@@ -491,12 +510,14 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             return snapshot;
         }
         return transactionTemplate.execute(transaction -> {
+            // 终态与来源一起提交。若并发订阅已提交，直接读取网站保存的结果。
             int usageStatus = snapshot.usageStatus() == null || snapshot.usageStatus() == 0
                     ? 3 : snapshot.usageStatus();
+            String errorMes = code == null ? null : textExpired ? "原回答已无法恢复。" : UNAVAILABLE;
+            List<String> sources = textExpired ? List.of() : snapshot.sources();
             if (agentTurnMapper.saveTerminal(
-                    turn.getRequestId(), Long.valueOf(snapshot.executionId()), snapshot.text(), terminal,
-                    code == null ? null : EXECUTION_TEXT_EXPIRED.equals(code) ? "原回答已无法恢复。" : UNAVAILABLE, snapshot.inputTokens(), snapshot.outputTokens(),
-                    usageStatus) == 1) {
+                    turn.getRequestId(), Long.valueOf(snapshot.executionId()), snapshot.text(), sources, terminal,
+                    errorMes, snapshot.inputTokens(), snapshot.outputTokens(), usageStatus) == 1) {
                 agentConversationMapper.touch(turn.getConversationId());
             }
             return persisted(agentTurnMapper.byRequestId(turn.getRequestId()));
@@ -504,10 +525,10 @@ public class AgentConversationServiceImpl implements AgentConversationService {
     }
 
     private AgentExecutionSnapshot persisted(AgentTurn turn) {
-        var error = turn.getErrorMes() == null ? null
+        AgentExecutionSnapshot.ExecutionError error = turn.getErrorMes() == null ? null
                 : new AgentExecutionSnapshot.ExecutionError("EXECUTION_FAILED", turn.getErrorMes(), turn.getRequestId());
         return new AgentExecutionSnapshot(turn.getRequestId(), executionIdText(turn),
-                turn.getStatus().getApiValue(), turn.getAnswer(), List.of(), error,
+                turn.getStatus().getApiValue(), turn.getAnswer(), turn.getSources(), error,
                 turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus());
     }
 
