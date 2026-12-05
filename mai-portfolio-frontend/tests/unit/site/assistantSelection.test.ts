@@ -1,9 +1,18 @@
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { transpileModule } from 'typescript'
-import { computed, createSSRApp, defineComponent, nextTick, ref, watch } from 'vue'
+import {
+  computed,
+  createRenderer,
+  createSSRApp,
+  h,
+  nextTick,
+  ref,
+  watch,
+  type Component,
+} from 'vue'
 import * as vueRuntime from 'vue'
-import { compileTemplate, parse } from 'vue/compiler-sfc'
+import { compileScript, compileTemplate, parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { describe, expect, it, vi } from 'vitest'
 import * as assistantCitationsModule from '../../../app/utils/site/assistantCitations'
@@ -50,36 +59,300 @@ function fakeElement(
   return self
 }
 
-function renderAssistantTurnQuestion(rawQuestion: string) {
+interface TestDomNode {
+  tag: string
+  classes: Set<string>
+  attrs: Record<string, string>
+  hidden: boolean
+  parentElement: TestDomNode | null
+  children: TestDomNode[]
+  closest: (selector: string) => TestDomNode | null
+  getAttribute: (name: string) => string | null
+  querySelectorAll: (selector: string) => TestDomNode[]
+}
+
+function matchesSimpleSelector(node: TestDomNode, rawSelector: string): boolean {
+  const selector = rawSelector.trim()
+  if (!selector) {
+    return false
+  }
+  const tagMatch = /^[a-z][a-z0-9-]*/i.exec(selector)
+  if (tagMatch && node.tag !== tagMatch[0].toLowerCase()) {
+    return false
+  }
+  for (const classMatch of selector.matchAll(/\.([a-z0-9_-]+)/gi)) {
+    if (!node.classes.has(classMatch[1]!)) {
+      return false
+    }
+  }
+  for (const attrMatch of selector.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)) {
+    const attrName = attrMatch[1]!.trim()
+    const attrValue = attrMatch[2]
+    if (!(attrName in node.attrs)) {
+      return false
+    }
+    if (attrValue !== undefined && node.attrs[attrName] !== attrValue) {
+      return false
+    }
+  }
+  return true
+}
+
+function matchesSelectorList(node: TestDomNode, selectorList: string): boolean {
+  return selectorList.split(',').some((item) => matchesSimpleSelector(node, item))
+}
+
+function createDomElement(
+  tag: string,
+  options: {
+    classes?: readonly string[]
+    attrs?: Readonly<Record<string, string>>
+    hidden?: boolean
+    children?: TestDomNode[]
+  } = {},
+): TestDomNode {
+  const node: TestDomNode = {
+    tag: tag.toLowerCase(),
+    classes: new Set(options.classes ?? []),
+    attrs: { ...(options.attrs ?? {}) },
+    hidden: Boolean(options.hidden),
+    parentElement: null,
+    children: [],
+    closest(selector: string) {
+      let current: TestDomNode | null = node
+      while (current) {
+        if (matchesSelectorList(current, selector)) {
+          return current
+        }
+        current = current.parentElement
+      }
+      return null
+    },
+    getAttribute(name: string) {
+      return name in node.attrs ? node.attrs[name]! : null
+    },
+    querySelectorAll(selector: string) {
+      const results: TestDomNode[] = []
+      const walk = (parent: TestDomNode) => {
+        for (const child of parent.children) {
+          if (matchesSelectorList(child, selector)) {
+            results.push(child)
+          }
+          walk(child)
+        }
+      }
+      walk(node)
+      return results
+    },
+  }
+  for (const child of options.children ?? []) {
+    child.parentElement = node
+    node.children.push(child)
+  }
+  return node
+}
+
+function createDomRange(root: TestDomNode, start: TestDomNode, end: TestDomNode) {
+  const ordered: TestDomNode[] = []
+  const walk = (node: TestDomNode) => {
+    ordered.push(node)
+    for (const child of node.children) {
+      walk(child)
+    }
+  }
+  walk(root)
+  const startIdx = ordered.indexOf(start)
+  const endIdx = ordered.indexOf(end)
+  const [low, high] = startIdx <= endIdx ? [startIdx, endIdx] : [endIdx, startIdx]
+
+  const ancestors = new Set<TestDomNode>()
+  for (let current: TestDomNode | null = start; current; current = current.parentElement) {
+    ancestors.add(current)
+  }
+  let common: TestDomNode = root
+  for (let current: TestDomNode | null = end; current; current = current.parentElement) {
+    if (ancestors.has(current)) {
+      common = current
+      break
+    }
+  }
+
+  return {
+    commonAncestorContainer: common,
+    startContainer: { parentElement: start },
+    endContainer: { parentElement: end },
+    intersectsNode(target: TestDomNode) {
+      const targetIdx = ordered.indexOf(target)
+      if (targetIdx === -1) {
+        return false
+      }
+      // 节点本身或其任一祖先/后代落在选区文档序范围内即视为相交。
+      if (targetIdx >= low && targetIdx <= high) {
+        return true
+      }
+      for (let idx = low; idx <= high; idx++) {
+        let current: TestDomNode | null = ordered[idx]!
+        while (current) {
+          if (current === target) {
+            return true
+          }
+          current = current.parentElement
+        }
+      }
+      return false
+    },
+  }
+}
+
+/** 编译真实的 AssistantTurnQuestion.vue（脚本与模板完整编译，不在测试里重写 setup）。 */
+function loadAssistantTurnQuestionComponent(): Component {
   const source = readFileSync(
     new URL('../../../app/components/site/AssistantTurnQuestion.vue', import.meta.url),
     'utf8',
   )
   const { descriptor } = parse(source, { filename: 'AssistantTurnQuestion.vue' })
-  const compiled = compileTemplate({
-    source: descriptor.template!.content,
-    filename: 'AssistantTurnQuestion.vue',
+  const compiledScript = compileScript(descriptor, { id: 'assistant-turn-question' })
+  const compiledTemplate = compileTemplate({
     id: 'assistant-turn-question',
-  })
-  const renderCode = compiled.code
-    .replace(/import\s+\{([^}]+)\}\s+from\s+["']vue["']/g, (_match, names: string) => {
-      return `const {${names.replace(/\bas\b/g, ':')}} = vue`
-    })
-    .replace('export function render', 'return function render')
-  const render = new Function('vue', renderCode)(vueRuntime) as (...args: unknown[]) => unknown
-
-  const component = defineComponent({
-    setup() {
-      const parsed = computed(() => parseAssistantQuestion(rawQuestion))
-      const collapsible = computed(() =>
-        Boolean(parsed.value.quote && shouldCollapseAssistantQuote(parsed.value.quote)),
-      )
-      const expanded = ref(false)
-      return { parsed, collapsible, expanded }
+    filename: 'AssistantTurnQuestion.vue',
+    source: descriptor.template!.content,
+    compilerOptions: {
+      bindingMetadata: compiledScript.bindings,
     },
-    render,
   })
-  return renderToString(createSSRApp(component))
+  const scriptJs = transpileModule(compiledScript.content, {
+    compilerOptions: { module: 1 },
+  }).outputText
+  const templateJs = transpileModule(compiledTemplate.code, {
+    compilerOptions: { module: 1 },
+  }).outputText
+
+  const loadModule = (code: string) => {
+    const mod: { exports: Record<string, unknown> } = { exports: {} }
+    const fakeRequire = (specifier: string) => {
+      if (specifier === 'vue') {
+        return vueRuntime
+      }
+      if (specifier === '../../utils/site/assistantQuestion') {
+        return assistantQuestionModule
+      }
+      throw new Error(`Unexpected import in AssistantTurnQuestion test: ${specifier}`)
+    }
+    const runner = new Function('require', 'module', 'exports', code)
+    runner(fakeRequire, mod, mod.exports)
+    return mod.exports
+  }
+
+  const component = loadModule(scriptJs).default as Component & { render?: unknown }
+  const { render } = loadModule(templateJs)
+  return {
+    ...component,
+    render: render as Component,
+  } as Component
+}
+
+const AssistantTurnQuestion = loadAssistantTurnQuestionComponent()
+
+function renderAssistantTurnQuestion(rawQuestion: string) {
+  return renderToString(
+    createSSRApp({
+      render: () => h(AssistantTurnQuestion, { rawQuestion }),
+    }),
+  )
+}
+
+interface VirtualNode {
+  type: 'element' | 'text' | 'comment'
+  tag?: string
+  text?: string
+  props: Record<string, unknown>
+  children: VirtualNode[]
+  parent: VirtualNode | null
+}
+
+function mountAssistantTurnQuestion(rawQuestion: string) {
+  const createNode = (type: VirtualNode['type'], tag?: string, text?: string): VirtualNode => ({
+    type,
+    tag,
+    text,
+    props: {},
+    children: [],
+    parent: null,
+  })
+  const renderer = createRenderer<VirtualNode, VirtualNode>({
+    createElement: (tag) => createNode('element', tag),
+    createText: (text) => createNode('text', undefined, text),
+    createComment: (text) => createNode('comment', undefined, text),
+    setText: (node, text) => {
+      node.text = text
+    },
+    setElementText: (el, text) => {
+      el.children = [createNode('text', undefined, text)]
+    },
+    insert: (child, parent, anchor) => {
+      child.parent = parent
+      if (anchor) {
+        const idx = parent.children.indexOf(anchor)
+        parent.children.splice(idx >= 0 ? idx : parent.children.length, 0, child)
+      } else {
+        parent.children.push(child)
+      }
+    },
+    remove: (child) => {
+      if (child.parent) {
+        const idx = child.parent.children.indexOf(child)
+        if (idx >= 0) {
+          child.parent.children.splice(idx, 1)
+        }
+        child.parent = null
+      }
+    },
+    parentNode: (node) => node.parent,
+    nextSibling: (node) => {
+      if (!node.parent) {
+        return null
+      }
+      const idx = node.parent.children.indexOf(node)
+      return idx >= 0 ? (node.parent.children[idx + 1] ?? null) : null
+    },
+    patchProp: (el, key, _prev, next) => {
+      if (next === null || next === undefined) {
+        Reflect.deleteProperty(el.props, key)
+      } else {
+        el.props[key] = next
+      }
+    },
+  })
+
+  const root = createNode('element', 'root')
+  const app = renderer.createApp({
+    render: () => h(AssistantTurnQuestion, { rawQuestion }),
+  })
+  app.mount(root)
+
+  function findByTag(tag: string, node: VirtualNode = root): VirtualNode | null {
+    if (node.type === 'element' && node.tag === tag) {
+      return node
+    }
+    for (const child of node.children) {
+      const found = findByTag(tag, child)
+      if (found) {
+        return found
+      }
+    }
+    return null
+  }
+  function textOf(node: VirtualNode | null): string {
+    if (!node) {
+      return ''
+    }
+    if (node.type === 'text') {
+      return node.text ?? ''
+    }
+    return node.children.map(textOf).join('')
+  }
+
+  return { root, findByTag, textOf, unmount: () => app.unmount() }
 }
 
 describe('划词容器匹配与排除规则（ATDD #6）', () => {
@@ -126,67 +399,76 @@ describe('划词容器匹配与排除规则（ATDD #6）', () => {
     expect(isEligibleSelectionElement(fakeElement(['.assistant-launch']))).toBe(false)
   })
 
-  it('真实 Range 允许框选代码/链接正文，拦截端点落入排除控件或 /admin 路由的选区', () => {
-    const prose = fakeElement(['main'])
-    const codeBlock = fakeElement(['main', 'pre', 'code'])
-    const articleLink = fakeElement(['main', 'a[href]'])
-    const navBar = fakeElement(['main', 'nav'])
-    const actionButton = fakeElement(['main', 'button'])
+  it('真实 DOM 树 Range：跨越 HomeAsk / button / nav 拦截，跨越行内 code / pre / a[href] 与隐藏节点放行', () => {
+    // 1. 首页 DOM 树：Hero 段落 -> 可见 HomeAsk -> 最近在折腾，跨过 HomeAsk 必须拦截。
+    const heroText = createDomElement('p')
+    const homeAsk = createDomElement('div', {
+      classes: ['home-ask-slot'],
+      attrs: { 'data-assistant-selection-ignore': '' },
+      children: [createDomElement('section', { classes: ['home-ask'] })],
+    })
+    const homeNow = createDomElement('aside', { classes: ['home-now'] })
+    const homeMain = createDomElement('main', {
+      attrs: { 'data-home-content': '' },
+      children: [heroText, homeAsk, homeNow],
+    })
 
     expect(isEligibleSelectionRange(null)).toBe(false)
     expect(
-      isEligibleSelectionRange(
-        {
-          commonAncestorContainer: prose,
-          startContainer: { parentElement: prose },
-          endContainer: { parentElement: codeBlock },
-        },
-        { pathname: '/blog/ts-notes' },
-      ),
-    ).toBe(true)
-    expect(
-      isEligibleSelectionRange(
-        {
-          commonAncestorContainer: prose,
-          startContainer: { parentElement: articleLink },
-          endContainer: { parentElement: prose },
-        },
-        { pathname: '/projects' },
-      ),
-    ).toBe(true)
-
-    // 端点落入导航或按钮时拦截。
-    expect(
-      isEligibleSelectionRange(
-        {
-          commonAncestorContainer: prose,
-          startContainer: { parentElement: navBar },
-          endContainer: { parentElement: prose },
-        },
-        { pathname: '/' },
-      ),
-    ).toBe(false)
-    expect(
-      isEligibleSelectionRange(
-        {
-          commonAncestorContainer: prose,
-          startContainer: { parentElement: prose },
-          endContainer: { parentElement: actionButton },
-        },
-        { pathname: '/' },
-      ),
+      isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
     ).toBe(false)
 
-    // 后台管理页 /admin/** 一律禁用划词。
+    // AI 关闭态的折叠占位（aria-hidden="true"）不可见，不误伤正常跨段划词。
+    homeAsk.attrs['aria-hidden'] = 'true'
     expect(
-      isEligibleSelectionRange(
-        {
-          commonAncestorContainer: prose,
-          startContainer: { parentElement: prose },
-          endContainer: { parentElement: prose },
-        },
-        { pathname: '/admin/blogs/1' },
-      ),
+      isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
+    ).toBe(true)
+
+    // 2. 博客正文 DOM 树：跨越行内 code、正文超链接 a[href] 与代码块 pre 均放行；跨越可见 button / nav 拦截。
+    const paraBefore = createDomElement('p')
+    const inlineCode = createDomElement('code')
+    const articleLink = createDomElement('a', { attrs: { href: '/blog/other' } })
+    const preCode = createDomElement('pre', { children: [createDomElement('code')] })
+    const paraAfter = createDomElement('p')
+    const hiddenButton = createDomElement('button', { hidden: true })
+    const visibleButton = createDomElement('button')
+    const pagerNav = createDomElement('nav')
+    const paraEnd = createDomElement('p')
+    const blogMain = createDomElement('main', {
+      children: [
+        paraBefore,
+        inlineCode,
+        articleLink,
+        preCode,
+        hiddenButton,
+        paraAfter,
+        visibleButton,
+        pagerNav,
+        paraEnd,
+      ],
+    })
+
+    expect(
+      isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraAfter), {
+        pathname: '/blog/ts-notes',
+      }),
+    ).toBe(true)
+    expect(
+      isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraEnd), {
+        pathname: '/blog/ts-notes',
+      }),
+    ).toBe(false)
+    expect(
+      isEligibleSelectionRange(createDomRange(blogMain, paraAfter, pagerNav), {
+        pathname: '/blog/ts-notes',
+      }),
+    ).toBe(false)
+
+    // 3. 后台管理页 /admin/** 一律禁用划词。
+    expect(
+      isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraAfter), {
+        pathname: '/admin/blogs/1',
+      }),
     ).toBe(false)
   })
 })
@@ -254,10 +536,15 @@ describe('划词摘录来源解析、独立额度与可逆解析', () => {
     })
   })
 
-  it('来源展示标签绝不包含 / slug: xxx，quote 独立 200 字且 source 字段独立裁剪至 120 字', () => {
+  it('来源展示标签保留含斜杠与中文括号的正常标题（上限 120 字）且绝不含 / slug: xxx，quote 独立 200 字', () => {
     expect(
-      formatAssistantQuoteSource({ type: 'blog', title: '喜欢的食物', slug: 'food-liked' }),
-    ).toBe('博客文章《喜欢的食物》')
+      formatAssistantQuoteSource({ type: 'blog', title: 'CI/CD 实践（上）', slug: 'ci-cd-1' }),
+    ).toBe('博客文章《CI/CD 实践（上）》')
+    const longNormalTitle =
+      '从零搭建个人作品集全栈架构、混合检索与运维实践完整记录（第一阶段与第二阶段总结）'
+    expect(
+      formatAssistantQuoteSource({ type: 'blog', title: longNormalTitle, slug: 'full-guide' }),
+    ).toBe(`博客文章《${longNormalTitle}》`)
     expect(
       formatAssistantQuoteSource({ type: 'project', title: '个人作品集', slug: 'mai-portfolio' }),
     ).toBe('项目《个人作品集》')
@@ -273,6 +560,9 @@ describe('划词摘录来源解析、独立额度与可逆解析', () => {
     })
     expect(normalized?.title?.length).toBeLessThanOrEqual(ASSISTANT_SOURCE_FIELD_LIMIT)
     expect(normalized?.slug?.length).toBeLessThanOrEqual(ASSISTANT_SOURCE_FIELD_LIMIT)
+    expect(
+      formatAssistantQuoteSource({ type: 'blog', title: longTitle }).length,
+    ).toBeLessThanOrEqual(`博客文章《》`.length + ASSISTANT_SOURCE_FIELD_LIMIT)
 
     // 即使 slug 很长，quote 仍拥有完整独立的 200 字额度，不再被来源标签挤占。
     const raw200 = '摘'.repeat(ASSISTANT_QUOTE_LIMIT)
@@ -287,18 +577,18 @@ describe('划词摘录来源解析、独立额度与可逆解析', () => {
     expect(prepared.sourceLabel).not.toContain('slug:')
   })
 
-  it('新 > 引用块格式可无损保留多行与空行，且 parseAssistantQuestion 100% 可逆并兼容旧历史', () => {
+  it('新 > 引用块支持含中文括号标题与多行空行可逆解析，旧非引用块首行带 > 时不会错拆次行', () => {
     const multiLineQuote = '第一行摘录\n\n> 摘录里的引用行\n第四行摘录'
     const multiLineQuestion = '第一段提问\n\n> 提问里以大于号开头的行'
     const formatted = formatAssistantQuestion(multiLineQuestion, multiLineQuote, {
       type: 'blog',
-      title: 'TS 实践',
-      slug: 'ts-practice',
+      title: '部署指南（上）',
+      slug: 'deploy-part-1',
     })
 
     expect(formatted).toBe(
       [
-        '参考以下摘录（博客文章《TS 实践》）：',
+        '参考以下摘录（博客文章《部署指南（上）》）：',
         '> 第一行摘录',
         '>',
         '> > 摘录里的引用行',
@@ -312,18 +602,27 @@ describe('划词摘录来源解析、独立额度与可逆解析', () => {
     expect(formatted).not.toContain('slug:')
 
     expect(parseAssistantQuestion(formatted)).toEqual({
-      sourceLabel: '博客文章《TS 实践》',
+      sourceLabel: '博客文章《部署指南（上）》',
       quote: multiLineQuote,
       question: multiLineQuestion,
     })
 
-    // 向下兼容旧历史：自动剔除首行 `/ slug: xxx`，非 `> ` 块按首个 `\n\n` 拆解。
-    const legacyRecord =
-      '参考以下摘录（博客文章《喜欢的食物》 / slug: food-liked）：\n第一行旧摘录\n第二行旧摘录\n\n解释这段'
-    expect(parseAssistantQuestion(legacyRecord)).toEqual({
-      sourceLabel: '博客文章《喜欢的食物》',
-      quote: '第一行旧摘录\n第二行旧摘录',
+    // 兼容旧历史：标题含中文括号且带 `/ slug: xxx` 尾缀，自动完整保留括号并剔除 slug。
+    const legacyParenthesesRecord =
+      '参考以下摘录（博客文章《部署指南（上）》 / slug: deploy-part-1）：\n旧摘录正文\n\n解释这段'
+    expect(parseAssistantQuestion(legacyParenthesesRecord)).toEqual({
+      sourceLabel: '博客文章《部署指南（上）》',
+      quote: '旧摘录正文',
       question: '解释这段',
+    })
+
+    // 兼容旧非引用块历史：首行恰好以 `> ` 开头但次行是普通文本，应整体按旧 `\n\n` 拆分，次行留在 quote 内。
+    const legacyLeadingGtRecord =
+      '参考以下摘录（博客文章《CI/CD 实践（上）》 / slug: ci-cd-1）：\n> 原文中的引用行\n紧接着的普通第二行\n\n这段怎么理解？'
+    expect(parseAssistantQuestion(legacyLeadingGtRecord)).toEqual({
+      sourceLabel: '博客文章《CI/CD 实践（上）》',
+      quote: '> 原文中的引用行\n紧接着的普通第二行',
+      question: '这段怎么理解？',
     })
 
     const legacyPageRecord = '参考以下摘录（网页内容·首页）：\n旧页摘录\n\n展开讲讲'
@@ -339,7 +638,7 @@ describe('划词摘录来源解析、独立额度与可逆解析', () => {
     })
   })
 
-  it('气泡摘录折叠阈值与真实 SFC 渲染：短摘录不折叠，超 3 行或超 80 字默认折叠，旧历史去 slug 一致回放', async () => {
+  it('真实 AssistantTurnQuestion 组件渲染与展开/收起交互：含括号标题、多行空行、旧格式首行 > 均正确展示', async () => {
     expect(shouldCollapseAssistantQuote('一行短摘录')).toBe(false)
     expect(shouldCollapseAssistantQuote('第一行\n第二行\n第三行')).toBe(false)
     expect(shouldCollapseAssistantQuote('第一行\n第二行\n第三行\n第四行')).toBe(true)
@@ -361,29 +660,44 @@ describe('划词摘录来源解析、独立额度与可逆解析', () => {
     expect(shortHtml).not.toContain('mai-portfolio')
     expect(shortHtml).not.toContain('展开摘录')
 
-    const longHtml = await renderAssistantTurnQuestion(
-      formatAssistantQuestion('详细解释', '第1行\n第2行\n第3行\n第4行', {
-        type: 'blog',
-        title: '架构设计',
-        slug: 'arch-guide',
-      }),
-    )
-    expect(longHtml).toContain('博客文章《架构设计》')
-    expect(longHtml).not.toContain('slug:')
-    expect(longHtml).toContain('is-collapsed')
-    expect(longHtml).toContain('aria-expanded="false"')
-    expect(longHtml).toContain('展开摘录')
+    // 真实挂载并点击展开/收起按钮，验证含括号标题与多行含空行摘录的状态切换。
+    const longRaw = formatAssistantQuestion('详细解释', '第1行\n\n第3行\n第4行', {
+      type: 'blog',
+      title: '部署指南（上）',
+      slug: 'deploy-part-1',
+    })
+    const mounted = mountAssistantTurnQuestion(longRaw)
+    expect(mounted.textOf(mounted.root)).toContain('博客文章《部署指南（上）》')
+    expect(mounted.textOf(mounted.root)).not.toContain('deploy-part-1')
+    const blockquote = mounted.findByTag('blockquote')!
+    const toggle = mounted.findByTag('button')!
+    expect(String(blockquote.props.class)).toContain('is-collapsed')
+    expect(toggle.props['aria-expanded']).toBe(false)
+    expect(mounted.textOf(toggle).trim()).toBe('展开摘录')
 
-    const legacyHtml = await renderAssistantTurnQuestion(
-      '参考以下摘录（博客文章《喜欢的食物》 / slug: food-liked）：\n' +
-        '摘'.repeat(90) +
-        '\n\n历史提问',
+    ;(toggle.props.onClick as () => void)()
+    await nextTick()
+    expect(String(blockquote.props.class)).not.toContain('is-collapsed')
+    expect(toggle.props['aria-expanded']).toBe(true)
+    expect(mounted.textOf(toggle).trim()).toBe('收起摘录')
+
+    ;(toggle.props.onClick as () => void)()
+    await nextTick()
+    expect(String(blockquote.props.class)).toContain('is-collapsed')
+    expect(toggle.props['aria-expanded']).toBe(false)
+    mounted.unmount()
+
+    // 旧格式首行带 `>` 且标题含括号与 `/ slug:`，真实组件渲染时次行不落入问题区且剔除 slug。
+    const legacyMounted = mountAssistantTurnQuestion(
+      '参考以下摘录（博客文章《部署指南（上）》 / slug: deploy-part-1）：\n> 第一行引用\n第二行仍在摘录里\n\n历史提问',
     )
-    expect(legacyHtml).toContain('博客文章《喜欢的食物》')
-    expect(legacyHtml).not.toContain('food-liked')
-    expect(legacyHtml).toContain('is-collapsed')
-    expect(legacyHtml).toContain('展开摘录')
-    expect(legacyHtml).toContain('历史提问')
+    expect(legacyMounted.textOf(legacyMounted.root)).toContain('博客文章《部署指南（上）》')
+    expect(legacyMounted.textOf(legacyMounted.root)).not.toContain('deploy-part-1')
+    expect(legacyMounted.textOf(legacyMounted.findByTag('blockquote'))).toBe(
+      '> 第一行引用\n第二行仍在摘录里',
+    )
+    expect(legacyMounted.textOf(legacyMounted.findByTag('p'))).toBe('历史提问')
+    legacyMounted.unmount()
   })
 })
 

@@ -121,10 +121,35 @@ export function isEligibleSelectionElement(element: ClosestCapableElement | null
   )
 }
 
+/** 判断被排除节点是否处于不可见状态（如 hidden、aria-hidden="true" 或 display:none），避免误伤正常正文跨段划词。 */
+function isHiddenExcludedElement(node: unknown): boolean {
+  if (!node || typeof node !== 'object') {
+    return false
+  }
+  const candidate = node as { hidden?: boolean; getAttribute?: (name: string) => string | null }
+  if (candidate.hidden || candidate.getAttribute?.('aria-hidden') === 'true') {
+    return true
+  }
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.getComputedStyle === 'function' &&
+    typeof Element !== 'undefined' &&
+    node instanceof Element
+  ) {
+    const style = window.getComputedStyle(node)
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * 校验真实选区 Range：
  * - 后台 `/admin/**` 路由直接禁用；
- * - 校验公共祖先及起止端点均位于公开主内容区且不在助手自身界面、导航或表单交互控件内。
+ * - 校验公共祖先及起止端点均位于公开主内容区且不在助手自身界面、导航或表单交互控件内；
+ * - 校验选区不跨越可见的排除容器（如首页 `.home-ask-slot`、`button`、`nav`、`form`），
+ *   同时正文中的 `code`、`pre`、`a[href]` 与隐藏/折叠占位节点不被误拦截。
  */
 export function isEligibleSelectionRange<TNode>(
   range: SelectionRangeLike<TNode> | null,
@@ -146,6 +171,13 @@ export function isEligibleSelectionRange<TNode>(
     range.endContainer !== undefined ? toClosestCapableElement(range.endContainer) : null
   if (range.endContainer !== undefined && !isEligibleSelectionElement(endElement)) {
     return false
+  }
+  if (commonElement?.querySelectorAll && typeof range.intersectsNode === 'function') {
+    for (const excluded of commonElement.querySelectorAll(ASSISTANT_SELECTION_EXCLUDED)) {
+      if (!isHiddenExcludedElement(excluded) && range.intersectsNode(excluded)) {
+        return false
+      }
+    }
   }
   return true
 }

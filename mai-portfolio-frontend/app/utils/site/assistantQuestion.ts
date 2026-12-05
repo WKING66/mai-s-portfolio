@@ -4,9 +4,7 @@ export const ASSISTANT_SOURCE_FIELD_LIMIT = 120
 export const ASSISTANT_QUOTE_COLLAPSE_LINES = 3
 export const ASSISTANT_QUOTE_COLLAPSE_CHARS = 80
 
-const MAX_ENTITY_TITLE_LENGTH = 40
-const MAX_PAGE_TITLE_LENGTH = 24
-const QUOTE_HEADER_PATTERN = /^参考以下摘录(?:（([^）\n]+)）)?：\n/
+const QUOTE_HEADER_WITH_SOURCE_PATTERN = /^参考以下摘录（(.+)）：$/
 
 /** 划词摘录的站内语义来源类型。 */
 export type AssistantQuoteSourceType = 'blog' | 'project' | 'page' | 'assistant'
@@ -49,14 +47,6 @@ function sliceUtf16Safe(value: string, maxLength: number): string {
   return prefix.replace(/[\uD800-\uDBFF]$/, '')
 }
 
-function clipLabel(value: string, maxLength: number): string {
-  if (value.length <= maxLength) {
-    return value
-  }
-  const body = sliceUtf16Safe(value, Math.max(1, maxLength - 1)).trimEnd()
-  return body ? `${body}…` : ''
-}
-
 function formatQuoteBlock(quoteText: string): string {
   return normalizeLineBreaks(quoteText)
     .split('\n')
@@ -86,7 +76,8 @@ export function normalizeAssistantQuoteSource(
 }
 
 /**
- * 将来源元数据格式化为纯展示可读标签，绝不包含 `/ slug: xxx` 或内部路径：
+ * 将来源元数据格式化为纯展示可读标签，与后端持久化规则完全对齐：
+ * - 保留合法标题（含 `CI/CD` 等普通斜杠与中文括号，上限 120 字，仅清理换行与多余空白），绝不拼接 `/ slug: xxx`；
  * - `blog` -> `博客文章《{title}》`
  * - `project` -> `项目《{title}》`
  * - `page` -> `网页内容 · {title}`
@@ -96,21 +87,18 @@ export function formatAssistantQuoteSource(source?: AssistantQuoteSource): strin
   if (!source) {
     return ''
   }
-  const title = normalizeInlineText(source.title)
+  const title = sliceUtf16Safe(normalizeInlineText(source.title), ASSISTANT_SOURCE_FIELD_LIMIT)
 
   if (source.type === 'blog') {
-    const shortTitle = title ? clipLabel(title, MAX_ENTITY_TITLE_LENGTH) : ''
-    return shortTitle ? `博客文章《${shortTitle}》` : '博客文章'
+    return title ? `博客文章《${title}》` : '博客文章'
   }
 
   if (source.type === 'project') {
-    const shortTitle = title ? clipLabel(title, MAX_ENTITY_TITLE_LENGTH) : ''
-    return shortTitle ? `项目《${shortTitle}》` : '项目'
+    return title ? `项目《${title}》` : '项目'
   }
 
   if (source.type === 'page') {
-    const shortTitle = title ? clipLabel(title, MAX_PAGE_TITLE_LENGTH) : ''
-    return shortTitle ? `网页内容 · ${shortTitle}` : '网页内容'
+    return title ? `网页内容 · ${title}` : '网页内容'
   }
 
   if (source.type === 'assistant') {
@@ -166,38 +154,43 @@ export function formatAssistantQuestion(
 
 /**
  * 可逆解析用户提问气泡文本（兼容新 `> ` 引用块与旧版历史记录）：
- * - 新格式逐行解包 `> ` / `>`，即使摘录或问题本身含空行也可 100% 准确还原；
- * - 旧历史若首行含 `/ slug: xxx` 在展示层自动剔除，非 `> ` 块按首个 `\n\n` 拆解；
- * - 无摘录前缀时原样作为纯文本 `question` 返回。
+ * - 首行按行首 `参考以下摘录（` 与行末 `）：` 匹配，完整支持标题内含中文括号（如 `部署指南（上）`）；
+ * - 仅当第 2 行至首个空行分隔符之间的每一行均以 `>` 开头且后续存在非空问题正文时，才按新引用块格式逐行解包；
+ * - 否则回退旧版 `\n\n` 拆解（自动剔除首行 `/ slug: xxx` 尾缀），无摘录前缀则原样作为纯文本 `question` 返回。
  */
 export function parseAssistantQuestion(rawText: string): ParsedAssistantQuestion {
   const normalized = normalizeLineBreaks(rawText)
-  const headerMatch = QUOTE_HEADER_PATTERN.exec(normalized)
-  if (!headerMatch) {
+  const firstNewline = normalized.indexOf('\n')
+  if (firstNewline === -1) {
     return { question: normalized }
   }
-  const sourceLabel = headerMatch[1] ? cleanDisplaySourceLabel(headerMatch[1]) : ''
-  const rest = normalized.slice(headerMatch[0].length)
+  const firstLine = normalized.slice(0, firstNewline)
+  let rawSourceLabel = ''
+  if (firstLine !== '参考以下摘录：') {
+    const headerMatch = QUOTE_HEADER_WITH_SOURCE_PATTERN.exec(firstLine)
+    if (!headerMatch?.[1]) {
+      return { question: normalized }
+    }
+    rawSourceLabel = headerMatch[1]
+  }
+  const sourceLabel = rawSourceLabel ? cleanDisplaySourceLabel(rawSourceLabel) : ''
+  const rest = normalized.slice(firstNewline + 1)
   const lines = rest.split('\n')
   const isBlockquoteLine = (line: string) => line === '>' || line.startsWith('> ')
+  const blankLineIndex = lines.indexOf('')
 
-  if (lines.length > 0 && isBlockquoteLine(lines[0]!)) {
-    const quoteLines: string[] = []
-    let index = 0
-    while (index < lines.length && isBlockquoteLine(lines[index]!)) {
-      const line = lines[index]!
-      quoteLines.push(line.startsWith('> ') ? line.slice(2) : '')
-      index++
-    }
-    if (index < lines.length && lines[index] === '') {
-      index++
-    }
-    const quote = quoteLines.join('\n')
-    const question = lines.slice(index).join('\n')
-    return {
-      question,
-      ...(quote ? { quote } : {}),
-      ...(sourceLabel ? { sourceLabel } : {}),
+  if (blankLineIndex > 0) {
+    const candidateQuoteLines = lines.slice(0, blankLineIndex)
+    const candidateQuestion = lines.slice(blankLineIndex + 1).join('\n')
+    if (candidateQuoteLines.every(isBlockquoteLine) && candidateQuestion.trim().length > 0) {
+      const quote = candidateQuoteLines
+        .map((line) => (line.startsWith('> ') ? line.slice(2) : ''))
+        .join('\n')
+      return {
+        question: candidateQuestion,
+        ...(quote ? { quote } : {}),
+        ...(sourceLabel ? { sourceLabel } : {}),
+      }
     }
   }
 
