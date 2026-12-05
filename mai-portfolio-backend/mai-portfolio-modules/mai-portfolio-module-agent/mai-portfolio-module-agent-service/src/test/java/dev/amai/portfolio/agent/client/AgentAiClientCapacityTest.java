@@ -38,7 +38,7 @@ class AgentAiClientCapacityTest {
         python.start();
         try (var client = new AgentAiClient("http://127.0.0.1:" + python.getAddress().getPort(), "test-token",
                 JsonMapper.builder().build())) {
-            var submission = new AgentAiClient.Submission("46abe276-08b6-4d59-8d3d-7822920dcfac", "问题",
+            var submission = new AgentAiClient.Submission("46abe276-08b6-4d59-8d3d-7822920dcfac", "问题", null, null,
                     List.of(), OffsetDateTime.now().plusSeconds(45));
             assertThrows(expected, () -> client.submit(submission, Duration.ofSeconds(8)));
         } finally {

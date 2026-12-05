@@ -20,7 +20,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import dev.amai.portfolio.agent.client.AgentAiClient;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
 import jakarta.servlet.http.Cookie;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -30,10 +32,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
@@ -42,14 +47,17 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.web.client.RestClientException;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** 使用迁移后的隔离 PostgreSQL 和 Redis 验证会话 API，仅替换上游 AI 调用。 */
 @SpringBootTest(properties = {
     "spring.autoconfigure.exclude=",
     "portfolio.test.in-memory-redis=false",
-    "portfolio.bootstrap.initial-password=local-integration-test-only"
+    "portfolio.bootstrap.initial-password=local-integration-test-only",
+    "site-guide.ai-server-token=local-mcp-integration-test-only"
 })
 @AutoConfigureMockMvc
 @ActiveProfiles("dev")
@@ -59,6 +67,8 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
     private static final String CONVERSATIONS = API_PATH + "/conversations";
     private static final String VISITOR_COOKIE = "portfolio_agent_visitor";
     private static final String REDIS_PREFIX = "mai-portfolio:agent-it:" + UUID.randomUUID();
+    private static final String MCP_PATH = "/internal/v1/mcp";
+    private static final String MCP_TOKEN = "Bearer local-mcp-integration-test-only";
 
     @Autowired
     private MockMvc mvc;
@@ -209,6 +219,152 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
         cancel(conversation, requestId, "interrupted");
     }
 
+    @Test
+    void quoteUsesSeparateBudgetAndRoundTripsMultilineHistory() throws Exception {
+        Conversation conversation = createConversation();
+        String requestId = UUID.randomUUID().toString();
+        String question = "问".repeat(300);
+        String quote = "第一行\r\n\r\n> 原始标记\r尾行\n";
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted(conversation.id(), "accepted"));
+
+        MvcResult sending = mvc.perform(submission(conversation, Map.of(
+                        "requestId", requestId, "question", question, "quote", quote,
+                        "source", Map.of("type", "blog", "title", "公开标题 / slug: hidden-title-part",
+                                "slug", "/internal/blog/private-slug"))))
+                .andExpect(request().asyncStarted()).andReturn();
+        mvc.perform(asyncDispatch(sending)).andExpect(status().isOk());
+        ArgumentCaptor<AgentAiClient.Submission> forwarded = ArgumentCaptor.forClass(AgentAiClient.Submission.class);
+        verify(agentAiClient).submit(forwarded.capture(), any());
+        assertThat(forwarded.getValue().question()).isEqualTo(question);
+        assertThat(forwarded.getValue().quote()).isEqualTo("第一行\n\n> 原始标记\n尾行\n");
+        assertThat(forwarded.getValue().source().type()).isEqualTo("blog");
+
+        mvc.perform(get(CONVERSATIONS + "/{id}", conversation.id()).cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.title").value("问".repeat(25)))
+                .andExpect(jsonPath("$.data.turns[0].question").value(
+                        "参考以下摘录（博客文章《公开标题》）：\n> 第一行\n>\n> > 原始标记\n> 尾行\n>\n\n" + question));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "blog, CI/CD 实践, 博客文章《CI/CD 实践》",
+        "page, 部署指南（上）, 网页内容 · 部署指南（上）",
+        "project, '', 项目"
+    })
+    void quoteSourceLabelRoundTripsThroughHistory(String type, String title, String label) throws Exception {
+        Conversation conversation = createConversation();
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted(conversation.id(), "accepted"));
+
+        MvcResult sending = mvc.perform(submission(conversation, Map.of(
+                        "requestId", UUID.randomUUID().toString(), "question", "问题", "quote", "摘录",
+                        "source", Map.of("type", type, "title", title))))
+                .andExpect(request().asyncStarted()).andReturn();
+        mvc.perform(asyncDispatch(sending)).andExpect(status().isOk());
+
+        mvc.perform(get(CONVERSATIONS + "/{id}", conversation.id()).cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.turns[0].question").value("参考以下摘录（" + label + "）：\n> 摘录\n\n问题"));
+    }
+
+    @Test
+    void validatesEachQuoteFieldAndIgnoresSourceForBlankQuote() throws Exception {
+        Conversation conversation = createConversation();
+        String requestId = UUID.randomUUID().toString();
+        for (Map<String, Object> invalid : List.<Map<String, Object>>of(
+                Map.of("question", "问".repeat(301), "quote", "摘录"),
+                Map.of("question", "问题", "quote", "摘".repeat(201)),
+                Map.of("question", "问题", "quote", "摘录", "source", Map.of("type", "private")),
+                Map.of("question", "问题", "quote", "摘录", "source", Map.of("type", "page", "slug", "s".repeat(121))),
+                Map.of("question", "问题", "quote", "摘录", "source", Map.of("type", "page", "title", "标".repeat(121))))) {
+            Map<String, Object> body = new HashMap<>(invalid);
+            body.put("requestId", requestId);
+            mvc.perform(submission(conversation, body)).andExpect(status().isUnprocessableEntity());
+        }
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted(conversation.id(), "accepted"));
+        MvcResult sending = mvc.perform(submission(conversation, Map.of(
+                        "requestId", requestId, "question", "  保留首尾  ", "quote", " \r\n ",
+                        "source", Map.of("type", "private"))))
+                .andExpect(request().asyncStarted()).andReturn();
+        mvc.perform(asyncDispatch(sending)).andExpect(status().isOk());
+        mvc.perform(get(CONVERSATIONS + "/{id}", conversation.id()).cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.turns[0].question").value("  保留首尾  "));
+    }
+
+    @Test
+    void mcpRequiresBearerAndRegistersOnlyTheTwoPublicTools() throws Exception {
+        String body = """
+                {"jsonrpc":"2.0","id":1,"method":"tools/list"}
+                """;
+        mvc.perform(mcp(body)).andExpect(status().isUnauthorized());
+        mvc.perform(mcp(body).header(HttpHeaders.AUTHORIZATION, "Bearer wrong")).andExpect(status().isUnauthorized());
+        mvc.perform(mcp(body).header(HttpHeaders.AUTHORIZATION, MCP_TOKEN)
+                        .header(HttpHeaders.ORIGIN, "https://browser.example"))
+                .andExpect(status().isForbidden());
+        MvcResult listed = mvc.perform(mcp(body).header(HttpHeaders.AUTHORIZATION, MCP_TOKEN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.result.tools.length()").value(2))
+                .andReturn();
+        assertThat(listed.getResponse().getContentAsString())
+                .contains("get_site_profile", "list_public_projects");
+        mvc.perform(post("/mcp").contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void mcpUsesPublicPortfolioProjectionsAndLimitsProjectResults() throws Exception {
+        String keyword = "mcp-" + UUID.randomUUID();
+        Long projectId = insertProject(keyword + "-exact", 1);
+        insertProject(keyword + "-exact-draft", 0);
+        for (int index = 0; index < 20; index++) {
+            insertProject(keyword + "-" + index, 1);
+        }
+        jdbc.update("""
+                INSERT INTO project_link (project_id, link_type, label, url, is_visible, sort_order)
+                VALUES (?, 1, '公开演示', 'https://public.example/demo', 1, 0),
+                       (?, 1, '内部地址', 'https://hidden.example/internal', 0, 1)
+                """, projectId, projectId);
+
+        JsonNode profile = mcpTool("get_site_profile", Map.of());
+        assertThat(profile.path("displayName").asText()).isNotBlank();
+        assertThat(profile.path("techStack").isArray()).isTrue();
+        assertThat(profile.has("updatedAt")).isFalse();
+
+        JsonNode projects = mcpTool("list_public_projects", Map.of("keyword", keyword));
+        assertThat(projects.size()).isEqualTo(20);
+        JsonNode selected = mcpTool("list_public_projects", Map.of("keyword", keyword + "-exact"));
+        assertThat(selected.size()).isEqualTo(1);
+        JsonNode card = selected.get(0);
+        assertThat(card.path("slug").asText()).isEqualTo(keyword + "-exact");
+        assertThat(card.path("summary").asText()).hasSize(360);
+        assertThat(card.path("links").size()).isEqualTo(1);
+        assertThat(card.path("links").get(0).path("url").asText()).isEqualTo("https://public.example/demo");
+        assertThat(card.has("version")).isFalse();
+    }
+
+    private Long insertProject(String slug, int state) {
+        return jdbc.queryForObject("""
+                INSERT INTO project (slug, title, summary, contribution, status, is_featured, sort_order,
+                                     version, published_at, created_at, updated_at)
+                VALUES (?, ?, repeat('文', 800), '贡献', ?, 0, 0, 1, now(), now(), now()) RETURNING id
+                """, Long.class, slug, slug, state);
+    }
+
+    private JsonNode mcpTool(String name, Map<String, String> arguments) throws Exception {
+        String body = jsonMapper.writeValueAsString(Map.of("jsonrpc", "2.0", "id", 1,
+                "method", "tools/call", "params", Map.of("name", name, "arguments", arguments)));
+        String result = mvc.perform(mcp(body).header(HttpHeaders.AUTHORIZATION, MCP_TOKEN))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        return jsonMapper.readTree(jsonMapper.readTree(result).at("/result/content/0/text").asText());
+    }
+
+    private static MockHttpServletRequestBuilder mcp(String body) {
+        return post(MCP_PATH).accept(MediaType.APPLICATION_JSON, MediaType.TEXT_EVENT_STREAM)
+                .contentType(MediaType.APPLICATION_JSON).content(body);
+    }
+
     private Conversation createConversation() throws Exception {
         MvcResult created = mvc.perform(post(CONVERSATIONS).header("Sec-Fetch-Site", "same-origin"))
                 .andExpect(status().isOk()).andReturn();
@@ -220,11 +376,14 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
     }
 
     private MvcResult submit(Conversation conversation, String requestId) throws Exception {
-        return mvc.perform(post(CONVERSATIONS + "/{id}/turns", conversation.id())
-                        .cookie(conversation.cookie()).header("Sec-Fetch-Site", "same-origin")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(jsonMapper.writeValueAsString(Map.of("requestId", requestId, "question", "问题"))))
+        return mvc.perform(submission(conversation, Map.of("requestId", requestId, "question", "问题")))
                 .andExpect(request().asyncStarted()).andReturn();
+    }
+
+    private MockHttpServletRequestBuilder submission(Conversation conversation, Map<String, Object> body) {
+        return post(CONVERSATIONS + "/{id}/turns", conversation.id())
+                .cookie(conversation.cookie()).header("Sec-Fetch-Site", "same-origin")
+                .contentType(MediaType.APPLICATION_JSON).content(jsonMapper.writeValueAsString(body));
     }
 
     private void assertAccepted(Conversation conversation, String requestId) throws Exception {

@@ -119,8 +119,7 @@ public class AgentConversationController {
         streams.select(request);
         // 专用线程可用后才开始受理。拒绝时响应尚未开流，可返回原业务状态码。
         return output -> streams.runSubmission(() -> stream(output, response, true, requestStart,
-                () -> agentConversationService.submit(conversationId, owner.key(), owner.anonymous(),
-                        input.requestId().toLowerCase(Locale.ROOT), input.question())));
+                () -> agentConversationService.submit(conversationId, owner.key(), owner.anonymous(), input)));
     }
 
     /** 通过原请求号停止本会话的发送，供浏览器尚未收到执行编号时使用。 */

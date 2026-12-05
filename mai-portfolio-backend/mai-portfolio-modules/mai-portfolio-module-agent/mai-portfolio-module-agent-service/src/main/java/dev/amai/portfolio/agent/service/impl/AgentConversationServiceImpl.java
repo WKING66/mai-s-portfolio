@@ -23,10 +23,12 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.SUBMI
 
 import dev.amai.portfolio.agent.client.AgentAiClient;
 import dev.amai.portfolio.agent.component.AgentGlobalQuota;
+import dev.amai.portfolio.agent.component.AgentQuoteText;
 import dev.amai.portfolio.agent.entity.AgentConversation;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
 import dev.amai.portfolio.agent.entity.AgentSiteSettings;
 import dev.amai.portfolio.agent.entity.AgentTurn;
+import dev.amai.portfolio.agent.entity.request.SubmitRequest;
 import dev.amai.portfolio.agent.enums.AgentTurnState;
 import dev.amai.portfolio.agent.mapper.AgentConversationMapper;
 import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
@@ -198,8 +200,13 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         });
     }
 
-    public AgentTurn submit(Long conversation, String owner, boolean anonymous, String requestId, String question) {
+    public AgentTurn submit(Long conversation, String owner, boolean anonymous, SubmitRequest input) {
         long deadline = nanoTime.getAsLong() + TimeUnit.SECONDS.toNanos(SUBMISSION_BUDGET_SECONDS);
+        String requestId = input.requestId();
+        String question = input.question();
+        String quote = input.quote() == null || input.quote().isBlank() ? null
+                : input.quote().replace("\r\n", "\n").replace('\r', '\n');
+        String storedQuestion = AgentQuoteText.forHistory(question, quote, input.source());
         AgentSiteSettings settings = agentSiteSettingsService.read();
         if (!settings.agentEnabled()) {
             throw new ApiException(ApiErrorCode.FORBIDDEN, "网站 AI 功能未开启。");
@@ -212,7 +219,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             AgentTurn existing = agentTurnMapper.byRequestId(requestId);
             // 回包丢失时用原请求号、原会话和原问题恢复。换问题必须用新编号，否则会串到旧答复。
             if (existing != null) {
-                return new StoredSubmission(matching(existing, conversation, question), false);
+                return new StoredSubmission(matching(existing, conversation, storedQuestion), false);
             }
             // 每个会话同时只生成一轮。新问题等当前轮结束再发送，避免两轮使用同一份历史。
             if (agentTurnMapper.active(conversation)) {
@@ -221,7 +228,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             checkPersonalQuota(owner, anonymous, settings, quotaAt);
             // 2. 全站放行后才写正式轮次。写库失败留下的登记随 Redis 窗口自然过期。
             agentGlobalQuota.requirePermit(requestId, settings);
-            var pending = new AgentTurn(requestId, conversation, null, question, "",
+            var pending = new AgentTurn(requestId, conversation, null, storedQuestion, "",
                     AgentTurnState.PENDING, null, quotaAt.plusSeconds(ACCEPTANCE_WINDOW_SECONDS));
             pending.setQuotaAt(quotaAt);
             // 不同会话仍可能并发提交同一编号。发生冲突时读取胜出的行，按同一输入规则处理。
@@ -235,7 +242,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 return new StoredSubmission(pending, true);
             }
             AgentTurn stored = agentTurnMapper.byRequestId(requestId);
-            return new StoredSubmission(matching(stored, conversation, question), false);
+            return new StoredSubmission(matching(stored, conversation, storedQuestion), false);
         });
         AgentTurn turn = submission.turn();
         if (turn.getExecutionId() != null) {
@@ -255,7 +262,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                     return rejectExpiredSubmission(turn);
                 }
             }
-            return attemptSubmission(turn, deadline);
+            return attemptSubmission(turn, input, quote, deadline);
         } catch (AgentAiClient.AcceptanceExpired expired) {
             return rejectExpiredSubmission(turn);
         } catch (AgentAiClient.RequestConflict conflict) {
@@ -265,7 +272,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         }
     }
 
-    private AgentTurn attemptSubmission(AgentTurn turn, long deadline) {
+    private AgentTurn attemptSubmission(AgentTurn turn, SubmitRequest input, String quote, long deadline) {
         // 查证和历史读取也消耗总预算。截止后不再尝试创建执行，交由补偿继续查证。
         remainingBudget(deadline);
         List<AgentAiClient.History> history = new ArrayList<>();
@@ -282,7 +289,8 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         }
         try {
             AgentAiClient.Accepted accepted = agentAiClient.submit(
-                    new AgentAiClient.Submission(turn.getRequestId(), turn.getQuestion(), history, turn.getAcceptBefore()),
+                    new AgentAiClient.Submission(turn.getRequestId(), input.question(), quote, input.source(),
+                            history, turn.getAcceptBefore()),
                     remainingBudget(deadline));
             return attach(turn, accepted.executionId(), deadline);
         } catch (AgentAiClient.CapacityRejected busy) {

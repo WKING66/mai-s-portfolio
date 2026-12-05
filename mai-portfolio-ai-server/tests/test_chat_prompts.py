@@ -12,6 +12,7 @@ import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from fastapi import FastAPI
+from langchain_core.messages import HumanMessage
 from psycopg import Connection, sql
 from pydantic import SecretStr, ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -21,6 +22,7 @@ from app.knowledge.client import SourceVersion
 from app.knowledge.rag import KnowledgeRag, VerifiedEvidence
 from app.knowledge.store import Evidence
 from app.provider.model_routing import Candidate, ModelRouting
+from app.service.execution import SubmitExecution
 from app.service.prompt_catalog import (
     PromptConfig,
     PromptVersion,
@@ -198,6 +200,46 @@ def test_stream_aligns_footnotes_only_after_generation(
             assert chat.sources == sources
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("source_title", ["  问答服务  ", " \t "])
+def test_quoted_question_keeps_its_own_budget_and_unlinked_site_facts(source_title: str) -> None:
+    request = SubmitExecution.model_validate({
+        "requestId": str(uuid4()), "acceptBefore": "2026-12-05T12:00:00Z", "history": [],
+        "question": "问" * 300, "quote": "摘" * 200,
+        "source": {"type": "project", "title": source_title, "slug": "private-path-marker"},
+    })
+    messages, sources = chat_messages({
+        "execution_id": 1, "question": request.question, "quote": request.quote,
+        "source": request.source, "history": [], "persona": "",
+    }, site_facts=['{"title":"公开项目","slug":"public-project","outcome":"testkkkk"}'])
+    assert "公开项目" in messages[0].content
+    assert messages[0].content.count("testkkkk") == 1
+    assert "字段缺失或仅有明显占位文本时说明信息不足" in messages[0].content
+    assert "博客脚注" in messages[0].content
+    assert isinstance(messages[-1], HumanMessage)
+    assert "问" * 300 in messages[-1].content
+    assert "摘" * 200 in messages[-1].content
+    if source_title.strip():
+        assert '"title": "问答服务"' in messages[-1].content
+    else:
+        assert '"title":' not in messages[-1].content
+    assert "private-path-marker" not in messages[-1].content
+    assert sources == []
+
+
+def test_quote_validation_ignores_unused_source_and_rejects_independent_overflows() -> None:
+    payload = {"requestId": str(uuid4()), "acceptBefore": "2026-12-05T12:00:00Z", "question": "问题", "history": []}
+    blank = SubmitExecution.model_validate({**payload, "quote": " \r\n ", "source": {"type": "private"}})
+    assert blank.quote is None and blank.source is None
+    for invalid in (
+        {"question": " "}, {"question": "问" * 301}, {"quote": "摘" * 201},
+        {"quote": "摘录", "source": {"type": "private"}},
+        {"quote": "摘录", "source": {"type": "page", "slug": "s" * 121}},
+        {"quote": "摘录", "source": {"type": "page", "title": "标" * 121}},
+    ):
+        with pytest.raises(ValidationError):
+            SubmitExecution.model_validate({**payload, **invalid})
 
 
 def test_public_model_question_reaches_model_unchanged() -> None:

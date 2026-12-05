@@ -23,6 +23,7 @@ import dev.amai.portfolio.agent.entity.AgentConversation;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
 import dev.amai.portfolio.agent.entity.AgentSiteSettings;
 import dev.amai.portfolio.agent.entity.AgentTurn;
+import dev.amai.portfolio.agent.entity.request.SubmitRequest;
 import dev.amai.portfolio.agent.enums.AgentTurnState;
 import dev.amai.portfolio.agent.mapper.AgentConversationMapper;
 import dev.amai.portfolio.agent.mapper.AgentSiteSettingsMapper;
@@ -131,7 +132,8 @@ class AgentConversationRecoveryTest {
         when(agentTurnMapper.byRequestId(stored.getRequestId())).thenReturn(stored);
 
         assertSame(stored, agentConversationService.submit(
-                stored.getConversationId(), owner, false, stored.getRequestId(), stored.getQuestion()));
+                stored.getConversationId(), owner, false,
+                new SubmitRequest(stored.getRequestId(), stored.getQuestion(), null, null)));
 
         verify(agentTurnMapper, never()).countOwnerQuotaSince(anyString(), any());
         verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt());
@@ -145,7 +147,7 @@ class AgentConversationRecoveryTest {
                 .thenReturn(RedisRateLimiter.SlidingWindowResult.EXHAUSTED);
 
         var error = assertThrows(ApiException.class, () -> agentConversationService.submit(
-                1L, "visitor:7", true, "request", "问题"));
+                1L, "visitor:7", true, new SubmitRequest("request", "问题", null, null)));
 
         assertEquals("站点对话额度暂已用完，请稍后再试。", error.getMessage());
         var order = inOrder(agentTurnMapper, redisRateLimiter);
@@ -163,7 +165,7 @@ class AgentConversationRecoveryTest {
                 .thenThrow(new RedisException("Redis connection unavailable"));
 
         var error = assertThrows(ApiException.class, () -> agentConversationService.submit(
-                1L, "account:7", false, "request", "问题"));
+                1L, "account:7", false, new SubmitRequest("request", "问题", null, null)));
 
         assertEquals("站点对话暂不可用，请稍后重试。", error.getMessage());
         verify(agentTurnMapper, never()).insertPending(any());
@@ -177,7 +179,7 @@ class AgentConversationRecoveryTest {
                 .thenReturn(RedisRateLimiter.SlidingWindowResult.UNINITIALIZED);
 
         assertThrows(ApiException.class, () -> agentConversationService.submit(
-                1L, "account:7", false, "request", "问题"));
+                1L, "account:7", false, new SubmitRequest("request", "问题", null, null)));
 
         verify(agentTurnMapper, never()).quotaHistorySince(any());
         verify(agentTurnMapper, never()).insertPending(any());
@@ -190,7 +192,7 @@ class AgentConversationRecoveryTest {
         for (String owner : List.of("visitor:7", "account:7")) {
             givenOwnedConversation(1L, owner);
             var error = assertThrows(ApiException.class, () -> agentConversationService.submit(
-                    1L, owner, owner.startsWith("visitor:"), "request", "问题"));
+                    1L, owner, owner.startsWith("visitor:"), new SubmitRequest("request", "问题", null, null)));
             assertEquals("你的对话额度暂已用完，请稍后再试。", error.getMessage());
         }
 
@@ -272,7 +274,7 @@ class AgentConversationRecoveryTest {
         when(agentAiClient.submit(any(), any())).thenThrow(new AgentAiClient.CapacityRejected(new IllegalStateException()));
 
         var error = assertThrows(ApiException.class, () ->
-                agentConversationService.submit(1L, "account:7", false, "request", "问题"));
+                agentConversationService.submit(1L, "account:7", false, new SubmitRequest("request", "问题", null, null)));
 
         assertEquals(ApiErrorCode.CAPACITY_EXHAUSTED, error.code());
         assertEquals(2, error.retryAfterSeconds());
@@ -296,7 +298,7 @@ class AgentConversationRecoveryTest {
         when(agentAiClient.byRequest(eq("request"), any(), any())).thenReturn(
                 new AgentExecutionSnapshot("request", "11", "accepted", "", List.of(), null));
 
-        assertSame(linked, agentConversationService.submit(1L, "account:7", false, "request", "问题"));
+        assertSame(linked, agentConversationService.submit(1L, "account:7", false, new SubmitRequest("request", "问题", null, null)));
         verify(agentTurnMapper).attach("request", 11L);
     }
 
@@ -485,7 +487,8 @@ class AgentConversationRecoveryTest {
 
     private AgentTurn submitExisting(AgentTurn pending) {
         return agentConversationService.submit(
-                pending.getConversationId(), "account:7", false, pending.getRequestId(), pending.getQuestion());
+                pending.getConversationId(), "account:7", false,
+                new SubmitRequest(pending.getRequestId(), pending.getQuestion(), null, null));
     }
 
     private static AgentExecutionSnapshot snapshot(AgentTurn turn, String status) {
