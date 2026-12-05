@@ -26,6 +26,12 @@
                 #{turn.answer}, #{turn.status.code}, #{turn.acceptBefore}, #{turn.quotaAt})
         ON CONFLICT (request_id) DO NOTHING
     </insert>
+    <update id="failExpiredUnbound">
+        UPDATE agent_turn
+        SET status = 4, error_mes = '这次发送未受理，请重新发送。', usage_status = 3
+        WHERE conversation_id = #{conversationId} AND status = 0
+          AND execution_id IS NULL AND accept_before &lt;= clock_timestamp()
+    </update>
     <update id="saveTerminal">
         UPDATE agent_turn
         SET answer = #{answer},

@@ -168,10 +168,6 @@ public class AgentAiClient implements AutoCloseable {
                 .retrieve().body(SETTINGS_TYPE);
     }
 
-    public Accepted submit(Submission submission) {
-        return submit(submission, EXECUTION_READ_TIMEOUT);
-    }
-
     /**
      * 用原请求号和初次发送的受理期限提交一次。例如查证旧轮次后，使用发送链剩余预算继续提交。
      *
@@ -220,10 +216,6 @@ public class AgentAiClient implements AutoCloseable {
         public RequestConflict(Throwable cause) {
             super("AI execution request ID conflicts", cause);
         }
-    }
-
-    public AgentExecutionSnapshot byRequest(String requestId, OffsetDateTime acceptBefore) {
-        return byRequest(requestId, acceptBefore, EXECUTION_READ_TIMEOUT);
     }
 
     /**
@@ -291,8 +283,17 @@ public class AgentAiClient implements AutoCloseable {
     }
 
     public AgentExecutionSnapshot stop(String executionId) {
-        return control(request(HttpMethod.POST, PATH + "/{id}/stop", executionId),
-                EXECUTION_READ_TIMEOUT, AgentExecutionSnapshot.class);
+        return stop(executionId, EXECUTION_READ_TIMEOUT);
+    }
+
+    /** 按调用链剩余预算通知上游停止执行，例如停止取消后才返回编号的执行。 */
+    public AgentExecutionSnapshot stop(String executionId, Duration budget) {
+        AgentExecutionSnapshot stopped = control(request(HttpMethod.POST, PATH + "/{id}/stop", executionId),
+                budget, AgentExecutionSnapshot.class);
+        if (!executionId.equals(stopped.executionId()) || stopped.status() == null || stopped.text() == null) {
+            throw new RestClientException("AI stop response has invalid execution fields");
+        }
+        return stopped;
     }
 
     private HttpUriRequestBase request(HttpMethod method, String path, Object... variables) {

@@ -87,7 +87,10 @@ class CitedScriptedChat(ConfiguredChat):
         self.diagnostics.end(FinishReason.COMPLETED)
 
 
-@pytest.mark.parametrize("exit_path", ["complete", "no-citations", "failure", "stop", "shutdown", "deadline", "race"])
+@pytest.mark.parametrize("exit_path", [
+    "complete", "no-citations", "failure", "failure-no-citations", "stop", "stop-no-citations",
+    "shutdown", "deadline", "race",
+])
 def test_execution_commits_first_chunk_batches_and_flushes_tail(
     exit_path: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -108,7 +111,8 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
             asyncio.Event() for _ in range(4)
         )
         request_id = uuid4()
-        first = "首 `items[2]`" if exit_path == "no-citations" else "首😀 [2]"
+        no_citations = exit_path.endswith("no-citations")
+        first = "首 `items[2]`" if no_citations else "首😀 [2]"
         partial = "你" * 85  # 255 字节，追加一个 ASCII 字节时触发阈值。
 
         async def chunks() -> AsyncGenerator[str]:
@@ -125,7 +129,7 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
             yield "尾"
             reached_tail.set()
             await release_tail.wait()
-            if exit_path == "failure":
+            if exit_path.startswith("failure"):
                 raise ExecutionRejected(503, "MODEL_STREAM_INTERRUPTED", "fixture")
 
         try:
@@ -188,10 +192,9 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             assert (await service.get(execution_id)).text == first + partial + "a"
                         release_threshold.set()
                         await reached_tail.wait()
-                        if exit_path == "stop":
+                        if exit_path.startswith("stop"):
                             stopped = await service.stop(execution_id)
                             assert stopped.status == "interrupted"
-                            assert stopped.text == first + partial + "a尾"
                         elif exit_path == "shutdown":
                             await service.close()
                         elif exit_path == "race":
@@ -204,25 +207,21 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             release_tail.set()
                             await service.tasks[execution_id]
                         terminal = await service.get(execution_id)
-                        if exit_path == "no-citations":
+                        if no_citations:
                             assert chat.final_text is None
                             assert terminal.text == first + partial + "a尾"
                             assert terminal.sources == []
-                        elif terminal.status == "completed":
+                        else:
                             assert terminal.text == "首😀 [1]" + partial + "a尾"
                             assert terminal.sources == ["a-second"]
-                        else:
-                            assert terminal.text == first + partial + "a尾"
-                            assert terminal.sources == ["z-first", "a-second"]
-                        if exit_path in ("complete", "no-citations"):
-                            assert [event async for event in service.events(active_snapshot)] == [
-                                ("snapshot", active_snapshot), ("terminal", terminal),
-                            ]
-                        if exit_path == "failure":
+                        assert [event async for event in service.events(active_snapshot)] == [
+                            ("snapshot", active_snapshot), ("terminal", terminal),
+                        ]
+                        if exit_path.startswith("failure"):
                             assert terminal.status == "failed"
                             assert terminal.error is not None
                             assert terminal.error.code == "MODEL_STREAM_INTERRUPTED"
-                        elif exit_path in ("stop", "shutdown"):
+                        elif exit_path.startswith("stop") or exit_path == "shutdown":
                             assert terminal.status == "interrupted"
                         elif exit_path == "race":
                             assert terminal.status in ("completed", "interrupted")
@@ -234,14 +233,16 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                         assert row.is_body_committed is True
                         expected_reason = {
                             "failure": FinishReason.STREAM_INTERRUPTED,
+                            "failure-no-citations": FinishReason.STREAM_INTERRUPTED,
                             "stop": FinishReason.USER_STOPPED,
+                            "stop-no-citations": FinishReason.USER_STOPPED,
                             "shutdown": FinishReason.WORKER_LOST,
                         }.get(exit_path, FinishReason.COMPLETED)
                         if exit_path == "race" and terminal.status == "interrupted":
                             expected_reason = FinishReason.USER_STOPPED
                         assert row.finish_reason == expected_reason
                         assert row.worker_id is None and row.lease_expires_at is None
-                        if exit_path in ("stop", "shutdown"):
+                        if exit_path.startswith("stop") or exit_path == "shutdown":
                             assert row.attempts is not None and row.attempts[0]["outcome"] == 13
                         assert await service.stop(execution_id) == terminal
                     finally:
@@ -277,7 +278,8 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
                 execution = Execution(
                     request_id=request_id,
                     status=ExecutionCode.RUNNING,
-                    text="partial answer",
+                    text="partial answer [2]",
+                    sources=["unused", "used"],
                     input_hash="fixture",
                     worker_id=uuid4(),
                     lease_expires_at=datetime.now(UTC) - timedelta(seconds=1),
@@ -288,7 +290,8 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
             snapshot = await asyncio.wait_for(lookup, timeout=3)
             assert snapshot.execution_id == str(execution_id)
             assert snapshot.status == "interrupted"
-            assert snapshot.text == "partial answer"
+            assert snapshot.text == "partial answer [1]"
+            assert snapshot.sources == ["used"]
             async with sessions() as session:
                 orphan = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
                 assert orphan.finish_reason == FinishReason.WORKER_LOST
@@ -296,7 +299,7 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
             # 新受理暂时占有锁时，读取终态快照仍能立即返回。
             async with service.submissions:
                 visible = await asyncio.wait_for(service.get(execution_id), timeout=3)
-                assert visible.status == "interrupted" and visible.text == "partial answer"
+                assert visible.status == "interrupted" and visible.text == "partial answer [1]"
             async with sessions.begin() as session:
                 await session.exec(
                     update_rows(Execution)
@@ -353,6 +356,49 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
         check(),
         loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None,
     )
+
+
+def test_orphan_sweep_drops_uncited_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert TEST_DATABASE
+    database_url = TEST_DATABASE
+    monkeypatch.setattr("app.service.execution.SWEEP_INTERVAL", 0.01)
+
+    async def check() -> None:
+        engine = create_database(database_url, os.getenv("AI_TEST_DB_SCHEMA", "site_guide_test"))
+        sessions = Sessions(engine, class_=AsyncSession)
+        request_id = uuid4()
+
+        async def no_configuration(_: AsyncSession) -> None:
+            return None
+
+        service = Executions(sessions, no_configuration, concurrency=1, queue_limit=0)
+        try:
+            async with sessions.begin() as session:
+                row = Execution(
+                    request_id=request_id, status=ExecutionCode.RUNNING, input_hash="fixture",
+                    text="No footnotes", sources=["unused"], worker_id=uuid4(),
+                    lease_expires_at=datetime.now(UTC) - timedelta(seconds=1),
+                )
+                session.add(row)
+                await session.flush()
+                execution_id = row.id
+            assert execution_id is not None
+            sweep = asyncio.create_task(service.sweep_expired())
+            try:
+                async with asyncio.timeout(3):
+                    while (snapshot := await service.get(execution_id)).status != "interrupted":
+                        await asyncio.sleep(0.01)
+                assert snapshot.text == "No footnotes"
+                assert snapshot.sources == []
+            finally:
+                sweep.cancel()
+                await asyncio.gather(sweep, return_exceptions=True)
+        finally:
+            async with sessions.begin() as session:
+                await session.exec(delete(Execution).where(col(Execution.request_id) == request_id))
+            await engine.dispose()
+
+    asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None)
 
 
 def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:

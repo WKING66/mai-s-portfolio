@@ -19,6 +19,14 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
         return selectOne(Wrappers.lambdaQuery(AgentTurn.class).eq(AgentTurn::getRequestId, requestId));
     }
 
+    /** 读取指定会话中仍可见的请求。会话归属由调用方在同一事务内校验。 */
+    default AgentTurn byRequestId(Long conversationId, String requestId) {
+        return selectOne(Wrappers.lambdaQuery(AgentTurn.class)
+                .eq(AgentTurn::getConversationId, conversationId)
+                .eq(AgentTurn::getRequestId, requestId)
+                .eq(AgentTurn::isDeleted, false));
+    }
+
     int insertPending(@Param("turn") AgentTurn turn);
 
     // 访客与账号使用不同锁命名空间，认领固定按访客、账号顺序取得两把锁。
@@ -72,15 +80,24 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
                 .eq(AgentTurn::getStatus, AgentTurnState.PENDING.getCode()));
     }
 
-    default int failUnbound(String requestId, String error) {
+    /** 将已校验归属且仍未绑定的轮次结束为失败或中断，同时关闭待汇总用量。 */
+    default int finishUnbound(String requestId, AgentTurnState state, String error) {
         return update(Wrappers.lambdaUpdate(AgentTurn.class)
-                .set(AgentTurn::getStatus, AgentTurnState.FAILED.getCode())
+                .set(AgentTurn::getStatus, state.getCode())
                 .set(AgentTurn::getErrorMes, error)
                 .set(AgentTurn::getUsageStatus, 3)
                 .eq(AgentTurn::getRequestId, requestId)
                 .isNull(AgentTurn::getExecutionId)
                 .eq(AgentTurn::getStatus, AgentTurnState.PENDING.getCode()));
     }
+
+    /**
+     * 按数据库时钟结束本会话过期且未绑定的轮次，释放单会话活动轮次名额。
+     *
+     * @param conversationId 已校验归属并持有个人锁的会话编号
+     * @return 本次结束的轮次数，例如旧请求过期时返回 1
+     */
+    int failExpiredUnbound(@Param("conversationId") Long conversationId);
 
     /**
      * 将匹配原请求和执行编号的活动轮次更新为终态，同时保存正文、公开来源和用量。

@@ -38,7 +38,7 @@ from app.chat_timing import ChatTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
 from app.contracts.wire import ExecutionRejected, WireModel
 from app.storage.database import CONTROL_TIMEOUT, Sessions, short_transaction
-from app.workflow.chat_graph import ConfiguredChat, HistoryEntry
+from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, align_citations
 
 logger = logging.getLogger(__name__)
 
@@ -69,10 +69,15 @@ async def lock_submission(session: AsyncSession, request_id: UUID) -> None:
     )
 
 
-def database_unavailable(operation: str, error: BaseException) -> ExecutionRejected:
-    """将数据库或等待超时映射为可重试的控制面错误，不记录 SQL 参数。"""
+def log_database_unavailable(operation: str, error: BaseException) -> None:
+    """记录数据库异常类型，不输出 SQL 参数。"""
     sqlstate = getattr(error.orig, "sqlstate", None) if isinstance(error, DBAPIError) else None
     logger.warning("execution_db_unavailable operation=%s type=%s sqlstate=%s", operation, type(error).__name__, sqlstate)
+
+
+def database_unavailable(operation: str, error: BaseException) -> ExecutionRejected:
+    """将数据库或等待超时映射为可重试的控制面错误。"""
+    log_database_unavailable(operation, error)
     return ExecutionRejected(503, "DEPENDENCY_UNAVAILABLE", "Chat storage is unavailable.")
 
 
@@ -462,6 +467,8 @@ class Executions:
             .execution_options(populate_existing=True, synchronize_session=False)
         )).scalars().one_or_none()
         if updated is not None:
+            if updated.sources:
+                updated.text, updated.sources = align_citations(updated.text, updated.sources)
             return updated
         await session.refresh(row)
         return row
@@ -481,12 +488,15 @@ class Executions:
                     )
                     interrupted = (await session.exec(
                         update(Execution).where(col(Execution.id).in_(ids))
-                        .values(**self.orphan_values()).returning(col(Execution.id))
+                        .values(**self.orphan_values()).returning(Execution)
                     )).scalars().all()
+                    for row in interrupted:
+                        if row.sources:
+                            row.text, row.sources = align_citations(row.text, row.sources)
                 if interrupted:
                     logger.info("execution_orphan_sweep interrupted=%s", len(interrupted))
             except (SQLAlchemyError, TimeoutError) as error:
-                database_unavailable("sweep_expired", error)
+                log_database_unavailable("sweep_expired", error)
 
     def confirm_lease(self, execution_id: int, body: BodyBatch, started: float) -> None:
         """只以已确认事务的发起时刻推算本地租约，排除借池、SQL 及提交耗时。"""
@@ -587,13 +597,18 @@ class Executions:
                 lease_expires_at=None,
             )
         )
-        if status == ExecutionCode.COMPLETED:
-            # 同一笔租约内的提交发布完成状态、重编号正文和裁剪后的来源。
-            statement = statement.values(sources=graph.sources)
-            if graph.final_text is not None:
-                statement = statement.values(text=graph.final_text)
         async with short_transaction(self.sessions, "finish") as session:
-            updated = await session.scalar(statement.returning(col(Execution.id)))
+            sources, aligned = graph.sources, graph.final_text
+            if status == ExecutionCode.INTERRUPTED:
+                # 停止先提交终态，再取消生成器。只按已刷库的正文对齐，排除尚未接收的片段。
+                sources, aligned = [], None
+                if body.committed and body.sources:
+                    text = await session.scalar(select(col(Execution.text)).where(col(Execution.id) == execution_id))
+                    if text:
+                        aligned, sources = align_citations(text, body.sources)
+            if aligned:
+                statement = statement.values(text=aligned)
+            updated = await session.scalar(statement.values(sources=sources).returning(col(Execution.id)))
         if updated is None:
             self.lose_ownership(execution_id, body, "finish_rejected")
             return False
@@ -814,7 +829,7 @@ class Executions:
                             execution_id, body, ExecutionCode.FAILED, FinishReason.EMPTY_BODY, "MODEL_UNAVAILABLE",
                         )
         except (SQLAlchemyError, TimeoutError) as error:
-            database_unavailable("run", error)
+            log_database_unavailable("run", error)
             self.lose_ownership(execution_id, body, "transition_unconfirmed")
         except Exception as error:  # noqa: BLE001 - 任务边界统一脱敏
             # 只记录异常类型链，区分 DNS 超时和传输失败，避免输出密钥、请求体或供应商响应。
@@ -846,7 +861,7 @@ class Executions:
                 async with body.changed:
                     await self.finish_owned(execution_id, body, ExecutionCode.FAILED, reason, error_code)
             except (SQLAlchemyError, TimeoutError) as finish_error:
-                database_unavailable("finish_failure", finish_error)
+                log_database_unavailable("finish_failure", finish_error)
                 self.lose_ownership(execution_id, body, "failure_unconfirmed")
         finally:
             self.thinking.discard(execution_id)
@@ -899,7 +914,7 @@ class Executions:
                 return
             retry_deadline = None
             delay = 0.25
-            if snapshot.status == "completed" and (
+            if snapshot.status not in ACTIVE and (
                 snapshot.sources != previous_sources or not snapshot.text.startswith(previous)
             ):
                 # 引用变化可能改写已发正文，交给终态快照同时替换正文与来源。

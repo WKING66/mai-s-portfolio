@@ -25,6 +25,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.web.client.HttpClientErrorException;
@@ -32,7 +33,9 @@ import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestClientException;
 import tools.jackson.databind.json.JsonMapper;
 
+@Tag("slow")
 class AgentAiClientTransportTest {
+    private static final Duration CONTROL_BUDGET = Duration.ofSeconds(8);
     private static final String PATH = "/internal/v1/executions";
     private static final OffsetDateTime ACCEPT_BEFORE = OffsetDateTime.parse("2026-12-02T18:30:00+08:00");
     private static final String REQUEST_ID = "46abe276-08b6-4d59-8d3d-7822920dcfac";
@@ -49,7 +52,8 @@ class AgentAiClientTransportTest {
         python.createContext(PATH + "/32", exchange -> respond(exchange, 404, "{\"code\":\"EXECUTION_NOT_FOUND\"}"));
         python.start();
         try (AgentAiClient client = connectTo(python)) {
-            assertThrows(AgentAiClient.AcceptanceExpired.class, () -> client.byRequest(REQUEST_ID, ACCEPT_BEFORE));
+            assertThrows(AgentAiClient.AcceptanceExpired.class,
+                    () -> client.byRequest(REQUEST_ID, ACCEPT_BEFORE, CONTROL_BUDGET));
             assertEquals("requestId=" + REQUEST_ID + "&acceptBefore=2026-12-02T18:30:00+08:00", query.get());
             assertThrows(HttpClientErrorException.NotFound.class,
                     () -> client.findExecution("31", Duration.ofSeconds(8)));
@@ -74,10 +78,10 @@ class AgentAiClientTransportTest {
         });
         python.start();
         try (AgentAiClient client = connectTo(python)) {
-            assertThrows(AgentAiClient.RequestConflict.class, () -> client.submit(submission()));
-            assertThrows(AgentAiClient.AcceptanceExpired.class, () -> client.submit(submission()));
-            assertThrows(HttpServerErrorException.ServiceUnavailable.class, () -> client.submit(submission()));
-            assertThrows(HttpClientErrorException.NotFound.class, () -> client.submit(submission()));
+            assertThrows(AgentAiClient.RequestConflict.class, () -> client.submit(submission(), CONTROL_BUDGET));
+            assertThrows(AgentAiClient.AcceptanceExpired.class, () -> client.submit(submission(), CONTROL_BUDGET));
+            assertThrows(HttpServerErrorException.ServiceUnavailable.class, () -> client.submit(submission(), CONTROL_BUDGET));
+            assertThrows(HttpClientErrorException.NotFound.class, () -> client.submit(submission(), CONTROL_BUDGET));
             assertEquals(4, requests.get());
         } finally {
             python.stop(0);
@@ -96,7 +100,7 @@ class AgentAiClientTransportTest {
         });
         python.start();
         try (AgentAiClient client = connectTo(python)) {
-            assertThrows(RestClientException.class, () -> client.submit(submission()));
+            assertThrows(RestClientException.class, () -> client.submit(submission(), CONTROL_BUDGET));
             assertEquals(1, posts.get());
         } finally {
             python.stop(0);
@@ -163,7 +167,7 @@ class AgentAiClientTransportTest {
                 });
 
                 long start = System.nanoTime();
-                assertThrows(RestClientException.class, () -> client.submit(submission()));
+                assertThrows(RestClientException.class, () -> client.submit(submission(), CONTROL_BUDGET));
                 assertElapsed(start, 7, 11);
                 idleStream.get(40, TimeUnit.SECONDS);
                 longStream.get(82, TimeUnit.SECONDS);
