@@ -32,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -243,6 +244,27 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
                 .andExpect(jsonPath("$.data.title").value("问".repeat(25)))
                 .andExpect(jsonPath("$.data.turns[0].question").value(
                         "参考以下摘录（博客文章《公开标题》）：\n> 第一行\n>\n> > 原始标记\n> 尾行\n>\n\n" + question));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "blog, CI/CD 实践, 博客文章《CI/CD 实践》",
+        "page, 部署指南（上）, 网页内容 · 部署指南（上）",
+        "project, '', 项目"
+    })
+    void quoteSourceLabelRoundTripsThroughHistory(String type, String title, String label) throws Exception {
+        Conversation conversation = createConversation();
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted(conversation.id(), "accepted"));
+
+        MvcResult sending = mvc.perform(submission(conversation, Map.of(
+                        "requestId", UUID.randomUUID().toString(), "question", "问题", "quote", "摘录",
+                        "source", Map.of("type", type, "title", title))))
+                .andExpect(request().asyncStarted()).andReturn();
+        mvc.perform(asyncDispatch(sending)).andExpect(status().isOk());
+
+        mvc.perform(get(CONVERSATIONS + "/{id}", conversation.id()).cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.turns[0].question").value("参考以下摘录（" + label + "）：\n> 摘录\n\n问题"));
     }
 
     @Test

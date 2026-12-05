@@ -202,23 +202,28 @@ def test_stream_aligns_footnotes_only_after_generation(
     asyncio.run(check())
 
 
-def test_quoted_question_keeps_its_own_budget_and_unlinked_site_facts() -> None:
+@pytest.mark.parametrize("source_title", ["  问答服务  ", " \t "])
+def test_quoted_question_keeps_its_own_budget_and_unlinked_site_facts(source_title: str) -> None:
     request = SubmitExecution.model_validate({
         "requestId": str(uuid4()), "acceptBefore": "2026-12-05T12:00:00Z", "history": [],
         "question": "问" * 300, "quote": "摘" * 200,
-        "source": {"type": "project", "title": "问答服务", "slug": "private-path-marker"},
+        "source": {"type": "project", "title": source_title, "slug": "private-path-marker"},
     })
     messages, sources = chat_messages({
         "execution_id": 1, "question": request.question, "quote": request.quote,
         "source": request.source, "history": [], "persona": "",
     }, site_facts=['{"title":"公开项目","slug":"public-project","outcome":"testkkkk"}'])
     assert "公开项目" in messages[0].content
-    assert "testkkkk" in messages[0].content
+    assert messages[0].content.count("testkkkk") == 1
+    assert "字段缺失或仅有明显占位文本时说明信息不足" in messages[0].content
     assert "博客脚注" in messages[0].content
     assert isinstance(messages[-1], HumanMessage)
     assert "问" * 300 in messages[-1].content
     assert "摘" * 200 in messages[-1].content
-    assert "问答服务" in messages[-1].content
+    if source_title.strip():
+        assert '"title": "问答服务"' in messages[-1].content
+    else:
+        assert '"title":' not in messages[-1].content
     assert "private-path-marker" not in messages[-1].content
     assert sources == []
 

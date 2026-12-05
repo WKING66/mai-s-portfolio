@@ -60,6 +60,13 @@ def test_read_only_tools_use_streamable_http_and_fall_back_to_the_public_list() 
             assert [json.loads(item) for item in await portfolio.facts("站长的联系方式", None, None)] == [
                 {"displayName": "公开昵称"},
             ]
+            assistant = QuoteSource(type="assistant")
+            follow_up = await portfolio.facts("有哪些项目？", "对话里的摘录", assistant)
+            assert [json.loads(item) for item in follow_up] == [{"slug": "project-only", "title": "公开项目"}]
+            follow_up = await portfolio.facts("站长的联系方式", "项目摘录", source)
+            assert [json.loads(item) for item in follow_up] == [
+                {"displayName": "公开昵称"}, {"slug": "project-only", "title": "公开项目"},
+            ]
             http.headers.pop("authorization")
             assert await portfolio.facts("请介绍作品集", None, None) == []
 

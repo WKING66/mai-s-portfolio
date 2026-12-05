@@ -8,8 +8,6 @@ import java.util.stream.Collectors;
 /** 将独立提问和摘录写入历史所用的 Markdown 格式。 */
 public final class AgentQuoteText {
     private static final Pattern SLUG_SUFFIX = Pattern.compile("(?i)\\s*/\\s*slug\\s*:.*$");
-    private static final Pattern PATH_TOKEN = Pattern.compile(
-            "(?i)(?:^|\\s)(?:[a-z]:|\\.{1,2})?[/\\\\](?=\\S)|\\S+[/\\\\]\\S+");
 
     private AgentQuoteText() {}
 
@@ -28,12 +26,9 @@ public final class AgentQuoteText {
     private static String sourceLabel(QuoteSource source) {
         String title = source.title() == null ? "" : source.title().replaceAll("(?U)\\s+", " ").strip();
         title = SLUG_SUFFIX.matcher(title).replaceFirst("").strip();
-        if (PATH_TOKEN.matcher(title).find()) {
-            title = "";
-        }
         return switch (source.type()) {
             case "blog" -> title.isEmpty() ? "博客文章" : "博客文章《" + title + "》";
-            case "project" -> title.isEmpty() ? "作品集项目" : "项目《" + title + "》";
+            case "project" -> title.isEmpty() ? "项目" : "项目《" + title + "》";
             case "page" -> title.isEmpty() ? "网页内容" : "网页内容 · " + title;
             case "assistant" -> "对话记录";
             default -> throw new IllegalArgumentException("Unsupported quote source type");

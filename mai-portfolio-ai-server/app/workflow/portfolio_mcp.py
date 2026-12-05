@@ -28,12 +28,12 @@ class PortfolioMcp:
         self.url = java_base_url.rstrip("/") + "/internal/v1/mcp"
 
     async def facts(self, question: str, quote: str | None, source: QuoteSource | None) -> list[str]:
-        project_question = PROJECTS.search(question) is not None
-        profile = source.type == "page" if source else PROFILE.search(question) is not None
-        projects = project_question if source is None else (
-            source.type == "project" or (
-                source.type == "page" and (project_question or PROJECTS.search(quote or "") is not None)
-            )
+        page_quote = source is not None and source.type == "page"
+        profile = page_quote or PROFILE.search(question) is not None
+        projects = (
+            PROJECTS.search(question) is not None
+            or (source is not None and source.type == "project")
+            or (page_quote and PROJECTS.search(quote or "") is not None)
         )
         if not profile and not projects:
             return []
