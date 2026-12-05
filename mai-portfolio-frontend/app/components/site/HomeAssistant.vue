@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
 import AssistantTurnAnswer from './AssistantTurnAnswer.vue'
+import AssistantTurnQuestion from './AssistantTurnQuestion.vue'
 import { useAssistantCitations } from '../../composables/useAssistantCitations'
 import {
   ASSISTANT_NETWORK_ERROR_MESSAGE,
@@ -12,9 +13,8 @@ import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
 import { createCitationTitleMap } from '../../utils/site/assistantCitations'
 import {
   ASSISTANT_QUESTION_LIMIT,
-  formatAssistantQuestion,
+  ASSISTANT_QUOTE_LIMIT,
   prepareAssistantQuote,
-  resolveAssistantQuoteLimit,
   type AssistantPreparedQuote,
   type AssistantQuoteSource,
 } from '../../utils/site/assistantQuestion'
@@ -190,8 +190,6 @@ function onWelcomeAnimationStart(event: AnimationEvent) {
   }
 }
 const quote = ref<AssistantPreparedQuote>()
-const quoteLimit = computed(() => resolveAssistantQuoteLimit(quote.value?.source))
-const quotedLength = computed(() => formatAssistantQuestion(draft.value, quote.value).length)
 const selectedText = ref('')
 const selectedSource = ref<AssistantQuoteSource>()
 const tools = ref<SelectionToolsPosition | null>(null)
@@ -236,16 +234,16 @@ function trackScroll() {
   }
 }
 async function submit(question: string, source?: 'draft' | 'external') {
-  if (!question.trim() || submitLocked.value) {
+  const trimmedQuestion = question.trim()
+  if (!trimmedQuestion || submitLocked.value) {
     return
   }
   open()
-  const contextQuote = source === 'external' ? undefined : quote.value
-  const payload = formatAssistantQuestion(question, contextQuote)
-  if (payload.length > ASSISTANT_QUESTION_LIMIT) {
-    actionError.value = `问题和引用合计 ${payload.length} 字，最多 ${ASSISTANT_QUESTION_LIMIT} 字（含提示语和换行）。请缩短问题或移除引用。`
+  if (trimmedQuestion.length > ASSISTANT_QUESTION_LIMIT) {
+    actionError.value = `问题共 ${trimmedQuestion.length} 字，最多 ${ASSISTANT_QUESTION_LIMIT} 字，请适当精简。`
     return
   }
+  const contextQuote = source === 'external' ? undefined : quote.value
   actionError.value = ''
   follow.value = true
   // 发送瞬间立即清空输入框与当前引用；等待/生成期间保持输入框可继续预写下一句。
@@ -255,7 +253,10 @@ async function submit(question: string, source?: 'draft' | 'external') {
   if (contextQuote && quote.value === contextQuote) {
     quote.value = undefined
   }
-  const outcome = await send(payload)
+  const outcome = await send(
+    trimmedQuestion,
+    contextQuote ? { quote: contextQuote.text, source: contextQuote.source } : undefined,
+  )
   if (outcome.status === 'rolled_back') {
     // 仅当输入框仍为空时回填原问题，绝不覆盖用户在等待期间预写的新草稿。
     if (!draft.value) {
@@ -353,7 +354,8 @@ function readActiveSelection(): {
     return null
   }
   const range = selection.getRangeAt(0)
-  if (!isEligibleSelectionRange(range)) {
+  const pathname = window.location?.pathname
+  if (!isEligibleSelectionRange(range, { pathname })) {
     return null
   }
   const text = selection.toString().trim()
@@ -361,7 +363,7 @@ function readActiveSelection(): {
     return null
   }
   const source = resolveSelectionSource(range, {
-    pathname: window.location?.pathname,
+    pathname,
     documentTitle: document.title,
   })
   return { text, range, source }
@@ -501,6 +503,7 @@ onBeforeUnmount(() => {
     type="button"
     class="assistant-launch"
     :class="{ 'is-inviting': inviting }"
+    data-assistant-selection-ignore
     @click="open"
     @animationstart.self="onWelcomeAnimationStart"
     @animationend.self="$event.animationName.startsWith('launch-welcome') && dismissInvitation()"
@@ -518,6 +521,7 @@ onBeforeUnmount(() => {
       class="selection-tools"
       role="toolbar"
       aria-label="选区 AI 操作"
+      data-assistant-selection-ignore
       :data-placement="tools.placement"
       :style="{
         left: tools.x + 'px',
@@ -541,6 +545,7 @@ onBeforeUnmount(() => {
       :class="{ 'narrow-drawer': drawerWidth < 800 }"
       :style="{ width: drawerWidth + 'px' }"
       aria-labelledby="assistant-title"
+      data-assistant-selection-ignore
       @close="afterClose"
       @cancel="hideTools"
     >
@@ -645,13 +650,7 @@ onBeforeUnmount(() => {
             <p>你可以继续追问。资料不足时，回答会说明限制。</p>
           </div>
           <article v-for="turn in turns" :key="turn.requestId" class="assistant-turn">
-            <div
-              class="assistant-question"
-              data-assistant-source-type="assistant"
-              data-assistant-source-title="用户提问"
-            >
-              {{ turn.question }}
-            </div>
+            <AssistantTurnQuestion :raw-question="turn.question" />
             <div class="assistant-answer">
               <small>✳ AI 向导</small>
               <AssistantReplyProgress
@@ -703,9 +702,11 @@ onBeforeUnmount(() => {
                 quote.sourceLabel
               }}</span>
               <span class="assistant-quote-text">{{ quote.text }}</span>
-              <small v-if="quote.truncated">选区超过 {{ quoteLimit }} 字，仅引用前段。</small>
+              <small v-if="quote.truncated">
+                选区超过 {{ ASSISTANT_QUOTE_LIMIT }} 字，仅引用前段。
+              </small>
             </div>
-            <button aria-label="移除引用" @click="quote = undefined">×</button>
+            <button type="button" aria-label="移除引用" @click="quote = undefined">×</button>
           </div>
           <p v-if="actionError || error" role="alert" class="assistant-status">
             {{ actionError || error }}
@@ -728,37 +729,8 @@ onBeforeUnmount(() => {
               required
             /><button aria-label="发送对话问题" :disabled="submitLocked || !draft.trim()">↑</button>
           </form>
-          <p
-            v-if="quote && draft.trim()"
-            :class="{ 'text-error': quotedLength > ASSISTANT_QUESTION_LIMIT }"
-          >
-            含引用 {{ quotedLength }} / {{ ASSISTANT_QUESTION_LIMIT }} 字
-          </p>
           <p>{{ loggedIn ? '登录会话可在历史中恢复' : '匿名模式保留当前会话' }}</p>
         </div>
-      </div>
-      <div
-        v-if="tools && drawerOpen"
-        ref="selectionTools"
-        class="selection-tools"
-        role="toolbar"
-        aria-label="选区 AI 操作"
-        :data-placement="tools.placement"
-        :style="{
-          left: tools.x + 'px',
-          top: tools.y + 'px',
-          maxInlineSize: tools.maxWidth + 'px',
-        }"
-        @pointerdown.prevent
-      >
-        <button
-          v-for="action in ['解释这段', '展开讲讲', '就这段提问']"
-          :key="action"
-          type="button"
-          @click="selectAction(action)"
-        >
-          {{ action }}
-        </button>
       </div>
     </dialog>
   </Teleport>
@@ -981,20 +953,6 @@ onBeforeUnmount(() => {
 .assistant-turn {
   margin-top: 25px;
   font-size: 14px;
-}
-.assistant-question {
-  padding: 12px 16px;
-  margin-left: 30px;
-  background: var(--site-bg-muted);
-  border-radius: 12px;
-}
-.assistant-question blockquote {
-  font-size: 12px;
-  border-left: 2px solid var(--site-accent);
-  padding-left: 10px;
-  margin-bottom: 10px;
-  max-height: 120px;
-  overflow: auto;
 }
 .assistant-answer {
   padding-top: 22px;

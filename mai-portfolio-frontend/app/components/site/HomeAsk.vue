@@ -42,6 +42,7 @@ function askSuggestion(question: string) {
     class="home-ask-slot"
     :class="{ 'is-collapsed': isCollapsed }"
     :aria-hidden="!assistant.enabled.value || undefined"
+    data-assistant-selection-ignore
   >
     <div class="home-ask-slot-inner">
       <section
@@ -102,6 +103,7 @@ function askSuggestion(question: string) {
   grid-template-rows: 0fr;
   margin-bottom: 0;
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
 }
 .home-ask {

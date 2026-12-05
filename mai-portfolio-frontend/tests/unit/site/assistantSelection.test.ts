@@ -1,7 +1,19 @@
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { transpileModule } from 'typescript'
-import { computed, nextTick, ref, watch } from 'vue'
+import {
+  computed,
+  createRenderer,
+  createSSRApp,
+  h,
+  nextTick,
+  ref,
+  watch,
+  type Component,
+} from 'vue'
+import * as vueRuntime from 'vue'
+import { compileScript, compileTemplate, parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
 import { describe, expect, it, vi } from 'vitest'
 import * as assistantCitationsModule from '../../../app/utils/site/assistantCitations'
 import * as assistantQuestionModule from '../../../app/utils/site/assistantQuestion'
@@ -18,15 +30,18 @@ import {
 } from '../../../app/utils/site/assistantSelection'
 import {
   ASSISTANT_QUESTION_LIMIT,
+  ASSISTANT_QUOTE_LIMIT,
+  ASSISTANT_SOURCE_FIELD_LIMIT,
   formatAssistantQuestion,
   formatAssistantQuoteSource,
+  normalizeAssistantQuoteSource,
+  parseAssistantQuestion,
   prepareAssistantQuote,
-  resolveAssistantQuoteLimit,
+  shouldCollapseAssistantQuote,
 } from '../../../app/utils/site/assistantQuestion'
 
 function fakeElement(
   matchedSelectors: readonly string[],
-  excludedDescendants: readonly unknown[] = [],
   attrs: Readonly<Record<string, string>> = {},
 ) {
   const self = {
@@ -40,94 +55,488 @@ function fakeElement(
     getAttribute(name: string) {
       return attrs[name] ?? null
     },
-    querySelectorAll(selector: string) {
-      return selector === ASSISTANT_SELECTION_EXCLUDED ? excludedDescendants : []
-    },
   }
   return self
 }
 
-describe('划词容器匹配与排除规则', () => {
-  it('允许首页、公开内容页和聊天记录容器内的选区，并排除交互控件、链接与代码块', () => {
+class TestDomNode {
+  readonly tag: string
+  readonly classes: Set<string>
+  readonly attrs: Record<string, string>
+  readonly style: { display: string; visibility: string }
+  hidden: boolean
+  parentElement: TestDomNode | null = null
+  readonly children: TestDomNode[] = []
+
+  constructor(
+    tag: string,
+    options: {
+      classes?: readonly string[]
+      attrs?: Readonly<Record<string, string>>
+      style?: { display?: string; visibility?: string }
+      hidden?: boolean
+      children?: TestDomNode[]
+    } = {},
+  ) {
+    this.tag = tag.toLowerCase()
+    this.classes = new Set(options.classes ?? [])
+    this.attrs = { ...(options.attrs ?? {}) }
+    this.hidden = Boolean(options.hidden || 'hidden' in this.attrs)
+    if (this.hidden && !('hidden' in this.attrs)) {
+      this.attrs.hidden = ''
+    }
+    this.style = {
+      display: options.style?.display ?? 'block',
+      visibility: options.style?.visibility ?? 'visible',
+    }
+    for (const child of options.children ?? []) {
+      child.parentElement = this
+      this.children.push(child)
+    }
+  }
+
+  closest(selector: string): TestDomNode | null {
+    if (matchesSelectorList(this, selector)) {
+      return this
+    }
+    let current: TestDomNode | null = this.parentElement
+    while (current) {
+      if (matchesSelectorList(current, selector)) {
+        return current
+      }
+      current = current.parentElement
+    }
+    return null
+  }
+
+  getAttribute(name: string): string | null {
+    return name in this.attrs ? this.attrs[name]! : null
+  }
+
+  querySelectorAll(selector: string): TestDomNode[] {
+    const results: TestDomNode[] = []
+    const walk = (parent: TestDomNode) => {
+      for (const child of parent.children) {
+        if (matchesSelectorList(child, selector)) {
+          results.push(child)
+        }
+        walk(child)
+      }
+    }
+    walk(this)
+    return results
+  }
+}
+
+function matchesSimpleSelector(node: TestDomNode, rawSelector: string): boolean {
+  const selector = rawSelector.trim()
+  if (!selector) {
+    return false
+  }
+  const tagMatch = /^[a-z][a-z0-9-]*/i.exec(selector)
+  if (tagMatch && node.tag !== tagMatch[0].toLowerCase()) {
+    return false
+  }
+  for (const classMatch of selector.matchAll(/\.([a-z0-9_-]+)/gi)) {
+    if (!node.classes.has(classMatch[1]!)) {
+      return false
+    }
+  }
+  for (const attrMatch of selector.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)) {
+    const attrName = attrMatch[1]!.trim()
+    const attrValue = attrMatch[2]
+    if (!(attrName in node.attrs)) {
+      return false
+    }
+    if (attrValue !== undefined && node.attrs[attrName] !== attrValue) {
+      return false
+    }
+  }
+  return true
+}
+
+function matchesSelectorList(node: TestDomNode, selectorList: string): boolean {
+  return selectorList.split(',').some((item) => matchesSimpleSelector(node, item))
+}
+
+function createDomElement(
+  tag: string,
+  options: {
+    classes?: readonly string[]
+    attrs?: Readonly<Record<string, string>>
+    style?: { display?: string; visibility?: string }
+    hidden?: boolean
+    children?: TestDomNode[]
+  } = {},
+): TestDomNode {
+  return new TestDomNode(tag, options)
+}
+
+function createDomRange(root: TestDomNode, start: TestDomNode, end: TestDomNode) {
+  const ordered: TestDomNode[] = []
+  const walk = (node: TestDomNode) => {
+    ordered.push(node)
+    for (const child of node.children) {
+      walk(child)
+    }
+  }
+  walk(root)
+  const startIdx = ordered.indexOf(start)
+  const endIdx = ordered.indexOf(end)
+  const [low, high] = startIdx <= endIdx ? [startIdx, endIdx] : [endIdx, startIdx]
+
+  const ancestors = new Set<TestDomNode>()
+  for (let current: TestDomNode | null = start; current; current = current.parentElement) {
+    ancestors.add(current)
+  }
+  let common: TestDomNode = root
+  for (let current: TestDomNode | null = end; current; current = current.parentElement) {
+    if (ancestors.has(current)) {
+      common = current
+      break
+    }
+  }
+
+  return {
+    commonAncestorContainer: common,
+    startContainer: { parentElement: start },
+    endContainer: { parentElement: end },
+    intersectsNode(target: TestDomNode) {
+      const targetIdx = ordered.indexOf(target)
+      if (targetIdx === -1) {
+        return false
+      }
+      // 节点本身或其任一祖先/后代落在选区文档序范围内即视为相交。
+      if (targetIdx >= low && targetIdx <= high) {
+        return true
+      }
+      for (let idx = low; idx <= high; idx++) {
+        let current: TestDomNode | null = ordered[idx]!
+        while (current) {
+          if (current === target) {
+            return true
+          }
+          current = current.parentElement
+        }
+      }
+      return false
+    },
+  }
+}
+
+/** 编译真实的 AssistantTurnQuestion.vue（脚本与模板完整编译，不在测试里重写 setup）。 */
+function loadAssistantTurnQuestionComponent(): Component {
+  const source = readFileSync(
+    new URL('../../../app/components/site/AssistantTurnQuestion.vue', import.meta.url),
+    'utf8',
+  )
+  const { descriptor } = parse(source, { filename: 'AssistantTurnQuestion.vue' })
+  const compiledScript = compileScript(descriptor, { id: 'assistant-turn-question' })
+  const compiledTemplate = compileTemplate({
+    id: 'assistant-turn-question',
+    filename: 'AssistantTurnQuestion.vue',
+    source: descriptor.template!.content,
+    compilerOptions: {
+      bindingMetadata: compiledScript.bindings,
+    },
+  })
+  const scriptJs = transpileModule(compiledScript.content, {
+    compilerOptions: { module: 1 },
+  }).outputText
+  const templateJs = transpileModule(compiledTemplate.code, {
+    compilerOptions: { module: 1 },
+  }).outputText
+
+  const loadModule = (code: string) => {
+    const mod: { exports: Record<string, unknown> } = { exports: {} }
+    const fakeRequire = (specifier: string) => {
+      if (specifier === 'vue') {
+        return vueRuntime
+      }
+      if (specifier === '../../utils/site/assistantQuestion') {
+        return assistantQuestionModule
+      }
+      throw new Error(`Unexpected import in AssistantTurnQuestion test: ${specifier}`)
+    }
+    const runner = new Function('require', 'module', 'exports', code)
+    runner(fakeRequire, mod, mod.exports)
+    return mod.exports
+  }
+
+  const component = loadModule(scriptJs).default as Component & { render?: unknown }
+  const { render } = loadModule(templateJs)
+  return {
+    ...component,
+    render: render as Component,
+  } as Component
+}
+
+const AssistantTurnQuestion = loadAssistantTurnQuestionComponent()
+
+function renderAssistantTurnQuestion(rawQuestion: string) {
+  return renderToString(
+    createSSRApp({
+      render: () => h(AssistantTurnQuestion, { rawQuestion }),
+    }),
+  )
+}
+
+interface VirtualNode {
+  type: 'element' | 'text' | 'comment'
+  tag?: string
+  text?: string
+  props: Record<string, unknown>
+  children: VirtualNode[]
+  parent: VirtualNode | null
+}
+
+function mountAssistantTurnQuestion(rawQuestion: string) {
+  const createNode = (type: VirtualNode['type'], tag?: string, text?: string): VirtualNode => ({
+    type,
+    tag,
+    text,
+    props: {},
+    children: [],
+    parent: null,
+  })
+  const renderer = createRenderer<VirtualNode, VirtualNode>({
+    createElement: (tag) => createNode('element', tag),
+    createText: (text) => createNode('text', undefined, text),
+    createComment: (text) => createNode('comment', undefined, text),
+    setText: (node, text) => {
+      node.text = text
+    },
+    setElementText: (el, text) => {
+      el.children = [createNode('text', undefined, text)]
+    },
+    insert: (child, parent, anchor) => {
+      child.parent = parent
+      if (anchor) {
+        const idx = parent.children.indexOf(anchor)
+        parent.children.splice(idx >= 0 ? idx : parent.children.length, 0, child)
+      } else {
+        parent.children.push(child)
+      }
+    },
+    remove: (child) => {
+      if (child.parent) {
+        const idx = child.parent.children.indexOf(child)
+        if (idx >= 0) {
+          child.parent.children.splice(idx, 1)
+        }
+        child.parent = null
+      }
+    },
+    parentNode: (node) => node.parent,
+    nextSibling: (node) => {
+      if (!node.parent) {
+        return null
+      }
+      const idx = node.parent.children.indexOf(node)
+      return idx >= 0 ? (node.parent.children[idx + 1] ?? null) : null
+    },
+    patchProp: (el, key, _prev, next) => {
+      if (next === null || next === undefined) {
+        Reflect.deleteProperty(el.props, key)
+      } else {
+        el.props[key] = next
+      }
+    },
+  })
+
+  const root = createNode('element', 'root')
+  const app = renderer.createApp({
+    render: () => h(AssistantTurnQuestion, { rawQuestion }),
+  })
+  app.mount(root)
+
+  function findByTag(tag: string, node: VirtualNode = root): VirtualNode | null {
+    if (node.type === 'element' && node.tag === tag) {
+      return node
+    }
+    for (const child of node.children) {
+      const found = findByTag(tag, child)
+      if (found) {
+        return found
+      }
+    }
+    return null
+  }
+  function textOf(node: VirtualNode | null): string {
+    if (!node) {
+      return ''
+    }
+    if (node.type === 'text') {
+      return node.text ?? ''
+    }
+    return node.children.map(textOf).join('')
+  }
+
+  return { root, findByTag, textOf, unmount: () => app.unmount() }
+}
+
+describe('划词容器匹配与排除规则（ATDD #6）', () => {
+  it('允许公开页 main、正文代码与超链接划词，仅排除助手自身区域、表单/交互控件、导航与 /admin', () => {
+    expect(ASSISTANT_SELECTION_SCOPE).toContain('main')
     expect(ASSISTANT_SELECTION_SCOPE).toContain('[data-home-content]')
     expect(ASSISTANT_SELECTION_SCOPE).toContain('[data-assistant-content]')
-    expect(ASSISTANT_SELECTION_SCOPE).toContain('.assistant-log')
     expect(ASSISTANT_SELECTION_EXCLUDED).toContain('button')
     expect(ASSISTANT_SELECTION_EXCLUDED).toContain('input')
     expect(ASSISTANT_SELECTION_EXCLUDED).toContain('textarea')
-    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('a[href]')
-    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('pre')
-    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('code')
+    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('select')
+    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('[contenteditable]')
     expect(ASSISTANT_SELECTION_EXCLUDED).toContain('nav')
+    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('[data-assistant-selection-ignore]')
+    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('.assistant-shell')
+    expect(ASSISTANT_SELECTION_EXCLUDED).toContain('.assistant-drawer')
+    expect(ASSISTANT_SELECTION_EXCLUDED).not.toContain('a[href]')
+    expect(ASSISTANT_SELECTION_EXCLUDED).not.toContain('pre')
+    expect(ASSISTANT_SELECTION_EXCLUDED).not.toContain('code')
 
     expect(isEligibleSelectionElement(null)).toBe(false)
+    // 普通公开页 <main> 即使未手写 data-assistant-content 也允许划词。
+    expect(isEligibleSelectionElement(fakeElement(['main']))).toBe(true)
     expect(isEligibleSelectionElement(fakeElement(['[data-home-content]']))).toBe(true)
     expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]']))).toBe(true)
-    expect(isEligibleSelectionElement(fakeElement(['.assistant-log']))).toBe(true)
-    expect(isEligibleSelectionElement(fakeElement(['main']))).toBe(false)
-    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'button']))).toBe(
-      false,
-    )
-    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'input']))).toBe(
-      false,
-    )
-    expect(isEligibleSelectionElement(fakeElement(['.assistant-log', 'textarea']))).toBe(false)
+    // 博客正文中的行内 code、代码块 pre 与正文超链接 a[href] 均放行。
+    expect(isEligibleSelectionElement(fakeElement(['main', 'a[href]']))).toBe(true)
+    expect(isEligibleSelectionElement(fakeElement(['main', 'pre']))).toBe(true)
+    expect(isEligibleSelectionElement(fakeElement(['main', 'code']))).toBe(true)
+
+    // 仅排除 AI 助手自身界面与交互/导航/编辑控件。
+    expect(isEligibleSelectionElement(fakeElement(['main', 'button']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['main', 'input']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['main', 'textarea']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['main', 'select']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['main', '[contenteditable]']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['main', 'nav']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['main', 'form']))).toBe(false)
     expect(
-      isEligibleSelectionElement(
-        fakeElement(['[data-assistant-content]', '[contenteditable="true"]']),
-      ),
+      isEligibleSelectionElement(fakeElement(['main', '[data-assistant-selection-ignore]'])),
     ).toBe(false)
-    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'a[href]']))).toBe(
-      false,
-    )
-    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'pre']))).toBe(false)
-    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'code']))).toBe(
-      false,
-    )
-    expect(isEligibleSelectionElement(fakeElement(['[data-assistant-content]', 'nav']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['main', '.assistant-shell']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['.assistant-drawer']))).toBe(false)
+    expect(isEligibleSelectionElement(fakeElement(['.assistant-launch']))).toBe(false)
   })
 
-  it('真实 Range 检查起止端点及 intersectsNode 是否撞到链接、按钮或代码块', () => {
-    const prose = fakeElement(['[data-assistant-content]'])
-    const backLink = fakeElement(['[data-assistant-content]', 'a[href]'])
-    const inlineCode = fakeElement(['[data-assistant-content]', 'code'])
-    const containerWithControls = fakeElement(['[data-assistant-content]'], [backLink, inlineCode])
+  it('DOM 树 Range：跨 HomeAsk/button/nav 及可见 aria-hidden 控件拦截，跨祖先 hidden/display:none/visibility:hidden 与 code/pre/a 放行', () => {
+    vi.stubGlobal('Element', TestDomNode)
+    vi.stubGlobal('window', {
+      getComputedStyle: (el: TestDomNode) => el.style,
+    })
+    try {
+      // 1. 首页 DOM 树：Hero -> 可见 HomeAsk -> 最近在折腾，跨过 HomeAsk 必须拦截。
+      const heroText = createDomElement('p')
+      const homeAsk = createDomElement('div', {
+        classes: ['home-ask-slot'],
+        attrs: { 'data-assistant-selection-ignore': '' },
+        children: [createDomElement('section', { classes: ['home-ask'] })],
+      })
+      const homeNow = createDomElement('aside', { classes: ['home-now'] })
+      const homeMain = createDomElement('main', {
+        attrs: { 'data-home-content': '' },
+        children: [heroText, homeAsk, homeNow],
+      })
 
-    expect(isEligibleSelectionRange(null)).toBe(false)
-    expect(
-      isEligibleSelectionRange({
-        commonAncestorContainer: containerWithControls,
-        startContainer: { parentElement: prose },
-        endContainer: { parentElement: prose },
-        intersectsNode: () => false,
-      }),
-    ).toBe(true)
+      expect(isEligibleSelectionRange(null)).toBe(false)
+      expect(
+        isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
+      ).toBe(false)
 
-    // 选区从正文跨进返回链接：即使公共祖先是容器，端点检查也应拒绝。
-    expect(
-      isEligibleSelectionRange({
-        commonAncestorContainer: containerWithControls,
-        startContainer: { parentElement: backLink },
-        endContainer: { parentElement: prose },
-        intersectsNode: () => false,
-      }),
-    ).toBe(false)
+      // 仅设置 aria-hidden="true" 但仍视觉可见时，绝不能当成隐藏（仍需拦截）。
+      homeAsk.attrs['aria-hidden'] = 'true'
+      expect(
+        isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
+      ).toBe(false)
 
-    // 起止端点都在正文文本节点，但选区中间横跨了 <code>：intersectsNode 应拦截。
-    expect(
-      isEligibleSelectionRange({
-        commonAncestorContainer: containerWithControls,
-        startContainer: { parentElement: prose },
-        endContainer: { parentElement: prose },
-        intersectsNode: (node) => node === inlineCode,
-      }),
-    ).toBe(false)
+      // 关闭态通过 CSS visibility: hidden 收起后（HomeAsk.vue .is-collapsed），不误伤跨段划词。
+      homeAsk.style.visibility = 'hidden'
+      expect(
+        isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
+      ).toBe(true)
+
+      // 2. 博客正文 DOM 树：跨 code/pre/a 与祖先 hidden / display:none / visibility:hidden 内的 button 均放行；
+      //    跨可见 button（含带 aria-hidden="true" 的可见按钮）或 nav 均拦截。
+      const paraBefore = createDomElement('p')
+      const inlineCode = createDomElement('code')
+      const articleLink = createDomElement('a', { attrs: { href: '/blog/other' } })
+      const preCode = createDomElement('pre', { children: [createDomElement('code')] })
+      const hiddenWrapperWithButton = createDomElement('div', {
+        hidden: true,
+        children: [createDomElement('button')],
+      })
+      const displayNoneWrapperWithButton = createDomElement('div', {
+        style: { display: 'none' },
+        children: [createDomElement('button')],
+      })
+      const visibilityHiddenWrapperWithButton = createDomElement('div', {
+        style: { visibility: 'hidden' },
+        children: [createDomElement('button')],
+      })
+      const paraAfter = createDomElement('p')
+      const visibleAriaHiddenButton = createDomElement('button', {
+        attrs: { 'aria-hidden': 'true' },
+      })
+      const paraAfterAriaButton = createDomElement('p')
+      const visibleButton = createDomElement('button')
+      const pagerNav = createDomElement('nav')
+      const paraEnd = createDomElement('p')
+      const blogMain = createDomElement('main', {
+        children: [
+          paraBefore,
+          inlineCode,
+          articleLink,
+          preCode,
+          hiddenWrapperWithButton,
+          displayNoneWrapperWithButton,
+          visibilityHiddenWrapperWithButton,
+          paraAfter,
+          visibleAriaHiddenButton,
+          paraAfterAriaButton,
+          visibleButton,
+          pagerNav,
+          paraEnd,
+        ],
+      })
+
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraAfter), {
+          pathname: '/blog/ts-notes',
+        }),
+      ).toBe(true)
+      // 跨可见但带 aria-hidden="true" 的按钮必须拦截。
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraAfter, paraAfterAriaButton), {
+          pathname: '/blog/ts-notes',
+        }),
+      ).toBe(false)
+      // 跨普通可见按钮与 nav 必须拦截。
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraAfterAriaButton, paraEnd), {
+          pathname: '/blog/ts-notes',
+        }),
+      ).toBe(false)
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraAfterAriaButton, pagerNav), {
+          pathname: '/blog/ts-notes',
+        }),
+      ).toBe(false)
+
+      // 3. 后台管理页 /admin/** 一律禁用划词。
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraAfter), {
+          pathname: '/admin/blogs/1',
+        }),
+      ).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 
-describe('划词摘录来源解析与格式化', () => {
-  it('优先解析最近实体或容器的 data-assistant-source-*，无标注时按聊天容器与路由兜底', () => {
-    const blogNode = fakeElement(['[data-assistant-content]'], [], {
+describe('划词摘录来源解析、独立额度与可逆解析', () => {
+  it('优先解析最近实体或容器的 data-assistant-source-*（含项目 slug），无标注时按路由兜底', () => {
+    const blogNode = fakeElement(['main'], {
       'data-assistant-source-type': 'blog',
       'data-assistant-source-title': '喜欢的食物',
       'data-assistant-source-slug': 'food-liked',
@@ -138,67 +547,26 @@ describe('划词摘录来源解析与格式化', () => {
       slug: 'food-liked',
     })
 
-    const projectNode = fakeElement(['[data-assistant-content]'], [], {
+    const projectNode = fakeElement(['main'], {
       'data-assistant-source-type': 'project',
       'data-assistant-source-title': 'Mai Portfolio',
+      'data-assistant-source-slug': 'mai-portfolio',
     })
     expect(resolveSelectionSource({ commonAncestorContainer: projectNode })).toEqual({
       type: 'project',
       title: 'Mai Portfolio',
+      slug: 'mai-portfolio',
     })
 
-    const assistantReplyNode = fakeElement(['.assistant-log', '.stream-content'], [], {
-      'data-assistant-source-type': 'assistant',
-      'data-assistant-source-title': 'AI对话回复',
-    })
-    expect(resolveSelectionSource({ commonAncestorContainer: assistantReplyNode })).toEqual({
-      type: 'assistant',
-      title: 'AI对话回复',
-    })
-
-    const assistantSourceSectionNode = fakeElement(['.assistant-log', '.source-section'], [], {
-      'data-assistant-source-type': 'assistant',
-      'data-assistant-source-title': '参考来源',
-    })
-    expect(resolveSelectionSource({ commonAncestorContainer: assistantSourceSectionNode })).toEqual(
-      {
-        type: 'assistant',
-        title: '参考来源',
-      },
+    // 确认 ProjectCard.vue 已携带 data-assistant-source-slug。
+    const projectCardSource = readFileSync(
+      new URL('../../../app/components/project/ProjectCard.vue', import.meta.url),
+      'utf8',
     )
+    expect(projectCardSource).toContain('data-assistant-source-type="project"')
+    expect(projectCardSource).toContain(':data-assistant-source-slug="project.slug || undefined"')
 
-    // 无属性标注时按 `.source-section` 兜底识别为参考来源，而非 AI 回复正文。
-    const untaggedSourceSectionNode = fakeElement(['.assistant-log', '.source-section'])
-    expect(resolveSelectionSource({ commonAncestorContainer: untaggedSourceSectionNode })).toEqual({
-      type: 'assistant',
-      title: '参考来源',
-    })
-
-    const assistantQuestionNode = fakeElement(['.assistant-log', '.assistant-question'], [], {
-      'data-assistant-source-type': 'assistant',
-      'data-assistant-source-title': '用户提问',
-    })
-    expect(resolveSelectionSource({ commonAncestorContainer: assistantQuestionNode })).toEqual({
-      type: 'assistant',
-      title: '用户提问',
-    })
-
-    const assistantWelcomeNode = fakeElement(['.assistant-log', '.assistant-welcome'], [], {
-      'data-assistant-source-type': 'assistant',
-      'data-assistant-source-title': '向导欢迎语',
-    })
-    expect(resolveSelectionSource({ commonAncestorContainer: assistantWelcomeNode })).toEqual({
-      type: 'assistant',
-      title: '向导欢迎语',
-    })
-
-    const crossRoleLogNode = fakeElement(['.assistant-log'])
-    expect(resolveSelectionSource({ commonAncestorContainer: crossRoleLogNode })).toEqual({
-      type: 'assistant',
-      title: '对话记录',
-    })
-
-    const plainPageNode = fakeElement(['[data-assistant-content]'])
+    const plainPageNode = fakeElement(['main'])
     expect(
       resolveSelectionSource(
         { commonAncestorContainer: plainPageNode },
@@ -229,64 +597,168 @@ describe('划词摘录来源解析与格式化', () => {
     })
   })
 
-  it('将精炼来源标识格式化进发送内容，完整保留 160 字符博客 slug 并按预算裁剪摘录与标题', () => {
+  it('来源展示标签保留含斜杠与中文括号的正常标题（上限 120 字）且绝不含 / slug: xxx，quote 独立 200 字', () => {
     expect(
-      formatAssistantQuoteSource({ type: 'blog', title: '喜欢的食物', slug: 'food-liked' }),
-    ).toBe('博客文章《喜欢的食物》 / slug: food-liked')
-    expect(formatAssistantQuoteSource({ type: 'project', title: '个人作品集' })).toBe(
-      '项目《个人作品集》',
-    )
-    expect(formatAssistantQuoteSource({ type: 'page', title: '首页' })).toBe('网页内容·首页')
-    expect(formatAssistantQuoteSource({ type: 'assistant', title: 'AI对话回复' })).toBe(
-      'AI对话回复',
-    )
-    expect(formatAssistantQuoteSource({ type: 'assistant', title: '参考来源' })).toBe(
-      '对话记录·参考来源',
-    )
-    expect(formatAssistantQuoteSource({ type: 'assistant', title: '用户提问' })).toBe(
-      '对话记录·用户提问',
-    )
-    expect(formatAssistantQuoteSource({ type: 'assistant', title: '向导欢迎语' })).toBe(
-      '对话记录·向导欢迎语',
-    )
-    expect(formatAssistantQuoteSource({ type: 'assistant', title: '对话记录' })).toBe('对话记录')
+      formatAssistantQuoteSource({ type: 'blog', title: 'CI/CD 实践（上）', slug: 'ci-cd-1' }),
+    ).toBe('博客文章《CI/CD 实践（上）》')
+    const longNormalTitle =
+      '从零搭建个人作品集全栈架构、混合检索与运维实践完整记录（第一阶段与第二阶段总结）'
+    expect(
+      formatAssistantQuoteSource({ type: 'blog', title: longNormalTitle, slug: 'full-guide' }),
+    ).toBe(`博客文章《${longNormalTitle}》`)
+    expect(
+      formatAssistantQuoteSource({ type: 'project', title: '个人作品集', slug: 'mai-portfolio' }),
+    ).toBe('项目《个人作品集》')
+    expect(formatAssistantQuoteSource({ type: 'page', title: '首页' })).toBe('网页内容 · 首页')
+    expect(formatAssistantQuoteSource({ type: 'assistant', title: 'AI对话回复' })).toBe('对话记录')
 
-    const blogQuote = prepareAssistantQuote('平时很能吃辣', {
+    const longSlug = 'long-slug-'.repeat(16)
+    const longTitle = '超长标题'.repeat(40)
+    const normalized = normalizeAssistantQuoteSource({
+      type: 'blog',
+      title: longTitle,
+      slug: longSlug,
+    })
+    expect(normalized?.title?.length).toBeLessThanOrEqual(ASSISTANT_SOURCE_FIELD_LIMIT)
+    expect(normalized?.slug?.length).toBeLessThanOrEqual(ASSISTANT_SOURCE_FIELD_LIMIT)
+    expect(
+      formatAssistantQuoteSource({ type: 'blog', title: longTitle }).length,
+    ).toBeLessThanOrEqual(`博客文章《》`.length + ASSISTANT_SOURCE_FIELD_LIMIT)
+
+    // 即使 slug 很长，quote 仍拥有完整独立的 200 字额度，不再被来源标签挤占。
+    const raw200 = '摘'.repeat(ASSISTANT_QUOTE_LIMIT)
+    const prepared = prepareAssistantQuote(raw200 + '多出内容', {
       type: 'blog',
       title: '喜欢的食物',
-      slug: 'food-liked',
-    })
-    expect(blogQuote).toEqual({
-      text: '平时很能吃辣',
-      truncated: false,
-      source: { type: 'blog', title: '喜欢的食物', slug: 'food-liked' },
-      sourceLabel: '博客文章《喜欢的食物》 / slug: food-liked',
-    })
-    expect(formatAssistantQuestion('解释这段', blogQuote)).toBe(
-      '参考以下摘录（博客文章《喜欢的食物》 / slug: food-liked）：\n平时很能吃辣\n\n解释这段',
-    )
-
-    // 博客契约允许最长 160 字符 slug：完整保留 slug 不丢弃，通过收紧标题与摘录预算保证快捷动作不超过 300 码元。
-    const longSlug = 'long-slug-'.repeat(16)
-    expect(longSlug).toHaveLength(160)
-    const longSlugSource = {
-      type: 'blog' as const,
-      title: '超长博客标题测试'.repeat(6),
       slug: longSlug,
-    }
-    const longSlugLabel = formatAssistantQuoteSource(longSlugSource)
-    expect(longSlugLabel).toContain(`/ slug: ${longSlug}`)
-    const dynamicLimit = resolveAssistantQuoteLimit(longSlugSource)
-    expect(dynamicLimit).toBeLessThan(200)
-    const maxedQuote = prepareAssistantQuote(
-      '摘'.repeat(dynamicLimit - 1) + '😀后续内容',
-      longSlugSource,
+    })
+    expect(prepared.truncated).toBe(true)
+    expect(prepared.text).toHaveLength(ASSISTANT_QUOTE_LIMIT)
+    expect(prepared.sourceLabel).toBe('博客文章《喜欢的食物》')
+    expect(prepared.sourceLabel).not.toContain('slug:')
+  })
+
+  it('新 > 引用块支持含中文括号标题与多行空行可逆解析，旧非引用块首行带 > 时不会错拆次行', () => {
+    const multiLineQuote = '第一行摘录\n\n> 摘录里的引用行\n第四行摘录'
+    const multiLineQuestion = '第一段提问\n\n> 提问里以大于号开头的行'
+    const formatted = formatAssistantQuestion(multiLineQuestion, multiLineQuote, {
+      type: 'blog',
+      title: '部署指南（上）',
+      slug: 'deploy-part-1',
+    })
+
+    expect(formatted).toBe(
+      [
+        '参考以下摘录（博客文章《部署指南（上）》）：',
+        '> 第一行摘录',
+        '>',
+        '> > 摘录里的引用行',
+        '> 第四行摘录',
+        '',
+        '第一段提问',
+        '',
+        '> 提问里以大于号开头的行',
+      ].join('\n'),
     )
-    expect(maxedQuote.truncated).toBe(true)
-    expect(maxedQuote.text).toBe('摘'.repeat(dynamicLimit - 1))
-    expect(formatAssistantQuestion('解释这段', maxedQuote).length).toBeLessThanOrEqual(
-      ASSISTANT_QUESTION_LIMIT,
+    expect(formatted).not.toContain('slug:')
+
+    expect(parseAssistantQuestion(formatted)).toEqual({
+      sourceLabel: '博客文章《部署指南（上）》',
+      quote: multiLineQuote,
+      question: multiLineQuestion,
+    })
+
+    // 兼容旧历史：标题含中文括号且带 `/ slug: xxx` 尾缀，自动完整保留括号并剔除 slug。
+    const legacyParenthesesRecord =
+      '参考以下摘录（博客文章《部署指南（上）》 / slug: deploy-part-1）：\n旧摘录正文\n\n解释这段'
+    expect(parseAssistantQuestion(legacyParenthesesRecord)).toEqual({
+      sourceLabel: '博客文章《部署指南（上）》',
+      quote: '旧摘录正文',
+      question: '解释这段',
+    })
+
+    // 兼容旧非引用块历史：首行恰好以 `> ` 开头但次行是普通文本，应整体按旧 `\n\n` 拆分，次行留在 quote 内。
+    const legacyLeadingGtRecord =
+      '参考以下摘录（博客文章《CI/CD 实践（上）》 / slug: ci-cd-1）：\n> 原文中的引用行\n紧接着的普通第二行\n\n这段怎么理解？'
+    expect(parseAssistantQuestion(legacyLeadingGtRecord)).toEqual({
+      sourceLabel: '博客文章《CI/CD 实践（上）》',
+      quote: '> 原文中的引用行\n紧接着的普通第二行',
+      question: '这段怎么理解？',
+    })
+
+    const legacyPageRecord = '参考以下摘录（网页内容·首页）：\n旧页摘录\n\n展开讲讲'
+    expect(parseAssistantQuestion(legacyPageRecord)).toEqual({
+      sourceLabel: '网页内容 · 首页',
+      quote: '旧页摘录',
+      question: '展开讲讲',
+    })
+
+    // 无摘录前缀原样作为纯文本问题返回。
+    expect(parseAssistantQuestion('普通提问\n第二行')).toEqual({
+      question: '普通提问\n第二行',
+    })
+  })
+
+  it('真实 AssistantTurnQuestion 组件渲染与展开/收起交互：含括号标题、多行空行、旧格式首行 > 均正确展示', async () => {
+    expect(shouldCollapseAssistantQuote('一行短摘录')).toBe(false)
+    expect(shouldCollapseAssistantQuote('第一行\n第二行\n第三行')).toBe(false)
+    expect(shouldCollapseAssistantQuote('第一行\n第二行\n第三行\n第四行')).toBe(true)
+    expect(shouldCollapseAssistantQuote('摘'.repeat(80))).toBe(false)
+    expect(shouldCollapseAssistantQuote('摘'.repeat(81))).toBe(true)
+
+    const plainHtml = await renderAssistantTurnQuestion('普通问题')
+    expect(plainHtml).toContain('普通问题')
+    expect(plainHtml).not.toContain('question-quote')
+
+    const shortHtml = await renderAssistantTurnQuestion(
+      formatAssistantQuestion('解释这段', '短摘录', {
+        type: 'project',
+        title: '个人作品集',
+        slug: 'mai-portfolio',
+      }),
     )
+    expect(shortHtml).toContain('项目《个人作品集》')
+    expect(shortHtml).not.toContain('mai-portfolio')
+    expect(shortHtml).not.toContain('展开摘录')
+
+    // 真实挂载并点击展开/收起按钮，验证含括号标题与多行含空行摘录的状态切换。
+    const longRaw = formatAssistantQuestion('详细解释', '第1行\n\n第3行\n第4行', {
+      type: 'blog',
+      title: '部署指南（上）',
+      slug: 'deploy-part-1',
+    })
+    const mounted = mountAssistantTurnQuestion(longRaw)
+    expect(mounted.textOf(mounted.root)).toContain('博客文章《部署指南（上）》')
+    expect(mounted.textOf(mounted.root)).not.toContain('deploy-part-1')
+    const blockquote = mounted.findByTag('blockquote')!
+    const toggle = mounted.findByTag('button')!
+    expect(String(blockquote.props.class)).toContain('is-collapsed')
+    expect(toggle.props['aria-expanded']).toBe(false)
+    expect(mounted.textOf(toggle).trim()).toBe('展开摘录')
+
+    ;(toggle.props.onClick as () => void)()
+    await nextTick()
+    expect(String(blockquote.props.class)).not.toContain('is-collapsed')
+    expect(toggle.props['aria-expanded']).toBe(true)
+    expect(mounted.textOf(toggle).trim()).toBe('收起摘录')
+
+    ;(toggle.props.onClick as () => void)()
+    await nextTick()
+    expect(String(blockquote.props.class)).toContain('is-collapsed')
+    expect(toggle.props['aria-expanded']).toBe(false)
+    mounted.unmount()
+
+    // 旧格式首行带 `>` 且标题含括号与 `/ slug:`，真实组件渲染时次行不落入问题区且剔除 slug。
+    const legacyMounted = mountAssistantTurnQuestion(
+      '参考以下摘录（博客文章《部署指南（上）》 / slug: deploy-part-1）：\n> 第一行引用\n第二行仍在摘录里\n\n历史提问',
+    )
+    expect(legacyMounted.textOf(legacyMounted.root)).toContain('博客文章《部署指南（上）》')
+    expect(legacyMounted.textOf(legacyMounted.root)).not.toContain('deploy-part-1')
+    expect(legacyMounted.textOf(legacyMounted.findByTag('blockquote'))).toBe(
+      '> 第一行引用\n第二行仍在摘录里',
+    )
+    expect(legacyMounted.textOf(legacyMounted.findByTag('p'))).toBe('历史提问')
+    legacyMounted.unmount()
   })
 })
 
@@ -371,7 +843,6 @@ describe('划词工具栏视口自适应定位与 visualViewport 适配', () => 
 
   it('双指缩放下按 visualViewport 偏移与可见宽度计算翻转、钳制与 maxWidth', () => {
     const zoomedViewport = { width: 320, height: 260, offsetLeft: 200, offsetTop: 150 }
-    // 可见区域 x ∈ [200, 520]，y ∈ [150, 410]，maxWidth = 304。
     expect(
       computeSelectionToolsPosition(
         { left: 380, right: 500, top: 360, bottom: 384, width: 120, height: 24 },
@@ -385,7 +856,6 @@ describe('划词工具栏视口自适应定位与 visualViewport 适配', () => 
       placement: 'top',
     })
 
-    // 位于布局视口内但已滚出 visualViewport 可见区时隐藏工具栏。
     expect(
       computeSelectionToolsPosition(
         { left: 50, right: 180, top: 200, bottom: 224, width: 130, height: 24 },
@@ -444,8 +914,8 @@ describe('划词工具栏视口自适应定位与 visualViewport 适配', () => 
   })
 })
 
-describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
-  it('selectionchange 在有效选区变动时调度 rAF 刷新定位，且 selectAction 优先读取最新有效选区', async () => {
+describe('HomeAssistant 选区手柄刷新与独立 quote/source 提交', () => {
+  it('selectionchange 调度 rAF 刷新定位，且 200 字摘录 + 300 字提问可作为独立字段正常提交', async () => {
     const source = readFileSync(
       new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url),
       'utf8',
@@ -456,7 +926,7 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
 
     let queuedFrame: (() => void) | undefined
     const send = vi.fn().mockResolvedValue({ status: 'completed' })
-    const prose = fakeElement(['[data-assistant-content]'])
+    const prose = fakeElement(['main'])
     let liveText = '初始选区文本'
     let liveRect = { left: 220, right: 340, top: 200, bottom: 224, width: 120, height: 24 }
     const removeAllRanges = vi.fn()
@@ -468,7 +938,6 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
         commonAncestorContainer: prose,
         startContainer: { parentElement: prose },
         endContainer: { parentElement: prose },
-        intersectsNode: () => false,
         getBoundingClientRect: () => liveRect,
       }),
       removeAllRanges,
@@ -485,10 +954,10 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
     const selectionToolsRef = {
       getBoundingClientRect: () => ({ width: 210, height: 40 }),
     }
-    const listeners = new Map<string, (...args: unknown[]) => void>()
     const winStub = {
       innerWidth: 800,
       innerHeight: 600,
+      location: { pathname: '/blog/food-liked' },
       visualViewport: {
         width: 320,
         height: 260,
@@ -515,7 +984,7 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
 
     const vm = runInNewContext(
       compiled +
-        ';({ onSelectionChange, selectAction, submit, selectedText, tools, quote, draft, quotedLength, actionError });',
+        ';({ onSelectionChange, selectAction, submit, selectedText, tools, quote, draft, actionError });',
       {
         computed,
         ref,
@@ -538,12 +1007,11 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
         matchMedia: () => ({ matches: false }),
         window: winStub,
         document: {
+          title: '喜欢的食物 · 阿霾',
           activeElement: null,
           body: { style: { overflow: '' } },
           documentElement: { clientWidth: 800, clientHeight: 600 },
-          addEventListener: (name: string, fn: (...args: unknown[]) => void) => {
-            listeners.set(name, fn)
-          },
+          addEventListener: vi.fn(),
           removeEventListener: vi.fn(),
         },
         HTMLElement: FakeElement,
@@ -586,9 +1054,8 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
         createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
         ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
-        formatAssistantQuestion: assistantQuestionModule.formatAssistantQuestion,
+        ASSISTANT_QUOTE_LIMIT: assistantQuestionModule.ASSISTANT_QUOTE_LIMIT,
         prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,
-        resolveAssistantQuoteLimit: assistantQuestionModule.resolveAssistantQuoteLimit,
         computeSelectionToolsPosition: assistantSelectionModule.computeSelectionToolsPosition,
         DEFAULT_SELECTION_TOOLS_SIZE: assistantSelectionModule.DEFAULT_SELECTION_TOOLS_SIZE,
         isEligibleSelectionRange: assistantSelectionModule.isEligibleSelectionRange,
@@ -610,18 +1077,21 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
       placement: 'bottom',
     })
 
-    // 2. 手柄继续移动，即使 rAF 尚未执行，点击快捷动作也优先读取最新有效选区文本。
+    // 2. 手柄继续移动，点击快捷动作时优先读取最新有效选区，并作为独立 quote/source 传给 send。
     liveText = '拖动手柄后的完整段落'
     liveRect = { left: 360, right: 500, top: 360, bottom: 384, width: 140, height: 24 }
     vm.onSelectionChange()
     vm.selectAction('解释这段')
     expect(vm.selectedText.value).toBe('拖动手柄后的完整段落')
     expect(vm.quote.value).toBeUndefined()
-    expect(send).toHaveBeenCalledWith('参考以下摘录：\n拖动手柄后的完整段落\n\n解释这段')
+    expect(send).toHaveBeenCalledWith('解释这段', {
+      quote: '拖动手柄后的完整段落',
+      source: { type: 'blog', title: '喜欢的食物', slug: 'food-liked' },
+    })
     expect(removeAllRanges).toHaveBeenCalledOnce()
 
-    // 3. 选区位于带来源标注的文章容器时，quotedLength 与实际发送内容完全一致。
-    const blogProse = fakeElement(['[data-assistant-content]'], [], {
+    // 3. 选区位于博客正文容器：待发送预览条去 slug，且 200 字摘录 + 300 字提问可正常发送，301 字提问拦截。
+    const blogProse = fakeElement(['main'], {
       'data-assistant-source-type': 'blog',
       'data-assistant-source-title': '喜欢的食物',
       'data-assistant-source-slug': 'food-liked',
@@ -630,32 +1100,25 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
       commonAncestorContainer: blogProse,
       startContainer: { parentElement: blogProse },
       endContainer: { parentElement: blogProse },
-      intersectsNode: () => false,
       getBoundingClientRect: () => liveRect,
     })
-    liveText = '我很喜欢吃辣'
+    liveText = '摘'.repeat(ASSISTANT_QUOTE_LIMIT)
     vm.selectAction('就这段提问')
-    expect(vm.quote.value?.sourceLabel).toBe('博客文章《喜欢的食物》 / slug: food-liked')
-    vm.draft.value = '具体喜欢哪些菜？'
-    const expectedPayload =
-      '参考以下摘录（博客文章《喜欢的食物》 / slug: food-liked）：\n我很喜欢吃辣\n\n具体喜欢哪些菜？'
-    expect(vm.quotedLength.value).toBe(expectedPayload.length)
+    expect(vm.quote.value?.sourceLabel).toBe('博客文章《喜欢的食物》')
+    expect(vm.quote.value?.sourceLabel).not.toContain('slug:')
+    expect(vm.quote.value?.text).toHaveLength(ASSISTANT_QUOTE_LIMIT)
 
-    // 4. 含来源标签与补充平面字符（代理对 😀 占 2 个 UTF-16 码元）：恰好 300 码元放行，301 码元拦截。
-    const baseWithoutQuestionLength = formatAssistantQuestion('问', vm.quote.value).length - 1
-    const remainingBudget = ASSISTANT_QUESTION_LIMIT - baseWithoutQuestionLength
-    const emojiCount = Math.floor(remainingBudget / 2)
-    const exact300Question = '😀'.repeat(emojiCount) + '问'.repeat(remainingBudget - emojiCount * 2)
-    const exact300Payload = formatAssistantQuestion(exact300Question, vm.quote.value)
-    expect(exact300Payload).toHaveLength(ASSISTANT_QUESTION_LIMIT)
-
+    const exact300Question = '问'.repeat(ASSISTANT_QUESTION_LIMIT)
     send.mockClear()
     await vm.submit(exact300Question + '超', 'draft')
     expect(send).not.toHaveBeenCalled()
     expect(vm.actionError.value).toContain('301')
 
     await vm.submit(exact300Question, 'draft')
-    expect(send).toHaveBeenCalledWith(exact300Payload)
+    expect(send).toHaveBeenCalledWith(exact300Question, {
+      quote: '摘'.repeat(ASSISTANT_QUOTE_LIMIT),
+      source: { type: 'blog', title: '喜欢的食物', slug: 'food-liked' },
+    })
     expect(vm.draft.value).toBe('')
     expect(vm.quote.value).toBeUndefined()
     expect(vm.actionError.value).toBe('')

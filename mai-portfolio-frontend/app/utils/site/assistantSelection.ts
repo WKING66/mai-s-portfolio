@@ -1,12 +1,14 @@
 import type { AssistantQuoteSource, AssistantQuoteSourceType } from './assistantQuestion'
 
-/** 允许触发划词快捷提问的站内内容容器。 */
-export const ASSISTANT_SELECTION_SCOPE =
-  '[data-home-content], [data-assistant-content], .assistant-log'
+/** 允许触发划词快捷提问的公开站内内容容器（覆盖公开页主内容区、首页与显式标注内容区）。 */
+export const ASSISTANT_SELECTION_SCOPE = 'main, [data-home-content], [data-assistant-content]'
 
-/** 划词工具栏需要避开的交互控件、可编辑区域、链接、代码块与导航容器。 */
+/**
+ * 划词工具栏仅排除 AI 助手自身界面、交互表单控件、可编辑区域与导航容器；
+ * 正文中的行内代码 `code`、代码块 `pre` 与正文超链接 `a[href]` 均允许划词提问。
+ */
 export const ASSISTANT_SELECTION_EXCLUDED =
-  'button, input, textarea, select, [contenteditable="true"], a[href], pre, code, nav, [data-assistant-selection-ignore]'
+  'button, input, textarea, select, [contenteditable], nav, form, [data-assistant-selection-ignore], .assistant-shell, .assistant-drawer, .assistant-launch, .selection-tools'
 
 /** 公开内容容器与实体卡片标注划词来源的语义属性选择器。 */
 export const ASSISTANT_SOURCE_SELECTOR = '[data-assistant-source-type]'
@@ -103,7 +105,13 @@ function toClosestCapableElement<TNode>(
   return node.parentElement ?? null
 }
 
-/** 判断选区元素是否位于允许划词的内容区域且不在排除控件或代码块内。 */
+/** 判断路径是否属于禁用访客划词的后台管理路由。 */
+export function isAdminSelectionPath(pathname?: string): boolean {
+  const normalized = pathname?.trim() ?? ''
+  return normalized === '/admin' || normalized.startsWith('/admin/')
+}
+
+/** 判断选区元素是否位于允许划词的公开内容区域且不在排除控件或助手自身区域内。 */
 export function isEligibleSelectionElement(element: ClosestCapableElement | null): boolean {
   if (!element) {
     return false
@@ -114,10 +122,53 @@ export function isEligibleSelectionElement(element: ClosestCapableElement | null
 }
 
 /**
- * 校验真实选区 Range：除检查公共祖先外，同时校验起止端点并检查选区是否与排除控件/链接/代码块相交。
+ * 判断被排除节点自身或其任意祖先是否处于视觉隐藏状态：
+ * - 不将 `aria-hidden="true"` 视为隐藏（可见元素带 `aria-hidden="true"` 仍会被拖选中）；
+ * - 沿祖先链检查 `[hidden]` 属性与计算样式 `display: none` / `visibility: hidden`，
+ *   避免 `<div hidden><button>` 或隐藏/折叠容器中的控件误拦跨段正文选区。
  */
-export function isEligibleSelectionRange<TNode>(range: SelectionRangeLike<TNode> | null): boolean {
-  if (!range) {
+function isHiddenExcludedElement(node: unknown): boolean {
+  if (!node || typeof node !== 'object') {
+    return false
+  }
+  const candidate = node as {
+    hidden?: boolean
+    closest?: (selector: string) => unknown
+    parentElement?: unknown
+  }
+  if (candidate.hidden || candidate.closest?.('[hidden]')) {
+    return true
+  }
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.getComputedStyle === 'function' &&
+    typeof Element !== 'undefined' &&
+    node instanceof Element
+  ) {
+    let current: Element | null = node
+    while (current) {
+      const style = window.getComputedStyle(current)
+      if (style.display === 'none' || style.visibility === 'hidden') {
+        return true
+      }
+      current = current.parentElement
+    }
+  }
+  return false
+}
+
+/**
+ * 校验真实选区 Range：
+ * - 后台 `/admin/**` 路由直接禁用；
+ * - 校验公共祖先及起止端点均位于公开主内容区且不在助手自身界面、导航或表单交互控件内；
+ * - 校验选区不跨越可见的排除容器（如首页 `.home-ask-slot`、`button`、`nav`、`form`），
+ *   同时正文中的 `code`、`pre`、`a[href]` 与隐藏/折叠占位节点不被误拦截。
+ */
+export function isEligibleSelectionRange<TNode>(
+  range: SelectionRangeLike<TNode> | null,
+  context: { pathname?: string } = {},
+): boolean {
+  if (!range || isAdminSelectionPath(context.pathname)) {
     return false
   }
   const commonElement = toClosestCapableElement(range.commonAncestorContainer)
@@ -136,7 +187,7 @@ export function isEligibleSelectionRange<TNode>(range: SelectionRangeLike<TNode>
   }
   if (commonElement?.querySelectorAll && typeof range.intersectsNode === 'function') {
     for (const excluded of commonElement.querySelectorAll(ASSISTANT_SELECTION_EXCLUDED)) {
-      if (range.intersectsNode(excluded)) {
+      if (!isHiddenExcludedElement(excluded) && range.intersectsNode(excluded)) {
         return false
       }
     }

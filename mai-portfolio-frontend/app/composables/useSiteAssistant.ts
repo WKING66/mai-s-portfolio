@@ -6,8 +6,15 @@ import type {
   ChatSnapshot,
   ConversationSummary,
   SavedTurn,
+  SubmitTurnRequest,
 } from '../api/agentChat'
-import { ASSISTANT_QUESTION_LIMIT } from '../utils/site/assistantQuestion'
+import {
+  ASSISTANT_QUESTION_LIMIT,
+  ASSISTANT_QUOTE_LIMIT,
+  formatAssistantQuestion,
+  normalizeAssistantQuoteSource,
+  type AssistantQuoteSource,
+} from '../utils/site/assistantQuestion'
 import { useAuthState } from './useAuthState'
 import {
   rememberAnonymousConversation,
@@ -33,6 +40,12 @@ export type SendTurnOutcome =
   | { status: 'completed' | 'interrupted' | 'failed' | 'ignored' }
   | { status: 'rolled_back'; reason: 'timeout' | 'network' }
 
+/** 发送新问答时附带的独立摘录上下文（quote 独立上限 200 字，不挤占 question 300 字额度）。 */
+export interface SendTurnOptions {
+  quote?: string
+  source?: AssistantQuoteSource
+}
+
 /** 由全局唯一抽屉宿主注册的界面入口，供首页 CTA 等外部入口触发。 */
 export interface AssistantDrawerHost {
   open: () => void
@@ -48,6 +61,7 @@ interface RememberedAccountConversation {
 interface ActiveRun {
   controller: AbortController
   turn: SavedTurn
+  submitBody?: SubmitTurnRequest
   conversation: string | undefined
   fromSend: boolean
   cancelledByUser: boolean
@@ -308,7 +322,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
           } else {
             await api.submit(
               conversation,
-              { requestId: turn.requestId, question: turn.question },
+              runState.submitBody ?? { requestId: turn.requestId, question: turn.question },
               receive,
               runController.signal,
             )
@@ -462,22 +476,37 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     nextCursor.value = page.nextCursor
   }
 
-  async function send(text: string): Promise<SendTurnOutcome> {
+  async function send(text: string, options?: SendTurnOptions): Promise<SendTurnOutcome> {
+    const question = text.replace(/\r\n?/g, '\n').trim()
+    const quoteText = options?.quote ? options.quote.replace(/\r\n?/g, '\n').trim() : ''
     if (
       restoring.value ||
       opening.value ||
       clearing.value ||
       generating.value ||
-      !text.trim() ||
-      text.length > ASSISTANT_QUESTION_LIMIT
+      !question ||
+      question.length > ASSISTANT_QUESTION_LIMIT ||
+      quoteText.length > ASSISTANT_QUOTE_LIMIT
     ) {
       return { status: 'ignored' }
     }
 
+    const source = quoteText ? normalizeAssistantQuoteSource(options?.source) : undefined
+    const requestId = crypto.randomUUID()
+    const displayQuestion = quoteText
+      ? formatAssistantQuestion(question, quoteText, source)
+      : question
+    const submitBody: SubmitTurnRequest = {
+      requestId,
+      question,
+      ...(quoteText ? { quote: quoteText } : {}),
+      ...(source ? { source } : {}),
+    }
+
     turns.value.push({
-      requestId: crypto.randomUUID(),
+      requestId,
       executionId: null,
-      question: text,
+      question: displayQuestion,
       text: '',
       sources: [],
       status: 'pending',
@@ -487,6 +516,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     const runState: ActiveRun = {
       controller: new AbortController(),
       turn,
+      submitBody,
       conversation: conversationId.value,
       fromSend: true,
       cancelledByUser: false,
