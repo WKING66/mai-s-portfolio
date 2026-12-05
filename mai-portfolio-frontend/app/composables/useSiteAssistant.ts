@@ -358,7 +358,11 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
 
     // 2. 明确业务拒绝（400/403/404/409/422/429）：气泡与提示统一展示真实原因，不回填输入框。
+    // 容量繁忙重试耗尽且尚未输出正文时，顺带静默取消原请求号，避免残留占位触发下一问 409。
     if (failed && !runState.timedOut && definiteRejection(failureCause)) {
+      if (failureCause.retryableBusy && !turn.text.length) {
+        silentCancelTurn(runState.conversation, turn.requestId)
+      }
       failTurn(turn, failureCause)
       return { status: 'failed' }
     }
@@ -491,7 +495,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   /**
    * 立即中止当前等待或流式生成并解锁提交：
    * - 首字正文未出现：标为中止并后台静默调用按 requestId 取消接口；
-   * - 首字正文已出现：立刻停止追加并保留正文，随后调用 executionId 停止接口通知服务端。
+   * - 首字正文已出现：立刻停止追加并原样保留已展示正文与来源，仅通知服务端停止，
+   *   禁止单方面覆写重编号后的 sources 造成当前正文脚注错位。
    */
   async function stop() {
     const runState = activeRun
@@ -499,7 +504,6 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     if (!turn) {
       return
     }
-    const owner = generation
     const hasText = turn.text.length > 0
     const conversation = runState?.conversation ?? conversationId.value
     if (runState) {
@@ -521,10 +525,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
     if (turn.executionId) {
       try {
-        const stopped = await api.stop(turn.executionId)
-        if (owner === generation && turns.value.includes(turn) && stopped.sources?.length) {
-          turn.sources = stopped.sources
-        }
+        await api.stop(turn.executionId)
       } catch {
         // 前端已立刻停止追加并解锁提交，停止通知失败不阻塞或干扰后续提问。
       }
@@ -793,6 +794,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     histories,
     nextCursor,
     loggedIn,
+    accountKey: key,
     latest: computed(() => turns.value.at(-1)),
     canStop,
     canCancelWait,

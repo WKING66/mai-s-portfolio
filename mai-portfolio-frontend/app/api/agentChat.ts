@@ -70,10 +70,34 @@ type ChatEvent =
   | { kind: 'snapshot' | 'terminal'; value: ChatSnapshot }
   | { kind: 'delta'; value: { offset: number; text: string } }
 
-function normalizeSnapshot<T extends ChatSnapshot>(snapshot: T): T {
+function readSnapshotErrorMessage(raw: {
+  errorMes?: unknown
+  error?: unknown
+}): string | null | undefined {
+  const nested =
+    raw.error && typeof raw.error === 'object'
+      ? (raw.error as { message?: unknown }).message
+      : undefined
+  if (typeof nested === 'string' && nested.trim()) {
+    return nested
+  }
+  if (typeof raw.errorMes === 'string' && raw.errorMes.trim()) {
+    return raw.errorMes
+  }
+  if (raw.errorMes === null) {
+    return null
+  }
+  return undefined
+}
+
+function normalizeSnapshot<T extends ChatSnapshot>(
+  snapshot: T & { error?: { message?: unknown } | null },
+): T {
+  const errorMes = readSnapshotErrorMessage(snapshot)
   return {
     ...snapshot,
     sources: normalizeCitationSources(snapshot.sources),
+    ...(errorMes !== undefined ? { errorMes } : {}),
   }
 }
 

@@ -656,7 +656,7 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
     expect(chat.latest.value?.status).toBe('interrupted')
   })
 
-  it('ATDD #3：首字已出时点击取消立即停止追加、保留已生成正文、秒解锁并调用 stop(executionId)', async () => {
+  it('ATDD #3：首字已出时点击取消立即停止追加、保留已展示正文与来源，不被后端重编号 sources 覆写导致脚注错位', async () => {
     let receiveRef!: Parameters<ChatApi['submit']>[2]
     let abortSignal!: AbortSignal
     let resolveSubmit!: () => void
@@ -667,17 +667,22 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
         kind: 'accepted',
         value: { requestId: body.requestId, executionId: '31', status: 'accepted' },
       })
-      receive({ kind: 'delta', value: { offset: 0, text: '已生成半段' } })
+      receive({
+        kind: 'sources',
+        value: { sources: ['first-doc', 'second-doc'] },
+      })
+      receive({ kind: 'delta', value: { offset: 0, text: '先看说明 [2]' } })
       await new Promise<void>((resolve) => {
         resolveSubmit = resolve
       })
     })
+    // 后端停止终态会把正文重编号为 [1] 并裁剪 sources 为 1 条；前端不能单方面覆写 sources 破坏已显示的 [2]。
     api.stop.mockResolvedValueOnce({
       requestId: 'ignored',
       executionId: '31',
       status: 'interrupted',
-      text: '已生成半段更多字',
-      sources: ['arch-guide'],
+      text: '先看说明 [1]',
+      sources: ['second-doc'],
     })
 
     const chat = setup()
@@ -689,7 +694,7 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
     // 同步秒解锁且立刻忽略后续迟到 delta。
     expect(chat.generating.value).toBe(false)
     expect(abortSignal.aborted).toBe(true)
-    receiveRef({ kind: 'delta', value: { offset: 5, text: '不应被追加' } })
+    receiveRef({ kind: 'delta', value: { offset: 8, text: '不应被追加' } })
 
     resolveSubmit()
     await Promise.all([stopping, sending])
@@ -697,9 +702,55 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
     expect(api.stop).toHaveBeenCalledExactlyOnceWith('31')
     expect(api.cancel).not.toHaveBeenCalled()
     expect(chat.latest.value?.status).toBe('interrupted')
-    expect(chat.latest.value?.text).toBe('已生成半段')
-    expect(chat.latest.value?.sources).toEqual(['arch-guide'])
+    expect(chat.latest.value?.text).toBe('先看说明 [2]')
+    expect(chat.latest.value?.sources).toEqual(['first-doc', 'second-doc'])
     expect(chat.error.value).toBe('')
+  })
+
+  it('容量繁忙（CAPACITY_EXHAUSTED）重试耗尽时静默取消原 requestId 避免下一问 409', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    const chat = setup()
+    await chat.bootstrap()
+    api.submit
+      .mockRejectedValueOnce(new AgentChatError('当前并发繁忙', 429, 'CAPACITY_EXHAUSTED', 1_000))
+      .mockRejectedValueOnce(new AgentChatError('当前并发繁忙', 429, 'CAPACITY_EXHAUSTED', 1_000))
+      .mockRejectedValueOnce(new AgentChatError('当前并发繁忙', 429, 'CAPACITY_EXHAUSTED', 1_000))
+
+    const sending = chat.send('繁忙测试')
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(1_000)
+    const outcome = await sending
+
+    expect(outcome).toEqual({ status: 'failed' })
+    expect(api.submit).toHaveBeenCalledTimes(3)
+    expect(api.cancel).toHaveBeenCalledExactlyOnceWith('12', chat.latest.value!.requestId)
+    expect(chat.latest.value?.status).toBe('failed')
+    expect(chat.latest.value?.errorMes).toBe('当前并发繁忙')
+    expect(chat.error.value).toBe('当前并发繁忙')
+  })
+
+  it('SSE 失败终态将规范化后的 errorMes 同步写入气泡与错误提示', async () => {
+    const chat = setup()
+    await chat.bootstrap()
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: body.requestId,
+          executionId: '35',
+          status: 'failed',
+          text: '',
+          errorMes: '模型上游暂时不可用',
+        },
+      })
+    })
+
+    const outcome = await chat.send('失败终态测试')
+    expect(outcome).toEqual({ status: 'failed' })
+    expect(chat.latest.value?.status).toBe('failed')
+    expect(chat.latest.value?.errorMes).toBe('模型上游暂时不可用')
+    expect(chat.error.value).toBe('模型上游暂时不可用')
   })
 
   it('ATDD #5：明确业务拒绝（400/422/429/403）同步写入 turn.errorMes 与 error，不撤回气泡', async () => {
@@ -1059,6 +1110,8 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     const compiled = transpileModule(scriptBody, {}).outputText
 
     const generating = ref(false)
+    const accountKey = ref('account:alice')
+    const welcomePlayed = ref(false)
     const feedbackError = vi.fn()
     const dialogStub = {
       open: false,
@@ -1071,83 +1124,113 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     }
     const FakeElement = function FakeElement() {}
 
-    const vm = runInNewContext(compiled + ';({ submit, draft, quote, actionError, close });', {
+    const vm = runInNewContext(
+      compiled + ';({ submit, draft, quote, actionError, close, inviting });',
+      {
+        computed,
+        ref,
+        watch,
+        nextTick,
+        defineProps: () => ({ name: '阿霾' }),
+        withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
+        useNuxtApp: () => ({ payload: {}, static: {} }),
+        useFeedback: () => ({ error: feedbackError, info: vi.fn(), success: vi.fn() }),
+        useTemplateRef: (name: string) => ({
+          value: name === 'drawer' ? dialogStub : { focus: vi.fn(), scrollTo: vi.fn() },
+        }),
+        onMounted: (cb: () => void) => cb(),
+        onBeforeUnmount: vi.fn(),
+        requestAnimationFrame: vi.fn(),
+        cancelAnimationFrame: vi.fn(),
+        matchMedia: () => ({ matches: false }),
+        window: {
+          innerWidth: 1280,
+          innerHeight: 800,
+          getSelection: () => null,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+        document: {
+          activeElement: null,
+          body: { style: { overflow: '' } },
+          documentElement: { clientWidth: 1280, clientHeight: 800 },
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+        HTMLElement: FakeElement,
+        Element: FakeElement,
+        useAssistantCitations: () => ({ titles: ref({}), ensureTitles: vi.fn() }),
+        useSiteAssistant: () => ({
+          enabled: ref(true),
+          welcomePlayed,
+          turns: ref([]),
+          generating,
+          progress: ref(undefined),
+          finishedProgress: new WeakMap(),
+          restoring: ref(false),
+          latest: ref(undefined),
+          error: ref(''),
+          canStop: ref(false),
+          canCancelWait: ref(false),
+          histories: ref([]),
+          conversationId: ref(undefined),
+          nextCursor: ref(null),
+          loggedIn: ref(false),
+          accountKey,
+          bootstrap: vi.fn().mockResolvedValue(undefined),
+          send: sendMock,
+          stop: vi.fn(),
+          clearing: ref(false),
+          canClearContent: ref(false),
+          clearContent: vi.fn(),
+          newConversation: vi.fn(),
+          open: vi.fn(),
+          loadHistory: vi.fn(),
+          registerDrawerHost: () => () => undefined,
+        }),
+        ASSISTANT_NETWORK_ERROR_MESSAGE,
+        isActiveTurnStatus,
+        BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
+        createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
+        ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
+        formatAssistantQuestion: assistantQuestionModule.formatAssistantQuestion,
+        prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,
+        resolveAssistantQuoteLimit: assistantQuestionModule.resolveAssistantQuoteLimit,
+        computeSelectionToolsPosition: assistantSelectionModule.computeSelectionToolsPosition,
+        DEFAULT_SELECTION_TOOLS_SIZE: assistantSelectionModule.DEFAULT_SELECTION_TOOLS_SIZE,
+        isEligibleSelectionRange: assistantSelectionModule.isEligibleSelectionRange,
+        resolveSelectionSource: assistantSelectionModule.resolveSelectionSource,
+        resolveSelectionViewport: assistantSelectionModule.resolveSelectionViewport,
+      },
+    )
+
+    return { vm, generating, accountKey, welcomePlayed, feedbackError }
+  }
+
+  function mountHomeAskScript(accountKey: Ref<string>) {
+    const source = readFileSync(
+      new URL('../../../app/components/site/HomeAsk.vue', import.meta.url),
+      'utf8',
+    )
+    const rawScript = source.split('<script setup lang="ts">')[1]!.split('</script>')[0]!
+    const scriptBody = rawScript.replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '').trim()
+    const compiled = transpileModule(scriptBody, {}).outputText
+    return runInNewContext(compiled + ';({ homeQuestion, isCollapsed });', {
       computed,
       ref,
       watch,
-      nextTick,
-      defineProps: () => ({ name: '阿霾' }),
-      withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
-      useNuxtApp: () => ({ payload: {}, static: {} }),
-      useFeedback: () => ({ error: feedbackError, info: vi.fn(), success: vi.fn() }),
-      useTemplateRef: (name: string) => ({
-        value: name === 'drawer' ? dialogStub : { focus: vi.fn(), scrollTo: vi.fn() },
-      }),
-      onMounted: (cb: () => void) => cb(),
-      onBeforeUnmount: vi.fn(),
-      requestAnimationFrame: vi.fn(),
-      cancelAnimationFrame: vi.fn(),
-      matchMedia: () => ({ matches: false }),
-      window: {
-        innerWidth: 1280,
-        innerHeight: 800,
-        getSelection: () => null,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-      },
-      document: {
-        activeElement: null,
-        body: { style: { overflow: '' } },
-        documentElement: { clientWidth: 1280, clientHeight: 800 },
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-      },
-      HTMLElement: FakeElement,
-      Element: FakeElement,
-      useAssistantCitations: () => ({ titles: ref({}), ensureTitles: vi.fn() }),
+      ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
       useSiteAssistant: () => ({
         enabled: ref(true),
-        welcomePlayed: ref(false),
-        turns: ref([]),
-        generating,
-        progress: ref(undefined),
-        finishedProgress: new WeakMap(),
+        statusLoaded: ref(true),
+        generating: ref(false),
         restoring: ref(false),
-        latest: ref(undefined),
-        error: ref(''),
-        canStop: ref(false),
-        canCancelWait: ref(false),
-        histories: ref([]),
-        conversationId: ref(undefined),
-        nextCursor: ref(null),
-        loggedIn: ref(false),
-        bootstrap: vi.fn().mockResolvedValue(undefined),
-        send: sendMock,
-        stop: vi.fn(),
         clearing: ref(false),
-        canClearContent: ref(false),
-        clearContent: vi.fn(),
-        newConversation: vi.fn(),
-        open: vi.fn(),
-        loadHistory: vi.fn(),
-        registerDrawerHost: () => () => undefined,
+        accountKey,
+        submitFromEntry: vi.fn(),
+        dismissInvitation: vi.fn(),
       }),
-      ASSISTANT_NETWORK_ERROR_MESSAGE,
-      isActiveTurnStatus,
-      BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
-      createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
-      ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
-      formatAssistantQuestion: assistantQuestionModule.formatAssistantQuestion,
-      prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,
-      resolveAssistantQuoteLimit: assistantQuestionModule.resolveAssistantQuoteLimit,
-      computeSelectionToolsPosition: assistantSelectionModule.computeSelectionToolsPosition,
-      DEFAULT_SELECTION_TOOLS_SIZE: assistantSelectionModule.DEFAULT_SELECTION_TOOLS_SIZE,
-      isEligibleSelectionRange: assistantSelectionModule.isEligibleSelectionRange,
-      resolveSelectionSource: assistantSelectionModule.resolveSelectionSource,
-      resolveSelectionViewport: assistantSelectionModule.resolveSelectionViewport,
     })
-
-    return { vm, generating, feedbackError }
   }
 
   it('ATDD #1 & #4：发送即清空输入框、等待期允许预写且锁提交；回退时仅空框回填，有新草稿绝不覆盖', async () => {
@@ -1188,6 +1271,27 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     vm.draft.value = '会触发业务拒绝的问题'
     await vm.submit(vm.draft.value, 'draft')
     expect(vm.draft.value).toBe('')
+  })
+
+  it('原地登出或切换账号时清空 HomeAssistant 与 HomeAsk 的草稿和引用，且欢迎动画开播即标记已播', async () => {
+    const sendMock = vi.fn().mockResolvedValue({ status: 'completed' })
+    const { vm, accountKey, welcomePlayed } = mountHomeAssistantScript(sendMock)
+    const homeAsk = mountHomeAskScript(accountKey)
+
+    // 首次挂载开始播放欢迎动画时即写入 welcomePlayed，切去 /admin 再返回不会重播。
+    expect(vm.inviting.value).toBe(true)
+    expect(welcomePlayed.value).toBe(true)
+
+    vm.draft.value = 'alice 还没发出的私密草稿'
+    vm.quote.value = prepareAssistantQuote('alice 选中的段落')
+    homeAsk.homeQuestion.value = 'alice 首页草稿'
+
+    accountKey.value = 'anonymous'
+    await nextTick()
+
+    expect(vm.draft.value).toBe('')
+    expect(vm.quote.value).toBeUndefined()
+    expect(homeAsk.homeQuestion.value).toBe('')
   })
 
   it('助手模板移除旧恢复按钮与输入框禁用，且全局收敛到 app.vue', () => {

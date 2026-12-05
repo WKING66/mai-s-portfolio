@@ -115,6 +115,7 @@ const {
   conversationId,
   nextCursor,
   loggedIn,
+  accountKey,
   bootstrap,
   send,
   stop,
@@ -134,6 +135,17 @@ const actionError = ref('')
 watch(conversationId, () => {
   clearTarget.value = undefined
   actionError.value = ''
+})
+// 原地登出或切换账号时清空当前草稿、引用与选区弹层，避免跨账号残留内容。
+watch(accountKey, () => {
+  draft.value = ''
+  quote.value = undefined
+  selectedText.value = ''
+  selectedSource.value = undefined
+  clearTarget.value = undefined
+  actionError.value = ''
+  showHistory.value = false
+  hideTools()
 })
 const historyDate = new Intl.DateTimeFormat('zh-CN', {
   dateStyle: 'medium',
@@ -446,8 +458,11 @@ onMounted(() => {
     dismissInvitation,
   })
   void bootstrap()
-  // 浮动入口整个会话仅短暂邀请一次，切页或交互后不再重播。
-  inviting.value = !welcomePlayed.value && !matchMedia('(prefers-reduced-motion: reduce)').matches
+  // 浮动入口整个会话仅短暂邀请一次；首次开始播放即写入已播标记，切去 /admin 再返回也不重播。
+  if (!welcomePlayed.value && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    welcomePlayed.value = true
+    inviting.value = true
+  }
   document.addEventListener('pointerup', onPointerUp)
   document.addEventListener('selectionchange', onSelectionChange)
   document.addEventListener('keydown', onKeyDown)

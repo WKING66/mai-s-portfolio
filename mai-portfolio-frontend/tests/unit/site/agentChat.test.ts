@@ -222,6 +222,47 @@ describe('网站聊天流', () => {
     expect(new Headers(init?.headers).get('X-CSRF-Token')).toBe('csrf-token-123')
     expect(new Headers(init?.headers).get('Content-Type')).toBe('application/json')
   })
+
+  it('SSE 失败终态优先映射 error.message 为 errorMes，并在缺省时回退 errorMes', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        stream(
+          `event: terminal\ndata: ${JSON.stringify({
+            ...receipt,
+            status: 'failed',
+            text: '',
+            error: { code: 'UPSTREAM_TIMEOUT', message: '模型上游响应超时，请稍后再试' },
+          })}\n\n`,
+        ),
+      )
+      .mockResolvedValueOnce(
+        stream(
+          `event: terminal\ndata: ${JSON.stringify({
+            ...receipt,
+            status: 'failed',
+            text: '',
+            errorMes: '旧格式失败原因',
+          })}\n\n`,
+        ),
+      )
+    vi.stubGlobal('fetch', fetcher)
+    const api = createAgentChatApi(() => 'csrf')
+    const received: { kind: string; value: unknown }[] = []
+    const signal = new AbortController().signal
+
+    await api.submit('12', { requestId, question: '测试' }, (e) => received.push(e), signal)
+    await api.submit('12', { requestId, question: '测试2' }, (e) => received.push(e), signal)
+
+    expect(received[0]?.value).toMatchObject({
+      status: 'failed',
+      errorMes: '模型上游响应超时，请稍后再试',
+    })
+    expect(received[1]?.value).toMatchObject({
+      status: 'failed',
+      errorMes: '旧格式失败原因',
+    })
+  })
 })
 
 it('通过读取会话的 AbortSignal 取消 HTTP 请求', async () => {

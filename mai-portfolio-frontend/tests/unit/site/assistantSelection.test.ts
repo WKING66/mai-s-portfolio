@@ -568,6 +568,7 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
           conversationId: ref(undefined),
           nextCursor: ref(null),
           loggedIn: ref(false),
+          accountKey: ref('anonymous'),
           bootstrap: vi.fn().mockResolvedValue(undefined),
           send,
           stop: vi.fn(),
