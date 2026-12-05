@@ -44,13 +44,8 @@ function askSuggestion(question: string) {
     :aria-hidden="!assistant.enabled.value || undefined"
   >
     <div class="home-ask-slot-inner">
-      <div
-        v-if="!assistant.statusLoaded.value"
-        class="home-ask home-ask-placeholder"
-        aria-hidden="true"
-      />
       <section
-        v-else-if="assistant.enabled.value"
+        v-if="assistant.statusLoaded.value && assistant.enabled.value"
         class="home-ask"
         aria-labelledby="home-ask-title"
         @focusin="assistant.dismissInvitation"
@@ -84,6 +79,7 @@ function askSuggestion(question: string) {
           </div>
         </div>
       </section>
+      <div v-else class="home-ask home-ask-placeholder" aria-hidden="true" />
     </div>
   </div>
 </template>

@@ -730,6 +730,40 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
     expect(chat.error.value).toBe('当前并发繁忙')
   })
 
+  it('CHAT_STREAM_BUSY 重试耗尽时不调用 cancel，避免误停仍在运行的执行', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    vi.spyOn(Math, 'random').mockReturnValue(0)
+    values.set(ANONYMOUS_CONVERSATION_KEY, '12')
+    api.read.mockResolvedValueOnce({
+      turns: [{ ...oldTurn, text: '', status: 'accepted', executionId: '27' }],
+    })
+    api.resume
+      .mockRejectedValueOnce(new AgentChatError('流连接繁忙', 429, 'CHAT_STREAM_BUSY', 1_000))
+      .mockRejectedValueOnce(new AgentChatError('流连接繁忙', 429, 'CHAT_STREAM_BUSY', 1_000))
+      .mockRejectedValueOnce(new AgentChatError('流连接繁忙', 429, 'CHAT_STREAM_BUSY', 1_000))
+
+    const chat = setup()
+    await chat.bootstrap()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    expect(api.resume).toHaveBeenCalledTimes(3)
+    expect(api.cancel).not.toHaveBeenCalled()
+    expect(chat.latest.value?.status).toBe('failed')
+    expect(chat.latest.value?.errorMes).toBe('流连接繁忙')
+
+    // 即使在提交阶段遇到 CHAT_STREAM_BUSY 耗尽，也不调用 cancel。
+    api.submit
+      .mockRejectedValueOnce(new AgentChatError('会话仍在生成中', 429, 'CHAT_STREAM_BUSY', 1_000))
+      .mockRejectedValueOnce(new AgentChatError('会话仍在生成中', 429, 'CHAT_STREAM_BUSY', 1_000))
+      .mockRejectedValueOnce(new AgentChatError('会话仍在生成中', 429, 'CHAT_STREAM_BUSY', 1_000))
+    const sending = chat.send('继续提问')
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await sending).toEqual({ status: 'failed' })
+    expect(api.cancel).not.toHaveBeenCalled()
+  })
+
   it('SSE 失败终态将规范化后的 errorMes 同步写入气泡与错误提示', async () => {
     const chat = setup()
     await chat.bootstrap()
@@ -1125,7 +1159,8 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     const FakeElement = function FakeElement() {}
 
     const vm = runInNewContext(
-      compiled + ';({ submit, draft, quote, actionError, close, inviting });',
+      compiled +
+        ';({ submit, manage, draft, quote, actionError, close, inviting, onWelcomeAnimationStart });',
       {
         computed,
         ref,
@@ -1273,18 +1308,30 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     expect(vm.draft.value).toBe('')
   })
 
-  it('原地登出或切换账号时清空 HomeAssistant 与 HomeAsk 的草稿和引用，且欢迎动画开播即标记已播', async () => {
+  it('原地登出或切换账号时清空草稿/引用并丢弃旧账号 manage 迟到报错，欢迎动画在 animationstart 时才标记已播', async () => {
     const sendMock = vi.fn().mockResolvedValue({ status: 'completed' })
     const { vm, accountKey, welcomePlayed } = mountHomeAssistantScript(sendMock)
     const homeAsk = mountHomeAskScript(accountKey)
 
-    // 首次挂载开始播放欢迎动画时即写入 welcomePlayed，切去 /admin 再返回不会重播。
+    // 仅挂载但尚未实际开播动画前不写入 welcomePlayed；仅当 launch-welcome 动画触发 animationstart 时才写入。
     expect(vm.inviting.value).toBe(true)
+    expect(welcomePlayed.value).toBe(false)
+    vm.onWelcomeAnimationStart({ animationName: 'other-anim' })
+    expect(welcomePlayed.value).toBe(false)
+    vm.onWelcomeAnimationStart({ animationName: 'launch-welcome' })
     expect(welcomePlayed.value).toBe(true)
 
     vm.draft.value = 'alice 还没发出的私密草稿'
     vm.quote.value = prepareAssistantQuote('alice 选中的段落')
     homeAsk.homeQuestion.value = 'alice 首页草稿'
+
+    let rejectOldAction!: (reason?: unknown) => void
+    const pendingManage = vm.manage(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectOldAction = reject
+        }),
+    )
 
     accountKey.value = 'anonymous'
     await nextTick()
@@ -1292,6 +1339,11 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     expect(vm.draft.value).toBe('')
     expect(vm.quote.value).toBeUndefined()
     expect(homeAsk.homeQuestion.value).toBe('')
+
+    // 旧账号发起的 manage 异步操作在切账号后失败，不得把错误写回新账号抽屉。
+    rejectOldAction(new Error('alice 旧请求失败'))
+    await pendingManage
+    expect(vm.actionError.value).toBe('')
   })
 
   it('助手模板移除旧恢复按钮与输入框禁用，且全局收敛到 app.vue', () => {

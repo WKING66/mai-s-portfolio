@@ -358,9 +358,15 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
 
     // 2. 明确业务拒绝（400/403/404/409/422/429）：气泡与提示统一展示真实原因，不回填输入框。
-    // 容量繁忙重试耗尽且尚未输出正文时，顺带静默取消原请求号，避免残留占位触发下一问 409。
+    // 仅在提交阶段未绑定执行编号且容量耗尽（CAPACITY_EXHAUSTED）落败时静默取消原请求号，
+    // 避免误停 CHAT_STREAM_BUSY 对应的仍在运行执行。
     if (failed && !runState.timedOut && definiteRejection(failureCause)) {
-      if (failureCause.retryableBusy && !turn.text.length) {
+      if (
+        runState.fromSend &&
+        !turn.executionId &&
+        !turn.text.length &&
+        failureCause.code === 'CAPACITY_EXHAUSTED'
+      ) {
         silentCancelTurn(runState.conversation, turn.requestId)
       }
       failTurn(turn, failureCause)

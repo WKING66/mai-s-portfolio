@@ -157,11 +157,14 @@ function formatHistoryDate(value: string) {
   return Number.isNaN(date.getTime()) ? '' : historyDate.format(date)
 }
 async function manage(action: () => Promise<unknown>) {
+  const ownerAccount = accountKey.value
   actionError.value = ''
   try {
     await action()
   } catch (failure) {
-    actionError.value = failure instanceof Error ? failure.message : '会话操作失败。'
+    if (accountKey.value === ownerAccount) {
+      actionError.value = failure instanceof Error ? failure.message : '会话操作失败。'
+    }
   }
 }
 function toggleHistory() {
@@ -180,6 +183,11 @@ const inviting = ref(false)
 function dismissInvitation() {
   inviting.value = false
   welcomePlayed.value = true
+}
+function onWelcomeAnimationStart(event: AnimationEvent) {
+  if (event.animationName.startsWith('launch-welcome')) {
+    welcomePlayed.value = true
+  }
 }
 const quote = ref<AssistantPreparedQuote>()
 const quoteLimit = computed(() => resolveAssistantQuoteLimit(quote.value?.source))
@@ -458,11 +466,8 @@ onMounted(() => {
     dismissInvitation,
   })
   void bootstrap()
-  // 浮动入口整个会话仅短暂邀请一次；首次开始播放即写入已播标记，切去 /admin 再返回也不重播。
-  if (!welcomePlayed.value && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    welcomePlayed.value = true
-    inviting.value = true
-  }
+  // 浮动入口整个会话仅短暂邀请一次；待按钮实际渲染并开始播放 launch-welcome 动画时写入已播标记。
+  inviting.value = !welcomePlayed.value && !matchMedia('(prefers-reduced-motion: reduce)').matches
   document.addEventListener('pointerup', onPointerUp)
   document.addEventListener('selectionchange', onSelectionChange)
   document.addEventListener('keydown', onKeyDown)
@@ -497,6 +502,7 @@ onBeforeUnmount(() => {
     class="assistant-launch"
     :class="{ 'is-inviting': inviting }"
     @click="open"
+    @animationstart.self="onWelcomeAnimationStart"
     @animationend.self="$event.animationName.startsWith('launch-welcome') && dismissInvitation()"
   >
     <span v-if="inviting" class="assistant-launch-hint" aria-hidden="true"
