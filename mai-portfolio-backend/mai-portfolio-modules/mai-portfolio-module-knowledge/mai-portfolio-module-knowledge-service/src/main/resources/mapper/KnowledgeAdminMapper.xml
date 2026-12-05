@@ -1,0 +1,153 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="dev.amai.portfolio.knowledge.mapper.KnowledgeAdminMapper">
+    <sql id="indexable">
+        d.publish_status = 1 AND d.visibility_level IN (1, 2) AND d.ai_index_enabled
+    </sql>
+
+    <sql id="failureReason">
+        CASE q.last_error
+            WHEN 1 THEN 'TRANSPORT' WHEN 2 THEN 'VENDOR'
+            WHEN 3 THEN 'PROJECTION' WHEN 4 THEN 'LEASE_TIMEOUT'
+        END
+    </sql>
+
+    <sql id="filteredDocuments">
+        WITH document_metadata AS (
+            SELECT d.id, b.id AS blog_id, b.slug, d.revision, d.publish_status, d.visibility_level,
+                   d.ai_index_enabled, d.updated_at, content.title, content.summary
+            FROM document d
+            LEFT JOIN blog_post b ON b.document_id = d.id
+            LEFT JOIN LATERAL (
+                SELECT c.title, c.summary
+                FROM document_content c
+                WHERE c.document_id = d.id
+                ORDER BY c.stage
+                LIMIT 1
+            ) content ON TRUE
+            <where>
+                <choose>
+                    <when test="_parameter.containsKey('id')">
+                        d.id = #{id}
+                    </when>
+                    <otherwise>
+                        <if test="keyword != null">
+                            (strpos(lower(content.title), lower(#{keyword})) &gt; 0
+                             OR strpos(lower(b.slug), lower(#{keyword})) &gt; 0)
+                        </if>
+                        <if test="visibility != null">
+                            AND d.visibility_level = #{visibility}
+                        </if>
+                        <if test="publishStatus != null">
+                            AND d.publish_status = #{publishStatus}
+                        </if>
+                    </otherwise>
+                </choose>
+            </where>
+        ),
+        document_index AS (
+            SELECT d.*,
+                   CASE WHEN q.build_mode = 2 THEN 'OFF_PEAK' ELSE 'IMMEDIATE' END AS index_build_mode,
+                   CASE
+                       WHEN q.status = 4 THEN 'FAILED'
+                       WHEN q.status = 1 THEN 'SYNCING'
+                       WHEN q.status = 2 THEN 'RETRYING'
+                       WHEN q.status = 0 AND q.build_mode = 2 AND q.due_at &gt; #{now} THEN 'DEFERRED'
+                       WHEN q.status = 0 THEN 'PENDING'
+                       WHEN NOT (<include refid="indexable"/>) THEN 'DISABLED'
+                       WHEN q.action = 1 AND q.status = 3 THEN 'SYNCED'
+                       ELSE 'NOT_QUEUED'
+                   END AS index_status,
+                   <include refid="failureReason"/> AS failure_reason,
+                   greatest(d.updated_at AT TIME ZONE 'UTC', q.updated_at) AS index_updated_at
+            FROM document_metadata d
+            LEFT JOIN knowledge_source_sync_queue q ON q.source_type = 1 AND q.source_id = d.id
+        )
+    </sql>
+
+    <sql id="indexFilter">
+        <where>
+            <if test="status != null">
+                index_status = #{status}
+            </if>
+        </where>
+    </sql>
+
+    <sql id="documentColumns">
+        <bind name="draftStage" value="@dev.amai.portfolio.document.enums.ContentStage@DRAFT.code()"/>
+        <bind name="publishedStage" value="@dev.amai.portfolio.document.enums.ContentStage@PUBLISHED.code()"/>
+        SELECT id, blog_id, title, summary,
+               CASE publish_status
+                   WHEN 0 THEN 'UNPUBLISHED' WHEN 1 THEN 'PUBLISHED' WHEN 2 THEN 'OFFLINE'
+               END AS status,
+               EXISTS (SELECT 1 FROM document_content c
+                       WHERE c.document_id = document_index.id AND c.stage = #{draftStage}) AS has_draft,
+               EXISTS (SELECT 1 FROM document_content c
+                       WHERE c.document_id = document_index.id AND c.stage = #{publishedStage}) AS has_published,
+               revision, slug,
+               CASE visibility_level WHEN 1 THEN 'L1' WHEN 2 THEN 'L2' WHEN 3 THEN 'L3' END AS visibility_level,
+               ai_index_enabled, index_build_mode, index_status, failure_reason, index_updated_at AS updated_at
+        FROM document_index
+    </sql>
+
+    <select id="documents" resultType="dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView$DocumentIndex">
+        <include refid="filteredDocuments"/>
+        <include refid="documentColumns"/>
+        <include refid="indexFilter"/>
+        ORDER BY index_updated_at DESC, id DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="document" resultType="dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView$DocumentIndex">
+        <include refid="filteredDocuments"/>
+        <include refid="documentColumns"/>
+    </select>
+
+    <select id="countDocuments" resultType="long">
+        <include refid="filteredDocuments"/>
+        SELECT count(*) FROM document_index
+        <include refid="indexFilter"/>
+    </select>
+
+    <select id="documentCounts" resultType="dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView$DocumentCounts">
+        SELECT count(*) AS total_documents,
+               count(*) FILTER (WHERE (<include refid="indexable"/>) AND q.action = 1 AND q.status = 3)
+                   AS synced_documents,
+               count(*) FILTER (WHERE d.visibility_level = 3 OR NOT d.ai_index_enabled) AS prohibited_documents
+        FROM document d
+        LEFT JOIN knowledge_source_sync_queue q ON q.source_type = 1 AND q.source_id = d.id
+    </select>
+
+    <select id="queueCounts" resultType="dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView$QueueCount">
+        SELECT CASE status
+                   WHEN 0 THEN 'PENDING' WHEN 1 THEN 'LEASED' WHEN 2 THEN 'RETRY'
+                   WHEN 3 THEN 'COMPLETED' WHEN 4 THEN 'TERMINAL'
+               END AS status,
+               count(*) AS count
+        FROM knowledge_source_sync_queue
+        WHERE source_type = 1
+        GROUP BY knowledge_source_sync_queue.status
+    </select>
+
+    <sql id="failedCleanupFilter">
+        q.source_type = 1 AND q.status = 4 AND q.action IN (2, 3)
+    </sql>
+
+    <select id="failedCleanups" resultType="dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView$FailedCleanup">
+        SELECT q.source_id, 'DOCUMENT' AS source_type,
+               CASE q.action WHEN 2 THEN 'WITHDRAW' WHEN 3 THEN 'PURGE' END AS action,
+               d.id IS NULL AS source_deleted, <include refid="failureReason"/> AS failure_reason,
+               q.attempt_count, q.updated_at
+        FROM knowledge_source_sync_queue q
+        LEFT JOIN document d ON d.id = q.source_id
+        WHERE <include refid="failedCleanupFilter"/>
+        ORDER BY q.updated_at DESC, q.id DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <select id="countFailedCleanups" resultType="long">
+        SELECT count(*)
+        FROM knowledge_source_sync_queue q
+        WHERE <include refid="failedCleanupFilter"/>
+    </select>
+</mapper>

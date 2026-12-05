@@ -105,7 +105,7 @@ export function useAdminBlogList() {
           action === 'publish' &&
           (!post.hasDraft ||
             !post.resourcesReady ||
-            !post.title.trim() ||
+            !(post.title ?? '').trim() ||
             !post.slug ||
             !post.content.trim())
         ) {

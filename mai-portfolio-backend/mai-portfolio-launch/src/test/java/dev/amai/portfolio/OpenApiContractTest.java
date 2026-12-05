@@ -47,6 +47,46 @@ class OpenApiContractTest extends AuthKeyTestSupport {
     @Autowired Environment environment;
 
     @Test
+    void documentsOwnerKnowledgeOperationsAndBlogIndexOptions() throws Exception {
+        byte[] body = mvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        JsonNode spec = json.readTree(body);
+        JsonNode paths = spec.path("paths");
+        String prefix = "/api/v1/admin/knowledge";
+        for (String route : List.of("/overview", "/documents", "/documents/{id}", "/vector-space",
+                "/sync/failed-cleanups")) {
+            assertThat(paths.path(prefix + route).at("/get/security/0").has("userSession")).isTrue();
+        }
+        assertThat(paths.path(prefix + "/documents").at("/get/parameters").values())
+                .filteredOn(parameter -> parameter.path("name").asText().equals("publishStatus"))
+                .singleElement()
+                .satisfies(parameter -> {
+                    assertThat(parameter.path("in").asText()).isEqualTo("query");
+                    assertThat(parameter.path("required").asBoolean(false)).isFalse();
+                    assertThat(parameter.at("/schema/enum").values())
+                            .extracting(JsonNode::stringValue)
+                            .containsExactlyInAnyOrder("UNPUBLISHED", "PUBLISHED", "OFFLINE");
+                });
+        JsonNode visibility = paths.path(prefix + "/documents/{id}/visibility").path("patch");
+        assertThat(visibility.at("/security/0").has("userSession")).isTrue();
+        assertThat(visibility.path("parameters").toString()).contains(AuthConstants.OPENAPI_CSRF_PARAMETER_REF);
+        JsonNode schemas = spec.at("/components/schemas");
+        assertThat(schemas.at("/VisibilityRequest/properties/visibilityLevel/enum").toString())
+                .isEqualTo("[\"L1\",\"L2\",\"L3\"]");
+        assertThat(schemas.at("/ReconcileRequest/additionalProperties").toString()).isEqualTo("false");
+        assertThat(schemas.at("/BackfillRequest/additionalProperties").toString()).isEqualTo("false");
+        assertThat(schemas.at("/FailedCleanup/properties").has("sourceDeleted")).isTrue();
+        assertThat(schemas.at("/DocumentIndex/properties/hasDraft/type").asText()).isEqualTo("boolean");
+        assertThat(schemas.at("/DocumentIndex/properties/hasPublished/type").asText()).isEqualTo("boolean");
+        JsonNode properties = spec.at("/components/schemas/BlogPropertiesRequest/properties");
+        assertThat(properties.has("visibilityLevel")).isTrue();
+        assertThat(properties.has("aiIndexEnabled")).isTrue();
+        assertThat(properties.has("indexBuildMode")).isTrue();
+        assertThat(properties.has("purgeVectorPayload")).isTrue();
+    }
+
+    @Test
     void exposesKnife4jUiWithTheExistingOpenApiSource() throws Exception {
         mvc.perform(get("/doc.html"))
                 .andExpect(status().isOk())

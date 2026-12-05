@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from app.config import Settings
 from app.knowledge import worker as worker_module
 from app.knowledge.client import Claim, KnowledgeClient
+from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.projection import (
     KnowledgeValidationError,
     projection_chunks,
@@ -30,6 +31,7 @@ from app.knowledge.projection import (
 from app.knowledge.rag import KnowledgeRag, route_question
 from app.knowledge.store import KnowledgeStore, PreparedChunk, StaleSequenceError
 from app.knowledge.worker import KnowledgeWorker
+from app.main import create_app
 from app.provider.embedding import EmbeddingResult, InvalidEmbedding
 from app.provider.model_routing import Candidate, ModelRouting
 from app.storage.database import create_database
@@ -247,6 +249,77 @@ def test_embedding_space_and_float32_validation() -> None:
     for bad in ([1.0], [0.0, 0.0], [float("nan"), 1.0], [float("inf"), 1.0], [1e-40, 0], [1e40, 0]):
         with pytest.raises(InvalidEmbedding):
             space.vector(bad)
+
+
+def test_overview_reports_only_current_authorized_vectors_and_detects_configuration_change(isolated_store) -> None:
+    async def scenario() -> None:
+        candidate_list = [CANDIDATE]
+        authorization_available = True
+
+        async def candidates() -> list[Candidate]:
+            return candidate_list
+
+        def java(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/internal/v1/knowledge/auth/validate"
+            if not authorization_available:
+                return java_response(None, status=503, code="KNOWLEDGE_UNAVAILABLE")
+            items = json.loads(request.content)["items"]
+            return java_response({"items": [
+                {**item, "authorized": True, "title": "Saved",
+                 "currentChangeSeq": 1 if item["sourceId"] == 42 else 2}
+                for item in items
+            ]})
+
+        async with isolated_store() as store, httpx.AsyncClient(transport=httpx.MockTransport(java)) as java_http:
+            routing = ModelRouting(java_http)
+            current_space = routing.embedding_space(CANDIDATE)
+            for source_id in (42, 43):
+                projection = {**document("# Body"), "documentId": source_id}
+                chunks = projection_chunks(source_id, projection)
+                await store.apply(
+                    claim(1, projection, source_id=source_id), current_space,
+                    [PreparedChunk(chunk, current_space.vector([1, 0])) for chunk in chunks],
+                )
+            await store.apply(claim(2, action=2, source_id=44))
+            settings = Settings.model_validate({
+                "ai_database_url": "postgresql://unused@localhost/unused", "ai_server_token": TOKEN,
+            })
+            app = create_app(settings)
+            app.state.knowledge_overview = KnowledgeOverviewReader(
+                store, routing, candidates, KnowledgeClient(java_http, "http://java", TOKEN),
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://ai",
+            ) as client:
+                path = "/internal/v1/knowledge/vector-space"
+                assert (await client.get(path)).status_code == 401
+                headers = {"Authorization": f"Bearer {TOKEN}"}
+                ready = (await client.get(path, headers=headers)).json()
+                assert ready["status"] == "AVAILABLE"
+                assert ready["retrievableDocuments"] == 1
+                assert ready["activeSpace"]["fingerprint"] == current_space.space_key.hex()
+                assert ready["storedSpaces"] == [{"fingerprint": current_space.space_key.hex(), "documents": 2}]
+
+                changed = replace(CANDIDATE, model_revision=3)
+                candidate_list[:] = [changed, CANDIDATE]
+                with_previous = (await client.get(path, headers=headers)).json()
+                assert with_previous["status"] == "CONFIGURATION_CHANGED"
+                assert with_previous["retrievableDocuments"] == 1
+                assert with_previous["configuredSpace"]["modelRevision"] == 3
+
+                candidate_list[:] = [changed]
+                without_previous = (await client.get(path, headers=headers)).json()
+                assert without_previous["status"] == "CONFIGURATION_CHANGED"
+                assert without_previous["activeSpace"] is None
+                assert without_previous["retrievableDocuments"] == 0
+
+                candidate_list[:] = [CANDIDATE]
+                authorization_available = False
+                unavailable = await client.get(path, headers=headers)
+                assert unavailable.status_code == 503
+                assert unavailable.json()["code"] == "KNOWLEDGE_UNAVAILABLE"
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
 
 def test_embedding_batch_matches_provider_indexes() -> None:

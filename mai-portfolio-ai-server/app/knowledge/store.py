@@ -284,6 +284,20 @@ class KnowledgeStore:
             raise KnowledgeValidationError("Conflicting knowledge payload for the same sequence.")
         return len(chunks)
 
+    async def indexed_versions(self) -> list[tuple[bytes, SourceVersion]]:
+        """返回活动文档的空间和当前水位，供管理端核对可检索篇数。"""
+        statement = select(
+            KnowledgeSourceState.space_key, KnowledgeSourceState.source_id, KnowledgeSourceState.change_seq,
+        ).where(KnowledgeSourceState.is_active, KnowledgeSourceState.source_type == DOCUMENT_SOURCE_TYPE)
+        async with self.engine.connect() as connection:
+            rows = (await connection.execute(statement)).all()
+        return [
+            (type_cast(bytes, space), SourceVersion(
+                source_type=DOCUMENT_SOURCE_TYPE, source_id=source_id, change_seq=change_seq,
+            ))
+            for space, source_id, change_seq in rows
+        ]
+
     async def live_spaces(self) -> set[bytes]:
         """返回活动文档去重后的向量空间摘要，供语义检索选路，读取失败向上抛出。"""
         async with self.engine.connect() as connection:

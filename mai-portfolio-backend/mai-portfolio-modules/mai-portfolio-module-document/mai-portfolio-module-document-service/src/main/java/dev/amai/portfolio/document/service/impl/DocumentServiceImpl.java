@@ -451,12 +451,15 @@ public class DocumentServiceImpl implements DocumentService {
                     .set(DocumentDO::getVisibilityLevel, visibility)
                     .set(DocumentDO::getAiIndexEnabled, enabled));
         }
-        if (changed || options.purgeVectorPayload()) {
-            KnowledgeBuildMode buildMode = Integer.valueOf(KnowledgeBuildMode.OFF_PEAK.code()).equals(options.indexBuildMode())
-                    ? KnowledgeBuildMode.OFF_PEAK : KnowledgeBuildMode.IMMEDIATE;
-            knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id, buildMode, options.purgeVectorPayload(), changed);
+        if (changed || options.purgeVectorPayload() || options.indexBuildMode() != null) {
+            KnowledgeBuildMode buildMode = options.indexBuildMode() == null ? null
+                    : options.indexBuildMode() == KnowledgeBuildMode.OFF_PEAK.code()
+                            ? KnowledgeBuildMode.OFF_PEAK : KnowledgeBuildMode.IMMEDIATE;
+            boolean queueChanged = knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id, buildMode,
+                    options.purgeVectorPayload(), changed);
+            return changed || queueChanged;
         }
-        return changed;
+        return false;
     }
 
     private DocumentDO locked(long id) {

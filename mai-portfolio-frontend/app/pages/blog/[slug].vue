@@ -89,7 +89,7 @@ async function downloadBlogPost() {
     <BlogArticle
       v-if="blogPost && !blogError"
       :key="blogPost.contentId"
-      :title="blogPost.title"
+      :title="blogPost.title ?? ''"
       :summary="blogPost.summary"
       :published-at="blogPost.publishedAt"
       :updated-at="blogPost.updatedAt"

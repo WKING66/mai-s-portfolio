@@ -1,9 +1,11 @@
-import { clearNuxtData, useFetch, useNuxtApp } from '#app'
+import { useFetch, useNuxtApp } from '#app'
 import { toValue, type MaybeRefOrGetter } from 'vue'
 import { useAuthState } from '../composables/useAuthState'
 import { ApiRequestError } from './request'
 import type { ApiResponse } from './types'
 import { AUTH_ACCESS } from '../constants/auth'
+import type { KnowledgeBuildModeCode, KnowledgeVisibilityCode } from './knowledgeAdmin'
+import { invalidateBlogPublicCache } from '../utils/blog/publicCache'
 import { assetUrlsFresh } from '../utils/assets/urls'
 import {
   BLOG_DOWNLOAD_URL_RELEASE_DELAY_MS,
@@ -95,7 +97,7 @@ export interface BlogTag {
 export interface BlogCard {
   id: number
   slug: string | null
-  title: string
+  title: string | null
   summary: string
   status: 'DRAFT' | 'PUBLISHED'
   revision: number | null
@@ -119,6 +121,10 @@ export interface Blog extends BlogCard {
 export interface BlogRevisionInput {
   revision: number
   requestId: string
+  /** 发布或恢复文章时可选指定单次构建调度时机（1=立即，2=离峰）。 */
+  indexBuildMode?: KnowledgeBuildModeCode
+  /** 下架文章时可选指定是否通过同步队列彻底清理历史向量。 */
+  purgeVectorPayload?: boolean
 }
 export interface BlogManageQuery {
   page?: number
@@ -158,6 +164,14 @@ export interface BlogPropertiesInput {
   summary: string
   tagIds: number[]
   allowDownload: boolean
+  /** 可见等级数值编码（1=L1，2=L2，3=L3）；省略时后端保留当前等级。 */
+  visibilityLevel?: KnowledgeVisibilityCode
+  /** 是否允许 AI 检索本文；省略时后端保留当前开关。 */
+  aiIndexEnabled?: boolean
+  /** 本次构建调度时机编码（1=立即，2=离峰）；仅作用于本次同步登记或调整。 */
+  indexBuildMode?: KnowledgeBuildModeCode
+  /** 本次失去索引资格时是否彻底清理向量数据。 */
+  purgeVectorPayload?: boolean
 }
 /** path 是相对所选 Markdown 正文的资源路径，由选择界面明确提供。 */
 export interface BlogImportResource {
@@ -182,7 +196,7 @@ export function useBlogApi() {
   }
   function invalidate() {
     // 写入后清理当前 Nuxt 应用的公开投影；不引入双请求或旧接口兼容层。
-    nuxtApp.runWithContext(() => clearNuxtData((key) => key.startsWith(BLOG_PUBLIC_CACHE_PREFIX)))
+    invalidateBlogPublicCache(nuxtApp)
   }
   async function create(body: BlogInput) {
     const blogPost = await request<Blog>(BLOG_PATH, {

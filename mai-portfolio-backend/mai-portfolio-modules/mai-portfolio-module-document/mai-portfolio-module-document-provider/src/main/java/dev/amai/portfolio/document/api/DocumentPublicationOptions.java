@@ -12,4 +12,9 @@ public record DocumentPublicationOptions(
         Integer indexBuildMode,
 
         //来源失去索引资格时是否要求彻底清除向量数据
-        boolean purgeVectorPayload) {}
+        boolean purgeVectorPayload) {
+    /** 判断本次请求是否指定授权、调度或清理动作。 */
+    public boolean hasChanges() {
+        return visibilityLevel != null || aiIndexEnabled != null || indexBuildMode != null || purgeVectorPayload;
+    }
+}

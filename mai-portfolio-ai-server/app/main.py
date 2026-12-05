@@ -16,6 +16,7 @@ from app.config import Settings
 from app.contracts.model_catalog import RouteType
 from app.contracts.wire import ExecutionRejected
 from app.knowledge.client import KnowledgeClient
+from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.rag import KnowledgeRag
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import KnowledgeWorker
@@ -107,12 +108,14 @@ def create_app(settings: Settings) -> FastAPI:
                 asyncio.create_task(executions.sweep_expired(), name="execution-orphan-sweep"),
                 asyncio.create_task(clean_expired_answers(executions), name="execution-answer-cleanup"),
             ]
+            store = KnowledgeStore(engine)
+            rag_client: KnowledgeClient | None = None
             if settings.java_base_url and (settings.knowledge_rag_enabled or settings.knowledge_sync_enabled):
                 client = KnowledgeClient(
                     java_http, str(settings.java_base_url), settings.ai_server_token.get_secret_value(),
                 )
-                store = KnowledgeStore(engine)
                 if settings.knowledge_rag_enabled:
+                    rag_client = client
                     knowledge = KnowledgeRag(store, client, embedding_candidates)
                 if settings.knowledge_sync_enabled:
                     worker = KnowledgeWorker(
@@ -121,6 +124,9 @@ def create_app(settings: Settings) -> FastAPI:
                         poll_seconds=settings.knowledge_sync_poll_seconds,
                     )
                     backgrounds.append(asyncio.create_task(worker.run(), name="knowledge-worker"))
+            app.state.knowledge_overview = KnowledgeOverviewReader(
+                store, routing, embedding_candidates, rag_client,
+            )
             for task in backgrounds:
                 task.add_done_callback(log_background_exit)
             try:
