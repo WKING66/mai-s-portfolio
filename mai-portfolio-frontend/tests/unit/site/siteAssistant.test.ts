@@ -253,12 +253,12 @@ describe('回答进度', () => {
 })
 
 describe('带引用的提问', () => {
-  it('引用不拆分 emoji，快捷动作和手填问题共用完整提交预算', () => {
+  it('引用不拆分 emoji，摘录生成 > 引用块且不挤占 300 字提问额度', () => {
     const quote = prepareAssistantQuote('字'.repeat(199) + '😀后续')
     expect(quote).toEqual({ text: '字'.repeat(199), truncated: true })
     for (const action of ['解释这段', '展开讲讲']) {
       expect(formatAssistantQuestion(action, quote.text)).toBe(
-        '参考以下摘录：\n' + quote.text + '\n\n' + action,
+        '参考以下摘录：\n> ' + quote.text + '\n\n' + action,
       )
     }
     expect(formatAssistantQuestion(' ', quote.text)).toBe('')
@@ -293,20 +293,26 @@ describe('带引用的提问', () => {
     expect(chat.error.value).toBe('')
   })
 
-  it('拦截完整串 301 字，允许 300 字', async () => {
+  it('独立校验 300 字问题与 200 字摘录：200+300 可发送且向后端提交独立 quote/source 字段', async () => {
     const chat = setup()
     await chat.bootstrap()
-    const quote = prepareAssistantQuote('摘'.repeat(200)).text
-    const budget = 300 - formatAssistantQuestion('问', quote).length + 1
-    const valid = formatAssistantQuestion('问'.repeat(budget), quote)
-    expect(valid).toHaveLength(300)
+    const quote200 = '摘'.repeat(200)
+    const question300 = '问'.repeat(300)
+    const source = { type: 'blog' as const, title: '架构笔记', slug: 'arch-notes' }
 
-    expect(await chat.send(valid + '超')).toEqual({ status: 'ignored' })
+    expect(await chat.send(question300 + '超', { quote: quote200, source })).toEqual({
+      status: 'ignored',
+    })
+    expect(await chat.send('正常问题', { quote: quote200 + '超', source })).toEqual({
+      status: 'ignored',
+    })
     expect(api.create).not.toHaveBeenCalled()
     expect(api.submit).not.toHaveBeenCalled()
 
     api.submit.mockImplementationOnce(async (_id, body, receive) => {
-      expect(body.question).toBe(valid)
+      expect(body.question).toBe(question300)
+      expect(body.quote).toBe(quote200)
+      expect(body.source).toEqual(source)
       receive({
         kind: 'accepted',
         value: { requestId: body.requestId, executionId: '27', status: 'accepted' },
@@ -316,8 +322,14 @@ describe('带引用的提问', () => {
         value: { requestId: body.requestId, executionId: '27', status: 'completed', text: '答' },
       })
     })
-    expect(await chat.send(valid)).toEqual({ status: 'completed' })
+    expect(await chat.send(question300, { quote: quote200, source })).toEqual({
+      status: 'completed',
+    })
     expect(api.submit).toHaveBeenCalledOnce()
+    // 本地乐观展示格式与后端持久化一致：无 `/ slug:`、逐行 `> `。
+    expect(chat.latest.value?.question).toBe(
+      `参考以下摘录（博客文章《架构笔记》）：\n> ${quote200}\n\n${question300}`,
+    )
     expect(chat.latest.value?.text).toBe('答')
   })
 })
@@ -1228,9 +1240,8 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
         createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
         ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
-        formatAssistantQuestion: assistantQuestionModule.formatAssistantQuestion,
+        ASSISTANT_QUOTE_LIMIT: assistantQuestionModule.ASSISTANT_QUOTE_LIMIT,
         prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,
-        resolveAssistantQuoteLimit: assistantQuestionModule.resolveAssistantQuoteLimit,
         computeSelectionToolsPosition: assistantSelectionModule.computeSelectionToolsPosition,
         DEFAULT_SELECTION_TOOLS_SIZE: assistantSelectionModule.DEFAULT_SELECTION_TOOLS_SIZE,
         isEligibleSelectionRange: assistantSelectionModule.isEligibleSelectionRange,

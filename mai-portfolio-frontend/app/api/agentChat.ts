@@ -1,9 +1,18 @@
 import { CSRF_HEADER } from '../constants/auth'
 import { normalizeCitationSources } from '../utils/site/assistantCitations'
+import type { AssistantQuoteSource } from '../utils/site/assistantQuestion'
 
 const base = '/api/agent/v1'
 
 export type TurnStatus = 'pending' | 'accepted' | 'running' | 'completed' | 'failed' | 'interrupted'
+
+/** 提交单轮问答的请求体；quote（<=200 字）与 source 为独立字段，不挤占 question（<=300 字）额度。 */
+export interface SubmitTurnRequest {
+  requestId: string
+  question: string
+  quote?: string
+  source?: AssistantQuoteSource
+}
 
 /** 单次问答执行的快照；sources 为按正文脚注顺序排列的已授权公开文档 Slug。 */
 export interface ChatSnapshot {
@@ -163,7 +172,7 @@ export function createAgentChatApi(csrfToken: () => string) {
     path: string,
     receive: (event: ChatEvent) => void,
     signal: AbortSignal,
-    body?: { requestId: string; question: string },
+    body?: SubmitTurnRequest,
   ) {
     const response = await request(path, body ? 'POST' : 'GET', body, signal)
     if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
@@ -253,7 +262,7 @@ export function createAgentChatApi(csrfToken: () => string) {
     },
     submit: (
       id: string,
-      body: { requestId: string; question: string },
+      body: SubmitTurnRequest,
       receive: (event: ChatEvent) => void,
       signal: AbortSignal,
     ) => events(`/conversations/${encodeURIComponent(id)}/turns`, receive, signal, body),

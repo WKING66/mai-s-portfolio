@@ -51,6 +51,33 @@ describe('网站聊天流', () => {
     expect(events).toEqual(['accepted', 'snapshot', 'delta', 'terminal'])
   })
 
+  it('带摘录提交时序列化独立 quote 与 source 字段', async () => {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(stream(`event: terminal\ndata: ${JSON.stringify(final)}\n\n`))
+    vi.stubGlobal('fetch', fetcher)
+    const api = createAgentChatApi(() => 'csrf')
+
+    await api.submit(
+      '12',
+      {
+        requestId,
+        question: '解释这段',
+        quote: '第一行\n第二行',
+        source: { type: 'project', title: '个人作品集', slug: 'mai-portfolio' },
+      },
+      () => {},
+      new AbortController().signal,
+    )
+
+    expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toEqual({
+      requestId,
+      question: '解释这段',
+      quote: '第一行\n第二行',
+      source: { type: 'project', title: '个人作品集', slug: 'mai-portfolio' },
+    })
+  })
+
   it('发送和续订只转交允许的进度字段，忽略无效进度', async () => {
     const frames = () =>
       stream(

@@ -24,6 +24,7 @@ watch(
     data-project-card
     data-assistant-source-type="project"
     :data-assistant-source-title="project.title || undefined"
+    :data-assistant-source-slug="project.slug || undefined"
   >
     <div v-if="project.cover && !hasImageFailed" class="project-cover">
       <img
