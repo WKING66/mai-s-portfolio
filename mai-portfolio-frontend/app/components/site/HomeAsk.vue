@@ -103,6 +103,7 @@ function askSuggestion(question: string) {
   grid-template-rows: 0fr;
   margin-bottom: 0;
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
 }
 .home-ask {

@@ -59,16 +59,73 @@ function fakeElement(
   return self
 }
 
-interface TestDomNode {
-  tag: string
-  classes: Set<string>
-  attrs: Record<string, string>
+class TestDomNode {
+  readonly tag: string
+  readonly classes: Set<string>
+  readonly attrs: Record<string, string>
+  readonly style: { display: string; visibility: string }
   hidden: boolean
-  parentElement: TestDomNode | null
-  children: TestDomNode[]
-  closest: (selector: string) => TestDomNode | null
-  getAttribute: (name: string) => string | null
-  querySelectorAll: (selector: string) => TestDomNode[]
+  parentElement: TestDomNode | null = null
+  readonly children: TestDomNode[] = []
+
+  constructor(
+    tag: string,
+    options: {
+      classes?: readonly string[]
+      attrs?: Readonly<Record<string, string>>
+      style?: { display?: string; visibility?: string }
+      hidden?: boolean
+      children?: TestDomNode[]
+    } = {},
+  ) {
+    this.tag = tag.toLowerCase()
+    this.classes = new Set(options.classes ?? [])
+    this.attrs = { ...(options.attrs ?? {}) }
+    this.hidden = Boolean(options.hidden || 'hidden' in this.attrs)
+    if (this.hidden && !('hidden' in this.attrs)) {
+      this.attrs.hidden = ''
+    }
+    this.style = {
+      display: options.style?.display ?? 'block',
+      visibility: options.style?.visibility ?? 'visible',
+    }
+    for (const child of options.children ?? []) {
+      child.parentElement = this
+      this.children.push(child)
+    }
+  }
+
+  closest(selector: string): TestDomNode | null {
+    if (matchesSelectorList(this, selector)) {
+      return this
+    }
+    let current: TestDomNode | null = this.parentElement
+    while (current) {
+      if (matchesSelectorList(current, selector)) {
+        return current
+      }
+      current = current.parentElement
+    }
+    return null
+  }
+
+  getAttribute(name: string): string | null {
+    return name in this.attrs ? this.attrs[name]! : null
+  }
+
+  querySelectorAll(selector: string): TestDomNode[] {
+    const results: TestDomNode[] = []
+    const walk = (parent: TestDomNode) => {
+      for (const child of parent.children) {
+        if (matchesSelectorList(child, selector)) {
+          results.push(child)
+        }
+        walk(child)
+      }
+    }
+    walk(this)
+    return results
+  }
 }
 
 function matchesSimpleSelector(node: TestDomNode, rawSelector: string): boolean {
@@ -107,49 +164,12 @@ function createDomElement(
   options: {
     classes?: readonly string[]
     attrs?: Readonly<Record<string, string>>
+    style?: { display?: string; visibility?: string }
     hidden?: boolean
     children?: TestDomNode[]
   } = {},
 ): TestDomNode {
-  const node: TestDomNode = {
-    tag: tag.toLowerCase(),
-    classes: new Set(options.classes ?? []),
-    attrs: { ...(options.attrs ?? {}) },
-    hidden: Boolean(options.hidden),
-    parentElement: null,
-    children: [],
-    closest(selector: string) {
-      let current: TestDomNode | null = node
-      while (current) {
-        if (matchesSelectorList(current, selector)) {
-          return current
-        }
-        current = current.parentElement
-      }
-      return null
-    },
-    getAttribute(name: string) {
-      return name in node.attrs ? node.attrs[name]! : null
-    },
-    querySelectorAll(selector: string) {
-      const results: TestDomNode[] = []
-      const walk = (parent: TestDomNode) => {
-        for (const child of parent.children) {
-          if (matchesSelectorList(child, selector)) {
-            results.push(child)
-          }
-          walk(child)
-        }
-      }
-      walk(node)
-      return results
-    },
-  }
-  for (const child of options.children ?? []) {
-    child.parentElement = node
-    node.children.push(child)
-  }
-  return node
+  return new TestDomNode(tag, options)
 }
 
 function createDomRange(root: TestDomNode, start: TestDomNode, end: TestDomNode) {
@@ -399,77 +419,118 @@ describe('划词容器匹配与排除规则（ATDD #6）', () => {
     expect(isEligibleSelectionElement(fakeElement(['.assistant-launch']))).toBe(false)
   })
 
-  it('真实 DOM 树 Range：跨越 HomeAsk / button / nav 拦截，跨越行内 code / pre / a[href] 与隐藏节点放行', () => {
-    // 1. 首页 DOM 树：Hero 段落 -> 可见 HomeAsk -> 最近在折腾，跨过 HomeAsk 必须拦截。
-    const heroText = createDomElement('p')
-    const homeAsk = createDomElement('div', {
-      classes: ['home-ask-slot'],
-      attrs: { 'data-assistant-selection-ignore': '' },
-      children: [createDomElement('section', { classes: ['home-ask'] })],
+  it('DOM 树 Range：跨 HomeAsk/button/nav 及可见 aria-hidden 控件拦截，跨祖先 hidden/display:none/visibility:hidden 与 code/pre/a 放行', () => {
+    vi.stubGlobal('Element', TestDomNode)
+    vi.stubGlobal('window', {
+      getComputedStyle: (el: TestDomNode) => el.style,
     })
-    const homeNow = createDomElement('aside', { classes: ['home-now'] })
-    const homeMain = createDomElement('main', {
-      attrs: { 'data-home-content': '' },
-      children: [heroText, homeAsk, homeNow],
-    })
+    try {
+      // 1. 首页 DOM 树：Hero -> 可见 HomeAsk -> 最近在折腾，跨过 HomeAsk 必须拦截。
+      const heroText = createDomElement('p')
+      const homeAsk = createDomElement('div', {
+        classes: ['home-ask-slot'],
+        attrs: { 'data-assistant-selection-ignore': '' },
+        children: [createDomElement('section', { classes: ['home-ask'] })],
+      })
+      const homeNow = createDomElement('aside', { classes: ['home-now'] })
+      const homeMain = createDomElement('main', {
+        attrs: { 'data-home-content': '' },
+        children: [heroText, homeAsk, homeNow],
+      })
 
-    expect(isEligibleSelectionRange(null)).toBe(false)
-    expect(
-      isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
-    ).toBe(false)
+      expect(isEligibleSelectionRange(null)).toBe(false)
+      expect(
+        isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
+      ).toBe(false)
 
-    // AI 关闭态的折叠占位（aria-hidden="true"）不可见，不误伤正常跨段划词。
-    homeAsk.attrs['aria-hidden'] = 'true'
-    expect(
-      isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
-    ).toBe(true)
+      // 仅设置 aria-hidden="true" 但仍视觉可见时，绝不能当成隐藏（仍需拦截）。
+      homeAsk.attrs['aria-hidden'] = 'true'
+      expect(
+        isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
+      ).toBe(false)
 
-    // 2. 博客正文 DOM 树：跨越行内 code、正文超链接 a[href] 与代码块 pre 均放行；跨越可见 button / nav 拦截。
-    const paraBefore = createDomElement('p')
-    const inlineCode = createDomElement('code')
-    const articleLink = createDomElement('a', { attrs: { href: '/blog/other' } })
-    const preCode = createDomElement('pre', { children: [createDomElement('code')] })
-    const paraAfter = createDomElement('p')
-    const hiddenButton = createDomElement('button', { hidden: true })
-    const visibleButton = createDomElement('button')
-    const pagerNav = createDomElement('nav')
-    const paraEnd = createDomElement('p')
-    const blogMain = createDomElement('main', {
-      children: [
-        paraBefore,
-        inlineCode,
-        articleLink,
-        preCode,
-        hiddenButton,
-        paraAfter,
-        visibleButton,
-        pagerNav,
-        paraEnd,
-      ],
-    })
+      // 关闭态通过 CSS visibility: hidden 收起后（HomeAsk.vue .is-collapsed），不误伤跨段划词。
+      homeAsk.style.visibility = 'hidden'
+      expect(
+        isEligibleSelectionRange(createDomRange(homeMain, heroText, homeNow), { pathname: '/' }),
+      ).toBe(true)
 
-    expect(
-      isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraAfter), {
-        pathname: '/blog/ts-notes',
-      }),
-    ).toBe(true)
-    expect(
-      isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraEnd), {
-        pathname: '/blog/ts-notes',
-      }),
-    ).toBe(false)
-    expect(
-      isEligibleSelectionRange(createDomRange(blogMain, paraAfter, pagerNav), {
-        pathname: '/blog/ts-notes',
-      }),
-    ).toBe(false)
+      // 2. 博客正文 DOM 树：跨 code/pre/a 与祖先 hidden / display:none / visibility:hidden 内的 button 均放行；
+      //    跨可见 button（含带 aria-hidden="true" 的可见按钮）或 nav 均拦截。
+      const paraBefore = createDomElement('p')
+      const inlineCode = createDomElement('code')
+      const articleLink = createDomElement('a', { attrs: { href: '/blog/other' } })
+      const preCode = createDomElement('pre', { children: [createDomElement('code')] })
+      const hiddenWrapperWithButton = createDomElement('div', {
+        hidden: true,
+        children: [createDomElement('button')],
+      })
+      const displayNoneWrapperWithButton = createDomElement('div', {
+        style: { display: 'none' },
+        children: [createDomElement('button')],
+      })
+      const visibilityHiddenWrapperWithButton = createDomElement('div', {
+        style: { visibility: 'hidden' },
+        children: [createDomElement('button')],
+      })
+      const paraAfter = createDomElement('p')
+      const visibleAriaHiddenButton = createDomElement('button', {
+        attrs: { 'aria-hidden': 'true' },
+      })
+      const paraAfterAriaButton = createDomElement('p')
+      const visibleButton = createDomElement('button')
+      const pagerNav = createDomElement('nav')
+      const paraEnd = createDomElement('p')
+      const blogMain = createDomElement('main', {
+        children: [
+          paraBefore,
+          inlineCode,
+          articleLink,
+          preCode,
+          hiddenWrapperWithButton,
+          displayNoneWrapperWithButton,
+          visibilityHiddenWrapperWithButton,
+          paraAfter,
+          visibleAriaHiddenButton,
+          paraAfterAriaButton,
+          visibleButton,
+          pagerNav,
+          paraEnd,
+        ],
+      })
 
-    // 3. 后台管理页 /admin/** 一律禁用划词。
-    expect(
-      isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraAfter), {
-        pathname: '/admin/blogs/1',
-      }),
-    ).toBe(false)
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraAfter), {
+          pathname: '/blog/ts-notes',
+        }),
+      ).toBe(true)
+      // 跨可见但带 aria-hidden="true" 的按钮必须拦截。
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraAfter, paraAfterAriaButton), {
+          pathname: '/blog/ts-notes',
+        }),
+      ).toBe(false)
+      // 跨普通可见按钮与 nav 必须拦截。
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraAfterAriaButton, paraEnd), {
+          pathname: '/blog/ts-notes',
+        }),
+      ).toBe(false)
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraAfterAriaButton, pagerNav), {
+          pathname: '/blog/ts-notes',
+        }),
+      ).toBe(false)
+
+      // 3. 后台管理页 /admin/** 一律禁用划词。
+      expect(
+        isEligibleSelectionRange(createDomRange(blogMain, paraBefore, paraAfter), {
+          pathname: '/admin/blogs/1',
+        }),
+      ).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

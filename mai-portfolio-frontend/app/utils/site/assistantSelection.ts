@@ -121,13 +121,22 @@ export function isEligibleSelectionElement(element: ClosestCapableElement | null
   )
 }
 
-/** 判断被排除节点是否处于不可见状态（如 hidden、aria-hidden="true" 或 display:none），避免误伤正常正文跨段划词。 */
+/**
+ * 判断被排除节点自身或其任意祖先是否处于视觉隐藏状态：
+ * - 不将 `aria-hidden="true"` 视为隐藏（可见元素带 `aria-hidden="true"` 仍会被拖选中）；
+ * - 沿祖先链检查 `[hidden]` 属性与计算样式 `display: none` / `visibility: hidden`，
+ *   避免 `<div hidden><button>` 或隐藏/折叠容器中的控件误拦跨段正文选区。
+ */
 function isHiddenExcludedElement(node: unknown): boolean {
   if (!node || typeof node !== 'object') {
     return false
   }
-  const candidate = node as { hidden?: boolean; getAttribute?: (name: string) => string | null }
-  if (candidate.hidden || candidate.getAttribute?.('aria-hidden') === 'true') {
+  const candidate = node as {
+    hidden?: boolean
+    closest?: (selector: string) => unknown
+    parentElement?: unknown
+  }
+  if (candidate.hidden || candidate.closest?.('[hidden]')) {
     return true
   }
   if (
@@ -136,9 +145,13 @@ function isHiddenExcludedElement(node: unknown): boolean {
     typeof Element !== 'undefined' &&
     node instanceof Element
   ) {
-    const style = window.getComputedStyle(node)
-    if (style.display === 'none' || style.visibility === 'hidden') {
-      return true
+    let current: Element | null = node
+    while (current) {
+      const style = window.getComputedStyle(current)
+      if (style.display === 'none' || style.visibility === 'hidden') {
+        return true
+      }
+      current = current.parentElement
     }
   }
   return false
