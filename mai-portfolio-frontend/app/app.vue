@@ -1,9 +1,22 @@
 <script setup lang="ts">
 import { useSiteTheme } from './composables/useSiteTheme'
+import { usePortfolioStore } from './stores/portfolio'
+import { SEO_SITE_NAME } from '#shared/utils/seo'
 
 const route = useRoute()
 const { theme, initialize } = useSiteTheme()
+const portfolioStore = usePortfolioStore()
 const isAuthPage = computed(() => ['/login', '/register', '/admin/login'].includes(route.path))
+const showAssistant = computed(
+  () => !route.meta.immersiveWorkbench && !route.path.startsWith('/admin') && !isAuthPage.value,
+)
+// 直达博客或项目子页时即使尚未拉取 profile，也使用站点配置中的站长昵称，避免回退为泛称。
+const assistantDisplayName = computed(
+  () =>
+    portfolioStore.profile?.data?.displayName?.trim() ||
+    SEO_SITE_NAME.split('·')[0]?.trim() ||
+    '站长',
+)
 // html 已预留 stable gutter 时不重复补偿；保持 Reka 的滚动锁、焦点陷阱与恢复逻辑。
 const scrollBody = {
   padding:
@@ -34,6 +47,8 @@ onMounted(initialize)
         <NuxtLoadingIndicator :height="2" color="var(--site-accent)" />
         <NuxtPage />
         <SiteFooter v-if="!route.meta.immersiveWorkbench && !route.path.startsWith('/admin/')" />
+        <!-- AI 向导提升为全局单实例，跨公开页跳转不中断流式回复、历史与引用标题缓存。 -->
+        <SiteHomeAssistant v-if="showAssistant" :name="assistantDisplayName" />
       </div>
     </UTheme>
   </UApp>

@@ -80,7 +80,7 @@ const displayDate = useBlogDate()
     >
     <template v-else-if="siteProfile">
       <ProfileHero :profile="siteProfile" />
-      <SiteHomeAssistant :name="siteProfile.displayName" />
+      <SiteHomeAsk />
       <aside class="home-now">
         <strong>● 最近在折腾</strong><span>完善这个个人站的博客与文档体验</span
         ><span>学习 Agent 的工具调用与对话流程</span>

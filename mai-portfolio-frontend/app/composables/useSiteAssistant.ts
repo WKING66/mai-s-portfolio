@@ -1,5 +1,5 @@
-import { useState } from '#app'
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useNuxtApp, useState, type NuxtApp } from '#app'
+import { computed, effectScope, reactive, ref, watch, type EffectScope } from 'vue'
 import { AgentChatError, createAgentChatApi } from '../api/agentChat'
 import type {
   ChatProgressPhase,
@@ -16,9 +16,28 @@ import {
 
 export type DisplayPhase = ChatProgressPhase | 'output'
 
-/** 判断单轮问答是否仍处于非终态执行阶段（含可恢复断流后的待续读状态）。 */
+/** 首字正文出现前的等待/待确认短超时上限（严格晚于后端 8s 过期释放窗口）。 */
+export const FIRST_TOKEN_TIMEOUT_MS = 10_000
+/** 首字未出阶段超时或网络失败的统一轻量提示文案。 */
+export const ASSISTANT_NETWORK_ERROR_MESSAGE = '网络异常，请稍后再试'
+/** 首字已出后断流的统一中断提示文案。 */
+export const ASSISTANT_STREAM_INTERRUPTED_MESSAGE = '回答连接已中断，已输出内容保留。'
+
+/** 判断单轮问答是否仍处于非终态执行阶段。 */
 export function isActiveTurnStatus(status: SavedTurn['status']): boolean {
   return status === 'pending' || status === 'accepted' || status === 'running'
+}
+
+/** 单次发送的结果；rolled_back 表示首字未出前因超时或网络异常撤回了临时气泡。 */
+export type SendTurnOutcome =
+  | { status: 'completed' | 'interrupted' | 'failed' | 'ignored' }
+  | { status: 'rolled_back'; reason: 'timeout' | 'network' }
+
+/** 由全局唯一抽屉宿主注册的界面入口，供首页 CTA 等外部入口触发。 */
+export interface AssistantDrawerHost {
+  open: () => void
+  submit: (question: string) => Promise<void>
+  dismissInvitation: () => void
 }
 
 interface RememberedAccountConversation {
@@ -26,22 +45,23 @@ interface RememberedAccountConversation {
   conversationId: string
 }
 
-const ACCOUNT_CONVERSATION_STATE_KEY = 'site-assistant:account-conversation'
-
-const RECOVERY_WINDOW_MS = 120_000
-const RECOVERY_DELAYS_MS = [1_500, 3_000, 5_000, 8_000] as const
-const RECOVERY_READ_TIMEOUT_MS = 8_000
-
-interface RecoveryWindow {
-  deadline: number
-  attempt: number
+interface ActiveRun {
+  controller: AbortController
+  turn: SavedTurn
+  conversation: string | undefined
+  fromSend: boolean
+  cancelledByUser: boolean
+  timedOut: boolean
+  firstTokenTimer: ReturnType<typeof setTimeout> | undefined
+  firstTokenDeadline: number
 }
+
+const ACCOUNT_CONVERSATION_STATE_KEY = 'site-assistant:account-conversation'
+const WELCOME_PLAYED_STATE_KEY = 'site-assistant:welcome-played'
 
 function definiteRejection(failure: unknown): failure is AgentChatError {
   return (
-    failure instanceof AgentChatError &&
-    !failure.retryableBusy &&
-    [400, 403, 404, 409, 422, 429].includes(failure.status)
+    failure instanceof AgentChatError && [400, 403, 404, 409, 422, 429].includes(failure.status)
   )
 }
 
@@ -60,28 +80,38 @@ function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-export function useSiteAssistant() {
+function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const auth = useAuthState()
   const api = createAgentChatApi(() => auth.state.value.csrfToken || '')
   const enabled = ref(false)
+  const statusLoaded = ref(false)
   const turns = ref<SavedTurn[]>([])
   const generating = ref(false)
-  const recovering = ref(false)
   const progress = ref<{ requestId: string; phases: DisplayPhase[] }>()
-  // A timeline belongs to its displayed turn and is not persisted as conversation data.
+  // 阶段时间线仅属于当前展示中的轮次，不作为会话内容持久化。
   const finishedProgress = reactive(new WeakMap<SavedTurn, ChatProgressPhase[]>())
   const error = ref('')
   const restoring = ref(false)
   const opening = ref(false)
   const clearing = ref(false)
-  const canRetryRecovery = computed(
-    () =>
-      !generating.value &&
-      !recovering.value &&
-      !restoring.value &&
-      !opening.value &&
-      !clearing.value &&
-      turns.value.some((turn) => isActiveTurnStatus(turn.status)),
+  const conversationId = ref<string>()
+  const rememberedAccountConversation = useState<RememberedAccountConversation | null>(
+    ACCOUNT_CONVERSATION_STATE_KEY,
+    () => null,
+  )
+  const welcomePlayed = useState<boolean>(WELCOME_PLAYED_STATE_KEY, () => false)
+  const histories = ref<ConversationSummary[]>([])
+  const nextCursor = ref<string | null>(null)
+  const loggedIn = computed(() => auth.state.value.loggedIn)
+  const key = computed(() =>
+    loggedIn.value ? `account:${auth.state.value.username}` : 'anonymous',
+  )
+  const activeTurn = computed(() =>
+    generating.value ? turns.value.find((turn) => isActiveTurnStatus(turn.status)) : undefined,
+  )
+  const canStop = computed(() => Boolean(activeTurn.value && activeTurn.value.text.length > 0))
+  const canCancelWait = computed(() =>
+    Boolean(activeTurn.value && activeTurn.value.text.length === 0),
   )
   const canClearContent = computed(
     () =>
@@ -93,21 +123,10 @@ export function useSiteAssistant() {
       !clearing.value &&
       !turns.value.some((turn) => isActiveTurnStatus(turn.status)),
   )
-  const conversationId = ref<string>()
-  const rememberedAccountConversation = useState<RememberedAccountConversation | null>(
-    ACCOUNT_CONVERSATION_STATE_KEY,
-    () => null,
-  )
-  const histories = ref<ConversationSummary[]>([])
-  const nextCursor = ref<string | null>(null)
-  const loggedIn = computed(() => auth.state.value.loggedIn)
-  const key = computed(() =>
-    loggedIn.value ? `account:${auth.state.value.username}` : 'anonymous',
-  )
-  const pendingAcceptance = new Map<string, () => void>()
-  let controller: AbortController | undefined
-  let recoveryController: AbortController | undefined
-  let recoveryRequestId: string | undefined
+
+  let activeRun: ActiveRun | undefined
+  let drawerHost: AssistantDrawerHost | undefined
+  let bootstrapPromise: Promise<void> | undefined
   let loaded = false
   let generation = 0
   let openSequence = 0
@@ -135,6 +154,9 @@ export function useSiteAssistant() {
     turn.status = snapshot.status
     turn.text = snapshot.text
     turn.sources = snapshot.sources ?? []
+    if (snapshot.errorMes !== undefined) {
+      turn.errorMes = snapshot.errorMes
+    }
     remember()
   }
 
@@ -150,16 +172,48 @@ export function useSiteAssistant() {
     progress.value = undefined
   }
 
-  function markAccepted(turn: SavedTurn) {
-    const notify = pendingAcceptance.get(turn.requestId)
-    pendingAcceptance.delete(turn.requestId)
-    notify?.()
+  function clearFirstTokenTimer(runState: ActiveRun) {
+    if (runState.firstTokenTimer !== undefined) {
+      clearTimeout(runState.firstTokenTimer)
+      runState.firstTokenTimer = undefined
+    }
+  }
+
+  function startFirstTokenTimer(runState: ActiveRun) {
+    clearFirstTokenTimer(runState)
+    runState.firstTokenDeadline = performance.now() + FIRST_TOKEN_TIMEOUT_MS
+    runState.firstTokenTimer = setTimeout(() => {
+      runState.firstTokenTimer = undefined
+      if (activeRun !== runState || runState.cancelledByUser || runState.turn.text.length > 0) {
+        return
+      }
+      runState.timedOut = true
+      runState.controller.abort()
+    }, FIRST_TOKEN_TIMEOUT_MS)
+  }
+
+  function abortActiveRun() {
+    if (!activeRun) {
+      return
+    }
+    const current = activeRun
+    activeRun = undefined
+    current.cancelledByUser = true
+    clearFirstTokenTimer(current)
+    current.controller.abort()
+  }
+
+  function silentCancelTurn(conversation: string | undefined, requestId: string) {
+    if (!conversation) {
+      return
+    }
+    void api.cancel(conversation, requestId).catch(() => undefined)
   }
 
   function failTurn(turn: SavedTurn, failure: AgentChatError) {
     error.value = failure.message
     turn.status = 'failed'
-    pendingAcceptance.delete(turn.requestId)
+    turn.errorMes = failure.message
     finishProgress(turn)
     if (failure.status === 404) {
       if (!loggedIn.value) {
@@ -171,153 +225,28 @@ export function useSiteAssistant() {
     }
   }
 
-  function abortRecovery() {
-    recoveryController?.abort()
-    recoveryController = undefined
-    recoveryRequestId = undefined
-    recovering.value = false
-  }
-
-  async function recover(
-    conversation: string,
-    turn: SavedTurn,
-    recoveryWindow: RecoveryWindow = {
-      deadline: performance.now() + RECOVERY_WINDOW_MS,
-      attempt: 0,
-    },
-    immediate = false,
-  ) {
-    abortRecovery()
-    const recovery = new AbortController()
-    recoveryController = recovery
-    recoveryRequestId = turn.requestId
-    recovering.value = true
-    let missing = false
-
-    function finishRecoveryWindow() {
-      if (missing) {
-        failTurn(turn, new AgentChatError('这次发送未受理，请重新发送。', 0))
-      } else {
-        error.value = '暂时无法确认本轮状态。'
-      }
-    }
-
-    try {
-      while (!recovery.signal.aborted && isActiveTurnStatus(turn.status)) {
-        if (!immediate || recoveryWindow.attempt > 0) {
-          const step = Math.min(recoveryWindow.attempt, RECOVERY_DELAYS_MS.length - 1)
-          const backoff = RECOVERY_DELAYS_MS[step]!
-          const delay = backoff + Math.random() * backoff * 0.15
-          if (performance.now() + delay >= recoveryWindow.deadline) {
-            finishRecoveryWindow()
-            return
-          }
-          await waitForRetry(delay, recovery.signal)
-          if (recovery.signal.aborted || !isActiveTurnStatus(turn.status)) {
-            return
-          }
-        }
-        const remaining = Math.ceil(recoveryWindow.deadline - performance.now())
-        if (remaining <= 0) {
-          // 后台标签页可能在截止后才唤醒，仍按最后一次会话详情结束等待。
-          finishRecoveryWindow()
-          return
-        }
-        recoveryWindow.attempt++
-        let result: Awaited<ReturnType<typeof api.read>>
-        try {
-          const readDeadline = AbortSignal.timeout(Math.min(remaining, RECOVERY_READ_TIMEOUT_MS))
-          result = await api.read(conversation, AbortSignal.any([recovery.signal, readDeadline]))
-        } catch (failure) {
-          if (recovery.signal.aborted || !isActiveTurnStatus(turn.status)) {
-            return
-          }
-          if (failure instanceof AgentChatError && [403, 404].includes(failure.status)) {
-            failTurn(turn, failure)
-            return
-          }
-          missing = false
-          continue
-        }
-        if (recovery.signal.aborted || !isActiveTurnStatus(turn.status)) {
-          return
-        }
-        // 详情只用于确认当前请求。运行中先保留已展示正文，续接流会提供最新快照。
-        const saved = result.turns.find((item) => item.requestId === turn.requestId)
-        missing = !saved && !turn.executionId
-        if (!saved) {
-          continue
-        }
-        if (saved.executionId) {
-          markAccepted(turn)
-        }
-        if (!isActiveTurnStatus(saved.status)) {
-          apply(turn, saved)
-          turn.errorMes = saved.errorMes
-          pendingAcceptance.delete(turn.requestId)
-          finishProgress(turn)
-          error.value = ''
-          return
-        }
-        if (saved.executionId && saved.status !== 'pending') {
-          turn.executionId = saved.executionId
-          turn.status = saved.status
-          error.value = ''
-          void run(turn, recoveryWindow)
-          return
-        }
-      }
-    } catch (failure) {
-      if (!recovery.signal.aborted && isActiveTurnStatus(turn.status)) {
-        error.value = failure instanceof Error ? failure.message : '暂时无法确认本轮状态。'
-      }
-    } finally {
-      if (recoveryController === recovery) {
-        abortRecovery()
-      }
-    }
-  }
-
-  /** 重新确认当前轮次的状态，复用恢复流程避免重复发送问题。 */
-  function retryRecovery() {
-    if (!conversationId.value || !canRetryRecovery.value) {
-      return
-    }
-    const turn = turns.value.find((turn) => isActiveTurnStatus(turn.status))
-    if (!turn) {
-      return
-    }
-    error.value = ''
-    void recover(
-      conversationId.value,
-      turn,
-      { deadline: performance.now() + RECOVERY_WINDOW_MS, attempt: 0 },
-      true,
-    )
-  }
-
-  async function run(turn: SavedTurn, recoveryWindow?: RecoveryWindow) {
-    if (!conversationId.value) {
-      return
-    }
-    const runController = new AbortController()
-    controller = runController
+  async function runTurn(runState: ActiveRun, owner: number): Promise<SendTurnOutcome> {
+    const { turn, controller: runController } = runState
     progress.value = { requestId: turn.requestId, phases: [] }
     generating.value = true
+    error.value = ''
+    if (!turn.text.length) {
+      startFirstTokenTimer(runState)
+    }
+
     function recordPhase(phase: DisplayPhase) {
       const phases = progress.value?.phases
       if (phases && !phases.includes(phase) && !phases.includes('output')) {
         phases.push(phase)
       }
     }
-    error.value = ''
+
     const receive: Parameters<typeof api.resume>[1] = (event) => {
-      if (controller !== runController || runController.signal.aborted) {
+      if (owner !== generation || activeRun !== runState || runController.signal.aborted) {
         return
       }
       switch (event.kind) {
         case 'accepted':
-          markAccepted(turn)
           turn.executionId = event.value.executionId
           turn.status = event.value.status
           remember()
@@ -334,17 +263,12 @@ export function useSiteAssistant() {
           break
         case 'snapshot':
         case 'terminal':
-          if (event.value.executionId) {
-            markAccepted(turn)
-          }
-          if (event.value.text.length > turn.text.length) {
-            recoveryWindow = undefined
-          }
           apply(turn, event.value)
           if (event.kind === 'terminal' || !isActiveTurnStatus(turn.status)) {
-            pendingAcceptance.delete(turn.requestId)
+            clearFirstTokenTimer(runState)
             finishProgress(turn)
           } else if (turn.text.length) {
+            clearFirstTokenTimer(runState)
             recordPhase('output')
           }
           break
@@ -353,21 +277,30 @@ export function useSiteAssistant() {
             break
           }
           if (turn.text.length !== event.value.offset) {
-            throw new AgentChatError('回答连接需要恢复。', 0)
+            throw new AgentChatError('回答连接已中断。', 0)
           }
           turn.text += event.value.text
           if (event.value.text.length) {
-            // 收到新的正文才结束上一次断线的恢复窗口，避免重复空流重置预算。
-            recoveryWindow = undefined
+            clearFirstTokenTimer(runState)
             recordPhase('output')
           }
           break
       }
     }
-    const conversation = conversationId.value
-    const retryDeadline = performance.now() + 40_000
-    let interrupted = false
+
+    let failureCause: unknown
+    let failed = false
     try {
+      if (!runState.conversation) {
+        const created = await api.create(runController.signal)
+        if (owner !== generation || activeRun !== runState || runState.cancelledByUser) {
+          return { status: 'interrupted' }
+        }
+        conversationId.value = created.conversationId
+        runState.conversation = created.conversationId
+        remember()
+      }
+      const conversation = runState.conversation
       for (let retries = 0; ; retries++) {
         try {
           if (turn.executionId) {
@@ -380,38 +313,93 @@ export function useSiteAssistant() {
               runController.signal,
             )
           }
-          interrupted = isActiveTurnStatus(turn.status)
           break
         } catch (failure) {
-          if (!(failure instanceof AgentChatError) || !failure.retryableBusy || retries >= 2) {
+          if (
+            !(failure instanceof AgentChatError) ||
+            !failure.retryableBusy ||
+            retries >= 2 ||
+            runController.signal.aborted
+          ) {
             throw failure
           }
           const delayMs = (failure.retryAfterMs ?? 2_000) + Math.random() * 500
-          if (performance.now() + delayMs >= retryDeadline) {
+          if (performance.now() + delayMs >= runState.firstTokenDeadline) {
             throw failure
           }
           await waitForRetry(delayMs, runController.signal)
         }
       }
     } catch (failure) {
-      if (controller === runController && isActiveTurnStatus(turn.status)) {
-        if (!runController.signal.aborted && definiteRejection(failure)) {
-          failTurn(turn, failure)
-        } else {
-          interrupted = true
-        }
-      }
+      failed = true
+      failureCause = failure
     } finally {
-      if (controller === runController) {
-        controller = undefined
-        progress.value = undefined
-        generating.value = false
-        if (interrupted && isActiveTurnStatus(turn.status)) {
-          // 受理不确定时只读会话。发现执行编号后才重新订阅，避免重放发送。
-          void recover(conversation, turn, recoveryWindow)
-        }
-      }
+      clearFirstTokenTimer(runState)
     }
+
+    if (owner !== generation || activeRun !== runState || runState.cancelledByUser) {
+      return { status: 'interrupted' }
+    }
+
+    activeRun = undefined
+    progress.value = undefined
+    generating.value = false
+
+    // 1. 服务端已返回明确终态（completed / interrupted / failed）。
+    if (!isActiveTurnStatus(turn.status)) {
+      finishProgress(turn)
+      if (turn.status === 'failed' && turn.errorMes) {
+        error.value = turn.errorMes
+      }
+      if (turn.status === 'completed') {
+        return { status: 'completed' }
+      }
+      return { status: turn.status === 'interrupted' ? 'interrupted' : 'failed' }
+    }
+
+    // 2. 明确业务拒绝（400/403/404/409/422/429）：气泡与提示统一展示真实原因，不回填输入框。
+    // 仅在提交阶段未绑定执行编号且容量耗尽（CAPACITY_EXHAUSTED）落败时静默取消原请求号，
+    // 避免误停 CHAT_STREAM_BUSY 对应的仍在运行执行。
+    if (failed && !runState.timedOut && definiteRejection(failureCause)) {
+      if (
+        runState.fromSend &&
+        !turn.executionId &&
+        !turn.text.length &&
+        failureCause.code === 'CAPACITY_EXHAUSTED'
+      ) {
+        silentCancelTurn(runState.conversation, turn.requestId)
+      }
+      failTurn(turn, failureCause)
+      return { status: 'failed' }
+    }
+
+    // 3. 首字已出后断流：保留已生成正文并提示中断，不撤回气泡、不覆盖输入框、不进入恢复轮询。
+    if (turn.text.length > 0) {
+      turn.status = 'interrupted'
+      turn.errorMes = ASSISTANT_STREAM_INTERRUPTED_MESSAGE
+      error.value = ASSISTANT_STREAM_INTERRUPTED_MESSAGE
+      finishProgress(turn)
+      return { status: 'interrupted' }
+    }
+
+    // 4. 首字未出阶段超时或网络异常：中止请求、后台静默取消、撤回临时气泡并解锁提交。
+    runController.abort()
+    silentCancelTurn(runState.conversation, turn.requestId)
+    if (runState.fromSend) {
+      const index = turns.value.indexOf(turn)
+      if (index !== -1) {
+        turns.value.splice(index, 1)
+      }
+      error.value = ASSISTANT_NETWORK_ERROR_MESSAGE
+      return { status: 'rolled_back', reason: runState.timedOut ? 'timeout' : 'network' }
+    }
+
+    // 打开已有会话时续接失败（非本轮新发送），保留历史轮次并标为中断。
+    turn.status = 'interrupted'
+    turn.errorMes = ASSISTANT_NETWORK_ERROR_MESSAGE
+    error.value = ASSISTANT_NETWORK_ERROR_MESSAGE
+    finishProgress(turn)
+    return { status: 'interrupted' }
   }
 
   async function open(id?: string) {
@@ -422,7 +410,6 @@ export function useSiteAssistant() {
     if (!target) {
       return
     }
-    abortRecovery()
     const owner = generation
     const sequence = ++openSequence
     opening.value = true
@@ -431,16 +418,28 @@ export function useSiteAssistant() {
       if (owner !== generation || sequence !== openSequence) {
         return
       }
-      pendingAcceptance.clear()
       error.value = ''
       conversationId.value = target
       turns.value = result.turns.map(normalizeTurn)
       remember()
       const current = turns.value.find((turn) => isActiveTurnStatus(turn.status))
       if (current?.executionId) {
-        void run(current)
+        const runState: ActiveRun = {
+          controller: new AbortController(),
+          turn: current,
+          conversation: target,
+          fromSend: false,
+          cancelledByUser: false,
+          timedOut: false,
+          firstTokenTimer: undefined,
+          firstTokenDeadline: 0,
+        }
+        activeRun = runState
+        void runTurn(runState, owner)
       } else if (current) {
-        void recover(target, current)
+        // 未绑定执行编号的历史待确认轮次不再启动长轮询锁死界面。
+        current.status = 'interrupted'
+        current.errorMes = current.errorMes || '上次回答未完成，请重新发送。'
       }
     } finally {
       if (owner === generation && sequence === openSequence) {
@@ -456,27 +455,23 @@ export function useSiteAssistant() {
     const owner = generation
     const sequence = ++historySequence
     const page = await api.list(more ? (nextCursor.value ?? undefined) : undefined)
-    if (owner !== generation) {
-      return
-    }
-    if (sequence !== historySequence) {
+    if (owner !== generation || sequence !== historySequence) {
       return
     }
     histories.value = more ? [...histories.value, ...page.items] : page.items
     nextCursor.value = page.nextCursor
   }
 
-  async function send(text: string, onAccepted?: () => void) {
+  async function send(text: string): Promise<SendTurnOutcome> {
     if (
       restoring.value ||
       opening.value ||
       clearing.value ||
       generating.value ||
-      turns.value.some((turn) => isActiveTurnStatus(turn.status)) ||
       !text.trim() ||
       text.length > ASSISTANT_QUESTION_LIMIT
     ) {
-      return
+      return { status: 'ignored' }
     }
 
     turns.value.push({
@@ -488,69 +483,61 @@ export function useSiteAssistant() {
       status: 'pending',
     })
     const turn = turns.value.at(-1)!
-    if (onAccepted) {
-      pendingAcceptance.set(turn.requestId, onAccepted)
-    }
-    generating.value = true
     const owner = generation
-    try {
-      if (!conversationId.value) {
-        const created = await api.create()
-        if (owner !== generation) {
-          return
-        }
-        conversationId.value = created.conversationId
-      }
-      remember()
-      await run(turn)
-    } catch (failure) {
-      pendingAcceptance.delete(turn.requestId)
-      if (owner === generation) {
-        turn.status = 'failed'
-        error.value = failure instanceof Error ? failure.message : '无法创建会话。'
-      }
-    } finally {
-      if (owner === generation) {
-        generating.value = false
-      }
+    const runState: ActiveRun = {
+      controller: new AbortController(),
+      turn,
+      conversation: conversationId.value,
+      fromSend: true,
+      cancelledByUser: false,
+      timedOut: false,
+      firstTokenTimer: undefined,
+      firstTokenDeadline: 0,
     }
+    activeRun = runState
+    return runTurn(runState, owner)
   }
 
+  /**
+   * 立即中止当前等待或流式生成并解锁提交：
+   * - 首字正文未出现：标为中止并后台静默调用按 requestId 取消接口；
+   * - 首字正文已出现：立刻停止追加并原样保留已展示正文与来源，仅通知服务端停止，
+   *   禁止单方面覆写重编号后的 sources 造成当前正文脚注错位。
+   */
   async function stop() {
-    const turn = turns.value.find((item) => isActiveTurnStatus(item.status))
-    if (!turn?.executionId) {
-      controller?.abort()
+    const runState = activeRun
+    const turn = runState?.turn ?? turns.value.find((item) => isActiveTurnStatus(item.status))
+    if (!turn) {
       return
     }
-    const owner = generation
-    const stoppedController = controller
-    try {
-      const stopped = await api.stop(turn.executionId)
-      if (owner === generation && turns.value.includes(turn)) {
-        const wasActive = isActiveTurnStatus(turn.status)
-        apply(turn, stopped)
-        if (!isActiveTurnStatus(turn.status)) {
-          if (wasActive) {
-            error.value = ''
-          }
-          if (controller === stoppedController) {
-            finishProgress(turn)
-          }
-          // 等待停止响应期间可能已启动新的状态确认，按轮次编号中止。
-          if (recoveryRequestId === turn.requestId) {
-            abortRecovery()
-          }
-          if (progress.value?.requestId === turn.requestId) {
-            controller?.abort()
-          }
-        }
-        stoppedController?.abort()
-      }
-    } catch (failure) {
-      if (owner === generation) {
-        error.value = failure instanceof Error ? failure.message : '暂时无法停止生成。'
-      }
+    const hasText = turn.text.length > 0
+    const conversation = runState?.conversation ?? conversationId.value
+    if (runState) {
+      runState.cancelledByUser = true
+      clearFirstTokenTimer(runState)
+      activeRun = undefined
     }
+    turn.status = 'interrupted'
+    turn.errorMes = null
+    finishProgress(turn)
+    progress.value = undefined
+    error.value = ''
+    generating.value = false
+    runState?.controller.abort()
+
+    if (!hasText) {
+      silentCancelTurn(conversation, turn.requestId)
+      return
+    }
+    if (turn.executionId) {
+      try {
+        await api.stop(turn.executionId)
+      } catch {
+        // 前端已立刻停止追加并解锁提交，停止通知失败不阻塞或干扰后续提问。
+      }
+      return
+    }
+    silentCancelTurn(conversation, turn.requestId)
   }
 
   async function clearContent() {
@@ -559,7 +546,6 @@ export function useSiteAssistant() {
       return false
     }
     const owner = generation
-    abortRecovery()
     clearing.value = true
     try {
       const result = await api.clearContent(id)
@@ -568,7 +554,7 @@ export function useSiteAssistant() {
       }
       turns.value = result.turns.map(normalizeTurn)
       error.value = ''
-      // Ignore history requests started before the clear response.
+      // 忽略清空响应之前发起的历史列表请求。
       historySequence++
       histories.value = histories.value.map((item) =>
         item.conversationId === id
@@ -596,7 +582,6 @@ export function useSiteAssistant() {
     if (!loggedIn.value || generating.value || restoring.value || opening.value || clearing.value) {
       return
     }
-    abortRecovery()
     const owner = generation
     generating.value = true
     try {
@@ -604,7 +589,6 @@ export function useSiteAssistant() {
       if (owner !== generation) {
         return
       }
-      pendingAcceptance.clear()
       error.value = ''
       conversationId.value = created.conversationId
       turns.value = []
@@ -659,7 +643,7 @@ export function useSiteAssistant() {
               failure.status === 404 &&
               /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(anonymousId)
             ) {
-              // The migrated conversation is looked up by the existing guest cookie.
+              // 历史迁移会话通过既有访客 Cookie 找回。
               const restored = await api.create()
               if (owner === generation) {
                 await open(restored.conversationId)
@@ -671,7 +655,7 @@ export function useSiteAssistant() {
         }
       }
       if (loggedIn.value && owner === generation) {
-        // 同一登录身份跨公开页跳转时优先恢复刚才选中的会话，避免重置回历史列表第一条。
+        // 同一登录身份跨公开页跳转或重载时优先恢复刚才选中的会话。
         const saved = rememberedAccountConversation.value
         const rememberedId = saved?.accountKey === key.value ? saved.conversationId : undefined
         if (saved && !rememberedId) {
@@ -710,23 +694,74 @@ export function useSiteAssistant() {
     }
   }
 
-  onMounted(async () => {
+  /** 客户端挂载后幂等初始化向导开关与当前会话，整个应用生命周期仅执行一次。 */
+  function bootstrap(): Promise<void> {
+    if (loaded) {
+      return Promise.resolve()
+    }
+    if (bootstrapPromise) {
+      return bootstrapPromise
+    }
     const owner = generation
-    try {
-      await auth.ensureSession()
-      const status = await api.status()
-      if (owner !== generation) {
-        return
+    bootstrapPromise = (async () => {
+      try {
+        await auth.ensureSession()
+        const status = await api.status()
+        if (owner !== generation) {
+          return
+        }
+        enabled.value = status.enabled
+        statusLoaded.value = true
+        loaded = true
+        await initialize()
+      } catch {
+        if (owner === generation) {
+          enabled.value = false
+          statusLoaded.value = true
+          loaded = true
+        }
+      } finally {
+        bootstrapPromise = undefined
       }
-      enabled.value = status.enabled
-      loaded = true
-      await initialize()
-    } catch {
-      if (owner === generation) {
-        enabled.value = false
+    })()
+    return bootstrapPromise
+  }
+
+  function registerDrawerHost(host: AssistantDrawerHost): () => void {
+    drawerHost = host
+    return () => {
+      if (drawerHost === host) {
+        drawerHost = undefined
       }
     }
-  })
+  }
+
+  function openDrawer() {
+    drawerHost?.open()
+  }
+
+  async function submitFromEntry(question: string) {
+    if (drawerHost) {
+      await drawerHost.submit(question)
+      return
+    }
+    await send(question)
+  }
+
+  function dismissInvitation() {
+    welcomePlayed.value = true
+    drawerHost?.dismissInvitation()
+  }
+
+  function dispose() {
+    generation++
+    abortActiveRun()
+    drawerHost = undefined
+    bootstrapPromise = undefined
+    scope.stop()
+    onDispose()
+  }
+
   watch(
     key,
     () => {
@@ -734,10 +769,7 @@ export function useSiteAssistant() {
         return
       }
       generation++
-      pendingAcceptance.clear()
-      controller?.abort()
-      controller = undefined
-      abortRecovery()
+      abortActiveRun()
       progress.value = undefined
       opening.value = false
       clearing.value = false
@@ -753,20 +785,14 @@ export function useSiteAssistant() {
     },
     { flush: 'sync' },
   )
-  onBeforeUnmount(() => {
-    generation++
-    pendingAcceptance.clear()
-    controller?.abort()
-    controller = undefined
-    abortRecovery()
-  })
 
   return {
     enabled,
+    statusLoaded,
+    welcomePlayed,
     restoring: computed(() => restoring.value || opening.value),
     turns,
     generating,
-    recovering,
     progress,
     finishedProgress,
     error,
@@ -774,26 +800,49 @@ export function useSiteAssistant() {
     histories,
     nextCursor,
     loggedIn,
+    accountKey: key,
     latest: computed(() => turns.value.at(-1)),
-    recoverable: computed(() => turns.value.some((turn) => isActiveTurnStatus(turn.status))),
-    canRetryRecovery,
-    canStop: computed(() => turns.value.some((turn) => isActiveTurnStatus(turn.status) && turn.executionId)),
-    canCancelWait: computed(() =>
-      turns.value.some(
-        (turn) =>
-          progress.value?.requestId === turn.requestId &&
-          turn.status === 'pending' &&
-          !turn.executionId,
-      ),
-    ),
-    send,
-    stop,
-    retryRecovery,
+    canStop,
+    canCancelWait,
     clearing,
     canClearContent,
+    bootstrap,
+    dispose,
+    send,
+    stop,
     clearContent,
     newConversation,
     open,
     loadHistory,
+    registerDrawerHost,
+    openDrawer,
+    submitFromEntry,
+    dismissInvitation,
   }
+}
+
+export type SiteAssistant = ReturnType<typeof createSiteAssistantSession>
+
+// 按 NuxtApp 隔离全局单例，避免 SSR 跨请求共享状态，同时保证客户端跨公开页不中断会话。
+const assistantSessions = new WeakMap<NuxtApp, SiteAssistant>()
+
+/**
+ * 获取当前 Nuxt 应用唯一的站点 AI 对话单例。
+ * 在 app.vue 挂载的全局抽屉与首页 CTA 之间共享流式对话、历史记录与开关状态。
+ */
+export function useSiteAssistant(): SiteAssistant {
+  const nuxtApp = useNuxtApp()
+  let session = assistantSessions.get(nuxtApp)
+  if (!session) {
+    const scope = effectScope(true)
+    session = scope.run(() =>
+      createSiteAssistantSession(scope, () => {
+        if (assistantSessions.get(nuxtApp) === session) {
+          assistantSessions.delete(nuxtApp)
+        }
+      }),
+    )!
+    assistantSessions.set(nuxtApp, session)
+  }
+  return session
 }
