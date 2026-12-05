@@ -204,6 +204,24 @@ describe('网站聊天流', () => {
     expect(fetcher.mock.calls[1]?.[0]).toBe(`/api/agent/v1/executions/${executionId}/events`)
     expect(fetcher.mock.calls[1]?.[1].method).toBe('GET')
   })
+  it('按 requestId 静默取消接口复用同源凭据与 CSRF 请求头', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ code: 'OK', data: null }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    const api = createAgentChatApi(() => 'csrf-token-123')
+    await api.cancel('conv/12', requestId)
+
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    const [url, init] = fetcher.mock.calls[0]!
+    expect(url).toBe(`/api/agent/v1/conversations/conv%2F12/turns/${requestId}/cancel`)
+    expect(init?.method).toBe('POST')
+    expect(init?.credentials).toBe('same-origin')
+    expect(new Headers(init?.headers).get('X-CSRF-Token')).toBe('csrf-token-123')
+    expect(new Headers(init?.headers).get('Content-Type')).toBe('application/json')
+  })
 })
 
 it('通过读取会话的 AbortSignal 取消 HTTP 请求', async () => {

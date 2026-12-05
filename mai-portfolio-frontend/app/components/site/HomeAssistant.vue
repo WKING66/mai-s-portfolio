@@ -2,7 +2,12 @@
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
 import AssistantTurnAnswer from './AssistantTurnAnswer.vue'
 import { useAssistantCitations } from '../../composables/useAssistantCitations'
-import { isActiveTurnStatus, useSiteAssistant } from '../../composables/useSiteAssistant'
+import {
+  ASSISTANT_NETWORK_ERROR_MESSAGE,
+  isActiveTurnStatus,
+  useSiteAssistant,
+} from '../../composables/useSiteAssistant'
+import { useFeedback } from '../../composables/useFeedback'
 import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
 import { createCitationTitleMap } from '../../utils/site/assistantCitations'
 import {
@@ -22,14 +27,16 @@ import {
   type SelectionToolsPosition,
 } from '../../utils/site/assistantSelection'
 
+/**
+ * 全局单实例站点 AI 向导（浮动入口、划词快捷栏与对话抽屉），统一由 app.vue 挂载。
+ * 跨公开页路由跳转时保持挂载，确保流式回复、历史会话、引用标题缓存与欢迎动画状态不丢失。
+ */
 const props = withDefaults(
   defineProps<{
     name?: string
-    showHomeAsk?: boolean
   }>(),
   {
     name: '站长',
-    showHomeAsk: true,
   },
 )
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
@@ -91,34 +98,35 @@ const { titles: citationTitles, ensureTitles: ensureCitationTitles } = useAssist
   initialTitles: collectCachedPublicBlogTitles(),
   active: drawerOpen,
 })
+const feedback = useFeedback()
 const {
   enabled,
+  welcomePlayed,
   turns,
   generating,
-  recovering,
   progress,
   finishedProgress,
   restoring,
   latest,
   error,
-  recoverable,
-  canRetryRecovery,
   canStop,
   canCancelWait,
   histories,
   conversationId,
   nextCursor,
   loggedIn,
+  bootstrap,
   send,
   stop,
-  retryRecovery,
   clearing,
   canClearContent,
   clearContent,
   newConversation,
   open: openConversation,
   loadHistory,
+  registerDrawerHost,
 } = useSiteAssistant()
+const submitLocked = computed(() => generating.value || restoring.value || clearing.value)
 
 const showHistory = ref(false)
 const clearTarget = ref<string>()
@@ -155,27 +163,11 @@ const log = useTemplateRef<HTMLElement>('log')
 const input = useTemplateRef<HTMLInputElement>('input')
 const selectionToolsElement = useTemplateRef<HTMLElement>('selectionTools')
 const draft = ref('')
-const homeQuestion = ref('')
-let draftRevision = 0
-let homeQuestionRevision = 0
-watch(
-  draft,
-  () => {
-    draftRevision++
-  },
-  { flush: 'sync' },
-)
-watch(
-  homeQuestion,
-  () => {
-    homeQuestionRevision++
-  },
-  { flush: 'sync' },
-)
 const inviting = ref(false)
 
 function dismissInvitation() {
   inviting.value = false
+  welcomePlayed.value = true
 }
 const quote = ref<AssistantPreparedQuote>()
 const quoteLimit = computed(() => resolveAssistantQuoteLimit(quote.value?.source))
@@ -223,18 +215,12 @@ function trackScroll() {
     follow.value = element.scrollHeight - element.clientHeight - element.scrollTop < 70
   }
 }
-async function submit(question: string, source?: 'draft' | 'home') {
-  if (
-    !question.trim() ||
-    generating.value ||
-    restoring.value ||
-    recoverable.value ||
-    clearing.value
-  ) {
+async function submit(question: string, source?: 'draft' | 'external') {
+  if (!question.trim() || submitLocked.value) {
     return
   }
   open()
-  const contextQuote = quote.value
+  const contextQuote = source === 'external' ? undefined : quote.value
   const payload = formatAssistantQuestion(question, contextQuote)
   if (payload.length > ASSISTANT_QUESTION_LIMIT) {
     actionError.value = `问题和引用合计 ${payload.length} 字，最多 ${ASSISTANT_QUESTION_LIMIT} 字（含提示语和换行）。请缩短问题或移除引用。`
@@ -242,19 +228,26 @@ async function submit(question: string, source?: 'draft' | 'home') {
   }
   actionError.value = ''
   follow.value = true
-  const originalDraftRevision = draftRevision
-  const originalHomeRevision = homeQuestionRevision
-  await send(payload, () => {
-    if (source === 'draft' && draftRevision === originalDraftRevision) {
-      draft.value = ''
+  // 发送瞬间立即清空输入框与当前引用；等待/生成期间保持输入框可继续预写下一句。
+  if (source === 'draft') {
+    draft.value = ''
+  }
+  if (contextQuote && quote.value === contextQuote) {
+    quote.value = undefined
+  }
+  const outcome = await send(payload)
+  if (outcome.status === 'rolled_back') {
+    // 仅当输入框仍为空时回填原问题，绝不覆盖用户在等待期间预写的新草稿。
+    if (!draft.value) {
+      draft.value = question
+      if (contextQuote && !quote.value) {
+        quote.value = contextQuote
+      }
     }
-    if (source === 'home' && homeQuestionRevision === originalHomeRevision) {
-      homeQuestion.value = ''
+    if (!drawerOpen.value) {
+      feedback.error(ASSISTANT_NETWORK_ERROR_MESSAGE)
     }
-    if (quote.value === contextQuote) {
-      quote.value = undefined
-    }
-  })
+  }
 }
 const citationSlugKey = computed(() =>
   [...new Set(turns.value.flatMap((turn) => turn.sources ?? []))].join('\0'),
@@ -398,7 +391,7 @@ function inspectSelection() {
   })
 }
 function selectAction(action: string) {
-  if (generating.value || restoring.value || recoverable.value || clearing.value) {
+  if (submitLocked.value) {
     return
   }
   const liveSelection = readActiveSelection()
@@ -445,9 +438,16 @@ function onResize() {
   setWidth(drawerWidth.value)
   hideTools()
 }
+let unregisterHost: (() => void) | undefined
 onMounted(() => {
-  // 浮动入口短暂邀请一次，交互后停止；不循环提醒。
-  inviting.value = !matchMedia('(prefers-reduced-motion: reduce)').matches
+  unregisterHost = registerDrawerHost({
+    open,
+    submit: (question) => submit(question, 'external'),
+    dismissInvitation,
+  })
+  void bootstrap()
+  // 浮动入口整个会话仅短暂邀请一次，切页或交互后不再重播。
+  inviting.value = !welcomePlayed.value && !matchMedia('(prefers-reduced-motion: reduce)').matches
   document.addEventListener('pointerup', onPointerUp)
   document.addEventListener('selectionchange', onSelectionChange)
   document.addEventListener('keydown', onKeyDown)
@@ -458,6 +458,8 @@ onMounted(() => {
   window.visualViewport?.addEventListener('scroll', hideTools)
 })
 onBeforeUnmount(() => {
+  unregisterHost?.()
+  unregisterHost = undefined
   hideTools()
   document.removeEventListener('pointerup', onPointerUp)
   document.removeEventListener('selectionchange', onSelectionChange)
@@ -474,43 +476,6 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section
-    v-if="enabled && showHomeAsk"
-    class="home-ask"
-    aria-labelledby="home-ask-title"
-    @focusin="dismissInvitation"
-    @pointerdown="dismissInvitation"
-  >
-    <div>
-      <p class="assistant-kicker">● AMAI / AI GUIDE</p>
-      <h2 id="home-ask-title">从一个问题开始，认识我。</h2>
-      <p class="text-muted text-sm">关于我的项目、笔记和学习路线，问问站内向导。</p>
-    </div>
-    <div>
-      <form class="assistant-form" @submit.prevent="submit(homeQuestion, 'home')">
-        <input
-          v-model="homeQuestion"
-          aria-label="向 AI 提问"
-          placeholder="这个个人站是怎么做出来的？"
-          :maxlength="ASSISTANT_QUESTION_LIMIT"
-          required
-        /><button aria-label="发送首页问题" :disabled="generating || restoring || recoverable">
-          ↗
-        </button>
-      </form>
-      <div class="assistant-suggestions">
-        <button
-          v-for="question in ['介绍一下站主', '做过哪些项目？', '推荐一篇文章']"
-          :key="question"
-          type="button"
-          :disabled="generating || restoring || recoverable"
-          @click="submit(question)"
-        >
-          {{ question }}
-        </button>
-      </div>
-    </div>
-  </section>
   <button
     v-if="enabled"
     type="button"
@@ -688,13 +653,16 @@ onBeforeUnmount(() => {
                 @navigate="close"
               />
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
-                已停止生成，已输出内容保留。
+                {{
+                  turn.errorMes || (turn.text ? '已停止生成，已输出内容保留。' : '你中止了本次回答')
+                }}
               </p>
               <p
                 v-if="
                   turn.status === 'pending' &&
-                  !progress?.phases.length &&
-                  (generating || recovering)
+                  progress?.requestId === turn.requestId &&
+                  !progress.phases.length &&
+                  generating
                 "
                 class="assistant-status"
               >
@@ -721,20 +689,12 @@ onBeforeUnmount(() => {
           <p v-if="actionError || error" role="alert" class="assistant-status">
             {{ actionError || error }}
           </p>
-          <div v-if="canStop || canCancelWait || canRetryRecovery" class="assistant-actions">
+          <div v-if="canStop || canCancelWait" class="assistant-actions">
             <button v-if="canStop" class="stop-button" type="button" @click="stop">
               ■ 停止生成
             </button>
             <button v-else-if="canCancelWait" class="stop-button" type="button" @click="stop">
               取消等待
-            </button>
-            <button
-              v-if="canRetryRecovery"
-              class="stop-button"
-              type="button"
-              @click="retryRecovery"
-            >
-              重新确认状态
             </button>
           </div>
           <form class="assistant-form" @submit.prevent="submit(draft, 'draft')">
@@ -745,12 +705,7 @@ onBeforeUnmount(() => {
               :placeholder="quote ? '关于所选内容，你想了解什么？' : '问问项目、文章或学习路线…'"
               :maxlength="ASSISTANT_QUESTION_LIMIT"
               required
-            /><button
-              aria-label="发送对话问题"
-              :disabled="generating || restoring || recoverable || clearing || !draft.trim()"
-            >
-              ↑
-            </button>
+            /><button aria-label="发送对话问题" :disabled="submitLocked || !draft.trim()">↑</button>
           </form>
           <p
             v-if="quote && draft.trim()"
@@ -789,26 +744,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.home-ask {
-  display: grid;
-  grid-template-columns: 1fr 1.15fr;
-  gap: 32px;
-  padding: 28px 30px;
-  border: 1px solid var(--site-line);
-  border-radius: 14px;
-  background: var(--site-surface);
-  margin-bottom: 34px;
-}
-.home-ask h2 {
-  font-size: 25px;
-  margin: 5px 0 7px;
-  font-weight: 650;
-}
-.assistant-kicker {
-  font-size: 10px;
-  letter-spacing: 1px;
-  color: var(--site-accent);
-}
 .assistant-form {
   display: flex;
   gap: 8px;
@@ -839,19 +774,6 @@ onBeforeUnmount(() => {
 }
 .assistant-form button:disabled {
   opacity: 0.45;
-}
-.assistant-suggestions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-  margin-top: 11px;
-}
-.assistant-suggestions button {
-  font-size: 11px;
-  border: 1px solid var(--site-line);
-  border-radius: 20px;
-  padding: 5px 11px;
-  color: var(--site-muted);
 }
 .assistant-launch {
   position: fixed;
@@ -957,18 +879,6 @@ onBeforeUnmount(() => {
     opacity: 1;
     transform: translateY(0);
   }
-}
-.assistant-suggestions button {
-  transition:
-    color 160ms ease,
-    background-color 160ms ease,
-    border-color 160ms ease;
-}
-.assistant-suggestions button:hover,
-.assistant-suggestions button:focus-visible {
-  color: var(--site-text);
-  border-color: var(--site-accent);
-  background: var(--site-bg-muted);
 }
 .assistant-drawer {
   position: fixed;
@@ -1220,13 +1130,6 @@ onBeforeUnmount(() => {
   to {
     opacity: 1;
     transform: translateX(0);
-  }
-}
-@media (max-width: 800px) {
-  .home-ask {
-    grid-template-columns: 1fr;
-    gap: 18px;
-    padding: 22px;
   }
 }
 @media (max-width: 600px) {

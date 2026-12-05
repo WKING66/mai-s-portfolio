@@ -455,7 +455,7 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
     const compiled = transpileModule(scriptBody, {}).outputText
 
     let queuedFrame: (() => void) | undefined
-    const send = vi.fn().mockResolvedValue(undefined)
+    const send = vi.fn().mockResolvedValue({ status: 'completed' })
     const prose = fakeElement(['[data-assistant-content]'])
     let liveText = '初始选区文本'
     let liveRect = { left: 220, right: 340, top: 200, bottom: 224, width: 120, height: 24 }
@@ -521,9 +521,10 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
         ref,
         watch,
         nextTick,
-        defineProps: () => ({ name: '站长', showHomeAsk: false }),
+        defineProps: () => ({ name: '站长' }),
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
         useNuxtApp: () => ({ payload: {}, static: {} }),
+        useFeedback: () => ({ error: vi.fn(), info: vi.fn(), success: vi.fn() }),
         useTemplateRef: (name: string) => ({ value: resolveTemplateRef(name) }),
         onMounted: (cb: () => void) => cb(),
         onBeforeUnmount: vi.fn(),
@@ -553,6 +554,7 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
         }),
         useSiteAssistant: () => ({
           enabled: ref(true),
+          welcomePlayed: ref(false),
           turns: ref([]),
           generating: ref(false),
           progress: ref(undefined),
@@ -560,23 +562,24 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
           restoring: ref(false),
           latest: ref(undefined),
           error: ref(''),
-          recoverable: ref(false),
           canStop: ref(false),
           canCancelWait: ref(false),
           histories: ref([]),
           conversationId: ref(undefined),
           nextCursor: ref(null),
           loggedIn: ref(false),
+          bootstrap: vi.fn().mockResolvedValue(undefined),
           send,
           stop: vi.fn(),
           clearing: ref(false),
           canClearContent: ref(false),
           clearContent: vi.fn(),
           newConversation: vi.fn(),
-          resume: vi.fn(),
           open: vi.fn(),
           loadHistory: vi.fn(),
+          registerDrawerHost: () => () => undefined,
         }),
+        ASSISTANT_NETWORK_ERROR_MESSAGE: '网络异常，请稍后再试',
         isActiveTurnStatus: (status: string) =>
           status === 'pending' || status === 'accepted' || status === 'running',
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
@@ -612,11 +615,8 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
     vm.onSelectionChange()
     vm.selectAction('解释这段')
     expect(vm.selectedText.value).toBe('拖动手柄后的完整段落')
-    expect(vm.quote.value?.text).toBe('拖动手柄后的完整段落')
-    expect(send).toHaveBeenCalledWith(
-      '参考以下摘录：\n拖动手柄后的完整段落\n\n解释这段',
-      expect.any(Function),
-    )
+    expect(vm.quote.value).toBeUndefined()
+    expect(send).toHaveBeenCalledWith('参考以下摘录：\n拖动手柄后的完整段落\n\n解释这段')
     expect(removeAllRanges).toHaveBeenCalledOnce()
 
     // 3. 选区位于带来源标注的文章容器时，quotedLength 与实际发送内容完全一致。
@@ -654,7 +654,9 @@ describe('HomeAssistant 选区手柄刷新与快捷动作实时读取', () => {
     expect(vm.actionError.value).toContain('301')
 
     await vm.submit(exact300Question, 'draft')
-    expect(send).toHaveBeenCalledWith(exact300Payload, expect.any(Function))
+    expect(send).toHaveBeenCalledWith(exact300Payload)
+    expect(vm.draft.value).toBe('')
+    expect(vm.quote.value).toBeUndefined()
     expect(vm.actionError.value).toBe('')
   })
 })

@@ -8,18 +8,9 @@ import {
   BLOG_PUBLIC_CACHE_PREFIX,
   BLOG_VIEW,
 } from '../../constants/blogs'
-import { usePortfolioStore } from '../../stores/portfolio'
-import { SEO_SITE_NAME } from '#shared/utils/seo'
 
 const route = useRoute()
 const router = useRouter()
-const portfolioStore = usePortfolioStore()
-const siteDisplayName = computed(
-  () =>
-    portfolioStore.profile?.data?.displayName?.trim() ||
-    SEO_SITE_NAME.split('·')[0]?.trim() ||
-    '站长',
-)
 const keyword = computed(() =>
   typeof route.query.keyword === 'string' ? route.query.keyword.trim().slice(0, 50) : '',
 )
@@ -69,6 +60,8 @@ const {
   },
 })
 const items = computed(() => blogListResponse.value?.data?.items ?? [])
+// 搜索与翻页在途时单独呈现加载态，避免 status === 'pending' 落入空态闪现「没有找到相关文章」。
+const isLoading = computed(() => status.value === 'pending')
 const articleCount = ref(blogListResponse.value?.data?.total ?? 0)
 watch(blogListResponse, (response) => {
   if (response?.data) {
@@ -121,9 +114,30 @@ usePortfolioSeo({
         />
       </form>
     </div>
-    <section class="journal-results" aria-label="博客文章列表" :aria-busy="status === 'pending'">
+    <section class="journal-results" aria-label="博客文章列表" :aria-busy="isLoading">
+      <div v-if="isLoading" class="journal-loading" data-testid="journal-loading">
+        <div class="journal-loading-header">
+          <progress
+            class="journal-loading-spinner"
+            :aria-label="keyword ? '正在搜索博客文章' : '正在加载博客文章'"
+          />
+          <span>{{ keyword ? '正在搜索相关文章…' : '正在加载文章列表…' }}</span>
+        </div>
+        <div
+          v-for="placeholder in 3"
+          :key="placeholder"
+          class="journal-skeleton"
+          aria-hidden="true"
+        >
+          <div class="journal-skeleton-copy">
+            <span class="journal-skeleton-title" />
+            <span class="journal-skeleton-line" />
+          </div>
+          <span class="journal-skeleton-date" />
+        </div>
+      </div>
       <UAlert
-        v-if="blogListError"
+        v-else-if="blogListError"
         title="文章读取失败"
         description="请稍后重试。"
         color="error"
@@ -131,7 +145,7 @@ usePortfolioSeo({
         :actions="[{ label: '重试', onClick: () => refreshBlogPosts() }]"
         class="my-8"
       />
-      <template v-else-if="status !== 'pending' && items.length">
+      <template v-else-if="items.length">
         <article
           v-for="article in items"
           :key="article.id"
@@ -162,14 +176,14 @@ usePortfolioSeo({
       <div v-else class="journal-empty">
         <h2>
           {{
-            status === 'pending' || keyword
+            keyword
               ? '没有找到相关文章'
               : currentPage > 1
                 ? '这一页暂时没有文章'
                 : '还没有公开的文章'
           }}
         </h2>
-        <p v-if="status !== 'pending'">
+        <p>
           {{
             keyword
               ? '试试其他标题关键词，或返回全部文章。'
@@ -179,7 +193,7 @@ usePortfolioSeo({
           }}
         </p>
         <UButton
-          v-if="status !== 'pending' && (keyword || currentPage > 1)"
+          v-if="keyword || currentPage > 1"
           color="neutral"
           variant="outline"
           @click="resetSearch"
@@ -188,7 +202,12 @@ usePortfolioSeo({
       </div>
     </section>
     <nav
-      v-if="blogListResponse?.data && blogListResponse.data.total > BLOG_PUBLIC_PAGE_SIZE"
+      v-if="
+        !isLoading &&
+        !blogListError &&
+        blogListResponse?.data &&
+        blogListResponse.data.total > BLOG_PUBLIC_PAGE_SIZE
+      "
       aria-label="文章分页"
       class="journal-pagination"
     >
@@ -200,7 +219,6 @@ usePortfolioSeo({
         :sibling-count="1"
       />
     </nav>
-    <SiteHomeAssistant :name="siteDisplayName" :show-home-ask="false" />
   </main>
 </template>
 <style scoped>
@@ -266,6 +284,102 @@ usePortfolioSeo({
 .journal-results {
   position: relative;
   min-height: 18rem;
+}
+.journal-loading {
+  padding-top: 1.5rem;
+}
+.journal-loading-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  font-size: 0.875rem;
+  color: var(--site-muted);
+  margin-bottom: 0.75rem;
+}
+.journal-loading-spinner {
+  --spinner-size: 1rem;
+  --spinner-thickness: 2px;
+  --spinner-duration: 1.2s;
+  width: var(--spinner-size);
+  height: var(--spinner-size);
+  border-radius: 50%;
+  appearance: none;
+  background: conic-gradient(from 90deg, var(--site-accent) 160deg, transparent 0) var(--site-line);
+  animation: journal-spin var(--spinner-duration) linear infinite;
+}
+@supports (background-clip: border-area) {
+  .journal-loading-spinner {
+    background-clip: border-area;
+    border: var(--spinner-thickness) solid transparent;
+    background-origin: border-box;
+  }
+}
+@supports not (background-clip: border-area) {
+  .journal-loading-spinner {
+    border: 0;
+    mask-image: radial-gradient(
+      farthest-side,
+      transparent calc(100% - var(--spinner-thickness)),
+      black calc(100% - var(--spinner-thickness))
+    );
+  }
+}
+.journal-loading-spinner::-webkit-progress-bar,
+.journal-loading-spinner::-webkit-progress-value,
+.journal-loading-spinner::-moz-progress-bar {
+  display: none;
+  background: none;
+}
+@media (forced-colors: active) {
+  .journal-loading-spinner {
+    forced-color-adjust: none;
+    background: conic-gradient(from 90deg, CanvasText 160deg, transparent 0) Canvas;
+  }
+}
+.journal-skeleton {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 3rem;
+  padding: 2.25rem 0;
+  border-bottom: 1px solid var(--site-line);
+}
+.journal-skeleton-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  max-width: 48rem;
+}
+.journal-skeleton-title,
+.journal-skeleton-line,
+.journal-skeleton-date {
+  display: block;
+  border-radius: 0.375rem;
+  background: var(--site-bg-muted);
+  animation: journal-pulse 1.6s ease-in-out infinite;
+}
+.journal-skeleton-title {
+  height: 1.75rem;
+  width: min(62%, 24rem);
+}
+.journal-skeleton-line {
+  height: 1rem;
+  width: min(88%, 38rem);
+}
+.journal-skeleton-date {
+  height: 0.9rem;
+  width: 5.5rem;
+  margin-top: 0.45rem;
+}
+@keyframes journal-spin {
+  to {
+    rotate: 1turn;
+  }
+}
+@keyframes journal-pulse {
+  50% {
+    opacity: 0.45;
+  }
 }
 .journal-entry {
   display: grid;
@@ -368,7 +482,8 @@ usePortfolioSeo({
     flex: 1;
     width: auto;
   }
-  .journal-entry {
+  .journal-entry,
+  .journal-skeleton {
     grid-template-columns: 1fr;
     gap: 1rem;
     padding-block: 1.75rem;
@@ -382,6 +497,14 @@ usePortfolioSeo({
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .journal-loading-spinner {
+    --spinner-duration: 6s;
+  }
+  .journal-skeleton-title,
+  .journal-skeleton-line,
+  .journal-skeleton-date {
+    animation: none;
+  }
   .journal-entry,
   .journal-entry-copy,
   .journal-entry-link,

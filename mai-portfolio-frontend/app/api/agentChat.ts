@@ -12,6 +12,7 @@ export interface ChatSnapshot {
   status: TurnStatus
   text: string
   sources?: string[]
+  errorMes?: string | null
 }
 
 /** 会话历史中的单轮问答记录，旧记录未携带 sources 时在入口兜底为空数组。 */
@@ -198,7 +199,8 @@ export function createAgentChatApi(csrfToken: () => string) {
   return {
     status: () => json<{ enabled: boolean }>('/status'),
     claim: () => json<{ conversationId: string | null }>('/conversations/claim', 'POST', {}),
-    create: () => json<{ conversationId: string }>('/conversations', 'POST', {}),
+    create: (signal?: AbortSignal) =>
+      json<{ conversationId: string }>('/conversations', 'POST', {}, signal),
     list: (cursor?: string) =>
       json<{ items: ConversationSummary[]; nextCursor: string | null }>(
         cursor ? `/conversations?cursor=${encodeURIComponent(cursor)}` : '/conversations',
@@ -230,10 +232,23 @@ export function createAgentChatApi(csrfToken: () => string) {
       body: { requestId: string; question: string },
       receive: (event: ChatEvent) => void,
       signal: AbortSignal,
-    ) => events(`/conversations/${id}/turns`, receive, signal, body),
+    ) => events(`/conversations/${encodeURIComponent(id)}/turns`, receive, signal, body),
+    /**
+     * 按请求编号取消尚未输出正文的轮次，复用同源 Cookie 与 CSRF 请求头。
+     * 由调用方静默后台触发，失败不阻塞前端解锁。
+     */
+    cancel: async (conversationId: string, requestId: string) => {
+      await request(
+        `/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(requestId)}/cancel`,
+        'POST',
+        {},
+      )
+    },
     resume: (id: string, receive: (event: ChatEvent) => void, signal: AbortSignal) =>
-      events(`/executions/${id}/events`, receive, signal),
+      events(`/executions/${encodeURIComponent(id)}/events`, receive, signal),
     stop: async (id: string) =>
-      normalizeSnapshot(await json<ChatSnapshot>(`/executions/${id}/stop`, 'POST', {})),
+      normalizeSnapshot(
+        await json<ChatSnapshot>(`/executions/${encodeURIComponent(id)}/stop`, 'POST', {}),
+      ),
   }
 }
