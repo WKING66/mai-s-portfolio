@@ -61,9 +61,10 @@ public interface DocumentKnowledgeSource extends KnowledgeSource {
     /**
      * 批量读取文档身份和当前授权状态，供引用授权快照使用。
      *
+     * @param ids 本批候选文档编号，至少一个
      * @return 当前文档授权状态列表
      */
-    List<Access> accessSnapshot();
+    List<Access> accessSnapshot(List<Long> ids);
 
     /**
      * 批量读取指定文档的正式正文和对应标签。

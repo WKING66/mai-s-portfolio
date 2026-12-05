@@ -28,7 +28,7 @@ from app.storage.database import Sessions, create_database, short_transaction
 from app.workflow.chat_graph import ConfiguredChat
 
 logger = logging.getLogger(__name__)
-REQUIRED_REVISION = "0014"
+REQUIRED_REVISION = "0015"
 STARTUP_TIMEOUT = 15.0
 
 

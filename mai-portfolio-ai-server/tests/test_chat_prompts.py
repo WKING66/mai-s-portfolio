@@ -3,6 +3,7 @@ import json
 from importlib import import_module
 from os import getenv
 from sys import platform
+from unittest.mock import Mock
 from uuid import uuid4
 
 import httpx
@@ -15,6 +16,9 @@ from pydantic import SecretStr, ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.routes.model_catalog import router
+from app.knowledge.client import SourceVersion
+from app.knowledge.rag import KnowledgeRag, VerifiedEvidence
+from app.knowledge.store import Evidence
 from app.provider.model_routing import Candidate, ModelRouting
 from app.service.prompt_catalog import (
     PromptConfig,
@@ -24,7 +28,12 @@ from app.service.prompt_catalog import (
     publish_version,
 )
 from app.storage.database import Sessions, create_database
-from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, chat_messages
+from app.workflow.chat_graph import (
+    ConfiguredChat,
+    HistoryEntry,
+    align_citations,
+    chat_messages,
+)
 
 
 @pytest.mark.parametrize("persona", [
@@ -34,7 +43,7 @@ from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, chat_messages
     " \t",
 ])
 def test_persona_only_adds_expression_preferences(persona: str) -> None:
-    messages = chat_messages({
+    messages, sources = chat_messages({
         "execution_id": 1,
         "question": "你是不是某某模型？",
         "history": [
@@ -54,6 +63,136 @@ def test_persona_only_adds_expression_preferences(persona: str) -> None:
         assert "表达偏好\n" not in system
     assert [message.type for message in messages] == ["system", "human", "ai", "human"]
     assert messages[-1].text == "你是不是某某模型？"
+    assert sources == []
+
+
+def test_citations_follow_kept_public_sources_and_reuse_numbers_for_chunks() -> None:
+    def verified(source_id: int, ordinal: int, text: str, slug: str | None) -> VerifiedEvidence:
+        source = SourceVersion(source_type=1, source_id=source_id, change_seq=1)
+        return VerifiedEvidence(Evidence(source, ordinal, text), f"文档 {source_id}", slug)
+
+    messages, sources = chat_messages({
+        "execution_id": 1,
+        "question": "站长如何做数据库设计？",
+        "history": [HistoryEntry(role="assistant", text="上一轮答案 [9]")],
+        "persona": "",
+    }, [
+        verified(10, 0, "裁" * 6000, "cut-by-budget"),
+        verified(11, 0, "公开资料一", "z-first"),
+        verified(12, 0, "L2 背景", None),
+        verified(13, 0, "公开资料二", "a-second"),
+        verified(11, 1, "公开资料一的后续片段", "z-first"),
+        verified(14, 0, "空 Slug 资料", " "),
+    ])
+
+    prompt = messages[0].text
+    rows = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
+    background = "仅背景参考（不可输出编号或链接）"
+    assert sources == ["z-first", "a-second"]
+    assert [(row["text"], row["citation"]) for row in rows] == [
+        ("公开资料一", "[1]"),
+        ("L2 背景", background),
+        ("公开资料二", "[2]"),
+        ("公开资料一的后续片段", "[1]"),
+        ("空 Slug 资料", background),
+    ]
+    assert "只使用本轮资料给出的编号，不编造编号，不输出资料的原始链接或 slug" in prompt
+    assert "只有结论确实依据本轮带编号的公开资料时" in prompt
+    assert "与问题无关或未实际用于回答的资料不添加脚注" in prompt
+    assert all(slug not in prompt for slug in (*sources, "cut-by-budget"))
+    assert "[9]" not in prompt
+
+
+def test_align_citations_keeps_adjacent_and_multidigit_footnotes() -> None:
+    candidates = [f"source-{number}" for number in range(1, 11)]
+    assert align_citations("先 [10]，再 [2][1]；PostgreSQL[1]、文章[10]。", candidates) == (
+        "先 [1]，再 [2][3]；PostgreSQL[3]、文章[1]。", ["source-10", "source-2", "source-1"],
+    )
+
+
+@pytest.mark.parametrize("protected", [
+    "```py\nitems[2]\n```",
+    "~~~~\n~~~\nitems[2]\n~~~~",
+    "`items[2]`",
+    "``items`[2]``",
+    "```items[2]```",
+    "https://example.com?ids[2]=2",
+    "<https://example.com?ids[2]=2>",
+    "[2](https://example.com)",
+    "![2](https://example.com/image.png)",
+    "[items[2]](https://example.com)",
+    '[2](https://example.com "文档 [1]")',
+    "![2][logo]",
+    "[2]: https://example.com",
+    '[docs]: https://example.com "文档 [2]"',
+    "[文档][2]",
+    r"\[2\]",
+])
+def test_align_citations_preserves_code_links_and_escapes(protected: str) -> None:
+    assert align_citations(protected, ["first", "second"]) == (protected, [])
+    assert align_citations(f"{protected}\n普通脚注[2]", ["first", "second"]) == (
+        f"{protected}\n普通脚注[1]", ["second"],
+    )
+
+
+def test_align_citations_keeps_footnotes_after_url_punctuation() -> None:
+    url = "https://example.com?ids[1]=2"
+    assert align_citations(f"{url}。文章[2]", ["first", "second"]) == (f"{url}。文章[1]", ["second"])
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_align_citations_skips_unclosed_fenced_code(fence: str) -> None:
+    text = f"正文[2]\n{fence}\nitems[1]"
+    assert align_citations(text, ["first", "second"]) == (f"正文[1]\n{fence}\nitems[1]", ["second"])
+
+
+@pytest.mark.parametrize(("parts", "final_text", "sources"), [
+    (["只引用 [1]"], "只引用 [1]", ["first"]),
+    (["只引用 [", "2]"], "只引用 [1]", ["second"]),
+    (["先 [2]，后 [1]，再 [2]"], "先 [1]，后 [2]，再 [1]", ["second", "first"]),
+    (["普通 [text]、[9]、[01]、[0]"], "普通 [text]、[9]、[01]、[0]", []),
+    (["混合 [text]、[2]、[99]、[１]"], "混合 [text]、[1]、[99]、[１]", ["second"]),
+    (["`items[2]` ", "https://example.com?ids[1]=2"], "`items[2]` https://example.com?ids[1]=2", []),
+])
+def test_stream_aligns_footnotes_only_after_generation(
+    parts: list[str], final_text: str, sources: list[str],
+) -> None:
+    knowledge = Mock(spec=KnowledgeRag)
+    knowledge.evidence.return_value = [
+        VerifiedEvidence(Evidence(SourceVersion(source_type=1, source_id=index, change_seq=1), 0, slug), slug, slug)
+        for index, slug in enumerate(("first", "second"), start=1)
+    ]
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        frames = []
+        for index, part in enumerate(parts):
+            chunk = {
+                "id": "test", "created": 0, "model": "fixture", "choices": [{
+                    "index": 0, "delta": {"role": "assistant", "content": part},
+                    "finish_reason": "stop" if index == len(parts) - 1 else None,
+                }],
+            }
+            frames.append(f"data: {json.dumps(chunk)}\n\n")
+        return httpx.Response(
+            200, content="".join(frames) + "data: [DONE]\n\n",
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            candidate = Candidate(1, 0, 0, "fixture", "https://example.test/v1", SecretStr("fixture"), {})
+            chat = ConfiguredChat(ModelRouting(http), [candidate], knowledge=knowledge)
+            streamed = []
+            async for part in chat.stream({
+                "execution_id": 1, "question": "站长做了什么？", "history": [], "persona": "",
+            }):
+                assert chat.sources == ["first", "second"]
+                streamed.append(part)
+            assert streamed == parts
+            assert chat.final_text == (None if final_text == "".join(parts) else final_text)
+            assert chat.sources == sources
+
+    asyncio.run(check())
 
 
 def test_public_model_question_reaches_model_unchanged() -> None:

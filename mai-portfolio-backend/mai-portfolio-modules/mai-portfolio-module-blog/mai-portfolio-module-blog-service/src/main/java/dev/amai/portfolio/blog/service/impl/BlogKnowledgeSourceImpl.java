@@ -24,9 +24,10 @@ public class BlogKnowledgeSourceImpl implements BlogKnowledgeSource {
     }
 
     @Override
-    public List<Metadata> metadataSnapshot() {
+    public List<Metadata> metadataSnapshot(List<Long> documentIds) {
         return blogPostMapper.selectList(Wrappers.<BlogPostDO>lambdaQuery()
-                .select(BlogPostDO::getDocumentId, BlogPostDO::getSlug, BlogPostDO::getPublishedAt))
+                .select(BlogPostDO::getDocumentId, BlogPostDO::getSlug, BlogPostDO::getPublishedAt)
+                .in(BlogPostDO::getDocumentId, documentIds))
                 .stream()
                 .map(this::metadata)
                 .toList();

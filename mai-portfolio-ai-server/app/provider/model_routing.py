@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from openai import (
     APIError,
     APIStatusError,
     AsyncOpenAI,
+    BadRequestError,
     RateLimitError,
 )
 from pydantic import PrivateAttr, SecretStr, ValidationError
@@ -27,6 +29,8 @@ from app.contracts.model_catalog import ChatParameters, EmbeddingParameters
 from app.contracts.wire import ExecutionRejected
 from app.provider.embedding import EmbeddingResult, EmbeddingSpace, InvalidEmbedding
 
+logger = logging.getLogger(__name__)
+SAFE_EMBEDDING_ERROR_CODES = SAFE_PROVIDER_CODES | {"invalid_request_error", "invalid_value"}
 MODEL_RESPONSE_TIMEOUT = 5
 CONTEXT_TOKENS = 32_768
 MODEL_FAILURE_COOLDOWN = 60
@@ -377,6 +381,14 @@ class ModelRouting:
                         ]
                         self.retry_at.pop(candidate.revision_key, None)
                         return results
+            except BadRequestError as error:
+                # 当前输入或参数遭拒时继续尝试后备候选，保留该模型接收其他请求的能力。
+                code = error.code if isinstance(error.code, str) and error.code in SAFE_EMBEDDING_ERROR_CODES else None
+                logger.warning(
+                    "embedding_bad_request model_id=%s status=%s code=%s batch_size=%s",
+                    candidate.model_id, error.status_code, code, len(texts),
+                )
+                continue
             except (TimeoutError, APIConnectionError, APIStatusError) as error:
                 self.cool_down(candidate, error)
         raise ExecutionRejected(503, "EMBEDDING_UNAVAILABLE", "向量服务暂不可用。")

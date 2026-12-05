@@ -27,7 +27,8 @@ public interface BlogKnowledgeSource {
     /**
      * 批量读取博客渠道元数据，供知识授权快照组装引用。
      *
+     * @param documentIds 本批候选文档编号，至少一个
      * @return 当前博客元数据列表
      */
-    List<Metadata> metadataSnapshot();
+    List<Metadata> metadataSnapshot(List<Long> documentIds);
 }

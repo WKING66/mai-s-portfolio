@@ -5,15 +5,18 @@ import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import dev.amai.portfolio.agent.enums.AgentTurnState;
+import dev.amai.portfolio.agent.mapper.AgentSourcesTypeHandler;
 import java.time.OffsetDateTime;
+import java.util.List;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.apache.ibatis.type.JdbcType;
 
 @Getter
 @Setter
 @NoArgsConstructor
-@TableName("agent_turn")
+@TableName(value = "agent_turn", autoResultMap = true)
 public class AgentTurn {
     @TableId(type = IdType.AUTO)
     private Long id;
@@ -27,6 +30,9 @@ public class AgentTurn {
     private String question;
 
     private String answer;
+
+    @TableField(jdbcType = JdbcType.ARRAY, typeHandler = AgentSourcesTypeHandler.class)
+    private List<String> sources = List.of();
 
     private AgentTurnState status;
 

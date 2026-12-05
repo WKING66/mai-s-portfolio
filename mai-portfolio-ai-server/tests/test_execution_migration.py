@@ -84,6 +84,9 @@ def test_migration_backfills_history_and_preserves_diagnostics_on_rollback() -> 
                 FROM model_execution WHERE id IN (1, %s) ORDER BY id
             """, (2**62 + 11,)).fetchall()
             assert rows == [(1, 0, True, None), (2**62 + 11, 10, True, [])]
+            migrate("upgrade", "head")
+            sources = connection.execute("SELECT sources FROM model_execution ORDER BY id").fetchall()
+            assert sources == [([],)] * len(history)
         finally:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
@@ -120,17 +123,17 @@ def test_execution_lease_migration_from_empty_or_0013(prior_revision: str | None
                     VALUES (%s, 'fixture', 1, '尾段🙂', 12, NULL, 2, NULL, NULL, true, NULL),
                            (%s, 'fixture', 2, '终态', 5, 4, 1, 1, now(), true, '[]')
                 """, (uuid4(), uuid4()))
-            upgrade("0014")
-            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0014",)
+            upgrade("head")
+            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0015",)
             rows = connection.execute("""
                 SELECT status, error, finish_reason, text, usage_status, input_tokens, output_tokens,
-                       worker_id, lease_expires_at, attempts
+                       worker_id, lease_expires_at, attempts, sources
                 FROM model_execution ORDER BY id
             """).fetchall()
             if prior_revision is not None:
                 assert rows == [
-                    (4, "WORKER_LOST", 10, "尾段🙂", 2, 12, None, None, None, None),
-                    (2, None, 1, "终态", 1, 5, 4, None, None, []),
+                    (4, "WORKER_LOST", 10, "尾段🙂", 2, 12, None, None, None, None, []),
+                    (2, None, 1, "终态", 1, 5, 4, None, None, [], []),
                 ]
             else:
                 assert rows == []
@@ -150,5 +153,12 @@ def test_execution_lease_migration_from_empty_or_0013(prior_revision: str | None
                 ORDER BY lease_expires_at, id LIMIT 100 FOR UPDATE SKIP LOCKED
             """).fetchall()
             assert any("model_execution_active_lease_idx" in step for (step,) in plan)
+            cleanup_plan = connection.execute("""
+                EXPLAIN (COSTS OFF)
+                SELECT id FROM model_execution
+                WHERE finished_at < now() AND (text <> '' OR cardinality(sources) > 0)
+                ORDER BY finished_at, id LIMIT 500
+            """).fetchall()
+            assert any("model_execution_pending_cleanup_idx" in step for (step,) in cleanup_plan)
         finally:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

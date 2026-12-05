@@ -51,10 +51,11 @@ public class DocumentKnowledgeSourceImpl implements DocumentKnowledgeSource {
     }
 
     @Override
-    public List<Access> accessSnapshot() {
+    public List<Access> accessSnapshot(List<Long> ids) {
         return documentMapper.selectList(Wrappers.<DocumentDO>lambdaQuery()
                 .select(DocumentDO::getId, DocumentDO::getPublishStatus, DocumentDO::getVisibilityLevel,
-                        DocumentDO::getAiIndexEnabled))
+                        DocumentDO::getAiIndexEnabled)
+                .in(DocumentDO::getId, ids))
                 .stream()
                 .map(this::access)
                 .toList();

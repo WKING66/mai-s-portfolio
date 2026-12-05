@@ -61,6 +61,14 @@ public interface AgentConversationService {
 
             List<TurnView> turns) {}
 
+    /**
+     * 会话历史中的问答轮次，来源保留该轮提交终态时记录的公开文档 Slug。
+     *
+     * @param sources 按脚注编号排列的来源，正文中的 {@code [N]} 对应 {@code sources[N - 1]}。
+     *                例如「项目使用 PostgreSQL[1]」的 {@code [1]} 指向首个 Slug。
+     *                未保存来源的旧轮次返回空列表。文档撤回后历史来源仍保留，
+     *                链接能否访问取决于文档当前的公开状态。
+     */
     record TurnView(
             String requestId,
 
@@ -69,6 +77,8 @@ public interface AgentConversationService {
             String question,
 
             String text,
+
+            List<String> sources,
 
             String status,
 

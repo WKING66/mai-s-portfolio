@@ -9,6 +9,8 @@ import pytest
 from langchain_core.messages import HumanMessage
 from openai import APIError
 from pydantic import SecretStr, ValidationError
+from sqlalchemy import text
+from test_knowledge import LOOP_FACTORY, TOKEN, claim, database, document
 
 from app.chat_timing import ChatTiming
 from app.contracts.execution_diagnostics import (
@@ -18,8 +20,14 @@ from app.contracts.execution_diagnostics import (
 )
 from app.contracts.model_catalog import ChatParameters, ModelConfig
 from app.contracts.wire import ExecutionRejected
+from app.knowledge.client import KnowledgeClient
+from app.knowledge.store import KnowledgeStore
+from app.knowledge.worker import KnowledgeWorker
 from app.provider import model_routing
 from app.provider.model_routing import MODEL_FAILURE_COOLDOWN, Candidate, ModelRouting
+from app.storage.database import create_database
+
+knowledge_database = database
 
 
 def candidate(model_id: int, model_key: str) -> Candidate:
@@ -43,6 +51,119 @@ def stream_data(model: str, text: str, finish_reason: str | None = None) -> byte
         "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": finish_reason}],
     }
     return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+def test_embedding_bad_request_falls_back_without_retry_or_cooldown() -> None:
+    primary = replace(candidate(1, "primary"), config={"dimensions": 2})
+    fallback = replace(candidate(2, "fallback"), config={"dimensions": 2})
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        model, inputs = body["model"], body["input"]
+        requests.append((model, inputs))
+        if model == "primary" and inputs == ["invalid"]:
+            return httpx.Response(400, json={"error": {"message": "Invalid input."}})
+        return httpx.Response(200, json={
+            "object": "list", "model": model, "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}],
+        })
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            used_fallback = await routing.embed([primary, fallback], "invalid")
+            used_primary = await routing.embed([primary, fallback], "valid")
+            assert used_fallback.space == routing.embedding_space(fallback)
+            assert used_primary.space == routing.embedding_space(primary)
+            assert requests == [("primary", ["invalid"]), ("fallback", ["invalid"]), ("primary", ["valid"])]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("candidate_count", [1, 2])
+def test_embedding_returns_503_when_all_candidates_return_400(
+    candidate_count: int, caplog: pytest.LogCaptureFixture,
+) -> None:
+    primary = replace(candidate(1, "primary"), config={"dimensions": 2})
+    fallback = replace(candidate(2, "fallback"), config={"dimensions": 2})
+    candidates = [primary, fallback][:candidate_count]
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        return httpx.Response(400, json={"error": {
+            "code": "invalid_value" if model == "primary" else {"raw": "provider-sensitive-code"},
+            "message": "provider-sensitive-message",
+        }})
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            with pytest.raises(ExecutionRejected) as rejected:
+                await routing.embed_batch(candidates, ["private-input-a", "private-input-b"])
+            assert (rejected.value.status, rejected.value.code) == (503, "EMBEDDING_UNAVAILABLE")
+            assert routing.available([primary]) == [primary]
+            assert routing.available(candidates) == candidates
+
+    asyncio.run(check())
+    assert calls == [item.model_key for item in candidates]
+    assert "model_id=1 status=400 code=invalid_value batch_size=2" in caplog.text
+    if candidate_count == 2:
+        assert "model_id=2 status=400 code=None batch_size=2" in caplog.text
+    assert all(value not in caplog.text for value in ("private-input", "provider-sensitive", "fixture-key"))
+
+
+def test_worker_restarts_embedding_in_fallback_space_after_late_400(knowledge_database: tuple[str, str]) -> None:
+    primary = replace(candidate(1, "primary"), config={"dimensions": 2})
+    fallback = replace(candidate(2, "fallback"), config={"dimensions": 3})
+    paragraphs = [f"paragraph {index}" for index in range(11)]
+    calls: list[tuple[str, list[str]]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        model, inputs = body["model"], body["input"]
+        calls.append((model, inputs))
+        if model == "primary" and len(calls) == 2:
+            return httpx.Response(400, json={"error": {"message": "Invalid input."}})
+        vector = [1, 0] if model == "primary" else [0, 1, 0]
+        return httpx.Response(200, json={
+            "object": "list", "model": model, "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            "data": [
+                {"object": "embedding", "index": index, "embedding": vector}
+                for index in range(len(inputs))
+            ],
+        })
+
+    async def candidates() -> list[Candidate]:
+        return [primary, fallback]
+
+    async def check() -> None:
+        engine = create_database(*knowledge_database)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            try:
+                routing = ModelRouting(http)
+                worker = KnowledgeWorker(
+                    KnowledgeClient(http, "http://java", TOKEN), KnowledgeStore(engine), routing,
+                    candidates, lambda: 0, threshold=4, poll_seconds=1,
+                )
+                assert await worker.apply(claim(1, document("\n\n".join(paragraphs)))) == len(paragraphs)
+                assert routing.available([primary]) == [primary]
+                async with engine.connect() as connection:
+                    rows = (await connection.execute(text("""
+                        SELECT space_key, embedding::text FROM knowledge_chunk ORDER BY ordinal
+                    """))).all()
+                fallback_space = routing.embedding_space(fallback)
+                assert [(bytes(key), json.loads(vector)) for key, vector in rows] == [
+                    (fallback_space.space_key, [0, 1, 0]),
+                ] * len(paragraphs)
+            finally:
+                await engine.dispose()
+
+    asyncio.run(check(), loop_factory=LOOP_FACTORY)
+    chunks = [f"标题\n\n{paragraph}" for paragraph in paragraphs]
+    assert calls == [(model, batch) for model in ("primary", "fallback") for batch in (chunks[:10], chunks[10:])]
 
 
 @pytest.mark.parametrize(

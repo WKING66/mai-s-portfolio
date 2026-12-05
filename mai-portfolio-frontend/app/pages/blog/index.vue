@@ -8,8 +8,18 @@ import {
   BLOG_PUBLIC_CACHE_PREFIX,
   BLOG_VIEW,
 } from '../../constants/blogs'
+import { usePortfolioStore } from '../../stores/portfolio'
+import { SEO_SITE_NAME } from '#shared/utils/seo'
+
 const route = useRoute()
 const router = useRouter()
+const portfolioStore = usePortfolioStore()
+const siteDisplayName = computed(
+  () =>
+    portfolioStore.profile?.data?.displayName?.trim() ||
+    SEO_SITE_NAME.split('·')[0]?.trim() ||
+    '站长',
+)
 const keyword = computed(() =>
   typeof route.query.keyword === 'string' ? route.query.keyword.trim().slice(0, 50) : '',
 )
@@ -75,7 +85,12 @@ usePortfolioSeo({
 })
 </script>
 <template>
-  <main class="site-container site-page journal-page">
+  <main
+    class="site-container site-page journal-page"
+    data-assistant-content
+    data-assistant-source-type="page"
+    data-assistant-source-title="博客笔记"
+  >
     <header class="journal-intro">
       <p class="eyebrow">笔记 / JOURNAL</p>
       <div class="journal-heading">
@@ -117,14 +132,23 @@ usePortfolioSeo({
         class="my-8"
       />
       <template v-else-if="status !== 'pending' && items.length">
-        <NuxtLink
+        <article
           v-for="article in items"
           :key="article.id"
-          :to="'/blog/' + encodeURIComponent(article.slug ?? '')"
           class="journal-entry"
+          data-assistant-source-type="blog"
+          :data-assistant-source-title="article.title || undefined"
+          :data-assistant-source-slug="article.slug || undefined"
         >
           <div class="journal-entry-copy">
-            <h2>{{ article.title }}</h2>
+            <h2>
+              <NuxtLink
+                :to="'/blog/' + encodeURIComponent(article.slug ?? '')"
+                class="journal-entry-link"
+              >
+                {{ article.title }}
+              </NuxtLink>
+            </h2>
             <p v-if="article.summary">{{ article.summary }}</p>
           </div>
           <div class="journal-entry-meta">
@@ -133,7 +157,7 @@ usePortfolioSeo({
             }}</time>
             <span class="journal-entry-arrow" aria-hidden="true">↗</span>
           </div>
-        </NuxtLink>
+        </article>
       </template>
       <div v-else class="journal-empty">
         <h2>
@@ -176,6 +200,7 @@ usePortfolioSeo({
         :sibling-count="1"
       />
     </nav>
+    <SiteHomeAssistant :name="siteDisplayName" :show-home-ask="false" />
   </main>
 </template>
 <style scoped>
@@ -261,6 +286,10 @@ usePortfolioSeo({
   line-height: 1.45;
   font-weight: 400;
   overflow-wrap: anywhere;
+}
+.journal-entry-link {
+  color: inherit;
+  text-decoration: none;
   transition: color 180ms ease;
 }
 .journal-entry-copy > p {
@@ -283,19 +312,18 @@ usePortfolioSeo({
 .journal-entry-arrow {
   transition: transform 180ms ease;
 }
-.journal-entry:hover .journal-entry-copy {
-  transform: translateX(0.25rem);
-}
-.journal-entry:hover h2 {
+.journal-entry-link:hover,
+.journal-entry-link:focus-visible {
   color: var(--site-accent);
 }
-.journal-entry:hover .journal-entry-arrow {
-  transform: translate(0.15rem, -0.15rem);
-}
-.journal-entry:focus-visible {
+.journal-entry-link:focus-visible {
   outline: 2px solid var(--site-accent);
   outline-offset: 4px;
   border-radius: 0.25rem;
+}
+.journal-entry:has(.journal-entry-link:hover, .journal-entry-link:focus-visible)
+  .journal-entry-arrow {
+  transform: translate(0.15rem, -0.15rem);
 }
 .journal-empty {
   padding-block: 4rem;
@@ -356,12 +384,12 @@ usePortfolioSeo({
 @media (prefers-reduced-motion: reduce) {
   .journal-entry,
   .journal-entry-copy,
-  .journal-entry h2,
+  .journal-entry-link,
   .journal-entry-arrow {
     transition: none;
   }
-  .journal-entry:hover .journal-entry-copy,
-  .journal-entry:hover .journal-entry-arrow {
+  .journal-entry:has(.journal-entry-link:hover, .journal-entry-link:focus-visible)
+    .journal-entry-arrow {
     transform: none;
   }
 }

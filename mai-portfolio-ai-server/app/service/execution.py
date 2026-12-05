@@ -28,6 +28,7 @@ from sqlalchemy import (
     literal_column,
     update,
 )
+from sqlalchemy import text as sql_text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlmodel import Field, SQLModel, col, select
@@ -117,6 +118,10 @@ class Execution(SQLModel, table=True):
     status: int = Field(sa_type=SmallInteger)
     input_hash: str = Field(sa_type=Text)
     text: str = Field(default="", sa_type=Text)
+    sources: list[str] = Field(
+        default_factory=list, sa_type=ARRAY(Text()),
+        sa_column_kwargs={"server_default": sql_text("'{}'::text[]")},
+    )
     error: str | None = Field(default=None, sa_type=Text)
     finish_reason: int | None = Field(default=None, sa_type=SmallInteger)
     is_body_committed: bool | None = Field(
@@ -152,6 +157,10 @@ class Delta(WireModel):
     text: str
 
 
+class Sources(WireModel):
+    sources: list[str]
+
+
 ProgressPhase = Literal["queued", "preparing", "thinking"]
 
 
@@ -167,6 +176,7 @@ BODY_FLUSH_BYTES = 256
 class BodyBatch:
     timing: ChatTiming | None
     graph: ConfiguredChat
+    sources: list[str] = field(default_factory=list)
     status: ExecutionCode = ExecutionCode.ACCEPTED
     lease_deadline: float = 0.0
     renew_after: float = 0.0
@@ -241,7 +251,7 @@ class Executions:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def expire_answers(self) -> None:
-        # AI 只保存短期可恢复正文。请求标识和账本独立保留，避免清理后重复收费。
+        # AI 的正文及来源只用于短期恢复。请求标识和账本独立保留，避免清理后重复收费。
         cutoff = datetime.now(UTC) - timedelta(days=1)
         batch_size = 500
         for _ in range(20):
@@ -249,7 +259,9 @@ class Executions:
                 ids = (
                     select(col(Execution.id))
                     .where(
-                        col(Execution.finished_at) < cutoff, col(Execution.text) != ""
+                        col(Execution.finished_at) < cutoff,
+                        # 固定谓词与 0015 的部分索引一致，准备语句也能使用该索引。
+                        sql_text("(text <> '' OR cardinality(sources) > 0)"),
                     )
                     .order_by(col(Execution.finished_at), col(Execution.id))
                     .limit(batch_size)
@@ -260,6 +272,7 @@ class Executions:
                     .where(col(Execution.id).in_(ids))
                     .values(
                         text="",
+                        sources=[],
                         error=case(
                             (col(Execution.status) == ExecutionCode.COMPLETED, "EXECUTION_TEXT_EXPIRED"),
                             else_=col(Execution.error),
@@ -375,6 +388,7 @@ class Executions:
             request_id=row.request_id,
             status=cast(ExecutionStatus, ExecutionCode(row.status).name.lower()),
             text=row.text,
+            sources=row.sources,
             error=error,
             input_tokens=row.input_tokens,
             output_tokens=row.output_tokens,
@@ -557,24 +571,29 @@ class Executions:
         if body.lost or body.status not in ACTIVE_CODES:
             return False
         graph = body.graph
-        async with short_transaction(self.sessions, "finish") as session:
-            updated = await session.scalar(
-                update(Execution)
-                .where(*self.owned_execution(execution_id, body.status))
-                .values(
-                    status=status,
-                    error=error,
-                    finish_reason=reason,
-                    attempts=body.diagnostics.snapshot(),
-                    input_tokens=graph.input_tokens,
-                    output_tokens=graph.output_tokens,
-                    usage_status=graph.usage_status,
-                    finished_at=func.now(),
-                    worker_id=None,
-                    lease_expires_at=None,
-                )
-                .returning(col(Execution.id))
+        statement = (
+            update(Execution)
+            .where(*self.owned_execution(execution_id, body.status))
+            .values(
+                status=status,
+                error=error,
+                finish_reason=reason,
+                attempts=body.diagnostics.snapshot(),
+                input_tokens=graph.input_tokens,
+                output_tokens=graph.output_tokens,
+                usage_status=graph.usage_status,
+                finished_at=func.now(),
+                worker_id=None,
+                lease_expires_at=None,
             )
+        )
+        if status == ExecutionCode.COMPLETED:
+            # 同一笔租约内的提交发布完成状态、重编号正文和裁剪后的来源。
+            statement = statement.values(sources=graph.sources)
+            if graph.final_text is not None:
+                statement = statement.values(text=graph.final_text)
+        async with short_transaction(self.sessions, "finish") as session:
+            updated = await session.scalar(statement.returning(col(Execution.id)))
         if updated is None:
             self.lose_ownership(execution_id, body, "finish_rejected")
             return False
@@ -644,7 +663,8 @@ class Executions:
             .returning(col(Execution.id))
         )
         if visible and not body.committed:
-            statement = statement.values(is_body_committed=True)
+            # 首段可见正文与本轮来源一起提交，中断和重连读取同一份已保存结果。
+            statement = statement.values(is_body_committed=True, sources=body.sources)
         loop = asyncio.get_running_loop()
         saved = False
         started = loop.time()
@@ -731,6 +751,8 @@ class Executions:
                         async with body.changed:
                             if body.closed:
                                 break
+                            if not body.committed:
+                                body.sources = graph.sources
                             body.parts.append(text)
                             body.size += len(text.encode())
                             if loop.time() >= body.deadline or body.size >= BODY_FLUSH_BYTES:
@@ -783,7 +805,7 @@ class Executions:
                     timing.running_committed_ms = timing.elapsed_ms()
                 # 2. 首块立即保存，后续合批；订阅者只读取已提交的正文。
                 await self.stream_body(execution_id, request, body.graph, persona, body)
-                # 3. 全部正文保存后再发布完成，终态快照因此包含最终正文。
+                # 3. 全部正文保存后，原子提交完成状态与对齐后的引用。
                 async with body.changed:
                     if body.committed:
                         await self.finish_owned(execution_id, body, ExecutionCode.COMPLETED, FinishReason.COMPLETED)
@@ -838,10 +860,13 @@ class Executions:
 
     async def events(
         self, initial: Snapshot
-    ) -> AsyncIterator[tuple[Literal["snapshot", "progress", "delta", "terminal"], Snapshot | Progress | Delta]]:
+    ) -> AsyncIterator[
+        tuple[Literal["snapshot", "progress", "sources", "delta", "terminal"], Snapshot | Progress | Sources | Delta]
+    ]:
         yield "snapshot", initial
         # 复用订阅轮询，只在正文到达前发送变化的阶段。重连会看到当前阶段。
         previous = initial.text
+        previous_sources = initial.sources
         phase: ProgressPhase | None = None
         snapshot = initial
         execution_id = int(initial.execution_id)
@@ -874,6 +899,14 @@ class Executions:
                 return
             retry_deadline = None
             delay = 0.25
+            if snapshot.status == "completed" and (
+                snapshot.sources != previous_sources or not snapshot.text.startswith(previous)
+            ):
+                # 引用变化可能改写已发正文，交给终态快照同时替换正文与来源。
+                break
+            if snapshot.sources != previous_sources:
+                yield "sources", Sources(sources=snapshot.sources)
+                previous_sources = snapshot.sources
             # 偏移按 UTF-16 计数，表情等字符也能与 Java 和浏览器的字符串索引对齐。
             if snapshot.text != previous:
                 delta = Delta(

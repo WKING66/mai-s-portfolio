@@ -76,8 +76,6 @@ knowledge:
     zone: ${KNOWLEDGE_OFF_PEAK_ZONE:Asia/Shanghai}
     start: ${KNOWLEDGE_OFF_PEAK_START:02:00}
     end: ${KNOWLEDGE_OFF_PEAK_END:05:00}
-  auth:
-    cache-ttl: ${KNOWLEDGE_AUTH_CACHE_TTL:PT60S}
 
 portfolio:
   media:
