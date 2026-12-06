@@ -1,10 +1,11 @@
 """为聊天选择知识检索路径，返回经 Java 复核授权的来源切块。"""
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import Literal
 from uuid import UUID
@@ -16,6 +17,8 @@ from app.provider.model_routing import Candidate, ModelRouting
 logger = logging.getLogger(__name__)
 QuestionRoute = Literal["direct", "semantic"]
 EVIDENCE_LIMIT = 6
+EVIDENCE_BUDGET = 5500
+COMPETING_SOURCE_LIMIT = 3
 
 
 def route_question(question: str) -> QuestionRoute:
@@ -40,14 +43,17 @@ async def retrieve_knowledge(
     """
     if route == "direct" or not candidates:
         return []
-    # 只调用能与当前活动切块比较距离的模型，避免跨向量空间检索。
-    live = await store.live_spaces()
-    matched = [
-        candidate for candidate, space in routing.embedding_options(candidates) if space.space_key in live
-    ] if live else []
+    pointer = await store.pointer()
+    if not pointer.has_documents or pointer.space_key is None or pointer.preprocess_version is None:
+        return []
+    version = pointer.preprocess_version
+    matched = [candidate for candidate, space in routing.embedding_options(candidates, version)
+               if space.space_key == pointer.space_key]
     if not matched:
         return []
-    return await store.retrieve(query=await routing.embed(matched, question.strip(), before_dispatch=before_dispatch))
+    question = question.strip()
+    query = await routing.embed(matched, question, before_dispatch=before_dispatch, preprocess_version=version)
+    return await store.retrieve(query=query, question=question)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +68,7 @@ class VerifiedEvidence:
 async def validate_knowledge(
     client: KnowledgeClient, candidates: list[Evidence],
 ) -> list[VerifiedEvidence]:
-    """按来源保留最高授权代，再按原距离顺序取前六个切块。
+    """按来源保留最高授权代，再根据覆盖面与字符预算组装证据。
 
     缺失、重复、拒绝、版本过期或缺标题的结果均被丢弃。
     客户端异常向上抛出，由调用方丢弃本轮所有候选。
@@ -81,9 +87,68 @@ async def validate_knowledge(
         if auth is not None and auth.title is not None and source.change_seq == newest[source.key[:2]]:
             # L2 文档可供回答参考，但只有 Java 确认为 L1 的文档可展示链接。
             verified.append(VerifiedEvidence(item, auth.title, auth.slug if auth.visibility_level == 1 else None))
-            if len(verified) == EVIDENCE_LIMIT:
+    return assemble_evidence(verified)
+
+
+def _continued_text(previous: str, current: str) -> str:
+    """去掉连续切块中重复的章节标题与精确相同的正文重叠。"""
+    last_prefix, _, last_body = previous.partition("\n\n")
+    prefix, _, body = current.partition("\n\n")
+    if prefix == last_prefix and prefix.startswith("#") and body and last_body:
+        previous, current = last_body, body
+    for length in range(min(100, len(previous), len(current)), 11, -1):
+        if previous.endswith(current[:length]):
+            return current[length:].lstrip()
+    return current
+
+
+def _ordered_evidence(group: list[VerifiedEvidence]) -> list[VerifiedEvidence]:
+    result: list[VerifiedEvidence] = []
+    previous: Evidence | None = None
+    for item in sorted(group, key=lambda item: item.evidence.ordinal):
+        evidence = item.evidence
+        if previous is not None and previous.ordinal + 1 == evidence.ordinal:
+            current = _continued_text(previous.text, evidence.text)
+            if current:
+                result.append(replace(item, evidence=replace(evidence, text=current)))
+        else:
+            result.append(item)
+        previous = evidence
+    return result
+
+
+def _evidence_cost(group: list[VerifiedEvidence]) -> int:
+    # 预留 JSON 字段与脚注；根据去重后的正文预算，超限时跳过整块。
+    return sum(
+        len(json.dumps(item.evidence.text, ensure_ascii=False))
+        + len(json.dumps(item.title, ensure_ascii=False)) + 90
+        for item in _ordered_evidence(group)
+    )
+
+
+def assemble_evidence(verified: list[VerifiedEvidence]) -> list[VerifiedEvidence]:
+    """优先分配给不同来源；单篇占多数时用剩余预算补齐相关切块。"""
+    selected: dict[tuple[int, int], list[VerifiedEvidence]] = {}
+    deferred: list[VerifiedEvidence] = []
+    remaining = EVIDENCE_BUDGET
+    count = 0
+    for batch, source_limit in ((verified, COMPETING_SOURCE_LIMIT), (deferred, EVIDENCE_LIMIT)):
+        for item in batch:
+            if count == EVIDENCE_LIMIT:
                 break
-    return verified
+            key = item.evidence.source.key[:2]
+            group = selected.get(key, [])
+            if len(group) >= source_limit:
+                deferred.append(item)
+                continue
+            expanded = [*group, item]
+            cost = _evidence_cost(expanded) - _evidence_cost(group)
+            if cost <= remaining:
+                selected[key] = expanded
+                remaining -= cost
+                count += 1
+
+    return [item for group in selected.values() for item in _ordered_evidence(group)]
 
 
 async def authorized_versions(

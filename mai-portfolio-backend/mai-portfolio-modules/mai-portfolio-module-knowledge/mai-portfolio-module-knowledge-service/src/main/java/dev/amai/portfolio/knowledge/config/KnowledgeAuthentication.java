@@ -19,13 +19,13 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 public class KnowledgeAuthentication implements WebMvcConfigurer {
     private final InternalBearerAuthentication authentication;
 
-    // 公开目录只服务内部问答，浏览器直接访问不在此接口的允许范围内。
+    // 公开目录和重建投影只供内部调用，拒绝浏览器直接访问。
     private final HandlerInterceptor originGuard = new HandlerInterceptor() {
         @Override
         public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
             if (Collections.list(request.getHeaders(HttpHeaders.ORIGIN)).stream()
                     .anyMatch(origin -> !origin.isEmpty())) {
-                throw new ApiException(ApiErrorCode.FORBIDDEN, "Browser origins are not allowed on the site catalog endpoint");
+                throw new ApiException(ApiErrorCode.FORBIDDEN, "Browser origins are not allowed on this knowledge endpoint");
             }
             return true;
         }
@@ -36,13 +36,16 @@ public class KnowledgeAuthentication implements WebMvcConfigurer {
     }
 
     /**
-     * 为知识内部接口及其子路径注册凭据拦截器，再为公开目录补一层 Origin 限制。
+     * 为知识内部接口注册凭据拦截器，并对目录和重建投影限制 Origin。
      *
      * @param registry Spring MVC 拦截器注册表
      */
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(authentication).addPathPatterns(KnowledgeController.PREFIX, KnowledgeController.PREFIX + "/**");
-        registry.addInterceptor(originGuard).addPathPatterns(KnowledgeController.PREFIX + KnowledgeController.SITE_CATALOG_PATH);
+        registry.addInterceptor(originGuard).addPathPatterns(
+                KnowledgeController.PREFIX + KnowledgeController.SITE_CATALOG_PATH,
+                KnowledgeController.PREFIX + KnowledgeController.REBUILD_SOURCES_PATH,
+                KnowledgeController.PREFIX + KnowledgeController.REBUILD_SOURCES_PATH + "/**");
     }
 }

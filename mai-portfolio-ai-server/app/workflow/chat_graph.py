@@ -105,7 +105,7 @@ def chat_messages(
             "citation": f"[{number}]" if number else "仅背景参考（不可输出编号或链接）",
             "text": item.evidence.text,
         }, ensure_ascii=False)
-        cost = len(record.encode("utf-8")) + 1
+        cost = len(record) + 1
         if cost > budget:
             continue
         records.append(record)

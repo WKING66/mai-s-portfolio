@@ -24,6 +24,7 @@ from app.knowledge.client import KnowledgeClient
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import KnowledgeWorker
 from app.provider import model_routing
+from app.provider.embedding import STRUCTURED_PREPROCESS_VERSION
 from app.provider.model_routing import MODEL_FAILURE_COOLDOWN, Candidate, ModelRouting
 from app.storage.database import create_database
 
@@ -118,7 +119,7 @@ def test_embedding_returns_503_when_all_candidates_return_400(
 def test_worker_restarts_embedding_in_fallback_space_after_late_400(knowledge_database: tuple[str, str]) -> None:
     primary = replace(candidate(1, "primary"), config={"dimensions": 2})
     fallback = replace(candidate(2, "fallback"), config={"dimensions": 3})
-    paragraphs = [f"paragraph {index}" for index in range(11)]
+    sections = [f"## Section {index}\n\nParagraph {index}" for index in range(11)]
     calls: list[tuple[str, list[str]]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -148,21 +149,23 @@ def test_worker_restarts_embedding_in_fallback_space_after_late_400(knowledge_da
                     KnowledgeClient(http, "http://java", TOKEN), KnowledgeStore(engine), routing,
                     candidates, lambda: 0, threshold=4, poll_seconds=1,
                 )
-                assert await worker.apply(claim(1, document("\n\n".join(paragraphs)))) == len(paragraphs)
+                count, space_key = await worker.apply(claim(1, document("\n\n".join(sections))))
+                assert count == len(sections)
                 assert routing.available([primary]) == [primary]
                 async with engine.connect() as connection:
                     rows = (await connection.execute(text("""
                         SELECT space_key, embedding::text FROM knowledge_chunk ORDER BY ordinal
                     """))).all()
-                fallback_space = routing.embedding_space(fallback)
+                fallback_space = routing.embedding_space(fallback, STRUCTURED_PREPROCESS_VERSION)
+                assert space_key == fallback_space.space_key
                 assert [(bytes(key), json.loads(vector)) for key, vector in rows] == [
                     (fallback_space.space_key, [0, 1, 0]),
-                ] * len(paragraphs)
+                ] * len(sections)
             finally:
                 await engine.dispose()
 
     asyncio.run(check(), loop_factory=LOOP_FACTORY)
-    chunks = [f"标题\n\n{paragraph}" for paragraph in paragraphs]
+    chunks = [f"# 标题 > ## Section {index}\n\nParagraph {index}" for index in range(len(sections))]
     assert calls == [(model, batch) for model in ("primary", "fallback") for batch in (chunks[:10], chunks[10:])]
 
 

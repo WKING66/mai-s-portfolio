@@ -16,6 +16,7 @@ from app.config import Settings
 from app.contracts.model_catalog import RouteType
 from app.contracts.wire import ExecutionRejected
 from app.knowledge.client import KnowledgeClient
+from app.knowledge.maintenance import KnowledgeMaintenance
 from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.rag import KnowledgeRag
 from app.knowledge.store import KnowledgeStore
@@ -30,7 +31,7 @@ from app.workflow.chat_graph import ConfiguredChat
 from app.workflow.portfolio_mcp import PortfolioMcp
 
 logger = logging.getLogger(__name__)
-REQUIRED_REVISION = "0015"
+REQUIRED_REVISION = "0016"
 STARTUP_TIMEOUT = 15.0
 
 
@@ -47,7 +48,7 @@ async def wait_for_database(sessions: Sessions) -> None:
                 version_table = await session.scalar(text("SELECT to_regclass('alembic_version')"))
                 current = await session.scalar(text("SELECT version_num FROM alembic_version")) if version_table else None
                 if current is None or current < REQUIRED_REVISION:
-                    raise RuntimeError(f"AI execution migration {REQUIRED_REVISION} is required (found {current}).")
+                    raise RuntimeError(f"AI database migration {REQUIRED_REVISION} is required (found {current}).")
             return
         except (SQLAlchemyError, TimeoutError) as error:
             logger.warning("ai_db_startup_retry attempt=%s type=%s", attempts, type(error).__name__)
@@ -115,19 +116,23 @@ def create_app(settings: Settings) -> FastAPI:
             ]
             store = KnowledgeStore(engine)
             rag_client: KnowledgeClient | None = None
-            if settings.java_base_url and (settings.knowledge_rag_enabled or settings.knowledge_sync_enabled):
+            app.state.knowledge_maintenance = None
+            if settings.java_base_url:
                 client = KnowledgeClient(
                     java_http, str(settings.java_base_url), settings.ai_server_token.get_secret_value(),
                 )
                 if settings.knowledge_rag_enabled:
                     rag_client = client
                     knowledge = KnowledgeRag(store, client, embedding_candidates)
+                worker = KnowledgeWorker(
+                    client, store, routing, embedding_candidates, lambda: len(executions.tasks),
+                    threshold=settings.knowledge_sync_chat_threshold,
+                    poll_seconds=settings.knowledge_sync_poll_seconds,
+                )
+                app.state.knowledge_maintenance = KnowledgeMaintenance(
+                    store, client, routing, embedding_candidates, worker.yield_to_chat,
+                )
                 if settings.knowledge_sync_enabled:
-                    worker = KnowledgeWorker(
-                        client, store, routing, embedding_candidates, lambda: len(executions.tasks),
-                        threshold=settings.knowledge_sync_chat_threshold,
-                        poll_seconds=settings.knowledge_sync_poll_seconds,
-                    )
                     backgrounds.append(asyncio.create_task(worker.run(), name="knowledge-worker"))
             app.state.knowledge_overview = KnowledgeOverviewReader(
                 store, routing, embedding_candidates, rag_client,

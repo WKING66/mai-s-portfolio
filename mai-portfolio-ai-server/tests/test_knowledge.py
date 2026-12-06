@@ -15,24 +15,45 @@ from uuid import uuid4
 import httpx
 import pytest
 from psycopg import Connection, sql
+from psycopg.errors import CheckViolation
 from pydantic import SecretStr, ValidationError
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 
 from app.config import Settings
 from app.knowledge import worker as worker_module
 from app.knowledge.client import Claim, KnowledgeClient, SourceVersion
+from app.knowledge.maintenance import KnowledgeMaintenance
 from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.projection import (
+    Chunk,
     KnowledgeValidationError,
     projection_chunks,
     projection_hash,
 )
-from app.knowledge.rag import KnowledgeRag, route_question, validate_knowledge
-from app.knowledge.store import KnowledgeStore, PreparedChunk, StaleSequenceError
+from app.knowledge.rag import (
+    EVIDENCE_BUDGET,
+    KnowledgeRag,
+    VerifiedEvidence,
+    assemble_evidence,
+    route_question,
+    validate_knowledge,
+)
+from app.knowledge.store import (
+    Evidence,
+    KnowledgeStore,
+    PreparedChunk,
+    StaleSequenceError,
+)
 from app.knowledge.worker import KnowledgeWorker
 from app.main import create_app
-from app.provider.embedding import EmbeddingResult, InvalidEmbedding
+from app.provider.embedding import (
+    LEGACY_PREPROCESS_VERSION,
+    STRUCTURED_PREPROCESS_VERSION,
+    EmbeddingResult,
+    EmbeddingSpace,
+    InvalidEmbedding,
+)
 from app.provider.model_routing import Candidate, ModelRouting
 from app.storage.database import create_database
 from app.workflow.chat_graph import ChatState, ConfiguredChat
@@ -46,6 +67,24 @@ CANDIDATE = Candidate(
 
 def document(markdown: str) -> dict[str, object]:
     return {"documentId": 42, "title": "标题", "markdown": markdown, "tags": []}
+
+
+def legacy_chunks(source_id: int, projection: dict[str, object]) -> list[Chunk]:
+    return projection_chunks(source_id, projection, LEGACY_PREPROCESS_VERSION)
+
+
+async def apply_online(
+    store: KnowledgeStore, work: Claim, space: EmbeddingSpace | None = None,
+    chunks: list[PreparedChunk] | None = None,
+) -> int:
+    return await store.apply(
+        work, space, chunks, action=work.action, expected_key=(await store.pointer()).space_key,
+    )
+
+
+async def indexed_keys(store: KnowledgeStore) -> set[bytes]:
+    _, indexed = await store.indexed_snapshot()
+    return {key for key, _ in indexed}
 
 
 def future_lease(seconds: int = 120) -> str:
@@ -65,7 +104,7 @@ def claim(
 
 
 def java_response(
-    data: dict[str, object] | None, *, status: int = 200, code: str = "OK", message: str = "成功",
+    data: dict[str, object] | list[dict] | None, *, status: int = 200, code: str = "OK", message: str = "成功",
 ) -> httpx.Response:
     return httpx.Response(status, json={"code": code, "message": message, "data": data, "details": []})
 
@@ -195,7 +234,7 @@ def database() -> Iterator[tuple[str, str]]:
         schema = f"knowledge_test_{uuid4().hex}"
         try:
             subprocess.run(
-                [sys.executable, "-m", "alembic", "upgrade", "0013"], check=True, timeout=90,
+                [sys.executable, "-m", "alembic", "upgrade", "head"], check=True, timeout=90,
                 cwd=Path(__file__).resolve().parents[1],
                 env={**os.environ, "DATABASE_URL": url, "AI_DB_SCHEMA": schema, "AI_SERVER_TOKEN": TOKEN},
             )
@@ -229,13 +268,11 @@ def test_canonical_projection_and_chunks() -> None:
     assert projection_hash(wire) == hashlib.sha256(reference.encode()).hexdigest()
     with pytest.raises(KnowledgeValidationError):
         projection_hash({"numeric": {"weight": 1.0}})
-    original = projection_chunks(42, document("甲\r\n\r\n乙\n\n丙"))
-    reordered = projection_chunks(42, document("丙\n\n乙\n\n乙\n\n甲"))
+    original = legacy_chunks(42, document("甲\r\n\r\n乙\n\n丙"))
+    reordered = legacy_chunks(42, document("丙\n\n乙\n\n乙\n\n甲"))
     assert [chunk.ordinal for chunk in reordered] == list(range(4))
     assert original[1].text == "标题\n\n乙"
-    assert [chunk.content_hash for chunk in reordered] == [
-        original[i].content_hash for i in (2, 1, 1, 0)
-    ]
+    assert [chunk.text for chunk in reordered] == [original[i].text for i in (2, 1, 1, 0)]
 
 
 def test_embedding_space_and_float32_validation() -> None:
@@ -273,21 +310,28 @@ def test_overview_reports_only_current_authorized_vectors_and_detects_configurat
         async with isolated_store() as store, httpx.AsyncClient(transport=httpx.MockTransport(java)) as java_http:
             routing = ModelRouting(java_http)
             current_space = routing.embedding_space(CANDIDATE)
+            reader = KnowledgeOverviewReader(store, routing, candidates, KnowledgeClient(java_http, "http://java", TOKEN))
+            empty = await reader.read()
+            assert empty.status == "EMPTY" and empty.active_space is None
+            assert empty.configured_space is not None
+            assert empty.configured_space.preprocess_version == STRUCTURED_PREPROCESS_VERSION
+            assert empty.configured_space.fingerprint == routing.embedding_space(
+                CANDIDATE, STRUCTURED_PREPROCESS_VERSION,
+            ).space_key.hex()
             for source_id in (42, 43):
                 projection = {**document("# Body"), "documentId": source_id}
-                chunks = projection_chunks(source_id, projection)
-                await store.apply(
+                chunks = legacy_chunks(source_id, projection)
+                await apply_online(
+                    store,
                     claim(1, projection, source_id=source_id), current_space,
                     [PreparedChunk(chunk, current_space.vector([1, 0])) for chunk in chunks],
                 )
-            await store.apply(claim(2, action=2, source_id=44))
+            await apply_online(store, claim(2, action=2, source_id=44))
             settings = Settings.model_validate({
                 "ai_database_url": "postgresql://unused@localhost/unused", "ai_server_token": TOKEN,
             })
             app = create_app(settings)
-            app.state.knowledge_overview = KnowledgeOverviewReader(
-                store, routing, candidates, KnowledgeClient(java_http, "http://java", TOKEN),
-            )
+            app.state.knowledge_overview = reader
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://ai",
             ) as client:
@@ -310,7 +354,7 @@ def test_overview_reports_only_current_authorized_vectors_and_detects_configurat
                 candidate_list[:] = [changed]
                 without_previous = (await client.get(path, headers=headers)).json()
                 assert without_previous["status"] == "CONFIGURATION_CHANGED"
-                assert without_previous["activeSpace"] is None
+                assert without_previous["activeSpace"]["fingerprint"] == current_space.space_key.hex()
                 assert without_previous["retrievableDocuments"] == 0
 
                 candidate_list[:] = [CANDIDATE]
@@ -375,9 +419,11 @@ def embed_response(request: httpx.Request, batches: list[list[str]]) -> httpx.Re
 
 def test_worker_embeds_all_new_chunks_within_provider_batch_limit(isolated_store) -> None:
     async def scenario() -> None:
-        paragraphs = [f"段落 {index}" for index in range(23)]
+        paragraphs = [f"## 段落 {index}\n\n正文 {index}" for index in range(23)]
         batches: list[list[str]] = []
-        vectors = {f"标题\n\n{paragraph}": [1.0, float(index)] for index, paragraph in enumerate(paragraphs)}
+        vectors = {
+            f"# 标题 > ## 段落 {index}\n\n正文 {index}": [1.0, float(index)] for index in range(23)
+        }
 
         def respond(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)
@@ -404,7 +450,8 @@ def test_worker_embeds_all_new_chunks_within_provider_batch_limit(isolated_store
                 KnowledgeClient(provider, "http://java", TOKEN), store, ModelRouting(provider),
                 candidates, lambda: 0, threshold=4, poll_seconds=1,
             )
-            assert await worker.apply(claim(1, document("\n\n".join(paragraphs)))) == len(paragraphs)
+            count, _ = await worker.apply(claim(1, document("\n\n".join(paragraphs))))
+            assert count == len(paragraphs)
             assert len(batches) > 1
             assert all(0 < len(batch) <= 10 for batch in batches)
             assert [chunk for batch in batches for chunk in batch] == list(vectors)
@@ -420,7 +467,7 @@ def test_worker_embeds_all_new_chunks_within_provider_batch_limit(isolated_store
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
 
-def test_reuse_retention_revocation_and_collision(isolated_store) -> None:
+def test_rebuilds_new_generations_and_preserves_retention_and_revocation(isolated_store) -> None:
     async def scenario() -> None:
         batches: list[list[str]] = []
         callbacks = []
@@ -448,8 +495,10 @@ def test_reuse_retention_revocation_and_collision(isolated_store) -> None:
             await worker.handle(first)
             await worker.handle(claim(2, document("a\n\nx\n\nc")))
             await worker.handle(claim(3, document("c\n\na\n\nx\n\nx")))
-            assert batches == [["标题\n\na", "标题\n\nb", "标题\n\nc"], ["标题\n\nx"]]
-            assert [body["chunkCount"] for op, body in callbacks if op == "complete"] == [3, 3, 4]
+            assert batches == [
+                ["# 标题\n\na\n\nb\n\nc"], ["# 标题\n\na\n\nx\n\nc"], ["# 标题\n\nc\n\na\n\nx\n\nx"],
+            ]
+            assert [body["chunkCount"] for op, body in callbacks if op == "complete"] == [1, 1, 1]
             async with store.engine.connect() as session:
                 assert (await session.execute(text("""
                     SELECT DISTINCT change_seq FROM knowledge_chunk
@@ -462,17 +511,12 @@ def test_reuse_retention_revocation_and_collision(isolated_store) -> None:
                     WHERE source_id=42 AND cleared_at IS NULL
                 """))).scalars().all() == [3]
             await worker.handle(claim(5, document("c\n\na\n\nx\n\nx")))
-            assert len(batches) == 2
+            assert len(batches) == 4
             current = replace(current, model_revision=3, config={"dimensions": 3})
             await worker.handle(claim(6, document("c\n\na\n\nx\n\nx")))
-            assert batches[-1] == ["标题\n\nc", "标题\n\na", "标题\n\nx"]
-            assert [body["chunkCount"] for op, body in callbacks if op == "complete"][-1] == 4
-            async with store.engine.begin() as session:
-                await session.execute(text("""
-                    UPDATE knowledge_chunk SET chunk_text='collision'
-                    WHERE source_id=42 AND change_seq=6 AND ordinal=0
-                """))
-            await worker.handle(claim(7, document("c")))
+            assert len(batches) == 4
+            assert callbacks[-1][0] == "fail" and callbacks[-1][1]["errorKind"] == 2
+            await worker.handle(claim(5, document("conflicting committed sequence")))
             assert callbacks[-1][0] == "fail"
             assert callbacks[-1][1]["errorKind"] == 3
             assert callbacks[-1][1]["permanent"] is True
@@ -488,8 +532,8 @@ def test_reuse_retention_revocation_and_collision(isolated_store) -> None:
                 """)) == 0
                 assert await session.scalar(text("""
                     SELECT count(*) FROM knowledge_chunk WHERE source_id=42
-                """)) == 18
-            assert await store.live_spaces() == set()
+                """)) == 4
+            assert await indexed_keys(store) == set()
 
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
@@ -530,10 +574,12 @@ def test_worker_reclaims_committed_build_without_routing(isolated_store, route_c
             reclaimed = claim(1, projection)
             await worker.handle(reclaimed)
 
-            assert await store.live_spaces() == {ModelRouting.embedding_space(CANDIDATE).space_key}
-            assert batches == [["标题\n\na", "标题\n\nb"]]
+            assert await indexed_keys(store) == {
+                ModelRouting.embedding_space(CANDIDATE, STRUCTURED_PREPROCESS_VERSION).space_key
+            }
+            assert batches == [["# 标题\n\na\n\nb"]]
             assert route_checks == 1
-            assert [body["chunkCount"] for body in completions] == [2, 2]
+            assert [body["chunkCount"] for body in completions] == [1, 1]
             assert [body["leaseToken"] for body in completions] == [
                 str(first.lease_token), str(reclaimed.lease_token),
             ]
@@ -560,7 +606,8 @@ def test_worker_rejects_build_before_routing(isolated_store, stale: bool) -> Non
                 candidates, lambda: 0, threshold=4, poll_seconds=1,
             )
             projection = document("body")
-            assert await worker.apply(claim(2, projection)) == 1
+            count, _ = await worker.apply(claim(2, projection))
+            assert count == 1
 
             if stale:
                 replayed = claim(1, document("old body"))
@@ -572,26 +619,29 @@ def test_worker_rejects_build_before_routing(isolated_store, stale: bool) -> Non
                 await worker.apply(replayed)
 
             assert route_checks == 1
-            assert batches == [["标题\n\nbody"]]
+            assert batches == [["# 标题\n\nbody"]]
 
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
 
-def test_store_reuses_concurrently_committed_build_in_another_space(isolated_store) -> None:
+def test_store_keeps_the_same_source_and_generation_in_both_spaces(isolated_store) -> None:
     async def scenario() -> None:
         projection = document("a\n\nb")
         work = claim(1, projection)
-        chunks = projection_chunks(work.source_id, projection)
+        chunks = legacy_chunks(work.source_id, projection)
         first = ModelRouting.embedding_space(CANDIDATE)
         second = ModelRouting.embedding_space(replace(CANDIDATE, model_revision=3))
         async with isolated_store() as store:
-            assert await asyncio.gather(
-                store.apply(work, first, [PreparedChunk(chunk, first.vector([1, 0])) for chunk in chunks]),
-                store.apply(work, second, [PreparedChunk(chunk, second.vector([0, 1])) for chunk in chunks]),
-            ) == [2, 2]
-            assert await store.live_spaces() in ({first.space_key}, {second.space_key})
+            assert await apply_online(store, work, first, [
+                PreparedChunk(chunk, first.vector([1, 0])) for chunk in chunks
+            ]) == 2
+            assert await store.apply(work, second, [
+                PreparedChunk(chunk, second.vector([0, 1])) for chunk in chunks
+            ], offline=True) == 2
+            assert await indexed_keys(store) == {first.space_key, second.space_key}
+            assert (await store.pointer()).space_key == first.space_key
             with pytest.raises(KnowledgeValidationError):
-                await store.apply(claim(1, action=2))
+                await apply_online(store, claim(1, action=2))
 
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
@@ -601,36 +651,36 @@ def test_atomic_activation_races(isolated_store) -> None:
         space = ModelRouting.embedding_space(CANDIDATE)
         chunks = [
             PreparedChunk(chunk, space.vector([1, 0]))
-            for chunk in projection_chunks(42, document("a\n\nb"))
+            for chunk in legacy_chunks(42, document("a\n\nb"))
         ]
         async with isolated_store() as store:
             first = claim(1, source_id=44)
             second = claim(2, source_id=44)
             await asyncio.gather(
-                store.apply(first, space, chunks),
-                store.apply(second, space, chunks),
+                apply_online(store, first, space, chunks),
+                apply_online(store, second, space, chunks),
                 return_exceptions=True,
             )
-            assert await store.apply(second, space, chunks) == 2
+            assert await apply_online(store, second, space, chunks) == 2
             with pytest.raises(StaleSequenceError):
-                await store.apply(first, space, chunks)
+                await apply_online(store, first, space, chunks)
             await asyncio.gather(
-                store.apply(claim(3, source_id=44), space, chunks),
-                store.apply(claim(4, action=2, source_id=44)),
+                apply_online(store, claim(3, source_id=44), space, chunks),
+                apply_online(store, claim(4, action=2, source_id=44)),
                 return_exceptions=True,
             )
             with pytest.raises(StaleSequenceError):
-                await store.apply(claim(3, source_id=44), space, chunks)
-            assert await store.apply(claim(5, source_id=44), space, chunks) == 2
+                await apply_online(store, claim(3, source_id=44), space, chunks)
+            assert await apply_online(store, claim(5, source_id=44), space, chunks) == 2
             async with store.engine.begin() as session:
                 # 第二个块写入失败，状态指针和同语句首块都必须回滚。
                 await session.execute(text("""
                     INSERT INTO knowledge_chunk
-                      (source_type,source_id,change_seq,ordinal,content_hash,space_key,cleared_at)
-                    VALUES (1,44,6,1,:digest,:space,now())
-                """), {"digest": chunks[1].chunk.content_hash, "space": space.space_key})
+                      (source_type,source_id,change_seq,ordinal,space_key,cleared_at)
+                    VALUES (1,44,6,1,:space,now())
+                """), {"space": space.space_key})
             with pytest.raises(IntegrityError):
-                await store.apply(claim(6, source_id=44), space, chunks)
+                await apply_online(store, claim(6, source_id=44), space, chunks)
             async with store.engine.begin() as session:
                 assert await session.scalar(text("""
                     SELECT count(*) FROM knowledge_chunk WHERE source_id=44 AND change_seq=6
@@ -685,7 +735,7 @@ def test_worker_renews_while_waiting_and_withdrawal_bypasses_load(isolated_store
             assert batches == [] and not task.done()
             active = 0
             await asyncio.wait_for(task, 1)
-            assert batches == [["标题\n\n公开文档"]]
+            assert batches == [["# 标题\n\n公开文档"]]
             active = 4
             await asyncio.wait_for(worker.handle(withdrawal), 1)
             assert operations.count("complete") == 2
@@ -699,12 +749,12 @@ def test_retrieve_keeps_vectors_at_cosine_distance_threshold(isolated_store) -> 
     async def scenario() -> None:
         space = ModelRouting.embedding_space(replace(CANDIDATE, config={"dimensions": 5}))
         projection = document("below\n\nat\n\nabove")
-        chunks = projection_chunks(42, projection)
+        chunks = legacy_chunks(42, projection)
         # 临界向量的模长为 20，余弦距离为 1 - 7/20 = 0.65。
         vectors = [[7.0001, 17, 7, 3, 2], [7, 17, 7, 3, 2], [6.9999, 17, 7, 3, 2]]
         query = EmbeddingResult(space.vector([1, 0, 0, 0, 0]), space)
         async with isolated_store() as store:
-            await store.apply(claim(1, projection), space, [
+            await apply_online(store, claim(1, projection), space, [
                 PreparedChunk(chunk, space.vector(vector))
                 for chunk, vector in zip(chunks, vectors, strict=True)
             ])
@@ -735,9 +785,9 @@ def test_rag_selects_generation_before_top_six(
             closest = 2 if allowed == {1} else 1
             for seq in (1, 2):
                 vector = [1, 0] if seq == closest else [3, 4]
-                projection = document("\n\n".join(f"版本 {seq} 段落 {i}" for i in range(8)))
-                await store.apply(claim(seq, projection), space, [
-                    PreparedChunk(chunk, space.vector(vector)) for chunk in projection_chunks(42, projection)
+                projection = document("\n\n".join(f"版本 {seq} 段落 {i}" for i in range(24)))
+                await apply_online(store, claim(seq, projection), space, [
+                    PreparedChunk(chunk, space.vector(vector)) for chunk in legacy_chunks(42, projection)
                 ])
             # 错误维度的存量行必须在距离计算前过滤，即使空间标识相同。
             async with store.engine.begin() as connection:
@@ -746,7 +796,7 @@ def test_rag_selects_generation_before_top_six(
                     WHERE source_id = 42 AND change_seq = 2 AND ordinal = 7
                 """))
             hits = await store.retrieve(query=EmbeddingResult(space.vector([1, 0]), space))
-            assert len(hits) == 15
+            assert len(hits) == 26
             assert [item.source.change_seq for item in hits[:6]] == [closest] * 6
             verified = await validate_knowledge(KnowledgeClient(http, "http://java", TOKEN), hits)
             assert [item.evidence.source.change_seq for item in verified] == [max(allowed)] * 6
@@ -815,7 +865,7 @@ def test_release_follows_confirmed_sequence_and_preserves_withdrawal_payload(iso
             await worker.handle(claim(3, document("third")))
             assert await live_sequences() == [1, 2, 3]
             # 代 2 的完成回执晚于代 3 入库，只清确认代之前的载荷。
-            await store.release(second)
+            await store.release(second, ModelRouting.embedding_space(CANDIDATE, STRUCTURED_PREPROCESS_VERSION).space_key)
             assert await live_sequences() == [2, 3]
 
             ack = "confirmed"
@@ -823,9 +873,9 @@ def test_release_follows_confirmed_sequence_and_preserves_withdrawal_payload(iso
             await worker.handle(fourth)
             assert await live_sequences() == [4]
             await worker.handle(claim(5, action=2))
-            await store.release(fourth)
+            await store.release(fourth, ModelRouting.embedding_space(CANDIDATE, STRUCTURED_PREPROCESS_VERSION).space_key)
             assert await live_sequences() == [4]
-            assert await store.live_spaces() == set()
+            assert await indexed_keys(store) == set()
             await worker.handle(claim(6, action=3))
             assert await live_sequences() == []
 
@@ -908,10 +958,12 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                 return [CANDIDATE]
 
             async def add(source_id, data, embedding_space, vector):
+                pointer = await store.pointer()
                 await store.apply(
                     claim(1, source_id=source_id), embedding_space,
-                    [PreparedChunk(chunk, embedding_space.vector(vector)) for chunk in
-                     projection_chunks(source_id, data)],
+                    [PreparedChunk(chunk, embedding_space.vector(vector)) for chunk in legacy_chunks(source_id, data)],
+                    expected_key=pointer.space_key,
+                    offline=pointer.space_key not in (None, embedding_space.space_key),
                 )
 
             await add(50, {"documentId": 50, "title": "Doc", "markdown": "verified-body", "tags": []}, space, [3, 4])
@@ -926,8 +978,8 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                 """))
                 await connection.execute(text("""
                     INSERT INTO knowledge_chunk
-                      (source_type, source_id, change_seq, ordinal, content_hash, space_key, chunk_text, embedding)
-                    SELECT 2, source_id, change_seq, ordinal, content_hash, space_key, chunk_text, embedding
+                      (source_type, source_id, change_seq, ordinal, space_key, chunk_text, embedding)
+                    SELECT 2, source_id, change_seq, ordinal, space_key, chunk_text, embedding
                     FROM knowledge_chunk WHERE source_type=1 AND source_id=50
                 """))
             routing = ModelRouting(model_http)
@@ -975,13 +1027,13 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             events.clear()
             await run("你是谁？", [])
             assert events == ["generate"]
-            await store.apply(claim(2, action=3, source_id=50))
+            await apply_online(store, claim(2, action=3, source_id=50))
             events.clear()
             await run("数据库设计", [])
             assert events == ["embed", "generate"]
             assert "unrelated-body" not in prompts[-1]
-            await store.apply(claim(2, action=3, source_id=52))
-            assert await store.live_spaces() == {other.space_key}
+            await apply_online(store, claim(2, action=3, source_id=52))
+            assert await indexed_keys(store) == {other.space_key}
             events.clear()
             await run("数据库设计", [])
             assert events == ["generate"]
@@ -1083,5 +1135,311 @@ def test_worker_stale_sequence_409_and_renew_retry(isolated_store, monkeypatch) 
             bad = claim(4, document("body-v4")).model_copy(update={"projection_hash": "0" * 64})
             await worker.handle(bad)
             assert [op for op in ops if op != "renew"] == ["fail"]
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+def test_upgrade_0015_keeps_v1_config_and_backfills_inactive_space(database: tuple[str, str]) -> None:
+    url, _ = database
+    schema = f"knowledge_migration_{uuid4().hex}"
+    env = {**os.environ, "DATABASE_URL": url, "AI_DB_SCHEMA": schema, "AI_SERVER_TOKEN": TOKEN}
+    space = ModelRouting.embedding_space(CANDIDATE)
+    with Connection.connect(url, autocommit=True) as connection:
+        try:
+            subprocess.run([sys.executable, "-m", "alembic", "upgrade", "0015"], env=env, check=True, timeout=90)
+            connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            connection.execute("""
+                INSERT INTO model_provider (id, title, provider_code, base_url, api_protocol, api_key)
+                OVERRIDING SYSTEM VALUE VALUES (1, 'Test', 'test', %s, 1, 'migration-test')
+            """, (CANDIDATE.base_url,))
+            connection.execute("""
+                INSERT INTO model_config
+                    (id, model_provider_id, model_type, model_key, model_nickname, config, revision, is_active)
+                OVERRIDING SYSTEM VALUE VALUES (1, 1, 2, 'embed-test', 'Test', '{"dimensions": 2}', 2, true)
+            """)
+            connection.execute("INSERT INTO model_route (type, model_config_id, position) VALUES (2, 1, 1)")
+            connection.execute("""
+                INSERT INTO knowledge_source_state
+                    (source_type, source_id, change_seq, is_active, space_key, chunk_count)
+                VALUES (1, 42, 3, true, %s, 1), (1, 43, 4, false, NULL, 0), (1, 44, 5, false, NULL, 0)
+            """, (space.space_key,))
+            connection.execute("""
+                INSERT INTO knowledge_chunk
+                    (source_type, source_id, change_seq, ordinal, space_key, content_hash, chunk_text, embedding)
+                VALUES (1, 42, 3, 0, %s, %s, 'legacy active', '[1,0]'::public.vector),
+                       (1, 43, 3, 0, %s, %s, 'withdrawn', '[1,0]'::public.vector)
+            """, (space.space_key, bytes(32), space.space_key, bytes(32)))
+            subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], env=env, check=True, timeout=90)
+            assert connection.execute("""
+                SELECT space_key, preprocess_version, model_id, model_revision, model_key, dimensions
+                FROM knowledge_space_pointer
+            """).fetchone() == (space.space_key, LEGACY_PREPROCESS_VERSION, 1, 2, "embed-test", 2)
+            assert connection.execute("""
+                SELECT source_id, change_seq, is_active, space_key, chunk_count
+                FROM knowledge_source_state ORDER BY source_id
+            """).fetchall() == [
+                (42, 3, True, space.space_key, 1), (43, 4, False, space.space_key, 0),
+                (44, 5, False, space.space_key, 0),
+            ]
+            assert connection.execute("SELECT chunk_text FROM knowledge_chunk WHERE source_id = 42").fetchone() == (
+                "legacy active",
+            )
+            assert connection.execute("""
+                SELECT indexdef FROM pg_indexes WHERE schemaname = %s AND indexname = 'knowledge_chunk_trgm_idx'
+            """, (schema,)).fetchone()[0].endswith(
+                "USING gin (chunk_text public.gin_trgm_ops) WHERE (cleared_at IS NULL)"
+            )
+            with pytest.raises(CheckViolation):
+                connection.execute("INSERT INTO knowledge_space_pointer (id) VALUES (2)")
+        finally:
+            connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+
+
+def test_hybrid_exact_tokens_chinese_trigrams_and_rrf(isolated_store) -> None:
+    async def scenario() -> None:
+        space = ModelRouting.embedding_space(CANDIDATE)
+        async with isolated_store() as store:
+            for source_id, body, vector in [
+                (51, "# 向量单路\n\n相似问答", [1, 0]),
+                (52, "切块, 缓存, 鉴权, 重试, V23, /internal/v1/knowledge, 403, pgvector, snake_case", [0, 1]),
+                (53, "V230 /internal/v1/knowledges 4030 snake_caser", [0, 1]),
+                (54, "V23 试验", [3, 4]),
+                (55, "向量单路", [1, 0, 0]),
+            ]:
+                vector_space = replace(space, dimensions=len(vector))
+                prepared = [PreparedChunk(Chunk(0, body), vector_space.vector(vector))]
+                await apply_online(store, claim(1, source_id=source_id), space, prepared)
+            query = EmbeddingResult(space.vector([1, 0]), space)
+            for term in ("切块", "缓存", "鉴权", "重试", "V23", "/internal/v1/knowledge", "403",
+                         "pgvector", "snake_case", "pgvecto"):
+                hits = await store.retrieve(query=query, question=term)
+                assert {item.source.source_id for item in hits} >= {51, 52}
+                assert hits[0].source.source_id == (54 if term == "V23" else 51)
+            # 非完全匹配也可能进入模糊召回；精确路径和错误码必须排在近似项之前。
+            hits = await store.retrieve(query=query, question="/internal/v1/knowledge 403 snake_case")
+            ranks = [item.source.source_id for item in hits]
+            assert 53 not in ranks or ranks.index(52) < ranks.index(53)
+            assert 55 not in ranks
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+def test_evidence_budget_diversity_and_overlap() -> None:
+    def candidates(source_id: int, n: int, size: int = 850) -> list[VerifiedEvidence]:
+        source = SourceVersion(source_type=1, source_id=source_id, change_seq=1)
+        shared = "重复的段尾按字符数去重。" * 6
+        return [
+            VerifiedEvidence(
+                Evidence(source, index, "# 根 > ## 当前章节\n\n"
+                         + (shared if index else "") + chr(65 + index) * size + shared),
+                "已授权", f"doc-{source_id}",
+            )
+            for index in range(n)
+        ]
+
+    one = assemble_evidence(candidates(1, 8, 680))
+    assert len(one) == 6
+    assert sum(len(item.evidence.text) for item in one) <= EVIDENCE_BUDGET
+    assert one[1].evidence.text.startswith("B")
+    assert one[1].evidence.text.count("重复的段尾") == 6
+    multiple = assemble_evidence(candidates(1, 6, 600) + candidates(2, 4, 600))
+    assert [item.evidence.source.source_id for item in multiple] == [1, 1, 1, 2, 2, 2]
+    big = assemble_evidence(candidates(1, 10, 1000))
+    assert 4 <= len(big) < 6 and sum(len(item.evidence.text) for item in big) <= 5500
+
+
+def test_cutover_retires_document_withdrawn_after_offline_rebuild(isolated_store) -> None:
+    async def scenario() -> None:
+        online = ModelRouting.embedding_space(CANDIDATE)
+        target = ModelRouting.embedding_space(CANDIDATE, STRUCTURED_PREPROCESS_VERSION)
+        withdrawn = claim(1, source_id=42)
+        retained = claim(1, source_id=43)
+
+        async def current_versions() -> list[SourceVersion]:
+            return [retained]
+
+        async with isolated_store() as store:
+            for source in (withdrawn, retained):
+                await apply_online(store, source, online, [PreparedChunk(Chunk(0, "v1"), online.vector([1, 0]))])
+                await store.apply(source, target, [PreparedChunk(Chunk(0, "v2"), target.vector([1, 0]))], offline=True)
+            await apply_online(store, claim(2, action=2, source_id=42))
+
+            await store.cutover(target, current_versions)
+            assert (await store.pointer()).space_key == target.space_key
+            async with store.engine.connect() as connection:
+                rows = (await connection.execute(text("""
+                    SELECT state.space_key, state.is_active, state.chunk_count,
+                           chunk.chunk_text, chunk.embedding IS NULL, chunk.cleared_at IS NOT NULL
+                    FROM knowledge_source_state state
+                    JOIN knowledge_chunk chunk USING (space_key, source_type, source_id)
+                    WHERE state.source_id = 42
+                """))).all()
+            assert {tuple(row) for row in rows} == {
+                (online.space_key, False, 0, "v1", False, False),
+                (target.space_key, False, 0, None, True, True),
+            }
+            _, indexed = await store.indexed_snapshot()
+            assert {(space, source.source_id) for space, source in indexed} == {
+                (online.space_key, 43), (target.space_key, 43),
+            }
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+@pytest.mark.parametrize("offline_sequence", [1, 3], ids=["older-offline", "newer-offline"])
+def test_purge_updates_cross_space_state_and_preserves_newer_versions(isolated_store, offline_sequence: int) -> None:
+    async def scenario() -> None:
+        online = ModelRouting.embedding_space(CANDIDATE)
+        offline = ModelRouting.embedding_space(CANDIDATE, STRUCTURED_PREPROCESS_VERSION)
+        async with isolated_store() as store:
+            await apply_online(store, claim(1), online, [PreparedChunk(Chunk(0, "v1"), online.vector([1, 0]))])
+            await store.apply(
+                claim(offline_sequence), offline, [PreparedChunk(Chunk(0, "v2"), offline.vector([1, 0]))],
+                offline=True,
+            )
+            await apply_online(store, claim(2, action=3))
+            await apply_online(store, claim(2, action=3))
+            async with store.engine.connect() as connection:
+                rows = (await connection.execute(text("""
+                    SELECT state.space_key, state.change_seq, state.is_active, state.chunk_count,
+                           chunk.chunk_text, chunk.embedding IS NULL, chunk.cleared_at IS NOT NULL
+                    FROM knowledge_source_state state
+                    JOIN knowledge_chunk chunk USING (space_key, source_type, source_id)
+                    WHERE state.source_id = 42
+                """))).all()
+            expected_offline = ((offline.space_key, 1, False, 0, None, True, True) if offline_sequence == 1
+                                else (offline.space_key, 3, True, 1, "v2", False, False))
+            assert {tuple(row) for row in rows} == {
+                (online.space_key, 2, False, 0, None, True, True), expected_offline,
+            }
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+def test_rebuild_cutover_rollback_incremental_sync_and_purge(isolated_store) -> None:
+    async def scenario() -> None:
+        v1 = ModelRouting.embedding_space(CANDIDATE)
+        v2 = ModelRouting.embedding_space(CANDIDATE, STRUCTURED_PREPROCESS_VERSION)
+        versions = [SourceVersion(source_type=1, source_id=42, change_seq=1)]
+        projection = document("# 真正章\n\nV23 切块")
+        batches: list[list[str]] = []
+        rebuild_started = asyncio.Event()
+        allow_rebuild = asyncio.Event()
+
+        async def respond_to_embedding(request: httpx.Request) -> httpx.Response:
+            if json.loads(request.content)["input"] == ["# 真正章\n\nV23 切块"]:
+                rebuild_started.set()
+                await allow_rebuild.wait()
+            return embed_response(request, batches)
+
+        def java(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/rebuild/sources"):
+                return java_response([source.model_dump(mode="json") for source in versions])
+            if path.endswith("/rebuild/sources/42"):
+                assert int(request.url.params["changeSeq"]) == versions[0].change_seq
+                return java_response({"projectionHash": projection_hash(projection), "projection": projection})
+            assert path.endswith("/auth/validate")
+            return java_response({"items": [
+                {**item, "authorized": True, "currentChangeSeq": versions[0].change_seq,
+                 "title": "已授权", "slug": "doc-42", "visibilityLevel": 1}
+                for item in json.loads(request.content)["items"]
+            ]})
+
+        async def candidates() -> list[Candidate]:
+            return [CANDIDATE]
+
+        async with isolated_store() as store, httpx.AsyncClient(
+            transport=httpx.MockTransport(java),
+        ) as java_http, httpx.AsyncClient(transport=httpx.MockTransport(respond_to_embedding)) as provider:
+            settings = Settings.model_validate({
+                "ai_database_url": "postgresql://unused@localhost/unused", "ai_server_token": TOKEN,
+            })
+            app = create_app(settings)
+            routing = ModelRouting(provider)
+            java_client = KnowledgeClient(java_http, "http://java", TOKEN)
+            rag = KnowledgeRag(store, java_client, candidates)
+            worker = KnowledgeWorker(java_client, store, routing, candidates, lambda: 0, threshold=4, poll_seconds=2)
+            app.state.knowledge_overview = KnowledgeOverviewReader(store, routing, candidates, java_client)
+            app.state.knowledge_maintenance = KnowledgeMaintenance(store, java_client, routing, candidates,
+                                                                  worker.yield_to_chat)
+            assert (await store.pointer()).space_key is None
+            await apply_online(store, claim(1, projection), v1, [
+                PreparedChunk(chunk, v1.vector([1, 0])) for chunk in legacy_chunks(42, projection)
+            ])
+
+            async def verify_active(expected: EmbeddingSpace, marker: str) -> None:
+                response = await client.get("/internal/v1/knowledge/vector-space", headers=headers)
+                overview = response.json()
+                assert response.status_code == 200 and overview["status"] == "AVAILABLE"
+                assert overview["configuredSpace"]["preprocessVersion"] == expected.preprocess_version
+                assert overview["activeSpace"]["fingerprint"] == expected.space_key.hex()
+                hits = await rag.evidence(routing, "V23 切块", None)
+                assert hits and hits[0].evidence.text.startswith(marker)
+
+            prefix = "/internal/v1/knowledge"
+            headers = {"Authorization": f"Bearer {TOKEN}"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ai") as client:
+                assert (await client.post(prefix + "/rebuild", json={})).status_code == 401
+                assert (await client.post(prefix + "/rebuild", headers={
+                    **headers, "Origin": "https://example.net",
+                }, json={})).status_code == 403
+                target = {"spaceKey": v2.space_key.hex()}
+                active = {"spaceKey": v1.space_key.hex()}
+                assert (await client.post(prefix + "/cutover", headers=headers, json=target)).status_code == 409
+                await verify_active(v1, "标题")
+                build = asyncio.create_task(client.post(prefix + "/rebuild", headers=headers, json={}))
+                try:
+                    await asyncio.wait_for(rebuild_started.wait(), 5)
+                    await verify_active(v1, "标题")
+                finally:
+                    allow_rebuild.set()
+                    built = await build
+                assert built.status_code == 200 and built.json()["documents"] == 1
+                assert built.json()["space"]["fingerprint"] == target["spaceKey"]
+                assert (await client.post(prefix + "/rebuild", headers=headers, json={})).status_code == 200
+                assert sum(batch == ["# 真正章\n\nV23 切块"] for batch in batches) == 1
+                await verify_active(v1, "标题")
+                assert (await client.post(prefix + "/purge-space", headers=headers, json=active)).status_code == 409
+                assert (await client.post(prefix + "/cutover", headers=headers, json=target)).status_code == 200
+                await verify_active(v2, "# 真正章")
+                assert (await client.post(prefix + "/cutover", headers=headers, json=active)).status_code == 200
+                await verify_active(v1, "标题")
+                assert (await client.post(prefix + "/cutover", headers=headers, json=target)).status_code == 200
+
+                projection["markdown"] = "# 修订章\n\nV23 切块"
+                versions[0] = versions[0].model_copy(update={"change_seq": 2})
+                assert await worker.apply(claim(2, projection)) == (1, v2.space_key)
+                await verify_active(v2, "# 修订章")
+                assert (await client.post(prefix + "/cutover", headers=headers, json=active)).status_code == 409
+
+                async with store.engine.begin() as connection:
+                    await connection.execute(text("""
+                        INSERT INTO knowledge_chunk
+                            (space_key, source_type, source_id, change_seq, ordinal, cleared_at)
+                        SELECT :key, 1, 999, 1, n, now() FROM generate_series(0, 501) n
+                    """), {"key": v1.space_key})
+                limits = []
+
+                def observe_batch(_, __, statement, params, ___, ____):
+                    if "WITH removed AS" in statement:
+                        limits.append(params["limit"])
+
+                event.listen(store.engine.sync_engine, "before_cursor_execute", observe_batch)
+                try:
+                    assert (await client.post(prefix + "/purge-space", headers=headers, json=target)).status_code == 409
+                    assert (await client.post(prefix + "/purge-space", headers=headers, json=active)).json() == {
+                        "deletedChunks": 504
+                    }
+                    assert limits == [500, 500, 500]
+                finally:
+                    event.remove(store.engine.sync_engine, "before_cursor_execute", observe_batch)
+                assert await indexed_keys(store) == {v2.space_key}
+                async with store.engine.connect() as connection:
+                    remaining = await connection.scalar(text("""
+                        SELECT count(*) FROM knowledge_source_state WHERE space_key = :key
+                    """), {"key": v1.space_key})
+                    assert remaining == 0
+                await verify_active(v2, "# 修订章")
 
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)

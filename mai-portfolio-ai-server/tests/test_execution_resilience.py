@@ -491,7 +491,7 @@ def test_startup_retry_readiness_recovers_and_keeps_knowledge_worker(
 def test_missing_migration_fails_explicitly() -> None:
     async def check() -> None:
         app = create_app(settings(ai_db_schema=f"missing_{uuid4().hex}"))
-        with pytest.raises(RuntimeError, match="migration 0015 is required"):
+        with pytest.raises(RuntimeError, match="migration 0016 is required"):
             async with app.router.lifespan_context(app):
                 pytest.fail("Schema without migrations became ready.")
 

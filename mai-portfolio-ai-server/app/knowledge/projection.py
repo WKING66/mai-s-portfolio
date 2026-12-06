@@ -1,18 +1,21 @@
-"""校验 Java 知识投影，按双方约定计算摘要并生成可复用的有序切块。"""
+"""校验 Java 投影并按指定的切块契约生成有序文本。"""
 
 import hashlib
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from app.knowledge.chunking import markdown_chunks
+from app.provider.embedding import (
+    LEGACY_PREPROCESS_VERSION,
+    STRUCTURED_PREPROCESS_VERSION,
+)
+
 
 class KnowledgeValidationError(ValueError):
     """投影、切块清单或已提交载荷不符合知识同步约定。"""
-
-
-class ContentHashCollision(KnowledgeValidationError):
-    """同一切块摘要对应不同正文，当前构建必须拒绝复用。"""
 
 
 class DocumentProjection(BaseModel):
@@ -56,18 +59,19 @@ def projection_hash(projection: dict[str, object]) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Chunk:
-    """单个有序切块，摘要覆盖包含标题前缀在内的正文。"""
+    """单个有序切块，文本包含文档标题或当前章节路径。"""
 
     ordinal: int
     text: str
-    content_hash: bytes
 
 
 CHUNK_CHARACTERS = 800
 TITLE_CHARACTERS = 200
 
 
-def projection_chunks(source_id: int, projection: dict[str, object]) -> list[Chunk]:
+def projection_chunks(
+    source_id: int, projection: dict[str, object], preprocess_version: str = STRUCTURED_PREPROCESS_VERSION,
+) -> list[Chunk]:
     """从文档投影生成从 0 编号的切块清单。
 
     投影的文档 ID 须匹配租约指向的 source_id。
@@ -84,19 +88,26 @@ def projection_chunks(source_id: int, projection: dict[str, object]) -> list[Chu
         document.summary, " · ".join(document.tags), document.markdown,
     ]))
 
-    # 2. 按段落独立切块，移动段落或修改其他段落时仍能复用原向量。
     title = document.title.strip()[:TITLE_CHARACTERS]
+    if preprocess_version == STRUCTURED_PREPROCESS_VERSION:
+        texts = list(markdown_chunks(content, title))
+    elif preprocess_version == LEGACY_PREPROCESS_VERSION:
+        texts = list(_legacy_chunks(content, title))
+    else:
+        raise KnowledgeValidationError("Unsupported knowledge preprocess version.")
+    if not texts and title:
+        texts.append(title)
+    if not texts or any("\0" in value for value in texts):
+        raise KnowledgeValidationError("Empty or invalid knowledge content.")
+    return [Chunk(ordinal, value) for ordinal, value in enumerate(texts)]
+
+
+def _legacy_chunks(content: str, title: str) -> Iterator[str]:
+    """在切流前及回切后继续生成存量空间的 v1 文本。"""
     paragraphs = content.replace("\r\n", "\n").replace("\r", "\n").split("\n\n")
-    texts = []
     for paragraph in paragraphs:
         paragraph = paragraph.strip()
         for offset in range(0, len(paragraph), CHUNK_CHARACTERS):
             piece = paragraph[offset:offset + CHUNK_CHARACTERS].strip()
             if piece:
-                texts.append(f"{title}\n\n{piece}" if title else piece)
-    if not texts and title:
-        texts.append(title)
-    if not texts or any("\0" in text for text in texts):
-        raise KnowledgeValidationError("Empty or invalid knowledge content.")
-    # 3. 对实际送去向量化的正文计算摘要，按当前段落顺序生成清单。
-    return [Chunk(i, text, hashlib.sha256(text.encode("utf-8")).digest()) for i, text in enumerate(texts)]
+                yield f"{title}\n\n{piece}" if title else piece
