@@ -78,14 +78,17 @@ describe('网站聊天流', () => {
     })
   })
 
-  it('发送和续订只转交允许的进度字段，忽略无效进度', async () => {
+  it('发送和续订只转交冻结契约允许的公开进度，严格校验并忽略无效进度', async () => {
     const frames = () =>
       stream(
         'event: prog',
-        'ress\ndata: {"phase":"queued","reasoning":"private"}\n\n',
+        'ress\ndata: {"kind":"queued","label":"正在排队等待","reasoning":"private"}\n\n',
+        'event: progress\ndata: {"kind":"thinking","label":"\\u200b正在思考问题\\n"}\n\n',
+        'event: progress\ndata: {"kind":"tool","label":"正在检索站内文章","toolName":"search_docs"}\n\n',
         'event: progress\ndata: {"phase":"preparing"}\n\n',
-        'event: progress\ndata: {"phase":"thinking"}\n\n',
-        'event: progress\ndata: {"phase":"searching"}\n\n',
+        'event: progress\ndata: {"kind":"tool","label":"正在思考问题"}\n\n',
+        'event: progress\ndata: {"kind":"searching","label":"正在检索站内文章"}\n\n',
+        'event: progress\ndata: {"kind":"thinking","label":"泄露内部思维链"}\n\n',
         'event: progress\ndata: invalid\n\n',
         `event: terminal\ndata: ${JSON.stringify(final)}\n\n`,
       )
@@ -99,12 +102,124 @@ describe('网站聊天流', () => {
     await api.submit('12', { requestId, question: '测试' }, receive, signal)
     await api.resume(executionId, receive, signal)
     const expected = [
-      { kind: 'progress', value: { phase: 'queued' } },
-      { kind: 'progress', value: { phase: 'preparing' } },
-      { kind: 'progress', value: { phase: 'thinking' } },
+      { kind: 'progress', value: { kind: 'queued', label: '正在排队等待' } },
+      { kind: 'progress', value: { kind: 'thinking', label: '正在思考问题' } },
+      { kind: 'progress', value: { kind: 'tool', label: '正在检索站内文章' } },
       { kind: 'terminal', value: { ...final, sources: [] } },
     ]
     expect(receive.mock.calls.map(([event]) => event)).toEqual([...expected, ...expected])
+  })
+
+  it('SSE 快照根字段与执行状态接口均严格解析 data.publicProgress，终态与非法载荷自动忽略', async () => {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        stream(
+          `event: snapshot\ndata: ${JSON.stringify({
+            ...receipt,
+            status: 'running',
+            text: '',
+            sources: [],
+            publicProgress: { kind: 'tool', label: '正在检索站内文章', internal: 'drop' },
+          })}\n\n`,
+          `event: snapshot\ndata: ${JSON.stringify({
+            ...receipt,
+            status: 'running',
+            text: '',
+            sources: [],
+            publicProgress: { kind: 'tool', label: '非法文案' },
+          })}\n\n`,
+          `event: terminal\ndata: ${JSON.stringify({
+            ...final,
+            publicProgress: { kind: 'thinking', label: '正在思考问题' },
+          })}\n\n`,
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 'OK',
+            data: {
+              ...receipt,
+              status: 'running',
+              text: '',
+              sources: [],
+              publicProgress: { kind: 'thinking', label: '正在思考问题' },
+            },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 'OK',
+            data: {
+              ...receipt,
+              status: 'running',
+              text: '',
+              sources: [],
+              publicProgress: { kind: 'unknown', label: '正在思考问题' },
+            },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 'OK',
+            data: {
+              ...final,
+              publicProgress: { kind: 'tool', label: '正在检索站内文章' },
+            },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        ),
+      )
+    vi.stubGlobal('fetch', fetcher)
+    const api = createAgentChatApi(() => 'csrf')
+    const received: unknown[] = []
+    await api.resume(executionId, (event) => received.push(event), new AbortController().signal)
+
+    expect(received).toEqual([
+      {
+        kind: 'snapshot',
+        value: {
+          ...receipt,
+          status: 'running',
+          text: '',
+          sources: [],
+          publicProgress: { kind: 'tool', label: '正在检索站内文章' },
+        },
+      },
+      {
+        kind: 'snapshot',
+        value: {
+          ...receipt,
+          status: 'running',
+          text: '',
+          sources: [],
+        },
+      },
+      {
+        kind: 'terminal',
+        value: {
+          ...final,
+          sources: [],
+        },
+      },
+    ])
+
+    const activeSnapshot = await api.execution(executionId)
+    expect(fetcher.mock.calls[1]?.[0]).toBe(`/api/agent/v1/executions/${executionId}`)
+    expect(activeSnapshot.publicProgress).toEqual({ kind: 'thinking', label: '正在思考问题' })
+
+    const invalidSnapshot = await api.execution(executionId)
+    expect(invalidSnapshot.publicProgress).toBeUndefined()
+
+    const terminalSnapshot = await api.execution(executionId)
+    expect(terminalSnapshot.publicProgress).toBeUndefined()
   })
 
   it('SSE 快照/终态与历史/停止接口规范化 sources 并在缺省时兜底空数组', async () => {

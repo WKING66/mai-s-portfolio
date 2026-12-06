@@ -1049,6 +1049,7 @@ describe('HomeAssistant 选区手柄刷新与独立 quote/source 提交', () => 
           registerDrawerHost: () => () => undefined,
         }),
         ASSISTANT_NETWORK_ERROR_MESSAGE: '网络异常，请稍后再试',
+        ASSISTANT_TIMEOUT_ERROR_MESSAGE: '等待回答超时，请稍后重试。',
         isActiveTurnStatus: (status: string) =>
           status === 'pending' || status === 'accepted' || status === 'running',
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
