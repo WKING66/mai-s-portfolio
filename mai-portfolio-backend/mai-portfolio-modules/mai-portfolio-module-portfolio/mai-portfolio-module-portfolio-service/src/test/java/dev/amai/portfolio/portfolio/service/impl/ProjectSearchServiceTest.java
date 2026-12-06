@@ -13,7 +13,7 @@ import org.junit.jupiter.api.Test;
 
 class ProjectSearchServiceTest {
     private final ProjectMapper mapper = mock(ProjectMapper.class);
-    private final ProjectServiceImpl service = new ProjectServiceImpl(mapper, null, null, null, null, null);
+    private final ProjectServiceImpl service = new ProjectServiceImpl(mapper, null, null, null, null, null, null);
 
     @Test
     void managePassesNormalizedKeywordStatusAndPaginationToDatabase() {

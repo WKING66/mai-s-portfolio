@@ -17,7 +17,6 @@ import dev.amai.portfolio.web.exception.ApiException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.time.Instant;
 import java.util.EnumMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -70,19 +69,18 @@ public class KnowledgeAdminService {
                 ? null : request.getKeyword().strip();
         Integer visibility = request.getVisibilityLevel() == null ? null : request.getVisibilityLevel().code();
         Integer publishStatus = request.getPublishStatus() == null ? null : request.getPublishStatus().code();
-        Instant now = Instant.now();
-        long total = knowledgeAdminMapper.countDocuments(keyword, visibility, publishStatus, request.getIndexStatus(), now);
+        long total = knowledgeAdminMapper.countDocuments(keyword, visibility, publishStatus, request.getIndexStatus());
         long offset = (long) (page - 1) * size;
         List<DocumentIndex> documents = offset < total
                 ? knowledgeAdminMapper.documents(
-                        keyword, visibility, publishStatus, request.getIndexStatus(), now, offset, size)
+                        keyword, visibility, publishStatus, request.getIndexStatus(), offset, size)
                 : List.of();
         return new PageVO<>(page, size, total, documents);
     }
 
     /** 读取博客属性表单使用的索引选项，已删除或未知的文档返回 404。 */
     public DocumentIndex document(long id) {
-        DocumentIndex documentIndex = knowledgeAdminMapper.document(id, Instant.now());
+        DocumentIndex documentIndex = knowledgeAdminMapper.document(id);
         if (documentIndex == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "文档不存在");
         }
@@ -121,7 +119,7 @@ public class KnowledgeAdminService {
         }
         // 2. 应用确有变化的权限及索引目标，与文档写登记一起提交。
         documentService.changePublication(id, null,
-                new DocumentPublicationOptions(visibility.code(), null, null, false));
+                new DocumentPublicationOptions(visibility.code(), null, false));
 
         // 3. 在同一文档锁内记录已接受的指令，防止成功后用同一标识提交另一等级。
         documentService.recordWrite(id, requestId, requestHash);

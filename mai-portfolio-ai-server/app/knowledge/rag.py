@@ -15,6 +15,7 @@ from app.provider.model_routing import Candidate, ModelRouting
 
 logger = logging.getLogger(__name__)
 QuestionRoute = Literal["direct", "semantic"]
+EVIDENCE_LIMIT = 6
 
 
 def route_question(question: str) -> QuestionRoute:
@@ -58,22 +59,30 @@ class VerifiedEvidence:
     slug: str | None
 
 
-async def validate_knowledge(client: KnowledgeClient, candidates: list[Evidence]) -> list[VerifiedEvidence]:
-    """批量核验本地候选的当前版本和权限，保持通过复核的原检索顺序。
+async def validate_knowledge(
+    client: KnowledgeClient, candidates: list[Evidence],
+) -> list[VerifiedEvidence]:
+    """按来源保留最高授权代，再按原距离顺序取前六个切块。
 
-    候选须落在 Java 批量授权上限内。缺失、重复、拒绝、版本过期或缺标题的结果均被丢弃，
+    缺失、重复、拒绝、版本过期或缺标题的结果均被丢弃。
     客户端异常向上抛出，由调用方丢弃本轮所有候选。
     """
     if not candidates:
         return []
-    sources = {item.source.key: item.source for item in candidates}
-    authorized = await authorized_versions(client, list(sources.values()))
+    authorized = await authorized_versions(client, [item.source for item in candidates])
+    newest: dict[tuple[int, int], int] = {}
+    for source_type, source_id, sequence in authorized:
+        key = (source_type, source_id)
+        newest[key] = max(sequence, newest.get(key, sequence))
     verified = []
     for item in candidates:
-        auth = authorized.get(item.source.key)
-        if auth is not None and auth.title is not None:
+        source = item.source
+        auth = authorized.get(source.key)
+        if auth is not None and auth.title is not None and source.change_seq == newest[source.key[:2]]:
             # L2 文档可供回答参考，但只有 Java 确认为 L1 的文档可展示链接。
             verified.append(VerifiedEvidence(item, auth.title, auth.slug if auth.visibility_level == 1 else None))
+            if len(verified) == EVIDENCE_LIMIT:
+                break
     return verified
 
 
@@ -88,7 +97,13 @@ async def authorized_versions(
         # 同一版本的重复响应视为歧义，即使其中一条明确许可也丢弃。
         if item.key in seen:
             authorized.pop(item.key, None)
-        elif item.key in requested and item.authorized and item.current_change_seq == item.change_seq and item.title:
+        elif (
+            item.key in requested
+            and item.authorized
+            and item.title
+            # 常规修订期间新版本尚未入库，旧生效版本仍可引用；更老的僵尸代际仍被拒绝。
+            and item.change_seq in (item.current_change_seq, item.ready_change_seq)
+        ):
             authorized[item.key] = item
         seen.add(item.key)
     return authorized

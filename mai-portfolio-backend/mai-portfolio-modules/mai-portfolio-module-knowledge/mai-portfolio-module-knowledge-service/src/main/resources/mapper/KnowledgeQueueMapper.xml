@@ -8,7 +8,7 @@
                 typeHandler="org.apache.ibatis.type.ObjectTypeHandler"/>
     </resultMap>
     <sql id="columns">
-        id, source_type, source_id, change_seq, projection_hash, action, build_mode, status,
+        id, source_type, source_id, change_seq, ready_change_seq, projection_hash, action, status,
         due_at, lease_token, lease_until, attempt_count, last_error, updated_at
     </sql>
     <select id="lockSource" resultMap="queueRow" useCache="false">
@@ -23,23 +23,27 @@
         WHERE status = 1 AND lease_until &lt;= #{now} AND source_type = #{type}
         ORDER BY lease_until, id LIMIT 128 FOR UPDATE SKIP LOCKED
     </select>
+    <!-- 尝试次数不再限制领取，瞬时故障可长冷却后继续重试直至自愈。 -->
     <select id="due" resultMap="queueRow" useCache="false">
         SELECT <include refid="columns"/> FROM knowledge_source_sync_queue
-        WHERE status IN (0, 2) AND due_at &lt;= #{now} AND attempt_count &lt; 5 AND source_type = #{type}
+        WHERE status IN (0, 2) AND due_at &lt;= #{now} AND source_type = #{type}
         ORDER BY due_at, source_type, source_id LIMIT #{limit} FOR UPDATE SKIP LOCKED
     </select>
+    <!-- 新目标沿用既有生效版本；撤回或清除必须同时作废生效版本，保证检索立即拒绝。 -->
     <insert id="register">
         INSERT INTO knowledge_source_sync_queue
-            (source_type, source_id, change_seq, projection_hash, action, build_mode, status, due_at)
+            (source_type, source_id, change_seq, projection_hash, action, status, due_at)
         VALUES
             (#{target.sourceType}, #{target.sourceId}, 1, #{target.projectionHash,jdbcType=BINARY},
-             #{target.action}, #{target.buildMode}, 0, #{target.dueAt})
+             #{target.action}, 0, #{target.dueAt})
         ON CONFLICT (source_type, source_id)
         <choose>
             <when test="insertOnly">DO NOTHING</when>
             <otherwise>
                 DO UPDATE SET change_seq = knowledge_source_sync_queue.change_seq + 1,
-                    projection_hash = EXCLUDED.projection_hash, action = EXCLUDED.action, build_mode = EXCLUDED.build_mode,
+                    projection_hash = EXCLUDED.projection_hash, action = EXCLUDED.action,
+                    ready_change_seq = CASE WHEN EXCLUDED.action = 1
+                        THEN knowledge_source_sync_queue.ready_change_seq ELSE NULL END,
                     status = 0, due_at = EXCLUDED.due_at, lease_token = NULL, lease_until = NULL,
                     attempt_count = 0, last_error = NULL, updated_at = now()
             </otherwise>

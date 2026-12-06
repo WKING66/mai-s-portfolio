@@ -57,7 +57,6 @@ function sampleDoc(overrides: Partial<KnowledgeDocumentIndex> = {}): KnowledgeDo
     hasPublished: true,
     visibilityLevel: 'L1',
     aiIndexEnabled: true,
-    indexBuildMode: 'IMMEDIATE',
     indexStatus: 'SYNCED',
     failureReason: null,
     updatedAt: '2026-12-01T10:00:00Z',

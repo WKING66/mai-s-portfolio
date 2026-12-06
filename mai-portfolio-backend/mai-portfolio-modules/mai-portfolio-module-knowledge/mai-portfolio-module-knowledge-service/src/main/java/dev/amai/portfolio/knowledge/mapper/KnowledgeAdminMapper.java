@@ -5,7 +5,6 @@ import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.DocumentIndex;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.FailedCleanup;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.IndexStatus;
 import dev.amai.portfolio.knowledge.entity.vo.KnowledgeAdminView.QueueCount;
-import java.time.Instant;
 import java.util.List;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -20,21 +19,20 @@ public interface KnowledgeAdminMapper {
      * @param visibility 可见等级编码，空值不限
      * @param publishStatus 文档发布状态编码，空值不限
      * @param status 展示状态，空值不限
-     * @param now 判断离峰作业是否可领取的时刻
      * @param offset 跳过的匹配记录数
      * @param limit 返回条数
      * @return 按更新时间和 ID 倒序排列的页面
      */
     List<DocumentIndex> documents(@Param("keyword") String keyword, @Param("visibility") Integer visibility,
-            @Param("publishStatus") Integer publishStatus, @Param("status") IndexStatus status, @Param("now") Instant now,
+            @Param("publishStatus") Integer publishStatus, @Param("status") IndexStatus status,
             @Param("offset") long offset, @Param("limit") int limit);
 
     /** 统计同一列表过滤条件命中的文档数，分页范围不影响计数。 */
     long countDocuments(@Param("keyword") String keyword, @Param("visibility") Integer visibility,
-            @Param("publishStatus") Integer publishStatus, @Param("status") IndexStatus status, @Param("now") Instant now);
+            @Param("publishStatus") Integer publishStatus, @Param("status") IndexStatus status);
 
     /** 按文档 ID 读取一条索引属性，供博客属性表单读取，文档不存在时为空。 */
-    DocumentIndex document(@Param("id") long id, @Param("now") Instant now);
+    DocumentIndex document(@Param("id") long id);
 
     /** 统计全部文档、当前目标已同步的文档及 AI 被禁用的文档。 */
     DocumentCounts documentCounts();

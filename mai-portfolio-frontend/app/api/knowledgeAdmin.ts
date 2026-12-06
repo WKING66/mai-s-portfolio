@@ -14,15 +14,9 @@ export type KnowledgeVisibilityLevel = 'L1' | 'L2' | 'L3'
 /** 博客属性写入接口使用的可见等级数值编码（1=L1，2=L2，3=L3）。 */
 export type KnowledgeVisibilityCode = 1 | 2 | 3
 
-/** 同步构建调度模式：IMMEDIATE 立即入队，OFF_PEAK 离峰延迟处理。 */
-export type KnowledgeBuildMode = 'IMMEDIATE' | 'OFF_PEAK'
-
-/** 博客属性写入接口使用的构建时机数值编码（1=立即，2=离峰）。 */
-export type KnowledgeBuildModeCode = 1 | 2
-
 /** 管理端展示的文档索引状态，失败与排队状态均来自真实同步队列。 */
 export type KnowledgeIndexStatus =
-  'DISABLED' | 'NOT_QUEUED' | 'PENDING' | 'DEFERRED' | 'SYNCING' | 'RETRYING' | 'SYNCED' | 'FAILED'
+  'DISABLED' | 'NOT_QUEUED' | 'PENDING' | 'SYNCING' | 'RETRYING' | 'SYNCED' | 'FAILED'
 
 /** 同步队列记录的失败原因分类。 */
 export type KnowledgeFailureReason = 'TRANSPORT' | 'VENDOR' | 'PROJECTION' | 'LEASE_TIMEOUT'
@@ -98,7 +92,6 @@ export interface KnowledgeDocumentIndex {
   hasPublished?: boolean
   visibilityLevel: KnowledgeVisibilityLevel
   aiIndexEnabled: boolean
-  indexBuildMode: KnowledgeBuildMode
   indexStatus: KnowledgeIndexStatus
   failureReason: KnowledgeFailureReason | null
   updatedAt: string

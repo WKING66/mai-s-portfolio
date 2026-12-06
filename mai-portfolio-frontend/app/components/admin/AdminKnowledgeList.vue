@@ -127,7 +127,6 @@ function handleIndexStatusFilterChange(value: unknown) {
     value === 'DISABLED' ||
     value === 'NOT_QUEUED' ||
     value === 'PENDING' ||
-    value === 'DEFERRED' ||
     value === 'SYNCING' ||
     value === 'RETRYING' ||
     value === 'SYNCED' ||

@@ -5,6 +5,7 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetResourceData;
 import dev.amai.portfolio.asset.api.AssetType;
+import dev.amai.portfolio.common.event.PublicSiteCatalogChanged;
 import dev.amai.portfolio.portfolio.constant.PortfolioMessageConstants;
 import dev.amai.portfolio.portfolio.convert.SiteProfileConvert;
 import dev.amai.portfolio.portfolio.entity.domain.SiteConfigDO;
@@ -25,6 +26,7 @@ import java.util.List;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -36,14 +38,17 @@ public class SiteProfileServiceImpl implements SiteProfileService {
     private final SiteConfigMapper siteConfigMapper;
     private final TaxonomyQueryService taxonomyQueryService;
     private final AssetQueryService assetQueryService;
+    private final ApplicationEventPublisher events;
 
     public SiteProfileServiceImpl(
             SiteConfigMapper siteConfigMapper,
             TaxonomyQueryService taxonomyQueryService,
-            AssetQueryService assetQueryService) {
+            AssetQueryService assetQueryService,
+            ApplicationEventPublisher events) {
         this.siteConfigMapper = siteConfigMapper;
         this.taxonomyQueryService = taxonomyQueryService;
         this.assetQueryService = assetQueryService;
+        this.events = events;
     }
 
     @Override
@@ -81,6 +86,8 @@ public class SiteProfileServiceImpl implements SiteProfileService {
         if (changed != 1) {
             throw new ApiException(ApiErrorCode.DATA_CONFLICT, WebMessageConstants.DATA_CONFLICT);
         }
+        // 4. 资料属于公开目录内容，提交后使目录快照失效。
+        events.publishEvent(new PublicSiteCatalogChanged());
         LOG.info("Site profile updated, profileId={}", existing.getId());
         return toVo(siteConfigMapper.selectById(existing.getId()));
     }

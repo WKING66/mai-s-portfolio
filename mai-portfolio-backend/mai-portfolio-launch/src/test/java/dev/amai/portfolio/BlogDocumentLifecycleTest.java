@@ -25,15 +25,24 @@ import dev.amai.portfolio.document.api.DocumentImportTaskService;
 import dev.amai.portfolio.document.api.DocumentKnowledgeSource;
 import dev.amai.portfolio.document.api.DocumentPublicationOptions;
 import dev.amai.portfolio.document.api.DocumentService;
+import dev.amai.portfolio.document.enums.ContentStage;
 import dev.amai.portfolio.document.enums.DocumentPublishStatus;
 import dev.amai.portfolio.document.enums.DocumentVisibilityLevel;
 import dev.amai.portfolio.document.enums.ResourceStatus;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncAction;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncError;
 import dev.amai.portfolio.knowledge.component.DocumentAuthSnapshot;
+import dev.amai.portfolio.knowledge.component.PublicSiteCatalogSnapshot;
 import dev.amai.portfolio.knowledge.exception.LeaseExpiredException;
 import dev.amai.portfolio.knowledge.mapper.KnowledgeQueueMapper;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
+import dev.amai.portfolio.portfolio.entity.request.ProjectRequest;
+import dev.amai.portfolio.portfolio.entity.request.ProjectVersionRequest;
+import dev.amai.portfolio.portfolio.entity.request.UpdateProfileRequest;
+import dev.amai.portfolio.portfolio.entity.vo.ProjectEditorVo;
+import dev.amai.portfolio.portfolio.entity.vo.SiteProfileVo;
+import dev.amai.portfolio.portfolio.service.ProjectService;
+import dev.amai.portfolio.portfolio.service.SiteProfileService;
 import dev.amai.portfolio.security.context.AccountContext;
 import dev.amai.portfolio.security.password.PasswordHasher;
 import jakarta.servlet.http.Cookie;
@@ -50,6 +59,7 @@ import dev.amai.portfolio.storage.*;
 import dev.amai.portfolio.system.api.*;
 import dev.amai.portfolio.system.enums.AccountStatus;
 import dev.amai.portfolio.system.enums.AccountType;
+import dev.amai.portfolio.system.service.TaxonomyBootstrapService;
 import dev.amai.portfolio.web.exception.*;
 
 import org.junit.jupiter.api.*;
@@ -111,6 +121,10 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     @Autowired javax.sql.DataSource dataSource;
     @Autowired KnowledgeSyncService sync;
     @Autowired DocumentAuthSnapshot authorization;
+    @Autowired PublicSiteCatalogSnapshot siteCatalog;
+    @Autowired ProjectService projectService;
+    @Autowired SiteProfileService siteProfileService;
+    @Autowired TaxonomyBootstrapService taxonomyBootstrapService;
     @Autowired DocumentKnowledgeSource documentKnowledgeSource;
     @Autowired BlogKnowledgeSource blogKnowledgeSource;
     @Autowired KnowledgeQueueMapper knowledgeQueueMapper;
@@ -414,7 +428,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     void visibilityRejectsNumbersAndStringifiedOrdinals() throws Exception {
         BlogVo draft = create("visibility-enum", "Restricted", "# Formal", false);
         BlogVo restricted = blogs.transition(draft.id(), new BlogRevisionRequest(draft.revision(),
-                requestId(), 3, true, null, null), BlogAction.PUBLISH);
+                requestId(), 3, true, null), BlogAction.PUBLISH);
         AdminSession owner = loginKnowledgeOwner();
 
         String path = "/api/v1/admin/knowledge/documents/{id}";
@@ -510,15 +524,15 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         BlogVo publicBlog = transition(create("filter-public", "Public", "# Formal", false), BlogAction.PUBLISH);
         BlogVo restrictedDraft = create("filter-restricted", "Restricted", "# Formal", false);
         BlogVo restrictedBlog = blogs.transition(restrictedDraft.id(), new BlogRevisionRequest(
-                restrictedDraft.revision(), requestId(), DocumentVisibilityLevel.L2.code(), true, null, null),
+                restrictedDraft.revision(), requestId(), DocumentVisibilityLevel.L2.code(), true, null),
                 BlogAction.PUBLISH);
         BlogVo disabledDraft = create("filter-disabled", "Index disabled", "# Formal", false);
         BlogVo disabledBlog = blogs.transition(disabledDraft.id(), new BlogRevisionRequest(
-                disabledDraft.revision(), requestId(), DocumentVisibilityLevel.L2.code(), false, null, null),
+                disabledDraft.revision(), requestId(), DocumentVisibilityLevel.L2.code(), false, null),
                 BlogAction.PUBLISH);
         BlogVo offlineDraft = create("filter-offline", "Offline", "# Formal", false);
         BlogVo offlineBlog = blogs.transition(offlineDraft.id(), new BlogRevisionRequest(
-                offlineDraft.revision(), requestId(), DocumentVisibilityLevel.L2.code(), true, null, null),
+                offlineDraft.revision(), requestId(), DocumentVisibilityLevel.L2.code(), true, null),
                 BlogAction.PUBLISH);
         offlineBlog = transition(offlineBlog, BlogAction.UNPUBLISH);
         AdminSession owner = loginKnowledgeOwner();
@@ -557,22 +571,21 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     }
 
     @Test
-    void blogPropertiesCanRescheduleAPendingBuildAndRequestPurgeWhenDisabled() {
+    void blogPropertiesCanRequestPurgeWhenIndexingIsDisabled() {
         BlogVo published = transition(create("knowledge-options", "Settings", "# Formal", false), BlogAction.PUBLISH);
         long id = documentId(published);
-        BlogVo rescheduled = blogs.saveProperties(published.id(), new BlogPropertiesRequest(published.revision(),
+        KnowledgeSyncService.Claim build = sync.claim(1).claims().getFirst();
+        sync.complete(build.queueId(), lease(build), 1);
+        assertThat(readySequence(id)).isEqualTo(1L);
+        blogs.saveProperties(published.id(), new BlogPropertiesRequest(published.revision(),
                 requestId(), published.title(), published.summary(), published.slug(), List.of(), false,
-                null, null, 2, null));
-        assertThat(rescheduled.revision()).isEqualTo(published.revision() + 1);
-        assertThat(sequence(id)).isEqualTo(1);
+                null, false, true));
+        // 关闭 AI 索引后同一写事务立即作废检索授权，并把任务升级为彻底清理。
+        assertThat(readySequence(id)).isNull();
         assertThat(jdbc.queryForObject("SELECT build_mode FROM knowledge_source_sync_queue WHERE source_id = ?",
-                Integer.class, id)).isEqualTo(2);
-        blogs.saveProperties(rescheduled.id(), new BlogPropertiesRequest(rescheduled.revision(),
-                requestId(), rescheduled.title(), rescheduled.summary(), rescheduled.slug(), List.of(), false,
-                null, false, null, true));
+                Integer.class, id)).isEqualTo(1);
         KnowledgeSyncService.Claim purge = sync.claim(1).claims().getFirst();
         assertThat(purge.action()).isEqualTo(KnowledgeSyncAction.PURGE.code());
-        assertThat(purge.buildMode()).isEqualTo(1);
         assertThat(decision(id, 1).authorized()).isFalse();
     }
 
@@ -786,28 +799,195 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThat(decision(id, 2).title()).isEqualTo("Second");
 
         BlogVo unpublishedBlog = blogs.transition(republishedBlog.id(), new BlogRevisionRequest(republishedBlog.revision(),
-                requestId(), null, null, 2, true), BlogAction.UNPUBLISH);
+                requestId(), null, null, true), BlogAction.UNPUBLISH);
         assertThat(publication(id)).isEqualTo(2);
         assertThat(decision(id, 2).authorized()).isFalse();
         KnowledgeSyncService.Claim withdrawalClaim = sync.claim(1).claims().getFirst();
         assertThat(withdrawalClaim.action()).isEqualTo(3);
-        assertThat(withdrawalClaim.buildMode()).isEqualTo(1);
         assertThat(withdrawalClaim.projection()).isNull();
 
         BlogVo restoredBlog = blogs.transition(unpublishedBlog.id(), new BlogRevisionRequest(unpublishedBlog.revision(),
-                requestId(), 2, true, null, null), BlogAction.RESTORE);
+                requestId(), 2, true, null), BlogAction.RESTORE);
         assertThat(blogs.list(new ContentListRequest("PUBLIC", 1, 12, null)).getItems()).isEmpty();
         assertThatThrownBy(() -> blogs.publicArticle("sync-state")).isInstanceOf(ApiException.class);
         assertThatThrownBy(() -> blogs.exportDocument(restoredBlog.id(), "PUBLIC")).isInstanceOf(ApiException.class);
         assertThat(decision(id, 4).authorized()).isTrue();
         assertThat(decision(id, 4).slug()).isNull();
+        KnowledgeSyncService.Claim restoredBuild = sync.claim(1).claims().getFirst();
+        sync.complete(restoredBuild.queueId(), lease(restoredBuild), 1);
+        assertThat(readySequence(id)).isEqualTo(4L);
         BlogVo privateBlog = blogs.saveProperties(restoredBlog.id(), new BlogPropertiesRequest(restoredBlog.revision(),
-                requestId(), "Second", "summary", "sync-state", List.of(), true, 3, true, null, null));
+                requestId(), "Second", "summary", "sync-state", List.of(), true, 3, true, null));
+        assertThat(readySequence(id)).isNull();
+        assertThat(decision(id, 4).authorized()).isFalse();
         assertThat(decision(id, 5).authorized()).isFalse();
         BlogVo unchangedPrivateBlog = blogs.saveProperties(privateBlog.id(), new BlogPropertiesRequest(privateBlog.revision(),
-                requestId(), "Second", "summary", "sync-state", List.of(), true, 3, true, null, null));
+                requestId(), "Second", "summary", "sync-state", List.of(), true, 3, true, null));
         assertThat(unchangedPrivateBlog.revision()).isEqualTo(privateBlog.revision());
         assertThat(sequence(id)).isEqualTo(5);
+    }
+
+    @Test
+    void revisionKeepsTheReadyVersionAuthorizedUntilTheNewBuildCompletes() throws Exception {
+        BlogVo publishedBlog = transition(create("sync-ready", "First", "# First", true), BlogAction.PUBLISH);
+        long id = documentId(publishedBlog);
+        KnowledgeSyncService.Claim firstBuild = sync.claim(1).claims().getFirst();
+        sync.complete(firstBuild.queueId(), lease(firstBuild), 2);
+        assertThat(readySequence(id)).isEqualTo(1L);
+        assertThat(decision(id, 1).authorized()).isTrue();
+
+        BlogVo republishedBlog = transition(edit(publishedBlog, "sync-ready", "Second", "# Second", true),
+                BlogAction.PUBLISH);
+        assertThat(sequence(id)).isEqualTo(2);
+        // 常规修订期间新向量尚未入库，旧生效版本继续可引用，改文不再出现检索空窗。
+        assertThat(readySequence(id)).isEqualTo(1L);
+        assertThat(decision(id, 1).authorized()).isTrue();
+        // 授权沿用旧向量代际，标题仍取当前正式正文元数据，避免访客看到过期标题。
+        assertThat(decision(id, 1).title()).isEqualTo("Second");
+        assertThat(decision(id, 2).authorized()).isTrue();
+
+        KnowledgeSyncService.Claim secondBuild = sync.claim(1).claims().getFirst();
+        sync.complete(secondBuild.queueId(), lease(secondBuild), 2);
+        // 构建完成即原子切换：旧版本立即失效，新版本立即生效。
+        assertThat(readySequence(id)).isEqualTo(2L);
+        assertThat(decision(id, 1).authorized()).isFalse();
+        assertThat(decision(id, 2).authorized()).isTrue();
+        assertThat(decision(id, 2).title()).isEqualTo("Second");
+
+        BlogVo third = transition(edit(republishedBlog, "sync-ready", "Third", "# Third", true), BlogAction.PUBLISH);
+        KnowledgeSyncService.Claim thirdBuild = sync.claim(1).claims().getFirst();
+        sync.complete(thirdBuild.queueId(), lease(thirdBuild), 2);
+        BlogVo fourth = transition(edit(third, "sync-ready", "Fourth", "# Fourth", true), BlogAction.PUBLISH);
+        assertThat(readySequence(id)).isEqualTo(3L);
+        assertThat(sequence(id)).isEqualTo(4L);
+        mvc.perform(post("/internal/v1/knowledge/auth/validate")
+                        .header("Authorization", "Bearer integration-knowledge-token")
+                        .contentType("application/json")
+                        .content("""
+                                {"items":[
+                                  {"sourceType":1,"sourceId":%1$d,"changeSeq":1},
+                                  {"sourceType":1,"sourceId":%1$d,"changeSeq":2},
+                                  {"sourceType":1,"sourceId":%1$d,"changeSeq":3},
+                                  {"sourceType":1,"sourceId":%1$d,"changeSeq":4}
+                                ]}
+                                """.formatted(id)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].authorized").value(false))
+                .andExpect(jsonPath("$.data.items[1].authorized").value(false))
+                .andExpect(jsonPath("$.data.items[2].authorized").value(true))
+                .andExpect(jsonPath("$.data.items[3].authorized").value(true));
+        // 下架在同一写事务内作废生效版本，检索立即拒绝，不留下泄露窗口。
+        blogs.transition(fourth.id(), new BlogRevisionRequest(fourth.revision(),
+                requestId(), null, null, true), BlogAction.UNPUBLISH);
+        assertThat(readySequence(id)).isNull();
+        assertThat(decision(id, 3).authorized()).isFalse();
+        assertThat(decision(id, 4).authorized()).isFalse();
+        assertThat(jdbc.queryForObject(
+                "SELECT action FROM knowledge_source_sync_queue WHERE source_type=1 AND source_id=?",
+                Integer.class, id)).isEqualTo(KnowledgeSyncAction.PURGE.code());
+    }
+
+    @Test
+    void siteCatalogServesOnlyCroppedPublicContentToInternalCallers() throws Exception {
+        seedCatalogProfile();
+        transition(create("catalog-public", "Catalog Public", "# Body", false), BlogAction.PUBLISH);
+        BlogVo linkDraft = create("catalog-link", "Catalog Link Only", "# Body", false);
+        BlogVo linkBlog = blogs.transition(linkDraft.id(), new BlogRevisionRequest(linkDraft.revision(), requestId(),
+                DocumentVisibilityLevel.L2.code(), true, null), BlogAction.PUBLISH);
+        BlogVo privateDraft = create("catalog-private", "Catalog Private", "# Body", false);
+        blogs.transition(privateDraft.id(), new BlogRevisionRequest(privateDraft.revision(), requestId(),
+                DocumentVisibilityLevel.L3.code(), true, null), BlogAction.PUBLISH);
+        create("catalog-draft", "Catalog Draft", "# Body", false);
+        BlogVo disabledDraft = create("catalog-disabled", "Catalog Disabled", "# Body", false);
+        blogs.transition(disabledDraft.id(), new BlogRevisionRequest(disabledDraft.revision(), requestId(),
+                DocumentVisibilityLevel.L1.code(), false, null), BlogAction.PUBLISH);
+        assertThat(decision(documentId(linkBlog), 1).authorized()).isTrue();
+
+        String path = "/internal/v1/knowledge/site-catalog";
+        mvc.perform(get(path))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string("WWW-Authenticate", "Bearer"));
+        mvc.perform(get(path).header("Authorization", "Bearer wrong-token"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get(path).header("Authorization", "Bearer integration-knowledge-token")
+                        .header("Origin", "https://visitor.example"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+        byte[] body = mvc.perform(get(path).header("Authorization", "Bearer integration-knowledge-token"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("OK"))
+                .andReturn().getResponse().getContentAsByteArray();
+        JsonNode catalog = json.readTree(body).at("/data");
+        // L1 可索引标题在列；L2、L3、草稿和禁索引标题都不得出现。
+        assertThat(catalog.at("/blogs").values())
+                .extracting(row -> row.required("title").stringValue())
+                .containsExactly("Catalog Public");
+        assertThat(catalog.at("/blogs/0/tags").isArray()).isTrue();
+        assertThat(catalog.at("/profile/displayName").stringValue()).isEqualTo("公开站长");
+        assertThat(catalog.at("/projects").isArray()).isTrue();
+        assertThat(body).asString(StandardCharsets.UTF_8).doesNotContain("Catalog Link Only", "Catalog Private",
+                "Catalog Draft", "Catalog Disabled", "# Body", "markdown");
+    }
+
+    @Test
+    void catalogInvalidatesWhenDocumentServiceTakesLegacyArticleOfflineWithoutAQueueRow() {
+        seedCatalogProfile();
+        BlogVo legacyDraft = create("catalog-legacy", "Legacy article", "# Body", false);
+        long id = documentId(legacyDraft);
+        // 模拟 V20 回填的正式文章：公开状态和正文已存在，还没有知识同步任务。
+        jdbc.update("UPDATE document SET publish_status = 1 WHERE id = ?", id);
+        jdbc.update("UPDATE document_content SET stage = ? WHERE document_id = ?", ContentStage.PUBLISHED.code(), id);
+        assertThat(sequence(id)).isNull();
+        assertThat(siteCatalog.catalog().blogs()).extracting(PublicSiteCatalogSnapshot.BlogEntry::title)
+                .containsExactly("Legacy article");
+
+        new TransactionTemplate(transactions).executeWithoutResult(status ->
+                documents.changePublication(id, DocumentPublishStatus.OFFLINE,
+                        new DocumentPublicationOptions(null, null, false)));
+
+        assertThat(sequence(id)).isNull();
+        assertThat(siteCatalog.catalog().blogs()).isEmpty();
+    }
+
+    @Test
+    void catalogInvalidatesWhenProjectIsPublishedAndTakenOffline() {
+        seedCatalogProfile();
+        taxonomyBootstrapService.initialize();
+        long tagId = jdbc.queryForObject("SELECT id FROM tag WHERE slug = 'tech-java'", Long.class);
+        String suffix = UUID.randomUUID().toString();
+        String title = "Catalog Project " + suffix;
+        ProjectEditorVo draft = projectService.create(new ProjectRequest(null, "catalog-" + suffix,
+                title, "项目摘要", "本人贡献", null, null, List.of(tagId), List.of(), false, 0, null));
+        assertThat(siteCatalog.catalog().projects()).extracting(PublicSiteCatalogSnapshot.ProjectEntry::title)
+                .doesNotContain(title);
+
+        ProjectEditorVo published = projectService.publish(draft.id(), new ProjectVersionRequest(draft.version()));
+        assertThat(siteCatalog.catalog().projects()).extracting(PublicSiteCatalogSnapshot.ProjectEntry::title)
+                .contains(title);
+
+        projectService.unpublish(published.id(), new ProjectVersionRequest(published.version()));
+        assertThat(siteCatalog.catalog().projects()).extracting(PublicSiteCatalogSnapshot.ProjectEntry::title)
+                .doesNotContain(title);
+    }
+
+    @Test
+    void catalogInvalidatesWhenSiteProfileIsSaved() {
+        seedCatalogProfile();
+        assertThat(siteCatalog.catalog().profile().displayName()).isEqualTo("公开站长");
+        SiteProfileVo profile = siteProfileService.profile();
+        siteProfileService.updateProfile(new UpdateProfileRequest("更新后的站长", "新简介",
+                "站点介绍", null, null, profile.updatedAt()));
+        assertThat(siteCatalog.catalog().profile().displayName()).isEqualTo("更新后的站长");
+        assertThat(siteCatalog.catalog().profile().headline()).isEqualTo("新简介");
+    }
+
+    private void seedCatalogProfile() {
+        jdbc.update("INSERT INTO site_config(display_name, headline, intro, updated_at) VALUES (?,?,?,now())",
+                "公开站长", "一句话简介", "站点介绍");
+        // 表清理由测试直接执行，通过真实写入口使上一用例预热的目录失效。
+        SiteProfileVo profile = siteProfileService.profile();
+        siteProfileService.updateProfile(new UpdateProfileRequest(profile.displayName(), profile.headline(),
+                profile.intro(), null, null, profile.updatedAt()));
     }
 
     @Test
@@ -815,7 +995,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         BlogVo unindexedDraft = create("private-only", "Private", "# Private", false);
         long privateDocId = documentId(unindexedDraft);
         BlogVo publishedPrivateBlog = blogs.transition(unindexedDraft.id(), new BlogRevisionRequest(unindexedDraft.revision(),
-                requestId(), 3, true, null, null), BlogAction.PUBLISH);
+                requestId(), 3, true, null), BlogAction.PUBLISH);
         assertThat(sequence(privateDocId)).isNull();
         BlogVo unpublishedPrivateBlog = transition(publishedPrivateBlog, BlogAction.UNPUBLISH);
         assertThat(sequence(privateDocId)).isNull();
@@ -832,7 +1012,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                 Integer.class, normalDocId)).isEqualTo(2);
         // 已下架状态下调整 L2/AI 开关仍未授权，不应重复推进 withdraw 序号。
         BlogVo unchangedUnpublishedBlog = blogs.saveProperties(unpublishedPublicBlog.id(), new BlogPropertiesRequest(unpublishedPublicBlog.revision(),
-                requestId(), unpublishedPublicBlog.title(), unpublishedPublicBlog.summary(), "delete-purge", List.of(), false, 2, false, null, null));
+                requestId(), unpublishedPublicBlog.title(), unpublishedPublicBlog.summary(), "delete-purge", List.of(), false, 2, false, null));
         assertThat(sequence(normalDocId)).isEqualTo(2);
         blogs.delete(unchangedUnpublishedBlog.id(), new BlogRevisionRequest(unchangedUnpublishedBlog.revision(), requestId()));
         assertThat(sequence(normalDocId)).isEqualTo(3);
@@ -856,7 +1036,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
         new TransactionTemplate(transactions).executeWithoutResult(status ->
                 documents.changePublication(id, DocumentPublishStatus.UNPUBLISHED,
-                        new DocumentPublicationOptions(null, null, null, false)));
+                        new DocumentPublicationOptions(null, null, false)));
 
         assertThat(decision(id, 1).authorized()).isFalse();
         KnowledgeSyncService.Claim withdrawalClaim = sync.claim(1).claims().getFirst();
@@ -876,7 +1056,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThat(otherInstance.validate(original).getFirst().slug()).isEqualTo("separate-auth-instance");
 
         blogs.saveProperties(publishedBlog.id(), new BlogPropertiesRequest(publishedBlog.revision(), requestId(),
-                "Formal", null, "separate-auth-instance", List.of(), false, 2, true, null, null));
+                "Formal", null, "separate-auth-instance", List.of(), false, 2, true, null));
         assertThat(otherInstance.validate(original).getFirst().authorized()).isFalse();
         List<DocumentAuthSnapshot.Candidate> downgraded = List.of(new DocumentAuthSnapshot.Candidate(1, id, 2));
         DocumentAuthSnapshot.Decision background = otherInstance.validate(downgraded).getFirst();
@@ -885,7 +1065,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
         new TransactionTemplate(transactions).executeWithoutResult(status ->
                 documents.changePublication(id, DocumentPublishStatus.UNPUBLISHED,
-                        new DocumentPublicationOptions(null, null, null, false)));
+                        new DocumentPublicationOptions(null, null, false)));
         DocumentAuthSnapshot.Decision withdrawn = otherInstance.validate(downgraded).getFirst();
         assertThat(withdrawn.authorized()).isFalse();
         assertThat(withdrawn.slug()).isNull();
@@ -896,7 +1076,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         BlogVo publishedBlog = transition(create("reversible-purge", "Formal", "# Body", false), BlogAction.PUBLISH);
         long id = documentId(publishedBlog);
         BlogVo unpublishedBlog = blogs.transition(publishedBlog.id(), new BlogRevisionRequest(publishedBlog.revision(), requestId(),
-                null, null, null, true), BlogAction.UNPUBLISH);
+                null, null, true), BlogAction.UNPUBLISH);
         KnowledgeSyncService.Claim purgeClaim = sync.claim(1).claims().getFirst();
         assertThat(purgeClaim.action()).isEqualTo(KnowledgeSyncAction.PURGE.code());
         sync.complete(purgeClaim.queueId(), lease(purgeClaim), 0);
@@ -910,7 +1090,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThat(buildClaim.changeSeq()).isGreaterThan(purgeClaim.changeSeq());
 
         BlogVo unpublishedAgainBlog = blogs.transition(restoredBlog.id(), new BlogRevisionRequest(restoredBlog.revision(), requestId(),
-                null, null, null, true), BlogAction.UNPUBLISH);
+                null, null, true), BlogAction.UNPUBLISH);
         KnowledgeSyncService.Claim finalPurgeClaim = sync.claim(1).claims().getFirst();
         sync.complete(finalPurgeClaim.queueId(), lease(finalPurgeClaim), 0);
         blogs.delete(unpublishedAgainBlog.id(), new BlogRevisionRequest(unpublishedAgainBlog.revision(), requestId()));
@@ -970,7 +1150,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                     .mapToObj(level -> publicationExecutor.submit(() -> {
                         assertThat(publicationStart.await(10, TimeUnit.SECONDS)).isTrue();
                         publicationTransaction.executeWithoutResult(status -> documents.changePublication(id, null,
-                                new DocumentPublicationOptions(level, null, null, false)));
+                                new DocumentPublicationOptions(level, null, false)));
                         return level;
                     }))
                     .toList();
@@ -1030,9 +1210,44 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     }
 
     @Test
-    void expiredTokenIsRejectedAndFifthFailureIsTerminal() {
+    void v23MigratesReadyBuildsAndReleasesLegacyDeferredAndExhaustedTasks() {
+        String schema = "v23_" + UUID.randomUUID().toString().replace("-", "");
+        Flyway.configure().dataSource(dataSource).schemas(schema)
+                .locations("classpath:db/postgresql").target("22").load().migrate();
+        String queue = schema + ".knowledge_source_sync_queue";
+        jdbc.update("""
+                INSERT INTO %s (source_type, source_id, change_seq, projection_hash, action, build_mode,
+                    status, due_at, attempt_count, last_error)
+                VALUES
+                    (1, 1, 7, decode(repeat('a1', 32), 'hex'), 1, 1, 3, now(), 1, NULL),
+                    (1, 2, 1, decode(repeat('a1', 32), 'hex'), 1, 2, 0, now() + interval '1 day', 0, NULL),
+                    (1, 3, 1, decode(repeat('a1', 32), 'hex'), 1, 2, 2, now() + interval '1 day', 2, 1),
+                    (1, 4, 1, decode(repeat('a1', 32), 'hex'), 1, 1, 4, now() + interval '1 day', 5, 2),
+                    (1, 5, 1, decode(repeat('a1', 32), 'hex'), 1, 1, 4, now() + interval '1 day', 5, 3),
+                    (1, 6, 2, NULL, 2, 1, 3, now(), 1, NULL),
+                    (1, 7, 1, decode(repeat('a1', 32), 'hex'), 1, 1, 4, now() + interval '1 day', 5, NULL)
+                """.formatted(queue));
+
+        Flyway flyway = Flyway.configure().dataSource(dataSource).schemas(schema)
+                .locations("classpath:db/postgresql").load();
+        flyway.migrate();
+        flyway.validate();
+
+        assertThat(jdbc.queryForList("SELECT ready_change_seq FROM " + queue + " ORDER BY source_id", Long.class))
+                .containsExactly(7L, null, null, null, null, null, null);
+        assertThat(jdbc.queryForList("SELECT status FROM " + queue + " ORDER BY source_id", Integer.class))
+                .containsExactly(3, 0, 2, 2, 4, 3, 2);
+        assertThat(jdbc.queryForList("SELECT DISTINCT build_mode FROM " + queue, Integer.class)).containsExactly(1);
+        assertThat(jdbc.queryForList("SELECT source_id FROM " + queue + " WHERE due_at > now()", Long.class))
+                .containsExactly(5L);
+        assertThat(jdbc.update("UPDATE " + queue + " SET attempt_count = 8 WHERE source_id = 4")).isOne();
+        assertThatThrownBy(() -> jdbc.update("UPDATE " + queue + " SET attempt_count = -1 WHERE source_id = 4"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void expiredTokenIsRejectedAndTransientFailuresKeepRetryingAfterTheAttemptLimit() {
         BlogVo publishedBlog = transition(create("sync-leases", "Formal", "# Formal", true), BlogAction.PUBLISH);
-        long id = documentId(publishedBlog);
         KnowledgeSyncService.Claims initialBatch = sync.claim(1);
         KnowledgeSyncService.Claim initialClaim = initialBatch.claims().getFirst();
         assertThat(initialBatch.nextDueAt()).isEqualTo(initialClaim.leaseUntil());
@@ -1044,23 +1259,72 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThatThrownBy(() -> sync.complete(initialClaim.queueId(), expiredLease, null))
                 .isInstanceOfSatisfying(LeaseExpiredException.class, e -> assertThat(e.code()).isEqualTo(ApiErrorCode.LEASE_EXPIRED_OR_SUPERSEDED));
         assertThat(sync.claim(1).claims()).isEmpty();
-        for (int attempt = 2; attempt <= 5; attempt++) {
+        // 瞬时故障不再因尝试次数耗尽而终止；第 6 次失败仍排队，只是转入长冷却。
+        for (int attempt = 2; attempt <= 6; attempt++) {
             jdbc.update("UPDATE knowledge_source_sync_queue SET due_at = now() - interval '1 second' WHERE id = ?",
                     initialClaim.queueId());
             KnowledgeSyncService.Claim replacementClaim = sync.claim(1).claims().getFirst();
             assertThat(replacementClaim.attemptCount()).isEqualTo(attempt);
             assertThat(replacementClaim.leaseToken()).isNotEqualTo(initialClaim.leaseToken());
             assertThat(sync.fail(replacementClaim.queueId(), lease(replacementClaim), 1, false).status())
-                    .isEqualTo(attempt == 5 ? "terminal" : "retryScheduled");
+                    .isEqualTo("retryScheduled");
         }
-        assertThat(sync.claim(1).claims()).isEmpty();
-        assertThat(sync.retry(id).changeSeq()).isEqualTo(1);
-        KnowledgeSyncService.Claim retriedClaim = sync.claim(1).claims().getFirst();
-        assertThat(retriedClaim.attemptCount()).isEqualTo(1);
-        sync.complete(retriedClaim.queueId(), lease(retriedClaim), null);
+        assertThat(jdbc.queryForObject("SELECT attempt_count FROM knowledge_source_sync_queue WHERE id = ?",
+                Integer.class, initialClaim.queueId())).isEqualTo(6);
+        java.time.Duration cooldown = java.time.Duration.between(Instant.now(), jdbc.queryForObject(
+                "SELECT due_at FROM knowledge_source_sync_queue WHERE id = ?",
+                java.time.OffsetDateTime.class, initialClaim.queueId()).toInstant());
+        assertThat(cooldown).isBetween(java.time.Duration.ofMinutes(14), java.time.Duration.ofMinutes(21));
+        // 冷却到期后仍可正常领取，证明超过上限的尝试次数不会撞上检查约束或卡在终止态。
+        jdbc.update("UPDATE knowledge_source_sync_queue SET due_at = now() - interval '1 second' WHERE id = ?",
+                initialClaim.queueId());
+        KnowledgeSyncService.Claim selfHealedClaim = sync.claim(1).claims().getFirst();
+        assertThat(selfHealedClaim.attemptCount()).isEqualTo(7);
+        sync.complete(selfHealedClaim.queueId(), lease(selfHealedClaim), null);
         KnowledgeSyncService.Claims finalBatch = sync.claim(1);
         assertThat(finalBatch.claims()).isEmpty();
         assertThat(finalBatch.nextDueAt()).isNull();
+    }
+
+    @Test
+    void manualRetryImmediatelyRequeuesLongCooldown() throws Exception {
+        BlogVo published = transition(create("sync-retry-cooldown", "Formal", "# Formal", true), BlogAction.PUBLISH);
+        long id = documentId(published);
+        jdbc.update("UPDATE knowledge_source_sync_queue SET attempt_count = 4 WHERE source_id = ?", id);
+        KnowledgeSyncService.Claim claim = sync.claim(1).claims().getFirst();
+        KnowledgeSyncService.Failure failure = sync.fail(claim.queueId(), lease(claim), KnowledgeSyncError.VENDOR.code(), false);
+        assertThat(failure.attemptCount()).isEqualTo(5);
+        assertThat(failure.dueAt()).isAfter(Instant.now().plusSeconds(14 * 60));
+        assertThat(sync.claim(1).claims()).isEmpty();
+
+        mvc.perform(post("/internal/v1/knowledge/sync/retry")
+                        .header("Authorization", "Bearer integration-knowledge-token")
+                        .contentType("application/json")
+                        .content("""
+                                {"sourceType":1,"sourceId":%d}
+                                """.formatted(id)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value(0))
+                .andExpect(jsonPath("$.data.changeSeq").value(claim.changeSeq()));
+
+        KnowledgeSyncService.Claim retried = sync.claim(1).claims().getFirst();
+        assertThat(retried.attemptCount()).isOne();
+        assertThat(retried.changeSeq()).isEqualTo(claim.changeSeq());
+    }
+
+    @Test
+    void manualRetryResetsOneTerminalProjectionFailure() {
+        BlogVo publishedBlog = transition(create("sync-retry-terminal", "Formal", "# Formal", true), BlogAction.PUBLISH);
+        long id = documentId(publishedBlog);
+        KnowledgeSyncService.Claim claim = sync.claim(1).claims().getFirst();
+        assertThat(sync.fail(claim.queueId(), lease(claim), KnowledgeSyncError.PROJECTION.code(), false).status())
+                .isEqualTo("terminal");
+        assertThat(sync.claim(1).claims()).isEmpty();
+        // 投影失效属于必须终止的确定性失败，由站长明确重试后才重新排入队列。
+        assertThat(sync.retry(id).changeSeq()).isEqualTo(claim.changeSeq());
+        KnowledgeSyncService.Claim retriedClaim = sync.claim(1).claims().getFirst();
+        assertThat(retriedClaim.attemptCount()).isEqualTo(1);
+        assertThat(sync.complete(retriedClaim.queueId(), lease(retriedClaim), null)).isFalse();
     }
 
     private KnowledgeSyncService.Lease lease(KnowledgeSyncService.Claim claim) {
@@ -1083,6 +1347,12 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     private Long sequence(long id) {
         return jdbc.query("SELECT change_seq FROM knowledge_source_sync_queue WHERE source_type=1 AND source_id=?",
                 (rows, index) -> rows.getLong(1), id).stream().findFirst().orElse(null);
+    }
+
+    private Long readySequence(long id) {
+        return jdbc.queryForObject(
+                "SELECT ready_change_seq FROM knowledge_source_sync_queue WHERE source_type=1 AND source_id=?",
+                Long.class, id);
     }
 
     @Test

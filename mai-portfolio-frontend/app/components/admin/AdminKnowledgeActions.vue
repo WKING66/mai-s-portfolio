@@ -24,6 +24,7 @@ const emit = defineEmits<{
 
 const docLabel = computed(() => props.doc.title || '未命名文档')
 const canRestore = computed(() => props.doc.status === 'OFFLINE' && Boolean(props.doc.hasPublished))
+const canRetry = computed(() => ['RETRYING', 'FAILED'].includes(props.doc.indexStatus))
 const deletionBlocker = computed(() => blogDeletionBlocker(props.doc))
 function targetKeyOf(doc: KnowledgeDocumentIndex): string {
   return `${doc.id}:${doc.blogId ?? 'none'}:${doc.revision}`
@@ -66,7 +67,7 @@ const removeBlogAction = computed(() =>
 <template>
   <div class="admin-row-actions">
     <UButton
-      v-if="doc.indexStatus === 'FAILED'"
+      v-if="canRetry"
       color="warning"
       variant="soft"
       size="sm"
@@ -142,6 +143,6 @@ const removeBlogAction = computed(() =>
         :action="removeBlogAction"
       />
     </template>
-    <span v-else-if="doc.indexStatus !== 'FAILED'" class="text-xs text-muted"> 非博客文档 </span>
+    <span v-else-if="!canRetry" class="text-xs text-muted"> 非博客文档 </span>
   </div>
 </template>

@@ -2,13 +2,13 @@ package dev.amai.portfolio.document.service.impl;
 
 import dev.amai.portfolio.document.api.DocumentPublicationOptions;
 import dev.amai.portfolio.document.enums.DocumentPublishStatus;
-import dev.amai.portfolio.knowledge.api.KnowledgeBuildMode;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncRegistrar;
 import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
 import static org.springframework.transaction.annotation.Isolation.REPEATABLE_READ;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.*;
+import dev.amai.portfolio.common.event.PublicSiteCatalogChanged;
 import dev.amai.portfolio.document.api.DocumentService;
 import dev.amai.portfolio.document.convert.DocumentConvert;
 import dev.amai.portfolio.document.entity.domain.*;
@@ -20,6 +20,7 @@ import dev.amai.portfolio.web.exception.*;
 import java.time.*;
 import java.util.*;
 import java.util.stream.Collectors;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -43,18 +44,22 @@ public class DocumentServiceImpl implements DocumentService {
 
     private final KnowledgeSyncRegistrar knowledgeSyncRegistrar;
 
+    private final ApplicationEventPublisher events;
+
     public DocumentServiceImpl(DocumentMapper documentMapper,
                                DocumentContentMapper documentContentMapper,
                                DocumentResourceMapper documentResourceMapper,
                                DocumentContentTagMapper documentContentTagMapper,
                                AssetQueryService assetQueryService,
-                               KnowledgeSyncRegistrar knowledgeSyncRegistrar) {
+                               KnowledgeSyncRegistrar knowledgeSyncRegistrar,
+                               ApplicationEventPublisher events) {
         this.documentMapper = documentMapper;
         this.documentContentMapper = documentContentMapper;
         this.documentResourceMapper = documentResourceMapper;
         this.documentContentTagMapper = documentContentTagMapper;
         this.assetQueryService = assetQueryService;
         this.knowledgeSyncRegistrar = knowledgeSyncRegistrar;
+        this.events = events;
     }
 
     /**
@@ -412,7 +417,7 @@ public class DocumentServiceImpl implements DocumentService {
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public void publish(long id) {
-        publish(id, new DocumentPublicationOptions(null, null, null, false));
+        publish(id, new DocumentPublicationOptions(null, null, false));
     }
 
     @Override
@@ -450,12 +455,11 @@ public class DocumentServiceImpl implements DocumentService {
                     .set(DocumentDO::getPublishStatus, published)
                     .set(DocumentDO::getVisibilityLevel, visibility)
                     .set(DocumentDO::getAiIndexEnabled, enabled));
+            events.publishEvent(new PublicSiteCatalogChanged());
         }
-        if (changed || options.purgeVectorPayload() || options.indexBuildMode() != null) {
-            KnowledgeBuildMode buildMode = options.indexBuildMode() == null ? null
-                    : options.indexBuildMode() == KnowledgeBuildMode.OFF_PEAK.code()
-                            ? KnowledgeBuildMode.OFF_PEAK : KnowledgeBuildMode.IMMEDIATE;
-            boolean queueChanged = knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id, buildMode,
+        // 常规修订只推进队列序号并保留既有生效版本，构建完成才切换新索引。
+        if (changed || options.purgeVectorPayload()) {
+            boolean queueChanged = knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id,
                     options.purgeVectorPayload(), changed);
             return changed || queueChanged;
         }
@@ -515,7 +519,8 @@ public class DocumentServiceImpl implements DocumentService {
             removeContent(content.getId());
         }
         documentMapper.deleteById(id);
-        knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id, KnowledgeBuildMode.IMMEDIATE, true, false);
+        events.publishEvent(new PublicSiteCatalogChanged());
+        knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id, true, false);
     }
 
     private void removeContent(long contentId) {

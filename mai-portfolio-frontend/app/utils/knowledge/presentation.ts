@@ -1,6 +1,4 @@
 import type {
-  KnowledgeBuildMode,
-  KnowledgeBuildModeCode,
   KnowledgeDocumentStatus,
   KnowledgeFailureReason,
   KnowledgeIndexStatus,
@@ -28,13 +26,6 @@ export interface KnowledgeVisibilityOption {
   shortLabel: string
   tag: string
   color: KnowledgeBadgeColor
-  description: string
-}
-
-export interface KnowledgeBuildModeOption {
-  mode: KnowledgeBuildMode
-  code: KnowledgeBuildModeCode
-  label: string
   description: string
 }
 
@@ -69,22 +60,6 @@ export const KNOWLEDGE_VISIBILITY_OPTIONS: readonly KnowledgeVisibilityOption[] 
   },
 ] as const
 
-/** 单次构建时机选项，与后端 1=立即 / 2=离峰 编码对齐。 */
-export const KNOWLEDGE_BUILD_MODE_OPTIONS: readonly KnowledgeBuildModeOption[] = [
-  {
-    mode: 'IMMEDIATE',
-    code: 1,
-    label: '立即更新',
-    description: '本次保存后立即登记或调整同步队列，尽快进入可检索状态。',
-  },
-  {
-    mode: 'OFF_PEAK',
-    code: 2,
-    label: '离峰延迟更新',
-    description: '本次排入离峰时段统一处理，适合仍在频繁修订的文章。',
-  },
-] as const
-
 /** 列表筛选：文档发布状态下拉项。 */
 export const KNOWLEDGE_PUBLISH_STATUS_FILTERS: readonly {
   label: string
@@ -115,7 +90,6 @@ export const KNOWLEDGE_INDEX_STATUS_FILTERS: readonly {
   { label: '全部索引状态', value: 'ALL' },
   { label: '已同步', value: 'SYNCED' },
   { label: '待同步', value: 'PENDING' },
-  { label: '离峰排队', value: 'DEFERRED' },
   { label: '同步中', value: 'SYNCING' },
   { label: '自动重试中', value: 'RETRYING' },
   { label: '同步失败', value: 'FAILED' },
@@ -130,7 +104,6 @@ export const KNOWLEDGE_INDEX_STATUS_META: Record<
 > = {
   SYNCED: { label: '已同步', color: 'success' },
   PENDING: { label: '待同步', color: 'info' },
-  DEFERRED: { label: '离峰排队', color: 'warning' },
   SYNCING: { label: '同步中', color: 'info' },
   RETRYING: { label: '自动重试中', color: 'warning' },
   FAILED: { label: '同步失败', color: 'error' },
@@ -281,16 +254,6 @@ export function visibilityCodeToLevel(code: KnowledgeVisibilityCode): KnowledgeV
   return 'L3'
 }
 
-/** 将构建调度枚举转换为博客属性提交所需的数值编码。 */
-export function buildModeToCode(mode: KnowledgeBuildMode): KnowledgeBuildModeCode {
-  return mode === 'OFF_PEAK' ? 2 : 1
-}
-
-/** 将博客属性调度数值编码转换为枚举。 */
-export function buildModeCodeToMode(code: KnowledgeBuildModeCode): KnowledgeBuildMode {
-  return code === 2 ? 'OFF_PEAK' : 'IMMEDIATE'
-}
-
 /** 按等级查找完整展示配置。 */
 export function visibilityOptionByLevel(
   level: KnowledgeVisibilityLevel,
@@ -368,10 +331,10 @@ export function canPurgeOnPropertiesSave(ctx: BlogKnowledgePolicyContext): boole
 }
 
 /**
- * 判断本次属性保存提交构建时机（立即/离峰）是否会真实登记或调整构建任务。
+ * 判断本次属性保存是否会真实推进索引同步。
  * 仅对已发布且本次具备索引资格、且发生策略变化或尚无/未领取任务的文档生效。
  */
-export function canScheduleBuildModeOnPropertiesSave(ctx: BlogKnowledgePolicyContext): boolean {
+export function canSyncOnPropertiesSave(ctx: BlogKnowledgePolicyContext): boolean {
   if (ctx.documentStatus !== undefined && ctx.documentStatus !== 'PUBLISHED') {
     return false
   }
@@ -391,15 +354,13 @@ export function canScheduleBuildModeOnPropertiesSave(ctx: BlogKnowledgePolicyCon
   return (
     ctx.indexStatus === 'NOT_QUEUED' ||
     ctx.indexStatus === 'DISABLED' ||
-    ctx.indexStatus === 'PENDING' ||
-    ctx.indexStatus === 'DEFERRED'
+    ctx.indexStatus === 'PENDING'
   )
 }
 
 export interface BlogKnowledgeEffectInput extends BlogKnowledgePolicyContext {
   visibilityLevel: KnowledgeVisibilityCode
   aiIndexEnabled: boolean
-  indexBuildMode: KnowledgeBuildModeCode
   purgeVectorPayload: boolean
 }
 
@@ -410,7 +371,6 @@ export interface BlogKnowledgeEffectSummary {
   scheduleText: string
   cleanupText: string
   canPurge: boolean
-  canScheduleBuildMode: boolean
 }
 
 /**
@@ -424,7 +384,7 @@ export function describeBlogKnowledgeEffect(
   const isOffline = input.documentStatus === 'OFFLINE'
   const isProhibited = input.visibilityLevel === 3 || !input.aiIndexEnabled
   const canPurge = canPurgeOnPropertiesSave(input)
-  const canScheduleBuildMode = canScheduleBuildModeOnPropertiesSave(input)
+  const canSync = canSyncOnPropertiesSave(input)
   const willPurgeNow = canPurge && input.purgeVectorPayload
 
   let citationText: string
@@ -459,19 +419,15 @@ export function describeBlogKnowledgeEffect(
   } else if (isOffline) {
     actionLabel = '已保存策略，恢复上架后生效'
     actionColor = 'neutral'
-    scheduleText = '恢复上架时可单独指定立即或离峰构建'
+    scheduleText = '恢复上架后立即登记构建任务'
   } else if (!isPublished) {
     actionLabel = '已保存策略，待发布生效'
     actionColor = 'neutral'
-    scheduleText = '发布草稿时可单独指定立即或离峰构建'
-  } else if (!canScheduleBuildMode) {
+    scheduleText = '发布草稿时立即登记构建任务'
+  } else if (!canSync) {
     actionLabel = '保持当前索引状态'
     actionColor = 'neutral'
     scheduleText = '本次仅保存文章属性，不重新触发同步队列'
-  } else if (input.indexBuildMode === 2) {
-    actionLabel = '排入离峰延迟同步'
-    actionColor = 'warning'
-    scheduleText = '本次保存按离峰时段排队构建'
   } else {
     actionLabel = '立即加入同步队列'
     actionColor = 'primary'
@@ -496,6 +452,5 @@ export function describeBlogKnowledgeEffect(
     scheduleText,
     cleanupText,
     canPurge,
-    canScheduleBuildMode,
   }
 }

@@ -2,7 +2,6 @@ package dev.amai.portfolio.knowledge.entity.vo;
 
 import dev.amai.portfolio.document.enums.DocumentPublishStatus;
 import dev.amai.portfolio.document.enums.DocumentVisibilityLevel;
-import dev.amai.portfolio.knowledge.api.KnowledgeBuildMode;
 import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncAction;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncError;
@@ -17,7 +16,7 @@ public final class KnowledgeAdminView {
 
     /** 当前索引目标的展示状态，失败与调度状态均来自同步队列。 */
     public enum IndexStatus {
-        DISABLED, NOT_QUEUED, PENDING, DEFERRED, SYNCING, RETRYING, SYNCED, FAILED
+        DISABLED, NOT_QUEUED, PENDING, SYNCING, RETRYING, SYNCED, FAILED
     }
 
     /**
@@ -49,8 +48,6 @@ public final class KnowledgeAdminView {
             DocumentVisibilityLevel visibilityLevel,
 
             boolean aiIndexEnabled,
-
-            KnowledgeBuildMode indexBuildMode,
 
             IndexStatus indexStatus,
 

@@ -82,7 +82,8 @@ class OpenApiContractTest extends AuthKeyTestSupport {
         JsonNode properties = spec.at("/components/schemas/BlogPropertiesRequest/properties");
         assertThat(properties.has("visibilityLevel")).isTrue();
         assertThat(properties.has("aiIndexEnabled")).isTrue();
-        assertThat(properties.has("indexBuildMode")).isTrue();
+        // 离峰调度已移除，博客属性不再暴露构建时机选项。
+        assertThat(properties.has("indexBuildMode")).isFalse();
         assertThat(properties.has("purgeVectorPayload")).isTrue();
     }
 
@@ -320,7 +321,8 @@ class OpenApiContractTest extends AuthKeyTestSupport {
                 prefix + "/auth/validate",
                 prefix + "/sync/retry",
                 prefix + "/sync/backfill",
-                prefix + "/sync/reconcile");
+                prefix + "/sync/reconcile",
+                prefix + "/site-catalog");
         JsonNode knowledgeBearerScheme = internalSpec.path("components").path("securitySchemes").path("knowledgeBearer");
         assertThat(knowledgeBearerScheme.path("scheme").asText()).isEqualTo("bearer");
         JsonNode claimOperation = internalPaths.path(prefix + "/sync/claims").path("post");
@@ -337,6 +339,10 @@ class OpenApiContractTest extends AuthKeyTestSupport {
         assertThat(responseRef(projectionOperation, "409")).isEqualTo("#/components/schemas/R");
         assertThat(responseRef(internalPaths.path(prefix + "/sync/retry").path("post"), "404"))
                 .isEqualTo("#/components/schemas/R");
+        JsonNode catalogOperation = internalPaths.path(prefix + "/site-catalog").path("get");
+        assertThat(responseRef(catalogOperation, "200")).isEqualTo("#/components/schemas/RCatalog");
+        // 公开目录拒绝浏览器直连，403 与 401 都必须出现在契约里。
+        assertThat(responseRef(catalogOperation, "403")).isEqualTo("#/components/schemas/R");
     }
 
     private JsonNode readSpec(String path) throws Exception {

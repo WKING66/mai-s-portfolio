@@ -47,12 +47,10 @@
         ),
         document_index AS (
             SELECT d.*,
-                   CASE WHEN q.build_mode = 2 THEN 'OFF_PEAK' ELSE 'IMMEDIATE' END AS index_build_mode,
                    CASE
                        WHEN q.status = 4 THEN 'FAILED'
                        WHEN q.status = 1 THEN 'SYNCING'
                        WHEN q.status = 2 THEN 'RETRYING'
-                       WHEN q.status = 0 AND q.build_mode = 2 AND q.due_at &gt; #{now} THEN 'DEFERRED'
                        WHEN q.status = 0 THEN 'PENDING'
                        WHEN NOT (<include refid="indexable"/>) THEN 'DISABLED'
                        WHEN q.action = 1 AND q.status = 3 THEN 'SYNCED'
@@ -86,7 +84,7 @@
                        WHERE c.document_id = document_index.id AND c.stage = #{publishedStage}) AS has_published,
                revision, slug,
                CASE visibility_level WHEN 1 THEN 'L1' WHEN 2 THEN 'L2' WHEN 3 THEN 'L3' END AS visibility_level,
-               ai_index_enabled, index_build_mode, index_status, failure_reason, index_updated_at AS updated_at
+               ai_index_enabled, index_status, failure_reason, index_updated_at AS updated_at
         FROM document_index
     </sql>
 

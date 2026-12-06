@@ -21,14 +21,14 @@ from sqlalchemy.exc import IntegrityError
 
 from app.config import Settings
 from app.knowledge import worker as worker_module
-from app.knowledge.client import Claim, KnowledgeClient
+from app.knowledge.client import Claim, KnowledgeClient, SourceVersion
 from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.projection import (
     KnowledgeValidationError,
     projection_chunks,
     projection_hash,
 )
-from app.knowledge.rag import KnowledgeRag, route_question
+from app.knowledge.rag import KnowledgeRag, route_question, validate_knowledge
 from app.knowledge.store import KnowledgeStore, PreparedChunk, StaleSequenceError
 from app.knowledge.worker import KnowledgeWorker
 from app.main import create_app
@@ -57,7 +57,7 @@ def claim(
 ) -> Claim:
     return Claim.model_validate({
         "queueId": seq, "sourceType": 1, "sourceId": source_id, "changeSeq": seq,
-        "action": action, "buildMode": 1, "leaseToken": str(uuid4()),
+        "action": action, "leaseToken": str(uuid4()),
         "leaseUntil": future_lease(), "attemptCount": 1,
         "projectionHash": projection_hash(projection) if projection is not None else None,
         "projection": projection,
@@ -454,7 +454,7 @@ def test_reuse_retention_revocation_and_collision(isolated_store) -> None:
                 assert (await session.execute(text("""
                     SELECT DISTINCT change_seq FROM knowledge_chunk
                     WHERE source_id=42 AND cleared_at IS NULL ORDER BY change_seq
-                """))).scalars().all() == [2, 3]
+                """))).scalars().all() == [3]
             await worker.handle(claim(4, action=2))
             async with store.engine.connect() as session:
                 assert (await session.execute(text("""
@@ -714,6 +714,124 @@ def test_retrieve_keeps_vectors_at_cosine_distance_threshold(isolated_store) -> 
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
 
+@pytest.mark.parametrize(("allowed", "response_order"), [
+    ({1}, (2, 1)), ({1, 2}, (2, 1)), ({1, 2}, (1, 2)),
+])
+def test_rag_selects_generation_before_top_six(
+    isolated_store, allowed: set[int], response_order: tuple[int, ...],
+) -> None:
+    async def scenario() -> None:
+        space = ModelRouting.embedding_space(CANDIDATE)
+
+        def java(request: httpx.Request) -> httpx.Response:
+            items = {item["changeSeq"]: item for item in json.loads(request.content)["items"]}
+            assert set(items) == {1, 2}
+            return java_response({"items": [{
+                **items[seq], "authorized": seq in allowed,
+                "currentChangeSeq": 2, "readyChangeSeq": 1, "title": "经过授权",
+            } for seq in response_order]})
+
+        async with isolated_store() as store, httpx.AsyncClient(transport=httpx.MockTransport(java)) as http:
+            closest = 2 if allowed == {1} else 1
+            for seq in (1, 2):
+                vector = [1, 0] if seq == closest else [3, 4]
+                projection = document("\n\n".join(f"版本 {seq} 段落 {i}" for i in range(8)))
+                await store.apply(claim(seq, projection), space, [
+                    PreparedChunk(chunk, space.vector(vector)) for chunk in projection_chunks(42, projection)
+                ])
+            # 错误维度的存量行必须在距离计算前过滤，即使空间标识相同。
+            async with store.engine.begin() as connection:
+                await connection.execute(text("""
+                    UPDATE knowledge_chunk SET embedding = CAST('[1,0,0]' AS public.vector)
+                    WHERE source_id = 42 AND change_seq = 2 AND ordinal = 7
+                """))
+            hits = await store.retrieve(query=EmbeddingResult(space.vector([1, 0]), space))
+            assert len(hits) == 15
+            assert [item.source.change_seq for item in hits[:6]] == [closest] * 6
+            verified = await validate_knowledge(KnowledgeClient(http, "http://java", TOKEN), hits)
+            assert [item.evidence.source.change_seq for item in verified] == [max(allowed)] * 6
+            assert [item.evidence.ordinal for item in verified] == list(range(6))
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+def test_validate_deduplicates_before_sending_at_most_fifty_versions_per_request() -> None:
+    async def scenario() -> None:
+        batches: list[list[int]] = []
+
+        def java(request: httpx.Request) -> httpx.Response:
+            assert request.url.path.endswith("/auth/validate")
+            items = json.loads(request.content)["items"]
+            assert 0 < len(items) <= 50
+            batches.append([item["sourceId"] for item in items])
+            return java_response({"items": [{**item, "authorized": True} for item in items]})
+
+        versions = [SourceVersion(source_type=1, source_id=i, change_seq=1) for i in range(1, 112)]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(java)) as http:
+            decisions = await KnowledgeClient(http, "http://java", TOKEN).validate(versions + versions[:10])
+        assert [len(batch) for batch in batches] == [50, 50, 11]
+        assert [item.key for item in decisions] == [item.key for item in versions]
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+def test_release_follows_confirmed_sequence_and_preserves_withdrawal_payload(isolated_store) -> None:
+    async def scenario() -> None:
+        batches: list[list[str]] = []
+        ack = "invalid"
+
+        def java(request: httpx.Request) -> httpx.Response:
+            assert request.url.path.endswith("/complete")
+            if ack == "invalid":
+                return java_response({"status": "completed", "alreadyApplied": False}, code="UNAVAILABLE")
+            if ack == "stale":
+                return java_response(None, status=409, code="LEASE_EXPIRED_OR_SUPERSEDED")
+            return java_response({"status": "completed", "alreadyApplied": False})
+
+        async def candidates() -> list[Candidate]:
+            return [CANDIDATE]
+
+        async with isolated_store() as store, httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: embed_response(request, batches)),
+        ) as provider, httpx.AsyncClient(transport=httpx.MockTransport(java)) as backend:
+            async def live_sequences() -> list[int]:
+                async with store.engine.connect() as connection:
+                    return list((await connection.execute(text("""
+                        SELECT DISTINCT change_seq FROM knowledge_chunk
+                        WHERE source_id=42 AND cleared_at IS NULL ORDER BY change_seq
+                    """))).scalars())
+
+            worker = KnowledgeWorker(
+                KnowledgeClient(backend, "http://java", TOKEN), store, ModelRouting(provider),
+                candidates, lambda: 0, threshold=4, poll_seconds=1,
+            )
+            await worker.apply(claim(1, document("old")))
+            second = claim(2, document("second"))
+            with pytest.raises(ValidationError):
+                await worker.handle(second)
+            assert await live_sequences() == [1, 2]
+
+            ack = "stale"
+            await worker.handle(claim(3, document("third")))
+            assert await live_sequences() == [1, 2, 3]
+            # 代 2 的完成回执晚于代 3 入库，只清确认代之前的载荷。
+            await store.release(second)
+            assert await live_sequences() == [2, 3]
+
+            ack = "confirmed"
+            fourth = claim(4, document("confirmed"))
+            await worker.handle(fourth)
+            assert await live_sequences() == [4]
+            await worker.handle(claim(5, action=2))
+            await store.release(fourth)
+            assert await live_sequences() == [4]
+            assert await store.live_spaces() == set()
+            await worker.handle(claim(6, action=3))
+            assert await live_sequences() == []
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
 def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.LogCaptureFixture) -> None:
     assert route_question("你是谁？") == "direct"
     assert route_question("介绍一下站长") == "semantic"
@@ -778,7 +896,8 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             assert item["sourceType"] == 1 and item["sourceId"] == 50
             return java_response({"items": [{
                 **item, "authorized": mode != "withdrawn",
-                "currentChangeSeq": 2 if mode in {"withdrawn", "stale"} else 1,
+                "currentChangeSeq": {"withdrawn": 2, "stale": 2, "ready": 2, "zombie": 3}.get(mode, 1),
+                "readyChangeSeq": {"ready": 1, "zombie": 2}.get(mode),
                 "title": "确认标题", "slug": "verified-slug", "visibilityLevel": 1,
             }]}, code="UNAVAILABLE" if mode == "invalid-envelope" else "OK")
 
@@ -838,6 +957,17 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                 await run("继续说一下数据库设计", [])
                 assert events == ["embed", "validate", "generate"]
                 assert "verified-body" not in prompts[-1]
+            # 常规修订期间新版本尚未入库，旧生效版本继续可引用，改文不出现检索空窗。
+            mode = "ready"
+            events.clear()
+            await run("数据库设计", ["verified-slug"], "回答 [1]")
+            assert events == ["embed", "validate", "generate"] and "verified-body" in prompts[-1]
+            # 既不是当前序号也不是生效序号的僵尸代际仍被严格拒绝。
+            mode = "zombie"
+            events.clear()
+            await run("数据库设计", [])
+            assert events == ["embed", "validate", "generate"]
+            assert "verified-body" not in prompts[-1]
             mode = "authorized"
             events.clear()
             await run("介绍一下站长", ["verified-slug"], "回答 [1]")

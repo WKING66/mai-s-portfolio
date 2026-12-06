@@ -247,6 +247,7 @@ function mountKnowledgeActions(initial: {
     action: 'publish' | 'restore' | 'unpublish',
   ) => Promise<boolean>
   removeBlog: (doc: KnowledgeDocumentIndex) => Promise<boolean>
+  onRetry?: (doc: KnowledgeDocumentIndex) => void
 }) {
   const AdminKnowledgeActions = compileSfcComponent(
     '../../../app/components/admin/AdminKnowledgeActions.vue',
@@ -274,7 +275,7 @@ function mountKnowledgeActions(initial: {
   const app = createApp(
     defineComponent({
       setup() {
-        return () => h(AdminKnowledgeActions, props)
+        return () => h(AdminKnowledgeActions, { ...props, onRetry: initial.onRetry })
       },
     }),
   )
@@ -309,9 +310,11 @@ function mountKnowledgeActions(initial: {
     }),
   )
 
-  app.mount(createHeadlessNode('root'))
+  const root = createHeadlessNode('root')
+  app.mount(root)
 
   return {
+    root,
     props,
     confirmActions,
     unmount: () => app.unmount(),
@@ -590,6 +593,49 @@ describe('确认弹层行身份与修订保护', () => {
     mounted.unmount()
   })
 
+  it('自动重试中和同步失败时都可手动重试', async () => {
+    const onRetry = vi.fn()
+    const doc: KnowledgeDocumentIndex = {
+      id: 101,
+      blogId: null,
+      title: '有索引的文档',
+      summary: null,
+      status: 'PUBLISHED',
+      revision: 4,
+      slug: null,
+      hasDraft: false,
+      hasPublished: true,
+      visibilityLevel: 'L1',
+      aiIndexEnabled: true,
+      indexStatus: 'RETRYING',
+      failureReason: 'VENDOR',
+      updatedAt: '2026-12-01T10:00:00Z',
+    }
+    const mounted = mountKnowledgeActions({
+      doc,
+      transitionBlog: vi.fn(),
+      removeBlog: vi.fn(),
+      onRetry,
+    })
+    const retryButtons = () =>
+      collectNodes(mounted.root, (node) => node.props['aria-label'] === '重试：有索引的文档')
+
+    for (const indexStatus of ['RETRYING', 'FAILED'] as const) {
+      mounted.props.doc = { ...doc, indexStatus }
+      await nextTick()
+      expect(retryButtons()).toHaveLength(1)
+      const click = retryButtons()[0]?.props.onClick
+      if (typeof click === 'function') {
+        click()
+      }
+      expect(onRetry).toHaveBeenLastCalledWith(expect.objectContaining({ indexStatus }))
+    }
+    mounted.props.doc = { ...doc, indexStatus: 'SYNCED', failureReason: null }
+    await nextTick()
+    expect(retryButtons()).toHaveLength(0)
+    mounted.unmount()
+  })
+
   it('行操作组为每个确认回调绑定目标身份与修订快照，行漂移后陈旧回调不会误操作新修订', async () => {
     const transitionBlog = vi.fn().mockResolvedValue(true)
     const removeBlog = vi.fn().mockResolvedValue(true)
@@ -605,7 +651,6 @@ describe('确认弹层行身份与修订保护', () => {
       hasPublished: true,
       visibilityLevel: 'L1',
       aiIndexEnabled: true,
-      indexBuildMode: 'IMMEDIATE',
       indexStatus: 'SYNCED',
       failureReason: null,
       updatedAt: '2026-12-01T10:00:00Z',

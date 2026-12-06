@@ -20,6 +20,7 @@ import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEventPublisher;
 
 class DocumentPartialWriteTest {
     private final DocumentMapper documentMapper = mock(DocumentMapper.class);
@@ -28,7 +29,8 @@ class DocumentPartialWriteTest {
     private final DocumentContentTagMapper tagMapper = mock(DocumentContentTagMapper.class);
     private final AssetQueryService assets = mock(AssetQueryService.class);
     private final DocumentServiceImpl service = new DocumentServiceImpl(
-            documentMapper, contentMapper, resourceMapper, tagMapper, assets, mock(KnowledgeSyncRegistrar.class));
+            documentMapper, contentMapper, resourceMapper, tagMapper, assets, mock(KnowledgeSyncRegistrar.class),
+            mock(ApplicationEventPublisher.class));
 
     @BeforeAll
     static void initializeMetadata() {

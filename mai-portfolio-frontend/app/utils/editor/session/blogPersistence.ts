@@ -7,7 +7,6 @@ import type {
   BlogRevisionInput,
   useBlogApi,
 } from '../../../api/blogs'
-import type { KnowledgeBuildModeCode } from '../../../api/knowledgeAdmin'
 import { ApiRequestError } from '../../../api/request'
 import { blogSlugIssue } from '../../blog/slug'
 import { BLOG_INPUT_LIMITS } from '../../../constants/blogs'
@@ -25,8 +24,6 @@ type Write =
 export type BlogSaveScope = Write['kind'] | 'transition'
 
 export interface BlogTransitionOptions {
-  /** 发布或恢复文章时指定的单次构建时机（1=立即，2=离峰）。 */
-  indexBuildMode?: KnowledgeBuildModeCode
   /** 下架文章时是否彻底清理已有历史向量。 */
   purgeVectorPayload?: boolean
 }
@@ -130,16 +127,13 @@ export function createBlogPersistence(
   function knowledgeOptions(metadata: CanvasMetadata) {
     const options: Pick<
       BlogPropertiesInput,
-      'visibilityLevel' | 'aiIndexEnabled' | 'indexBuildMode' | 'purgeVectorPayload'
+      'visibilityLevel' | 'aiIndexEnabled' | 'purgeVectorPayload'
     > = {}
     if (metadata.visibilityLevel !== undefined) {
       options.visibilityLevel = metadata.visibilityLevel
     }
     if (metadata.aiIndexEnabled !== undefined) {
       options.aiIndexEnabled = metadata.aiIndexEnabled
-    }
-    if (metadata.indexBuildMode !== undefined) {
-      options.indexBuildMode = metadata.indexBuildMode
     }
     if (metadata.purgeVectorPayload !== undefined) {
       options.purgeVectorPayload = metadata.purgeVectorPayload
@@ -275,13 +269,7 @@ export function createBlogPersistence(
         if (!post.value || pending) {
           throw new Error('请先完成草稿保存，再操作发布状态。')
         }
-        const actionExtras: Pick<BlogRevisionInput, 'indexBuildMode' | 'purgeVectorPayload'> = {}
-        if (
-          (action === 'publish' || action === 'restore') &&
-          options?.indexBuildMode !== undefined
-        ) {
-          actionExtras.indexBuildMode = options.indexBuildMode
-        }
+        const actionExtras: Pick<BlogRevisionInput, 'purgeVectorPayload'> = {}
         if (action === 'unpublish' && options?.purgeVectorPayload === true) {
           actionExtras.purgeVectorPayload = true
         }

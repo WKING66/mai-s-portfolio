@@ -132,7 +132,8 @@ class SchemaContractTest extends AuthKeyTestSupport {
             SELECT COUNT(*) FROM pg_constraint
             WHERE connamespace = current_schema()::regnamespace AND contype = 'c'
             """, Integer.class);
-        assertThat(businessChecks).isEqualTo(26);
+        // V23 为检索生效版本新增一条正值检查，其余迁移的检查约束数量不变。
+        assertThat(businessChecks).isEqualTo(27);
     }
 
     @Test

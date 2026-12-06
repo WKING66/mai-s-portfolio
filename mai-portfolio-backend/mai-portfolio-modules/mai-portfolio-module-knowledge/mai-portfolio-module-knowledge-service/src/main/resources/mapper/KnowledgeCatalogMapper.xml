@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="dev.amai.portfolio.knowledge.mapper.KnowledgeCatalogMapper">
+    <!-- 目录可枚举全部标题，限定在完全公开且允许索引的文档。 -->
+    <select id="blogEntries" resultType="dev.amai.portfolio.knowledge.entity.model.KnowledgeCatalogRow">
+        SELECT d.id AS document_id, content.title AS title, tag.name AS tag
+        FROM document d
+        JOIN blog_post b ON b.document_id = d.id
+        JOIN document_content content ON content.document_id = d.id AND content.stage = #{publishedStage}
+        LEFT JOIN document_content_tag tag ON tag.content_id = content.id
+        WHERE d.publish_status = 1 AND d.visibility_level = 1 AND d.ai_index_enabled = true
+        ORDER BY content.title, d.id, tag.name
+    </select>
+</mapper>

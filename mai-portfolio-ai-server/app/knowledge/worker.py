@@ -138,11 +138,13 @@ class KnowledgeWorker:
             await self._report(claim, "fail", errorKind=kind, permanent=kind == 3)
             return
         # 2. 本地事务结束后向 Java 回执。回执失败时，重领任务可复用已提交版本。
-        await self._report(claim, "complete", chunkCount=count)
+        if await self._report(claim, "complete", chunkCount=count) and claim.action == 1:
+            await self.store.release(claim)
 
     async def _report(
         self, claim: Claim, operation: Literal["complete", "fail"], **fields: int | bool,
-    ) -> None:
+    ) -> bool:
+        """只有 Java 返回有效业务回执才确认任务，租约过期时返回 False。"""
         try:
             await self.client.update(claim, operation, **fields)
         except httpx.HTTPStatusError as error:
@@ -151,8 +153,9 @@ class KnowledgeWorker:
                     "knowledge_sync_lease_lost queue_id=%s operation=%s",
                     claim.queue_id, operation,
                 )
-                return
+                return False
             raise
+        return True
 
     async def renew(self, claim: Claim) -> None:
         """用原租约令牌维持心跳，并以 Java 返回的截止时间安排重试。

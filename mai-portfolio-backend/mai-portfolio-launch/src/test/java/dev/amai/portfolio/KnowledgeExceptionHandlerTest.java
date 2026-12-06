@@ -11,6 +11,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import dev.amai.portfolio.datasource.DataAccessExceptionHandler;
 import dev.amai.portfolio.knowledge.advice.KnowledgeExceptionHandler;
 import dev.amai.portfolio.knowledge.component.DocumentAuthSnapshot;
+import dev.amai.portfolio.knowledge.component.PublicSiteCatalogSnapshot;
 import dev.amai.portfolio.knowledge.controller.KnowledgeController;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
 import dev.amai.portfolio.web.advice.GlobalExceptionHandler;
@@ -104,7 +105,8 @@ class KnowledgeExceptionHandlerTest {
 
     static class KnowledgeProbe extends KnowledgeController {
         KnowledgeProbe(KnowledgeSyncService knowledgeSyncService) {
-            super(knowledgeSyncService, mock(DocumentAuthSnapshot.class));
+            super(knowledgeSyncService, mock(DocumentAuthSnapshot.class),
+                    mock(PublicSiteCatalogSnapshot.class));
         }
 
         @NotNull

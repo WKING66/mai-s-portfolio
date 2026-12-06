@@ -2,10 +2,7 @@ import type { FormError } from '@nuxt/ui'
 import type { BlogPropertiesInput } from '../../api/blogs'
 import type { KnowledgeDocumentStatus, KnowledgeIndexStatus } from '../../api/knowledgeAdmin'
 import { BLOG_INPUT_LIMITS } from '../../constants/blogs'
-import {
-  canPurgeOnPropertiesSave,
-  canScheduleBuildModeOnPropertiesSave,
-} from '../knowledge/presentation'
+import { canPurgeOnPropertiesSave } from '../knowledge/presentation'
 import { blogSlugIssue } from './slug'
 
 export type BlogProperties = Omit<BlogPropertiesInput, 'revision' | 'requestId'>
@@ -23,7 +20,6 @@ export function sameBlogProperties(left: BlogProperties, right: BlogProperties) 
     left.allowDownload === right.allowDownload &&
     left.visibilityLevel === right.visibilityLevel &&
     left.aiIndexEnabled === right.aiIndexEnabled &&
-    left.indexBuildMode === right.indexBuildMode &&
     left.purgeVectorPayload === right.purgeVectorPayload &&
     JSON.stringify([...left.tagIds].sort()) === JSON.stringify([...right.tagIds].sort())
   )
@@ -46,9 +42,8 @@ export function validateBlogProperties(value: BlogProperties, savedSlug: string)
 
 /**
  * 组装文章属性提交快照。
- * 与弹窗预期预览共用同一套资格、调度与清理规则：
- * 1. 仅在本次保存确实会登记或调整未领取构建任务时附带 indexBuildMode；
- * 2. 仅在本次保存处于不可索引状态（含已下架）且用户勾选时附带 purgeVectorPayload。
+ * 与弹窗预期预览共用同一套资格与清理规则：
+ * 仅在本次保存处于不可索引状态（含已下架）且用户勾选时附带 purgeVectorPayload。
  */
 export function buildBlogPropertiesSubmission(
   fields: BlogProperties,
@@ -76,19 +71,6 @@ export function buildBlogPropertiesSubmission(
     indexStatus: context.indexStatus,
     baselineVisibilityLevel: baseline.visibilityLevel,
     baselineAiIndexEnabled: baseline.aiIndexEnabled,
-  }
-
-  const knowledgeStrategyChanged =
-    fields.visibilityLevel !== baseline.visibilityLevel ||
-    fields.aiIndexEnabled !== baseline.aiIndexEnabled ||
-    fields.indexBuildMode !== baseline.indexBuildMode
-
-  if (
-    knowledgeStrategyChanged &&
-    fields.indexBuildMode !== undefined &&
-    canScheduleBuildModeOnPropertiesSave(policyContext)
-  ) {
-    payload.indexBuildMode = fields.indexBuildMode
   }
 
   if (fields.purgeVectorPayload === true && canPurgeOnPropertiesSave(policyContext)) {
