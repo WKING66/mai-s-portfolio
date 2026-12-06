@@ -44,6 +44,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
@@ -407,6 +408,8 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             output.accept(EVENT_TERMINAL, value);
             return;
         }
+        // 首段正文出现后不再转发晚到的公开进度，避免覆盖已开始输出的正文状态。
+        var bodyStarted = new AtomicBoolean(false);
         agentAiClient.events(executionIdText(turn), (event, eventJson) -> {
             if (EVENT_TERMINAL.equals(event)) {
                 // 先提交网站正式结果。持久化失败时关闭流，浏览器按原执行编号恢复。
@@ -414,13 +417,22 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 output.accept(event, agentAiClient.json(saved));
             } else if (EVENT_SNAPSHOT.equals(event)) {
                 AgentExecutionSnapshot snapshot = agentAiClient.snapshot(eventJson);
+                if (snapshot.text() != null && !snapshot.text().isEmpty()) {
+                    bodyStarted.set(true);
+                }
                 output.accept(event, agentAiClient.json(snapshot));
             } else if (EVENT_PROGRESS.equals(event)) {
+                if (bodyStarted.get()) {
+                    return;
+                }
                 String progressJson = agentAiClient.publicProgress(eventJson);
                 if (progressJson != null) {
                     output.accept(EVENT_PROGRESS, progressJson);
                 }
-            } else if (EVENT_DELTA.equals(event) || EVENT_SOURCES.equals(event)) {
+            } else if (EVENT_DELTA.equals(event)) {
+                bodyStarted.set(true);
+                output.accept(event, eventJson);
+            } else if (EVENT_SOURCES.equals(event)) {
                 output.accept(event, eventJson);
             }
         }, keepAlive);

@@ -240,6 +240,17 @@ class AgentConversationRecoveryTest {
             assertEquals("tool", active.publicProgress().kind());
             assertEquals("正在检索站内文章", active.publicProgress().label());
             assertNull(aiClient.snapshot(snapshotJson.replace("正在检索站内文章", "私有推理细节")).publicProgress());
+            AgentExecutionSnapshot emptyProgress = aiClient.snapshot("""
+                    {"requestId":"request","executionId":"11","status":"running","text":"","publicProgress":{}}
+                    """);
+            assertEquals("11", emptyProgress.executionId());
+            assertNull(emptyProgress.publicProgress());
+            AgentExecutionSnapshot nonStringProgress = aiClient.snapshot("""
+                    {"requestId":"request","executionId":"11","status":"running","text":"",
+                     "publicProgress":{"kind":"tool","label":true}}
+                    """);
+            assertEquals("11", nonStringProgress.executionId());
+            assertNull(nonStringProgress.publicProgress());
             assertEquals(active.publicProgress(),
                     aiClient.snapshot(snapshotJson.replace("\"text\":\"\"", "\"text\":\"正文\"")).publicProgress());
             assertNull(aiClient.snapshot(snapshotJson.replace("running", "interrupted")).publicProgress());
@@ -284,6 +295,46 @@ class AgentConversationRecoveryTest {
 
         assertEquals(List.of("sources", "delta"), events);
         assertEquals(List.of(sources, delta), payloads);
+    }
+
+    @Test
+    void suppressesLateProgressAfterNonEmptySnapshotOrDelta() {
+        AgentTurn turn = boundTurn(11L);
+        String emptySnapshotJson = "{\"requestId\":\"r\",\"executionId\":\"11\",\"status\":\"running\",\"text\":\"\"}";
+        String bodySnapshotJson = "{\"requestId\":\"r\",\"executionId\":\"11\",\"status\":\"running\",\"text\":\"已有正文\"}";
+        String progressJson = "{\"kind\":\"tool\",\"label\":\"正在检索站内文章\"}";
+        String deltaJson = "{\"offset\":0,\"text\":\"正文\"}";
+        AgentExecutionSnapshot emptySnapshot = new AgentExecutionSnapshot("r", "11", "running", "", List.of(), null);
+        AgentExecutionSnapshot bodySnapshot = new AgentExecutionSnapshot("r", "11", "running", "已有正文", List.of(), null);
+        when(agentAiClient.snapshot(emptySnapshotJson)).thenReturn(emptySnapshot);
+        when(agentAiClient.json(emptySnapshot)).thenReturn(emptySnapshotJson);
+        when(agentAiClient.snapshot(bodySnapshotJson)).thenReturn(bodySnapshot);
+        when(agentAiClient.json(bodySnapshot)).thenReturn(bodySnapshotJson);
+        when(agentAiClient.publicProgress(progressJson)).thenReturn(progressJson);
+
+        doAnswer(invocation -> {
+            BiConsumer<String, String> receive = invocation.getArgument(1);
+            receive.accept("snapshot", emptySnapshotJson);
+            receive.accept("progress", progressJson);
+            receive.accept("delta", deltaJson);
+            receive.accept("progress", progressJson);
+            return null;
+        }).when(agentAiClient).events(eq("11"), any(), any());
+
+        List<String> deltaEvents = new ArrayList<>();
+        agentConversationService.events(turn, (event, payload) -> deltaEvents.add(event), () -> {});
+        assertEquals(List.of("snapshot", "progress", "delta"), deltaEvents);
+
+        doAnswer(invocation -> {
+            BiConsumer<String, String> receive = invocation.getArgument(1);
+            receive.accept("snapshot", bodySnapshotJson);
+            receive.accept("progress", progressJson);
+            return null;
+        }).when(agentAiClient).events(eq("11"), any(), any());
+
+        List<String> snapshotEvents = new ArrayList<>();
+        agentConversationService.events(turn, (event, payload) -> snapshotEvents.add(event), () -> {});
+        assertEquals(List.of("snapshot"), snapshotEvents);
     }
 
     @Test

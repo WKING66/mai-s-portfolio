@@ -180,7 +180,10 @@ def test_history_keeps_recent_turns_and_caps_assistant_text() -> None:
     assert sum(len(entry.text) for entry in history) == 3000
     entries[-1] = HistoryEntry(role="assistant", text="答" * 4000)
     entries[-2] = HistoryEntry(role="user", text="问" * 4000)
-    assert sum(len(entry.text) for entry in bounded_history(entries)) == 3000
+    capped = bounded_history(entries)
+    assert len(capped[-2].text) == 600
+    assert len(capped[-1].text) == 900
+    assert sum(len(entry.text) for entry in capped) == 3000
 
 
 @pytest.mark.parametrize("payload", [

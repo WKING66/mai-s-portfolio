@@ -127,7 +127,7 @@ class ChatState(TypedDict):
 
 
 def bounded_history(entries: list[HistoryEntry]) -> list[BaseMessage]:
-    """优先保留最近三轮，每条回答最多 900 字符，历史正文合计最多 3000 字符。"""
+    """优先保留最近三轮，每条提问最多 600 字符、回答最多 900 字符，历史正文合计最多 3000 字符。"""
     turns: list[list[HistoryEntry]] = []
     for entry in entries:
         if not turns or entry.role == "user":
@@ -140,7 +140,7 @@ def bounded_history(entries: list[HistoryEntry]) -> list[BaseMessage]:
             break
         current: list[BaseMessage] = []
         for entry in turn:
-            limit = min(remaining, 300 if entry.role == "user" else 900)
+            limit = min(remaining, 600 if entry.role == "user" else 900)
             if not limit:
                 break
             text = entry.text[:limit]

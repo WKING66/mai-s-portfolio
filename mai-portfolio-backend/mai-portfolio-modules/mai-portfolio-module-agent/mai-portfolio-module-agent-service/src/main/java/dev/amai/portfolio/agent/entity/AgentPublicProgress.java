@@ -22,11 +22,13 @@ public record AgentPublicProgress(
         if (progress == null || !progress.isObject()) {
             return null;
         }
-        String kind = progress.path("kind").stringValue();
-        String label = progress.path("label").stringValue();
-        if (kind == null || label == null) {
+        JsonNode kindNode = progress.path("kind");
+        JsonNode labelNode = progress.path("label");
+        if (!kindNode.isString() || !labelNode.isString()) {
             return null;
         }
+        String kind = kindNode.stringValue();
+        String label = labelNode.stringValue();
         String expected = switch (kind) {
             case "queued" -> "正在排队等待";
             case "thinking" -> "正在思考问题";
