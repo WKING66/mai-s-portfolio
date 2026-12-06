@@ -58,13 +58,15 @@ class KnowledgeOverviewReader:
 
     async def read(self) -> SpaceOverview:
         """返回向量水位快照与授权计数，存储或授权服务异常向上抛出。"""
-        indexed = await self.store.indexed_versions()
-        stored = Counter(space for space, _ in indexed)
+        pointer, indexed = await self.store.indexed_snapshot()
+        stored = Counter(key for key, _ in {(key, version.source_id) for key, version in indexed})
         result = SpaceOverview(
             rag_enabled=self.rag_client is not None, status="DISABLED",
             stored_spaces=[StoredSpace(fingerprint=key.hex(), documents=count)
                            for key, count in sorted(stored.items())],
         )
+        if pointer.space is not None:
+            result.active_space = SpaceConfiguration.from_space(pointer.space)
         candidates = await self.candidates()
         if not candidates:
             if self.rag_client is not None:
@@ -72,7 +74,10 @@ class KnowledgeOverviewReader:
             return result
 
         try:
-            configured = self.routing.embedding_space(candidates[0])
+            configured = (
+                self.routing.embedding_space(candidates[0], pointer.preprocess_version)
+                if pointer.preprocess_version is not None else self.routing.embedding_space(candidates[0])
+            )
         except InvalidEmbedding:
             configured = None
         if configured is not None:
@@ -80,26 +85,29 @@ class KnowledgeOverviewReader:
         if self.rag_client is None:
             return result
         try:
-            options = self.routing.embedding_options(candidates)
+            options = (
+                self.routing.embedding_options(candidates, pointer.preprocess_version)
+                if pointer.preprocess_version is not None else self.routing.embedding_options(candidates)
+            )
         except InvalidEmbedding:
             result.status = "INVALID_CONFIGURATION"
             return result
         if not options:
             result.status = "MODEL_UNAVAILABLE"
             return result
-        active = next((space for _, space in options if space.space_key in stored), None)
+        active = next((space for _, space in options if space.space_key == pointer.space_key), None)
         if configured is None:
             result.status = "INVALID_CONFIGURATION"
-        elif stored and configured.space_key not in stored:
+        elif pointer.space_key is not None and configured.space_key != pointer.space_key:
             result.status = "CONFIGURATION_CHANGED"
-        elif active is None:
-            result.status = "MODEL_UNAVAILABLE" if stored else "EMPTY"
+        elif not pointer.has_documents:
+            result.status = "EMPTY"
         else:
             result.status = "AVAILABLE"
-        if active is None:
-            return result
-
-        result.active_space = SpaceConfiguration.from_space(active)
-        versions: list[SourceVersion] = [version for space, version in indexed if space == active.space_key]
-        result.retrievable_documents = len(await authorized_versions(self.rag_client, versions))
+        if active is not None:
+            result.active_space = SpaceConfiguration.from_space(active)
+            versions: list[SourceVersion] = [version for key, version in indexed if key == active.space_key]
+            if versions:
+                authorized = await authorized_versions(self.rag_client, versions)
+                result.retrievable_documents = len({source_id for _, source_id, _ in authorized})
         return result

@@ -27,7 +27,12 @@ from app.chat_timing import SAFE_PROVIDER_CODES, ChatTiming, ModelAttemptTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
 from app.contracts.model_catalog import ChatParameters, EmbeddingParameters
 from app.contracts.wire import ExecutionRejected
-from app.provider.embedding import EmbeddingResult, EmbeddingSpace, InvalidEmbedding
+from app.provider.embedding import (
+    LEGACY_PREPROCESS_VERSION,
+    EmbeddingResult,
+    EmbeddingSpace,
+    InvalidEmbedding,
+)
 
 logger = logging.getLogger(__name__)
 SAFE_EMBEDDING_ERROR_CODES = SAFE_PROVIDER_CODES | {"invalid_request_error", "invalid_value"}
@@ -314,7 +319,7 @@ class ModelRouting:
         raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
 
     @staticmethod
-    def embedding_space(candidate: Candidate) -> EmbeddingSpace:
+    def embedding_space(candidate: Candidate, preprocess_version: str = LEGACY_PREPROCESS_VERSION) -> EmbeddingSpace:
         try:
             parameters = EmbeddingParameters.model_validate(candidate.config)
         except ValidationError:
@@ -324,15 +329,17 @@ class ModelRouting:
         # 模型目录修订绑定部署权重版本，凭据轮换不改变向量空间。
         return EmbeddingSpace(
             candidate.model_id, candidate.model_revision, parameters.dimensions,
-            candidate.base_url.rstrip("/"), candidate.model_key,
+            candidate.base_url.rstrip("/"), candidate.model_key, preprocess_version=preprocess_version,
         )
 
-    def embedding_options(self, candidates: list[Candidate]) -> list[tuple[Candidate, EmbeddingSpace]]:
+    def embedding_options(
+        self, candidates: list[Candidate], preprocess_version: str = LEGACY_PREPROCESS_VERSION,
+    ) -> list[tuple[Candidate, EmbeddingSpace]]:
         options = []
         invalid = False
         for candidate in self.available(candidates):
             try:
-                options.append((candidate, self.embedding_space(candidate)))
+                options.append((candidate, self.embedding_space(candidate, preprocess_version)))
             except InvalidEmbedding:
                 invalid = True
         if not options and invalid:
@@ -341,14 +348,18 @@ class ModelRouting:
 
     async def embed(
         self, candidates: list[Candidate], text: str, *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        preprocess_version: str = LEGACY_PREPROCESS_VERSION,
     ) -> EmbeddingResult:
-        return (await self.embed_batch(candidates, [text], before_dispatch=before_dispatch))[0]
+        return (await self.embed_batch(
+            candidates, [text], before_dispatch=before_dispatch, preprocess_version=preprocess_version,
+        ))[0]
 
     async def embed_batch(
         self, candidates: list[Candidate], texts: list[str], *,
         before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        preprocess_version: str = LEGACY_PREPROCESS_VERSION,
     ) -> list[EmbeddingResult]:
-        for candidate, space in self.embedding_options(candidates):
+        for candidate, space in self.embedding_options(candidates, preprocess_version):
             model = AsyncOpenAI(
                 base_url=candidate.base_url,
                 api_key=candidate.api_key.get_secret_value(),

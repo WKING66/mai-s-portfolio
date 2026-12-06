@@ -1,46 +1,27 @@
-"""在 PostgreSQL 中保存知识版本与向量，提供幂等写入和候选检索。"""
+"""知识空间指针、来源水位与切块载荷的 PostgreSQL 事务边界。"""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import cast as type_cast
+from typing import cast
 
 from pgvector import Vector
-from sqlalchemy import (
-    BigInteger,
-    Float,
-    Integer,
-    LargeBinary,
-    SmallInteger,
-    Text,
-    and_,
-    any_,
-    cast,
-    column,
-    func,
-    literal,
-    select,
-    update,
-)
-from sqlalchemy.dialects.postgresql import ARRAY, insert
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
-from sqlalchemy.sql.elements import ColumnElement
 
-from app.knowledge.client import DOCUMENT_SOURCE_TYPE, Claim, SourceVersion
-from app.knowledge.models import KnowledgeChunk, KnowledgeSourceState
-from app.knowledge.projection import (
-    Chunk,
-    ContentHashCollision,
-    KnowledgeValidationError,
-)
+from app.contracts.wire import ExecutionRejected
+from app.knowledge.client import SourceVersion
+from app.knowledge.projection import Chunk, KnowledgeValidationError
+from app.knowledge.search import HYBRID_RETRIEVAL, lexical_terms
 from app.provider.embedding import EmbeddingResult, EmbeddingSpace
 
 
 class StaleSequenceError(Exception):
-    """任务序号落后于本地水位，调用方应放弃处理该租约。"""
+    """任务序号落后于空间内水位，调用方应放弃处理该租约。"""
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedChunk:
-    """待写入的有序切块及已按目标空间校验的向量。"""
+    """待写入的有序正文及已按目标空间校验的向量。"""
 
     chunk: Chunk
     vector: Vector
@@ -48,326 +29,284 @@ class PreparedChunk:
 
 @dataclass(frozen=True, slots=True)
 class Evidence:
-    """本地检索命中的切块，进入聊天上下文前须经 Java 授权复核。"""
+    """本地候选在进入聊天上下文前须经 Java 授权。"""
 
     source: SourceVersion
     ordinal: int
     text: str
 
 
-def _source_match(
-    model: type[KnowledgeSourceState] | type[KnowledgeChunk], source: SourceVersion,
-) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
-    return model.source_type == source.source_type, model.source_id == source.source_id
+@dataclass(frozen=True, slots=True)
+class SpacePointer:
+    """线上空间的指纹、切块契约与可还原的模型配置。"""
+
+    space_key: bytes | None
+    preprocess_version: str | None
+    space: EmbeddingSpace | None
+    has_documents: bool
+
+
+_POINTER = """
+    SELECT space_key, preprocess_version, model_id, model_revision,
+           dimensions, deployment, model_key, normalization,
+           EXISTS (SELECT 1 FROM knowledge_source_state state
+                   WHERE state.space_key = knowledge_space_pointer.space_key
+                     AND state.source_type = 1 AND state.is_active) AS has_documents
+    FROM knowledge_space_pointer WHERE id = 1
+"""
+_SCOPE = "space_key = :space_key AND source_type = :source_type AND source_id = :source_id"
+_CLEAR = f"""
+    UPDATE knowledge_chunk SET chunk_text = NULL, embedding = NULL, cleared_at = now()
+    WHERE {_SCOPE} AND cleared_at IS NULL
+"""
+_EMPTY_SPACE_KEY = bytes(32)
+PURGE_BATCH = 500
+
+
+def _source_params(source: SourceVersion, space_key: bytes) -> dict[str, int | bytes]:
+    return {
+        "space_key": space_key, "source_type": source.source_type,
+        "source_id": source.source_id, "seq": source.change_seq,
+    }
 
 
 class KnowledgeStore:
-    """负责 AI 数据库中的来源水位、切块载荷与事务边界。"""
+    """对每个空间独立提交来源状态，指针行串行化切流和清理。"""
 
     def __init__(self, engine: AsyncEngine) -> None:
-        """使用已配置 AI schema 搜索路径且已执行迁移 0013 的异步引擎。"""
         self.engine = engine
 
-    async def committed_count(self, claim: Claim, chunks: list[Chunk]) -> int | None:
-        """校验已排序的 BUILD 切块清单，供回执重试在向量路由前复用结果。
+    @staticmethod
+    async def _pointer(connection: AsyncConnection, *, lock: bool = False) -> SpacePointer:
+        row = (await connection.execute(text(_POINTER + (" FOR UPDATE" if lock else "")))).one()
+        space = EmbeddingSpace(
+            row.model_id, row.model_revision, row.dimensions, row.deployment, row.model_key,
+            row.normalization, row.preprocess_version,
+        ) if row.model_id is not None else None
+        return SpacePointer(row.space_key, row.preprocess_version, space, row.has_documents)
 
-        返回已提交切块数，尚无该版本时返回 None。旧序号抛出 StaleSequenceError，
-        同序号的状态或载荷冲突抛出 KnowledgeValidationError，数据库错误向上抛出。
-        """
+    async def pointer(self) -> SpacePointer:
+        """读取当前指针，未完成首次同步时返回无空间的指针。"""
         async with self.engine.connect() as connection:
-            return await self._committed_build_count(connection, claim, chunks)
+            return await self._pointer(connection)
 
-    async def _committed_build_count(
-        self, connection: AsyncConnection, claim: Claim, chunks: list[Chunk],
+    @staticmethod
+    async def _activate(connection: AsyncConnection, space: EmbeddingSpace) -> None:
+        await connection.execute(text("""
+            UPDATE knowledge_space_pointer
+            SET space_key = :space_key, preprocess_version = :preprocess_version,
+                model_id = :model_id, model_revision = :model_revision, model_key = :model_key,
+                dimensions = :dimensions, deployment = :deployment, normalization = :normalization,
+                updated_at = now()
+            WHERE id = 1
+        """), {
+            "space_key": space.space_key, "preprocess_version": space.preprocess_version,
+            "model_id": space.model_id, "model_revision": space.model_revision, "model_key": space.model_key,
+            "dimensions": space.dimensions, "deployment": space.deployment, "normalization": space.normalization,
+        })
+
+    async def committed_count(
+        self, source: SourceVersion, space_key: bytes, chunks: list[Chunk],
     ) -> int | None:
-        # 同一条查询读取来源水位和切块，避免并发更新让两次读取看到不同版本。
-        statement = (
-            select(
-                KnowledgeSourceState.change_seq, KnowledgeSourceState.is_active,
-                KnowledgeSourceState.space_key, KnowledgeSourceState.chunk_count,
-                KnowledgeChunk.ordinal, KnowledgeChunk.content_hash, KnowledgeChunk.chunk_text,
-                KnowledgeChunk.space_key.label("chunk_space_key"),
-            )
-            .select_from(KnowledgeSourceState)
-            .outerjoin(KnowledgeChunk, and_(
-                KnowledgeChunk.source_type == KnowledgeSourceState.source_type,
-                KnowledgeChunk.source_id == KnowledgeSourceState.source_id,
-                KnowledgeChunk.change_seq == KnowledgeSourceState.change_seq,
-                KnowledgeChunk.change_seq == claim.change_seq,
-                KnowledgeChunk.cleared_at.is_(None),
-            ))
-            .where(*_source_match(KnowledgeSourceState, claim))
-            .order_by(KnowledgeChunk.ordinal)
-        )
-        rows = (await connection.execute(statement)).all()
-        if not rows or rows[0].change_seq < claim.change_seq:
+        """核对同空间同序号已提交正文，回执重试可跳过向量调用。"""
+        async with self.engine.connect() as connection:
+            return await self._committed_count(connection, source, space_key, chunks)
+
+    @staticmethod
+    async def _committed_count(
+        connection: AsyncConnection, source: SourceVersion, space_key: bytes, chunks: list[Chunk],
+    ) -> int | None:
+        rows = (await connection.execute(text(f"""
+            SELECT state.change_seq, state.is_active, state.chunk_count, chunk.ordinal, chunk.chunk_text
+            FROM (SELECT * FROM knowledge_source_state WHERE {_SCOPE}) state
+            LEFT JOIN knowledge_chunk chunk USING (space_key, source_type, source_id, change_seq)
+            ORDER BY chunk.ordinal
+        """), _source_params(source, space_key))).all()
+        if not rows or rows[0].change_seq < source.change_seq:
             return None
-        current = rows[0]
-        if current.change_seq > claim.change_seq:
+        if rows[0].change_seq > source.change_seq:
             raise StaleSequenceError("Stale knowledge sequence behind current state.")
-        if current.is_active is not True or current.space_key is None or current.chunk_count != len(chunks):
-            raise KnowledgeValidationError("Conflicting knowledge state for the same sequence.")
-
-        # 同一序号的重试以已提交的向量空间为准，路由切换不影响回执。
-        applied = [
-            (row.ordinal, row.content_hash, row.chunk_text, row.chunk_space_key)
-            for row in rows if row.ordinal is not None
-        ]
-        expected = [
-            (chunk.ordinal, chunk.content_hash, chunk.text, current.space_key) for chunk in chunks
-        ]
-        if applied != expected:
+        if (
+            not rows[0].is_active or rows[0].chunk_count != len(chunks)
+            or [(row.ordinal, row.chunk_text) for row in rows] != [(chunk.ordinal, chunk.text) for chunk in chunks]
+        ):
             raise KnowledgeValidationError("Conflicting knowledge payload for the same sequence.")
-        return current.chunk_count
-
-    async def reusable(
-        self, claim: Claim, space: EmbeddingSpace, chunks: dict[bytes, Chunk],
-    ) -> dict[bytes, Vector]:
-        """按来源、向量空间和切块摘要找出可复用的最新向量。
-
-        chunks 以正文摘要为键。返回命中的摘要到已校验向量的映射。
-        摘要相同但正文不同会抛出 ContentHashCollision，向量校验及查询错误向上抛出。
-        """
-        statement = (
-            select(KnowledgeChunk.content_hash, KnowledgeChunk.chunk_text, KnowledgeChunk.embedding)
-            .where(
-                *_source_match(KnowledgeChunk, claim),
-                KnowledgeChunk.space_key == space.space_key,
-                KnowledgeChunk.cleared_at.is_(None),
-                KnowledgeChunk.content_hash == any_(literal(list(chunks), ARRAY(LargeBinary))),
-            )
-            .order_by(KnowledgeChunk.change_seq.desc())
-        )
-        async with self.engine.connect() as connection:
-            rows = (await connection.execute(statement)).all()
-        found: dict[bytes, Vector] = {}
-        for content_hash, chunk_text, vector in rows:
-            # 表约束保证未清理切块的正文和向量非空。
-            # 即使已找到最新向量，仍核对较旧保留版本中具有相同摘要的正文。
-            if type_cast(str, chunk_text).encode("utf-8") != chunks[content_hash].text.encode("utf-8"):
-                raise ContentHashCollision("Knowledge content hash collision.")
-            if content_hash not in found:
-                found[content_hash] = space.vector(type_cast(list[float], vector))
-        return found
-
-    async def _clear(
-        self, connection: AsyncConnection, source: SourceVersion, *conditions: ColumnElement[bool],
-    ) -> None:
-        """在来源行锁内清空指定代际的载荷，保留切块标识和摘要。"""
-        live = (*_source_match(KnowledgeChunk, source), KnowledgeChunk.cleared_at.is_(None))
-        await connection.execute(
-            update(KnowledgeChunk)
-            .where(*live, *conditions)
-            .values(chunk_text=None, embedding=None, cleared_at=func.now())
-        )
-
-    async def _insert_chunks(
-        self, connection: AsyncConnection, claim: Claim, space_key: bytes | None,
-        chunks: list[PreparedChunk],
-    ) -> int | None:
-        """批量写入一代切块并返回数据库实际写入行数。"""
-        # 以四个数组批量展开，绑定参数总数不随切块数增长。
-        batch = func.unnest(
-            literal([item.chunk.ordinal for item in chunks], ARRAY(Integer)),
-            literal([item.chunk.content_hash for item in chunks], ARRAY(LargeBinary)),
-            literal([item.chunk.text for item in chunks], ARRAY(Text)),
-            literal([item.vector.to_text() for item in chunks], ARRAY(Text)),
-        ).table_valued(
-            column("ordinal", Integer), column("content_hash", LargeBinary),
-            column("chunk_text", Text), column("embedding", Text),
-        ).render_derived(name="batch")
-        written = (
-            insert(KnowledgeChunk)
-            .from_select(
-                [
-                    KnowledgeChunk.source_type, KnowledgeChunk.source_id, KnowledgeChunk.change_seq,
-                    KnowledgeChunk.ordinal, KnowledgeChunk.content_hash, KnowledgeChunk.space_key,
-                    KnowledgeChunk.chunk_text, KnowledgeChunk.embedding,
-                ],
-                select(
-                    literal(claim.source_type, SmallInteger),
-                    literal(claim.source_id, BigInteger), literal(claim.change_seq, BigInteger),
-                    batch.c.ordinal, batch.c.content_hash, literal(space_key, LargeBinary),
-                    batch.c.chunk_text,
-                    cast(batch.c.embedding, KnowledgeChunk.embedding.type),
-                ),
-            )
-            .returning(KnowledgeChunk.id)
-            .cte("written")
-        )
-        return await connection.scalar(select(func.count()).select_from(written))
+        return len(chunks)
 
     async def apply(
-        self, claim: Claim, space: EmbeddingSpace | None = None,
-        chunks: list[PreparedChunk] | None = None,
+        self, source: SourceVersion, space: EmbeddingSpace | None = None,
+        chunks: list[PreparedChunk] | None = None, *, action: int = 1, offline: bool = False,
+        expected_key: bytes | None = None,
     ) -> int:
-        """原子应用租约动作，返回写入或已经提交的切块数。
-
-        BUILD 须传入目标向量空间与从 0 连续编号的已校验切块，停用动作不带载荷。
-        旧序号抛出 StaleSequenceError，清单或重放冲突抛出 KnowledgeValidationError，
-        数据库错误向上抛出，失败时回滚来源水位与切块修改。
-        """
-        active = claim.action == 1
-        chunks = chunks or []
-        count = len(chunks)
-        if active and (space is None or not count or any(
+        """原子推进空间内水位。离线构建只可写非活跃空间，增量任务须匹配读取的指针。"""
+        count = len(chunks or [])
+        if action == 1 and (space is None or not chunks or any(
             item.chunk.ordinal != ordinal for ordinal, item in enumerate(chunks)
         )):
             raise KnowledgeValidationError("Invalid knowledge chunk manifest.")
 
-        # 1. 通过唯一键与序号 CAS 获取来源写锁。相同或更旧序号只核对已提交结果。
-        space_key = space.space_key if space is not None else None
-        insertion = insert(KnowledgeSourceState).values(
-            source_type=claim.source_type, source_id=claim.source_id, change_seq=claim.change_seq,
-            is_active=active, space_key=space_key, chunk_count=count,
-        )
-        excluded = insertion.excluded
-        advance = insertion.on_conflict_do_update(
-            index_elements=[KnowledgeSourceState.source_type, KnowledgeSourceState.source_id],
-            set_={
-                "change_seq": excluded.change_seq, "is_active": excluded.is_active,
-                "space_key": excluded.space_key, "chunk_count": excluded.chunk_count,
-                "applied_at": func.now(),
-            },
-            where=KnowledgeSourceState.change_seq < excluded.change_seq,
-        ).returning(KnowledgeSourceState.change_seq)
-
         async with self.engine.begin() as connection:
-            if (await connection.scalar(advance)) is None:
-                return await self._already_applied(connection, claim, space_key, chunks)
+            pointer = await self._pointer(connection, lock=True)
+            active_key = pointer.space_key
+            space_key = space.space_key if space is not None else active_key or _EMPTY_SPACE_KEY
+            if (offline and space_key == active_key) or (not offline and active_key != expected_key):
+                raise ExecutionRejected(409, "KNOWLEDGE_SPACE_CHANGED", "Knowledge space changed during the operation.")
+            if not offline and action == 1 and active_key is not None and space_key != active_key:
+                raise ExecutionRejected(409, "KNOWLEDGE_SPACE_CHANGED", "Build must use the active knowledge space.")
 
-            # 2. 写入新一代并核对行数，避免状态水位指向不完整的切块。
-            if active and await self._insert_chunks(connection, claim, space_key, chunks) != count:
-                raise KnowledgeValidationError("Knowledge chunk write count mismatch.")
+            params = _source_params(source, space_key)
+            if action == 1 and active_key is None and not offline:
+                # 没有可匹配旧空间的历史停用水位依然能拒绝落后的首建任务。
+                legacy_seq = await connection.scalar(text(f"""
+                    SELECT change_seq FROM knowledge_source_state WHERE {_SCOPE}
+                """), _source_params(source, _EMPTY_SPACE_KEY))
+                if legacy_seq is not None and legacy_seq >= source.change_seq:
+                    raise StaleSequenceError("Stale knowledge sequence behind a withdrawal.")
 
-            # 3. 构建保留已授权代直到收到回执；撤回保留最新载荷，彻底清除不保留载荷。
-            if claim.action == 2:
-                newest = select(func.max(KnowledgeChunk.change_seq)).where(
-                    *_source_match(KnowledgeChunk, claim), KnowledgeChunk.cleared_at.is_(None),
-                ).scalar_subquery()
-                await self._clear(connection, claim, KnowledgeChunk.change_seq < newest)
-            elif claim.action == 3:
-                await self._clear(connection, claim)
+            advanced = await connection.scalar(text("""
+                INSERT INTO knowledge_source_state
+                    (space_key, source_type, source_id, change_seq, is_active, chunk_count)
+                VALUES (:space_key, :source_type, :source_id, :seq, :active, :count)
+                ON CONFLICT (space_key, source_type, source_id) DO UPDATE
+                SET change_seq = excluded.change_seq, is_active = excluded.is_active,
+                    chunk_count = excluded.chunk_count, applied_at = now()
+                WHERE knowledge_source_state.change_seq < excluded.change_seq
+                RETURNING change_seq
+            """), {**params, "active": action == 1, "count": count})
+
+            if advanced is None:
+                if chunks:
+                    committed = await self._committed_count(
+                        connection, source, space_key, [item.chunk for item in chunks],
+                    )
+                    if committed is not None:
+                        if not offline and active_key is None and space is not None:
+                            await self._activate(connection, space)
+                        return committed
+                    raise KnowledgeValidationError("Missing committed knowledge state.")
+                row = (await connection.execute(text(f"""
+                    SELECT change_seq, is_active FROM knowledge_source_state WHERE {_SCOPE}
+                """), params)).one()
+                if row.change_seq > source.change_seq:
+                    raise StaleSequenceError("Stale knowledge sequence behind current state.")
+                if row.is_active:
+                    raise KnowledgeValidationError("Conflicting knowledge state for the same sequence.")
+            if chunks:
+                await connection.execute(text("""
+                    INSERT INTO knowledge_chunk
+                        (space_key, source_type, source_id, change_seq, ordinal, chunk_text, embedding)
+                    SELECT :space_key, :source_type, :source_id, :seq,
+                           batch.ordinal, batch.chunk_text, CAST(batch.embedding AS public.vector)
+                    FROM unnest(CAST(:ordinals AS integer[]), CAST(:texts AS text[]), CAST(:vectors AS text[]))
+                         AS batch(ordinal, chunk_text, embedding)
+                """), {
+                    **params, "ordinals": [item.chunk.ordinal for item in chunks],
+                    "texts": [item.chunk.text for item in chunks], "vectors": [item.vector.to_text() for item in chunks],
+                })
+                if offline:
+                    # 离线空间没有等候 Java 回执的已读代际。
+                    await connection.execute(text(_CLEAR + " AND change_seq < :seq"), params)
+                elif active_key is None and space is not None:
+                    await self._activate(connection, space)
+            elif action == 2:
+                await connection.execute(text(_CLEAR + f"""
+                    AND change_seq < (SELECT max(change_seq) FROM knowledge_chunk
+                                      WHERE {_SCOPE} AND cleared_at IS NULL)
+                """), params)
+            elif action == 3:
+                # Java 的彻底清除适用于所有空间，即使旧空间仍保留供回切。
+                await connection.execute(text("""
+                    UPDATE knowledge_chunk SET chunk_text = NULL, embedding = NULL, cleared_at = now()
+                    WHERE source_type = :source_type AND source_id = :source_id
+                      AND change_seq <= :seq AND cleared_at IS NULL
+                """), params)
         return count
 
-    async def release(self, confirmed: SourceVersion) -> None:
-        """收到 BUILD 的完成确认后，清理严格早于确认序号的载荷。"""
+    async def release(self, confirmed: SourceVersion, space_key: bytes) -> None:
+        """Java 确认 BUILD 后，清理其空间仍活动的来源的早期代际。"""
+        params = _source_params(confirmed, space_key)
         async with self.engine.begin() as connection:
-            active = await connection.scalar(
-                select(KnowledgeSourceState.is_active)
-                .where(*_source_match(KnowledgeSourceState, confirmed))
-                .with_for_update()
-            )
-            # 撤回已按自己的保留规则处理载荷，迟到的构建回执不再修改该来源。
+            active = await connection.scalar(text(f"""
+                SELECT is_active FROM knowledge_source_state WHERE {_SCOPE} FOR UPDATE
+            """), params)
             if active:
-                await self._clear(connection, confirmed, KnowledgeChunk.change_seq < confirmed.change_seq)
+                await connection.execute(text(_CLEAR + " AND change_seq < :seq"), params)
 
-    async def _already_applied(
-        self, connection: AsyncConnection, claim: Claim, space_key: bytes | None,
-        chunks: list[PreparedChunk],
-    ) -> int:
-        if claim.action == 1:
-            # CAS 未写入时已持有来源行锁，校验在准备向量期间提交的版本。
-            count = await self._committed_build_count(connection, claim, [item.chunk for item in chunks])
-            if count is None:
-                raise KnowledgeValidationError("Missing committed knowledge state after sequence conflict.")
-            return count
-
-        current = (await connection.execute(
-            select(
-                KnowledgeSourceState.change_seq, KnowledgeSourceState.is_active,
-                KnowledgeSourceState.space_key, KnowledgeSourceState.chunk_count,
-            )
-            .where(*_source_match(KnowledgeSourceState, claim))
-            .with_for_update()
-        )).one()
-        if current.change_seq > claim.change_seq:
-            raise StaleSequenceError("Stale knowledge sequence behind current state.")
-        if tuple(current)[1:] != (False, space_key, len(chunks)):
-            raise KnowledgeValidationError("Conflicting knowledge state for the same sequence.")
-
-        # 同序号的停用回执还须核对保留代数，避免接受仍有多余载荷的版本。
-        generations = (await connection.execute(
-            select(KnowledgeChunk.change_seq)
-            .where(*_source_match(KnowledgeChunk, claim), KnowledgeChunk.cleared_at.is_(None))
-            .distinct()
-        )).scalars().all()
-        if len(generations) > (1 if claim.action == 2 else 0):
-            raise KnowledgeValidationError("Conflicting knowledge payload for the same sequence.")
-        return len(chunks)
-
-    async def indexed_versions(self) -> list[tuple[bytes, SourceVersion]]:
-        """返回活动文档的空间和当前水位，供管理端核对可检索篇数。"""
-        statement = select(
-            KnowledgeSourceState.space_key, KnowledgeSourceState.source_id, KnowledgeSourceState.change_seq,
-        ).where(KnowledgeSourceState.is_active, KnowledgeSourceState.source_type == DOCUMENT_SOURCE_TYPE)
+    async def indexed_snapshot(self) -> tuple[SpacePointer, list[tuple[bytes, SourceVersion]]]:
+        """在同一数据库快照中读取指针和已入库代际，供管理端统计。"""
         async with self.engine.connect() as connection:
-            rows = (await connection.execute(statement)).all()
-        return [
-            (type_cast(bytes, space), SourceVersion(
-                source_type=DOCUMENT_SOURCE_TYPE, source_id=source_id, change_seq=change_seq,
-            ))
-            for space, source_id, change_seq in rows
+            await connection.execution_options(isolation_level="REPEATABLE READ")
+            pointer = await self._pointer(connection)
+            rows = (await connection.execute(text("""
+                SELECT DISTINCT chunk.space_key, chunk.source_id, chunk.change_seq
+                FROM knowledge_chunk chunk
+                JOIN knowledge_source_state state USING (space_key, source_type, source_id)
+                WHERE state.is_active AND chunk.source_type = 1 AND chunk.cleared_at IS NULL
+                  AND chunk.change_seq <= state.change_seq
+            """))).all()
+        return pointer, [
+            (key, SourceVersion(source_type=1, source_id=source_id, change_seq=seq))
+            for key, source_id, seq in rows
         ]
 
-    async def live_spaces(self) -> set[bytes]:
-        """返回活动文档去重后的向量空间摘要，供语义检索选路，读取失败向上抛出。"""
-        async with self.engine.connect() as connection:
-            spaces = (await connection.execute(
-                select(KnowledgeSourceState.space_key)
-                .where(KnowledgeSourceState.is_active, KnowledgeSourceState.source_type == DOCUMENT_SOURCE_TYPE)
-                .distinct()
-            )).scalars()
-            # 表约束保证活动来源具有向量空间。
-            return {type_cast(bytes, space_key) for space_key in spaces}
+    async def cutover(
+        self, space: EmbeddingSpace, current_versions: Callable[[], Awaitable[list[SourceVersion]]],
+    ) -> None:
+        """在单个事务内确认目标覆盖 Java 当前版本且载荷完整，再更新指针。"""
+        async with self.engine.begin() as connection:
+            await self._pointer(connection, lock=True)
+            # 确认版本期间，新领任务不能在旧空间提交；已发布的改动由切换后的同步处理。
+            versions = await current_versions()
+            rows = (await connection.execute(text("""
+                SELECT state.source_type, state.source_id, state.change_seq
+                FROM knowledge_source_state state
+                JOIN knowledge_chunk chunk USING (space_key, source_type, source_id, change_seq)
+                WHERE state.space_key = :space_key AND state.is_active AND chunk.cleared_at IS NULL
+                GROUP BY state.source_type, state.source_id, state.change_seq, state.chunk_count
+                HAVING count(*) = state.chunk_count
+                    AND bool_and(public.vector_dims(chunk.embedding) = :dimensions)
+            """), {"space_key": space.space_key, "dimensions": space.dimensions})).all()
+            indexed = {tuple(row) for row in rows}
+            if not versions or any(version.key not in indexed for version in versions):
+                raise ExecutionRejected(409, "KNOWLEDGE_SPACE_INCOMPLETE", "Target space is missing current documents.")
+            await self._activate(connection, space)
+
+    async def purge(self, space_key: bytes) -> int:
+        """在每批清理前锁定指针并拒绝清理活跃空间，每批最多删除 500 个切块。"""
+        deleted = 0
+        while True:
+            async with self.engine.begin() as connection:
+                pointer = await self._pointer(connection, lock=True)
+                if pointer.space_key == space_key:
+                    raise ExecutionRejected(409, "KNOWLEDGE_SPACE_ACTIVE", "Cannot purge the active knowledge space.")
+                params = {"space_key": space_key, "limit": PURGE_BATCH}
+                count = await connection.scalar(text("""
+                    WITH removed AS (
+                        DELETE FROM knowledge_chunk WHERE id IN (
+                            SELECT id FROM knowledge_chunk WHERE space_key = :space_key ORDER BY id LIMIT :limit
+                        ) RETURNING id
+                    )
+                    SELECT count(*) FROM removed
+                """), params)
+                deleted += count or 0
+                if count == 0:
+                    await connection.execute(text(
+                        "DELETE FROM knowledge_source_state WHERE space_key = :space_key"
+                    ), params)
+                    return deleted
 
     async def retrieve(
-        self, *, query: EmbeddingResult, max_distance: float = 0.65,
+        self, *, query: EmbeddingResult, question: str = "", max_distance: float = 0.65,
     ) -> list[Evidence]:
-        """按余弦距离返回同空间内满足 max_distance 的候选。
-
-        默认要求余弦相似度至少为 0.35。读取或向量运算错误向上抛出。
-        调用方在复核授权并按来源选定版本后再截取前 K 条。
-        """
-        # 1. 读取活动来源在当前空间仍有载荷的代际，候选不得超过本地水位。
-        # MATERIALIZED 确保优化器不会在维度过滤前计算余弦距离。
-        matching = (
-            select(
-                KnowledgeChunk.source_type, KnowledgeChunk.source_id, KnowledgeChunk.change_seq,
-                KnowledgeChunk.ordinal, KnowledgeChunk.chunk_text, KnowledgeChunk.embedding,
-            )
-            .select_from(KnowledgeSourceState)
-            .join(KnowledgeChunk, and_(
-                KnowledgeChunk.source_type == KnowledgeSourceState.source_type,
-                KnowledgeChunk.source_id == KnowledgeSourceState.source_id,
-                KnowledgeChunk.change_seq <= KnowledgeSourceState.change_seq,
-                KnowledgeChunk.space_key == KnowledgeSourceState.space_key,
-            ))
-            .where(
-                KnowledgeSourceState.is_active,
-                KnowledgeSourceState.source_type == DOCUMENT_SOURCE_TYPE,
-                KnowledgeChunk.cleared_at.is_(None),
-                KnowledgeSourceState.space_key == query.space_key,
-                func.public.vector_dims(KnowledgeChunk.embedding) == query.dimensions,
-            )
-            .cte("live")
-            .prefix_with("MATERIALIZED", dialect="postgresql")
-        )
-        # 2. 过滤低相似度切块，再按余弦距离、来源和切块顺序稳定排序。
-        distance = matching.c.embedding.op("OPERATOR(public.<=>)", return_type=Float)(
-            cast(literal(query.vector, KnowledgeChunk.embedding.type), KnowledgeChunk.embedding.type)
-        )
-        statement = (
-            select(
-                matching.c.source_type, matching.c.source_id, matching.c.change_seq,
-                matching.c.ordinal, matching.c.chunk_text,
-            )
-            .where(distance <= max_distance)
-            .order_by(distance, matching.c.source_type, matching.c.source_id, matching.c.ordinal, matching.c.change_seq)
-        )
+        """并行排名后用 RRF 合并向量与词法候选，返回尚未经授权的证据。"""
+        patterns, bigrams = lexical_terms(question)
         async with self.engine.connect() as connection:
-            rows = (await connection.execute(statement)).all()
+            rows = (await connection.execute(HYBRID_RETRIEVAL, {
+                "space_key": query.space_key, "dimensions": query.dimensions,
+                "vector": query.vector.to_text(), "max_distance": max_distance,
+                "question": question, "patterns": patterns, "bigrams": bigrams,
+            })).all()
         return [
-            Evidence(SourceVersion(source_type=s, source_id=i, change_seq=v), ordinal, type_cast(str, content))
+            Evidence(SourceVersion(source_type=s, source_id=i, change_seq=v), ordinal, cast(str, content))
             for s, i, v, ordinal, content in rows
         ]

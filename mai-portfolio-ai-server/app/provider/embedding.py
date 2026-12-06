@@ -5,6 +5,9 @@ from dataclasses import dataclass
 
 from pgvector import Vector
 
+LEGACY_PREPROCESS_VERSION = "knowledge-text-v1"
+STRUCTURED_PREPROCESS_VERSION = "knowledge-text-v2"
+
 
 class InvalidEmbedding(ValueError):
     pass
@@ -18,7 +21,7 @@ class EmbeddingSpace:
     deployment: str
     model_key: str
     normalization: str = "provider-output"
-    preprocess_version: str = "knowledge-text-v1"
+    preprocess_version: str = LEGACY_PREPROCESS_VERSION
 
     @property
     def space_key(self) -> bytes:

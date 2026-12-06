@@ -322,7 +322,9 @@ class OpenApiContractTest extends AuthKeyTestSupport {
                 prefix + "/sync/retry",
                 prefix + "/sync/backfill",
                 prefix + "/sync/reconcile",
-                prefix + "/site-catalog");
+                prefix + "/site-catalog",
+                prefix + "/rebuild/sources",
+                prefix + "/rebuild/sources/{sourceId}");
         JsonNode knowledgeBearerScheme = internalSpec.path("components").path("securitySchemes").path("knowledgeBearer");
         assertThat(knowledgeBearerScheme.path("scheme").asText()).isEqualTo("bearer");
         JsonNode claimOperation = internalPaths.path(prefix + "/sync/claims").path("post");
@@ -343,6 +345,9 @@ class OpenApiContractTest extends AuthKeyTestSupport {
         assertThat(responseRef(catalogOperation, "200")).isEqualTo("#/components/schemas/RCatalog");
         // 公开目录拒绝浏览器直连，403 与 401 都必须出现在契约里。
         assertThat(responseRef(catalogOperation, "403")).isEqualTo("#/components/schemas/R");
+        JsonNode rebuildProjection = internalPaths.path(prefix + "/rebuild/sources/{sourceId}").path("get");
+        assertThat(rebuildProjection.path("security").get(0).has("knowledgeBearer")).isTrue();
+        assertThat(responseRef(rebuildProjection, "409")).isEqualTo("#/components/schemas/R");
     }
 
     private JsonNode readSpec(String path) throws Exception {

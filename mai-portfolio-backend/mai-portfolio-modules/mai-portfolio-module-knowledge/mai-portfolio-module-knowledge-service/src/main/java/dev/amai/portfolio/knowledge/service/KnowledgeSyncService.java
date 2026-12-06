@@ -27,6 +27,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +38,7 @@ import java.util.UUID;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -549,6 +551,84 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             }
         }
         return new Reconcile(reconciliationIds.size(), mismatched, dryRun ? 0 : mismatched);
+    }
+
+    /** 一个当前可索引的文档及其 Java 来源序号，供离线空间覆盖校验。 */
+    public record RebuildVersion(
+            int sourceType,
+
+            long sourceId,
+
+            long changeSeq) {}
+
+    /** 指定版本的正式正文与供 AI 服务验证的投影摘要。 */
+    public record RebuildProjection(
+            String projectionHash,
+
+            Map<String, Object> projection) {}
+
+    /**
+     * 在同一只读快照中读取可索引文档及其登记版本。不领取任务或推进完成水位。
+     * 如果旧文档尚未登记索引版本，调用方须先通过正常补录流程为其登记真实序号。
+     *
+     * @return 以来源 ID 排序的版本列表，例如文档 42 的当前序号 3
+     * @throws SourceNotQueuedException 存在尚未登记索引版本的文档
+     */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public List<RebuildVersion> rebuildVersions() {
+        List<Long> documentIds = knowledgeSource.sourceIds();
+        if (documentIds.isEmpty()) {
+            return List.of();
+        }
+        List<Long> indexableIds = knowledgeSource.accessSnapshot(documentIds).stream()
+                .filter(DocumentKnowledgeSource.Access::indexable)
+                .map(DocumentKnowledgeSource.Access::id)
+                .sorted()
+                .toList();
+        if (indexableIds.isEmpty()) {
+            return List.of();
+        }
+        int sourceType = knowledgeSource.sourceType().code();
+        List<KnowledgeSyncQueueDO> queueRows = knowledgeQueueMapper.selectList(
+                Wrappers.<KnowledgeSyncQueueDO>lambdaQuery()
+                        .select(KnowledgeSyncQueueDO::getSourceId, KnowledgeSyncQueueDO::getChangeSeq)
+                        .eq(KnowledgeSyncQueueDO::getSourceType, sourceType)
+                        .eq(KnowledgeSyncQueueDO::getAction, BUILD.code())
+                        .in(KnowledgeSyncQueueDO::getSourceId, indexableIds));
+        Map<Long, Long> changeSeqById = new HashMap<>();
+        for (KnowledgeSyncQueueDO queueRow : queueRows) {
+            changeSeqById.put(queueRow.getSourceId(), queueRow.getChangeSeq());
+        }
+        List<RebuildVersion> versions = new ArrayList<>(indexableIds.size());
+        for (long sourceId : indexableIds) {
+            Long changeSeq = changeSeqById.get(sourceId);
+            if (changeSeq == null) {
+                throw new SourceNotQueuedException();
+            }
+            versions.add(new RebuildVersion(sourceType, sourceId, changeSeq));
+        }
+        return versions;
+    }
+
+    /**
+     * 读取一个离线重建版本的正式投影。投影读取同时复核队列序号、索引资格与正文指纹。
+     *
+     * @param sourceId 当前可索引文档 ID，例如 42
+     * @param changeSeq 重建列表给出的序号，例如 3
+     * @return 当前序号对应的投影及摘要
+     * @throws LeaseExpiredException 文档已变更或撤回，调用方应重新读取重建列表
+     */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public RebuildProjection rebuildProjection(long sourceId, long changeSeq) {
+        KnowledgeSyncQueueDO queueRow = bySource(knowledgeSource.sourceType().code(), sourceId);
+        if (queueRow == null || queueRow.getChangeSeq() != changeSeq) {
+            throw new LeaseExpiredException();
+        }
+        KnowledgeProjections.Projection sourceProjection = readMatching(queueRow);
+        if (sourceProjection == null) {
+            throw new LeaseExpiredException();
+        }
+        return new RebuildProjection(sourceProjection.hex(), sourceProjection.fields());
     }
 
     private KnowledgeSyncQueueDO bySource(int type, long id) {

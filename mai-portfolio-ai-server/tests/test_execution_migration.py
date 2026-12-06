@@ -124,7 +124,7 @@ def test_execution_lease_migration_from_empty_or_0013(prior_revision: str | None
                            (%s, 'fixture', 2, '终态', 5, 4, 1, 1, now(), true, '[]')
                 """, (uuid4(), uuid4()))
             upgrade("head")
-            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0015",)
+            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0016",)
             rows = connection.execute("""
                 SELECT status, error, finish_reason, text, usage_status, input_tokens, output_tokens,
                        worker_id, lease_expires_at, attempts, sources

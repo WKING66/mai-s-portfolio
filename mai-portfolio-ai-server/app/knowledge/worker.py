@@ -9,20 +9,22 @@ from typing import Literal
 from uuid import uuid4
 
 import httpx
-from pgvector import Vector
 from pydantic import ValidationError
 
 from app.contracts.wire import ExecutionRejected
 from app.knowledge.client import Claim, KnowledgeClient
 from app.knowledge.projection import (
     Chunk,
-    ContentHashCollision,
     KnowledgeValidationError,
     projection_chunks,
     projection_hash,
 )
 from app.knowledge.store import KnowledgeStore, PreparedChunk, StaleSequenceError
-from app.provider.embedding import EmbeddingSpace, InvalidEmbedding
+from app.provider.embedding import (
+    STRUCTURED_PREPROCESS_VERSION,
+    EmbeddingSpace,
+    InvalidEmbedding,
+)
 from app.provider.model_routing import Candidate, ModelRouting
 
 logger = logging.getLogger(__name__)
@@ -107,7 +109,7 @@ class KnowledgeWorker:
                 # 两个任务同时结束时先处理续租结果，避免用已失效的租约回执。
                 if heartbeat in done:
                     heartbeat.result()
-                count = build.result()
+                count, space_key = build.result()
             finally:
                 for task in (build, heartbeat):
                     if not task.done():
@@ -138,8 +140,8 @@ class KnowledgeWorker:
             await self._report(claim, "fail", errorKind=kind, permanent=kind == 3)
             return
         # 2. 本地事务结束后向 Java 回执。回执失败时，重领任务可复用已提交版本。
-        if await self._report(claim, "complete", chunkCount=count) and claim.action == 1:
-            await self.store.release(claim)
+        if await self._report(claim, "complete", chunkCount=count) and space_key is not None:
+            await self.store.release(claim, space_key)
 
     async def _report(
         self, claim: Claim, operation: Literal["complete", "fail"], **fields: int | bool,
@@ -205,61 +207,52 @@ class KnowledgeWorker:
         while self.active_chats() >= self.threshold:
             await asyncio.sleep(YIELD_INTERVAL)
 
-    async def apply(self, claim: Claim) -> int:
-        """应用已领取的同步动作，返回当前任务写入或已提交的切块数。
-
-        BUILD 须有可验证的投影及可用向量空间，已提交的同序号任务可直接复用。
-        投影、向量、路由、数据库或序号错误交由 handle 分类处理。
-        """
-        # 1. 停用动作可直接入库。BUILD 先校验投影摘要并按切块正文去重。
+    async def apply(self, claim: Claim) -> tuple[int, bytes | None]:
+        """同步指定来源，并返回切块数及接收本次构建的空间指纹。"""
+        pointer = await self.store.pointer()
         if claim.action != 1:
-            return await self.store.apply(claim)
+            return await self.store.apply(claim, action=claim.action, expected_key=pointer.space_key), None
         projection = claim.projection
         if projection is None or projection_hash(projection) != claim.projection_hash:
             raise KnowledgeValidationError("Knowledge projection hash mismatch.")
-        chunks = projection_chunks(claim.source_id, projection)
-        unique: dict[bytes, Chunk] = {}
-        for chunk in chunks:
-            previous = unique.setdefault(chunk.content_hash, chunk)
-            if previous.text.encode("utf-8") != chunk.text.encode("utf-8"):
-                raise ContentHashCollision("Knowledge content hash collision.")
+        version = pointer.preprocess_version or STRUCTURED_PREPROCESS_VERSION
+        chunks = projection_chunks(claim.source_id, projection, version)
 
-        # 2. 先核对已经提交的版本，避免回执重试因路由变化或向量服务不可用而失败。
-        committed = await self.store.committed_count(claim, chunks)
-        if committed is not None:
-            return committed
+        # 先确认已提交清单，Java 回执重试不依赖模型在线。
+        if pointer.space_key is not None:
+            committed = await self.store.committed_count(claim, pointer.space_key, chunks)
+            if committed is not None:
+                return committed, pointer.space_key
 
-        # 3. 每个候选独立构建整篇文档的向量，服务拒绝时丢弃该空间的部分结果。
         await self.yield_to_chat()
-        options = self.routing.embedding_options(await self.candidates())
+        options = self.routing.embedding_options(await self.candidates(), version)
         last_error = ExecutionRejected(503, "EMBEDDING_UNAVAILABLE", "Embedding is unavailable.")
         for candidate, space in options:
+            if pointer.space_key is not None and space.space_key != pointer.space_key:
+                continue
             try:
-                vectors = await self._embed_chunks(claim, unique, candidate, space)
+                prepared = await prepare_chunks(self.routing, candidate, space, chunks, self.yield_to_chat)
             except ExecutionRejected as error:
                 last_error = error
                 continue
-            # 4. 恢复原始切块顺序后原子提交，同一正文在不同位置可共用向量。
-            await self.yield_to_chat()
-            return await self.store.apply(
-                claim, space, [PreparedChunk(chunk, vectors[chunk.content_hash]) for chunk in chunks],
-            )
+            count = await self.store.apply(claim, space, prepared, expected_key=pointer.space_key)
+            return count, space.space_key
         raise last_error
 
-    async def _embed_chunks(
-        self, claim: Claim, unique: dict[bytes, Chunk], candidate: Candidate, space: EmbeddingSpace,
-    ) -> dict[bytes, Vector]:
-        """在指定候选的向量空间内逐批复用已有向量并补齐缺失项。"""
-        vectors: dict[bytes, Vector] = {}
-        for hashes in batched(unique, BATCH_SIZE):
-            await self.yield_to_chat()
-            batch = {digest: unique[digest] for digest in hashes}
-            vectors.update(await self.store.reusable(claim, space, batch))
-            missing = [digest for digest in hashes if digest not in vectors]
-            if missing:
-                results = await self.routing.embed_batch([candidate], [unique[key].text for key in missing])
-                for digest, result in zip(missing, results, strict=True):
-                    if result.space != space:
-                        raise InvalidEmbedding("Embedding space changed during knowledge build.")
-                    vectors[digest] = result.vector
-        return vectors
+
+async def prepare_chunks(
+    routing: ModelRouting, candidate: Candidate, space: EmbeddingSpace, chunks: list[Chunk],
+    before_batch: Callable[[], Awaitable[None]],
+) -> list[PreparedChunk]:
+    """依序向指定模型请求每个切块的向量，供增量同步和离线构建共用。"""
+    prepared: list[PreparedChunk] = []
+    for batch in batched(chunks, BATCH_SIZE):
+        await before_batch()
+        results = await routing.embed_batch(
+            [candidate], [chunk.text for chunk in batch], preprocess_version=space.preprocess_version,
+        )
+        for chunk, result in zip(batch, results, strict=True):
+            if result.space != space:
+                raise InvalidEmbedding("Embedding space changed during knowledge build.")
+            prepared.append(PreparedChunk(chunk, result.vector))
+    return prepared

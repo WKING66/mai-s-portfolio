@@ -87,6 +87,18 @@ class Failed(WireModel):
     due_at: datetime | None = None
 
 
+class RebuildProjection(WireModel):
+    """指定当前版本的正式投影及其 Java 端摘要。"""
+
+    projection_hash: str
+    projection: dict[str, object]
+
+
+class _RebuildVersions(BaseModel):
+    code: Literal["OK"]
+    data: list[SourceVersion]
+
+
 class _KnowledgeResponse(BaseModel):
     """校验 Java R<T> 的成功码及必需的业务载荷。"""
 
@@ -116,6 +128,23 @@ class KnowledgeClient:
         response.raise_for_status()
         envelope = _KnowledgeResponse.model_validate_json(response.content)
         return model.model_validate(envelope.data)
+
+    async def rebuild_sources(self) -> list[SourceVersion]:
+        """读取所有当前可索引的版本标识，Java HTTP 错误向上抛出。"""
+        response = await self.http.get(
+            self.base_url + "/rebuild/sources", headers=self.headers, timeout=httpx.Timeout(5, connect=1),
+        )
+        response.raise_for_status()
+        return _RebuildVersions.model_validate_json(response.content).data
+
+    async def rebuild_projection(self, source: SourceVersion) -> RebuildProjection:
+        """读取一篇当前文件投影，版本变化时由 Java 拒绝。"""
+        response = await self.http.get(
+            f"{self.base_url}/rebuild/sources/{source.source_id}", params={"changeSeq": source.change_seq},
+            headers=self.headers, timeout=httpx.Timeout(5, connect=1),
+        )
+        response.raise_for_status()
+        return RebuildProjection.model_validate(_KnowledgeResponse.model_validate_json(response.content).data)
 
     async def claim(self, worker_id: str) -> Claims:
         """以 worker_id 请求至多一条文档租约，并返回 Java 提供的下次到期时间。

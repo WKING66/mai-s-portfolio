@@ -930,6 +930,43 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     }
 
     @Test
+    void rebuildReadsCurrentIndexableProjectionWithoutChangingTheQueue() throws Exception {
+        BlogVo publishedBlog = transition(create("rebuild-public", "Rebuild Public", "# Formal body", false),
+                BlogAction.PUBLISH);
+        long sourceId = documentId(publishedBlog);
+        long changeSeq = sequence(sourceId);
+        create("rebuild-draft", "Never indexed", "# Draft body", false);
+        String sources = "/internal/v1/knowledge/rebuild/sources";
+        String bearer = "Bearer integration-knowledge-token";
+
+        mvc.perform(get(sources))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get(sources + "/{sourceId}", sourceId).param("changeSeq", String.valueOf(changeSeq))
+                        .header("Authorization", bearer).header("Origin", "https://visitor.example"))
+                .andExpect(status().isForbidden());
+        mvc.perform(get(sources).header("Authorization", bearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].sourceId").value(sourceId))
+                .andExpect(jsonPath("$.data[0].changeSeq").value(changeSeq));
+        mvc.perform(get(sources + "/{sourceId}", sourceId).param("changeSeq", String.valueOf(changeSeq))
+                        .header("Authorization", bearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.projection.markdown").value("# Formal body"))
+                .andExpect(jsonPath("$.data.projectionHash").isString());
+        assertThat(sequence(sourceId)).isEqualTo(changeSeq);
+        assertThat(decision(sourceId, changeSeq).readyChangeSeq()).isNull();
+
+        transition(publishedBlog, BlogAction.UNPUBLISH);
+        mvc.perform(get(sources).header("Authorization", bearer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(0));
+        mvc.perform(get(sources + "/{sourceId}", sourceId).param("changeSeq", String.valueOf(changeSeq))
+                        .header("Authorization", bearer))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
     void catalogInvalidatesWhenDocumentServiceTakesLegacyArticleOfflineWithoutAQueueRow() {
         seedCatalogProfile();
         BlogVo legacyDraft = create("catalog-legacy", "Legacy article", "# Body", false);

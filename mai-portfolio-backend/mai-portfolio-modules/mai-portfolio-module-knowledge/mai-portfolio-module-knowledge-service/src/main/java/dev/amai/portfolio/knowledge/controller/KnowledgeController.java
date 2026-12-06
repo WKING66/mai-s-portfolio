@@ -47,6 +47,8 @@ public class KnowledgeController {
 
     public static final String SITE_CATALOG_PATH = "/site-catalog";
 
+    public static final String REBUILD_SOURCES_PATH = "/rebuild/sources";
+
     public static final String BEARER_SCHEME = "knowledgeBearer";
 
     @Schema(description = "领取请求")
@@ -367,6 +369,35 @@ public class KnowledgeController {
             @RequestBody
             BackfillInput input) {
         return R.ok(knowledgeSyncService.backfill(input.sourceTypes(), input.dryRun()));
+    }
+
+    /**
+     * 查询离线重建需要覆盖的当前序号，供 AI 服务构建及切流确认。
+     *
+     * @return 可索引文档的版本列表
+     */
+    @GetMapping(REBUILD_SOURCES_PATH)
+    @Operation(summary = "读取离线重建的知识来源版本")
+    @ApiResponse(responseCode = "403", description = "拒绝带浏览器 Origin 的请求")
+    @ApiResponse(responseCode = "404", description = "有可索引文档尚未登记知识版本")
+    public R<List<KnowledgeSyncService.RebuildVersion>> rebuildVersions() {
+        return R.ok(knowledgeSyncService.rebuildVersions());
+    }
+
+    /**
+     * 读取一个指定序号的正式投影。版本变化或文档不可索引时拒绝返回正文。
+     *
+     * @param sourceId 此前列出的文档 ID
+     * @param changeSeq 此前列出的文档序号
+     * @return 带摘要的已脱敏投影
+     */
+    @GetMapping(REBUILD_SOURCES_PATH + "/{sourceId}")
+    @Operation(summary = "读取指定重建来源的正式投影")
+    @ApiResponse(responseCode = "403", description = "拒绝带浏览器 Origin 的请求")
+    @ApiResponse(responseCode = "409", description = "来源版本已变更或已失去索引资格")
+    public R<KnowledgeSyncService.RebuildProjection> rebuildProjection(
+            @PathVariable @Positive long sourceId, @RequestParam @Positive long changeSeq) {
+        return R.ok(knowledgeSyncService.rebuildProjection(sourceId, changeSeq));
     }
 
     @Operation(summary = "对账并修复文档同步任务", description = "比较当前文档投影和队列目标并修复差异")
