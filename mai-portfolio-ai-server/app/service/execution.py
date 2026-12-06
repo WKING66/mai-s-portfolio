@@ -36,6 +36,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat_timing import ChatTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
+from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
 from app.contracts.wire import ExecutionRejected, WireModel
 from app.storage.database import CONTROL_TIMEOUT, Sessions, short_transaction
@@ -172,6 +173,7 @@ class Snapshot(ExecutionFields):
     input_tokens: int | None = None
     output_tokens: int | None = None
     usage_status: int = 0
+    public_progress: Progress | None = ValidationField(default=None, exclude_if=lambda value: value is None)
 
 
 class Delta(WireModel):
@@ -183,13 +185,6 @@ class Sources(WireModel):
     sources: list[str]
 
 
-ProgressPhase = Literal["queued", "preparing", "thinking"]
-
-
-class Progress(WireModel):
-    phase: ProgressPhase
-
-
 BODY_FLUSH_INTERVAL = 0.225
 BODY_FLUSH_BYTES = 256
 
@@ -199,6 +194,7 @@ class BodyBatch:
     timing: ChatTiming | None
     graph: ConfiguredChat
     sources: list[str] = field(default_factory=list)
+    progress: list[Progress] = field(default_factory=list)
     status: ExecutionCode = ExecutionCode.ACCEPTED
     lease_deadline: float = 0.0
     renew_after: float = 0.0
@@ -215,6 +211,10 @@ class BodyBatch:
     @property
     def diagnostics(self) -> ExecutionDiagnostics:
         return self.graph.diagnostics
+
+    def record_progress(self, progress: Progress) -> None:
+        if not self.committed and progress not in self.progress:
+            self.progress.append(progress)
 
 
 class Executions:
@@ -241,7 +241,6 @@ class Executions:
         self.submission_limit = max(4, min(self.capacity * 2, 32))
         self.tasks: dict[int, asyncio.Task[None]] = {}
         self.body_batches: dict[int, BodyBatch] = {}
-        self.thinking: set[int] = set()
 
     async def close(self) -> None:
         """拒绝新受理，留出宽限期完成当前执行及本实例余下任务的尾段。"""
@@ -399,13 +398,20 @@ class Executions:
             task.add_done_callback(on_done)
         return Snapshot(
             request_id=request.request_id, execution_id=str(execution_id), status="accepted", text="",
+            public_progress=Progress.stage("queued"),
         )
 
-    @staticmethod
-    def snapshot(row: Execution) -> Snapshot:
+    def snapshot(self, row: Execution) -> Snapshot:
         error = None
         if row.error:
             error = ExecutionError(code=row.error, message="Chat could not finish.", request_id=row.request_id)
+        progress = None
+        if row.status == ExecutionCode.ACCEPTED:
+            progress = Progress.stage("queued")
+        elif row.status == ExecutionCode.RUNNING and row.id is not None:
+            body = self.body_batches.get(row.id)
+            if body is not None and body.progress:
+                progress = body.progress[-1]
         return Snapshot(
             execution_id=str(row.id),
             request_id=row.request_id,
@@ -416,6 +422,7 @@ class Executions:
             input_tokens=row.input_tokens,
             output_tokens=row.output_tokens,
             usage_status=row.usage_status,
+            public_progress=progress,
         )
 
     async def get(self, execution_id: int) -> Snapshot:
@@ -776,7 +783,7 @@ class Executions:
                             "history": request.history,
                             "persona": persona,
                         },
-                        on_thinking=lambda: self.thinking.add(execution_id),
+                        on_progress=body.record_progress,
                         timing=body.timing,
                     )
                 ) as chunks:
@@ -883,37 +890,29 @@ class Executions:
             except (SQLAlchemyError, TimeoutError) as finish_error:
                 log_database_unavailable("finish_failure", finish_error)
                 self.lose_ownership(execution_id, body, "failure_unconfirmed")
-        finally:
-            self.thinking.discard(execution_id)
-
-    def progress_phase(self, snapshot: Snapshot) -> ProgressPhase:
-        if snapshot.status == "accepted":
-            return "queued"
-        if int(snapshot.execution_id) in self.thinking:
-            return "thinking"
-        return "preparing"
 
     async def events(
         self, initial: Snapshot
     ) -> AsyncIterator[
         tuple[Literal["snapshot", "progress", "sources", "delta", "terminal"], Snapshot | Progress | Sources | Delta]
     ]:
+        execution_id = int(initial.execution_id)
+        body = self.body_batches.get(execution_id) if not initial.text else None
+        progress = initial.public_progress if not initial.text else None
+        sent = 0
+        if body is not None and progress is not None and progress in body.progress:
+            sent = body.progress.index(progress) + 1
         yield "snapshot", initial
-        # 复用订阅轮询，只在正文到达前发送变化的阶段。重连会看到当前阶段。
+        if progress is not None:
+            yield "progress", progress
+        # 复用订阅轮询。保留本次执行的阶段记录，短检索也会在首段正文前发出。
         previous = initial.text
         previous_sources = initial.sources
-        phase: ProgressPhase | None = None
         snapshot = initial
-        execution_id = int(initial.execution_id)
         loop = asyncio.get_running_loop()
         retry_deadline: float | None = None
         delay = 0.25
         while snapshot.status in ACTIVE:
-            if not snapshot.text and phase != 'thinking':
-                observed = self.progress_phase(snapshot)
-                if observed != phase:
-                    yield "progress", Progress(phase=observed)
-                    phase = observed
             await asyncio.sleep(delay)
             deadline = retry_deadline if retry_deadline is not None else loop.time() + SSE_FAILURE_BUDGET
             try:
@@ -934,6 +933,10 @@ class Executions:
                 return
             retry_deadline = None
             delay = 0.25
+            if body is not None:
+                for stage in body.progress[sent:]:
+                    sent += 1
+                    yield "progress", stage
             if snapshot.status not in ACTIVE and (
                 snapshot.sources != previous_sources or not snapshot.text.startswith(previous)
             ):

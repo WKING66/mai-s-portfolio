@@ -15,7 +15,7 @@
 | GET /conversations/{conversationId} | 向会话所有者返回已保存的问答和当前执行状态。 |
 | POST /conversations/{conversationId}/clear | 所有者清空所选会话，返回原会话编号、默认标题和空的问答列表。生成中返回 409，停止后可重试。旧问答不会再展示、进入模型上下文或按原执行编号恢复，已受理的轮次仍计入限额。 |
 | POST /conversations/{conversationId}/turns | 接收 `requestId` 和 `question`。前端引用最多 200 个 UTF-16 单元，引用、提示语和问题拼接后的 `question` 最多 300 个 UTF-16 单元。成功受理后以 HTTP 200 和 `text/event-stream` 在同一响应中返回受理事件、快照、首字前进度、正文增量和终态。 |
-| GET /executions/{executionId} | 向执行所有者返回快照。 |
+| GET /executions/{executionId} | 向执行所有者返回快照。活动执行最近一次公开进度可从 `data.publicProgress` 读取。 |
 | GET /executions/{executionId}/events | 刷新或断线后，执行所有者续订已有执行。 |
 | POST /executions/{executionId}/stop | 执行所有者停止执行并获取快照。 |
 
@@ -66,7 +66,7 @@ Accept: text/event-stream
 
 | 方法和路径 | 请求或响应 |
 | --- | --- |
-| POST /executions | 接收 `requestId`、`question`、`history` 和 `acceptBefore`。历史按顺序传入，每项包含 `role` 与 `text`，最多 10 项，来自最近 5 轮已完成问答。返回 `executionId` 和 `status`。 |
+| POST /executions | 接收 `requestId`、`question`、`history` 和 `acceptBefore`。历史按顺序传入，每项包含 `role` 与 `text`，最多接收 10 项。Java 发送最近 3 轮已完成问答，单条助手消息最多 900 字符，Python 保留最近 3 轮并将历史正文总量限制为 3000 字符。返回 `executionId` 和 `status`。 |
 | GET /executions/{executionId} | 返回执行快照。 |
 | GET /executions?requestId={requestId} | 受理回包不明时，按原请求标识查询。 |
 | GET /executions/{executionId}/events | 订阅已经持久化的执行。 |
@@ -77,7 +77,7 @@ Accept: text/event-stream
 
 网站后端使用同一份站间 Bearer 凭证调用执行和配置接口，浏览器的会话与 OWNER 权限由网站校验。用相同标识和输入重试时，即使超过受理截止时间也返回原执行。超过截止时间的首次提交会被拒绝。上游结果不明时按同一请求标识核对。受理截止后若查不到执行，即可确定原请求无法再受理。
 
-Chat 的思考开关在数据库 `model_config.config` 中保存为 `enable_think`。更新时省略该字段会沿用已保存的值，传 `null` 会恢复线路默认行为。测试连接与聊天使用同一参数转换。智谱直连使用 `thinking.type`，硅基流动和百炼使用 `enable_thinking`。开关能否生效取决于该线路上的具体模型。
+Chat 的思考开关在数据库 `model_config.config` 中保存为 `enable_think`。更新时省略该字段会沿用已保存的值，传 `null` 会恢复线路默认行为。DeepSeek 与智谱直连使用 `thinking.type`，硅基流动和百炼使用 `enable_thinking`。开关能否生效取决于该线路上的具体模型。开启知识检索后，第一拍固定开启思考、使用单个检索工具和 3072 输出令牌。直答只需第一拍。检索及无工具降级使用干净上下文，以关闭思考和 1024 输出令牌生成最终回答。
 
 ## SSE 事件和错误
 
@@ -85,16 +85,15 @@ Chat 的思考开关在数据库 `model_config.config` 中保存为 `enable_thin
 
 Python 首次读取到已提交的来源时，在发送对应正文增量前发出 `sources` 事件，Java 原样转发。载荷形如 `{"sources":["postgresql-notes"]}`，客户端用该数组替换当前轮次的来源列表。正文脚注 `[N]` 对应 `sources[N - 1]`。续订快照已包含的来源无需单独重发。
 
-首字前的 `progress` 只携带 `phase`。页面按实际收到的事件展示步骤，目录如下。
+首段正文前的 `progress` 数据为 `{"kind":"queued"|"thinking"|"tool","label":string}`。Python 与 Java 均只接受下表的公开文案，去掉控制字符和换行并校验 2–24 字符。无效进度会丢弃。
 
-| 阶段 | 页面文案示例 | 触发条件 |
+| `kind` | `label` | 触发条件 |
 | --- | --- | --- |
-| `queued` | 等待开始 | 已受理，等待执行槽。 |
-| `preparing` | 正在准备回答 | 已取得执行槽，尚未收到推理信号或可见正文。 |
-| `thinking` | 正在思考 | 收到供应商推理信号，尚无可见正文。 |
-| `delta` 或带正文的 `snapshot` | 正在输出回答 | 已收到可见正文，之后不再发送前置阶段。 |
+| `queued` | 正在排队等待 | 已受理，等待执行槽。 |
+| `thinking` | 正在思考问题 | 收到供应商推理信号，尚无可见正文。 |
+| `tool` | 正在检索站内文章 | 完整的检索工具参数通过校验，开始检索。 |
 
-阶段可能跳过，快速响应可以从快照直接进入正文。续订从 `snapshot` 开始，尚未有正文时随后收到当前阶段。前端按阶段去重，终态结束等待。推理原文、模型名称及供应商信息不进入进度响应，搜索和来源只按真实工具执行产生。
+阶段可能跳过，快速响应可以从快照直接进入正文。执行快照可选字段 `publicProgress` 使用同一结构。网站查询执行时读取 `data.publicProgress`，SSE 的 `snapshot` 从载荷根读取。接回尚无正文的执行时，`snapshot` 后可能收到同一 `progress`，前端可按 `kind` 去重。首段正文开始后停止发送进度事件，活动快照仍可携带最近阶段，供恢复摘要使用。终态快照省略该字段。进度保存在执行实例内存中。推理原文、工具内部标识和供应商信息不进入进度响应。
 
 以下为网站 POST 的成功响应示例。
 
@@ -103,13 +102,13 @@ event: accepted
 data: {"requestId":"5ee922be-e132-4efe-917b-d05fca53d836","executionId":"108","status":"accepted"}
 
 event: snapshot
-data: {"requestId":"5ee922be-e132-4efe-917b-d05fca53d836","executionId":"108","status":"running","text":"","sources":[],"error":null}
+data: {"requestId":"5ee922be-e132-4efe-917b-d05fca53d836","executionId":"108","status":"running","text":"","sources":[],"error":null,"publicProgress":{"kind":"thinking","label":"正在思考问题"}}
 
 event: progress
-data: {"phase":"preparing"}
+data: {"kind":"thinking","label":"正在思考问题"}
 
 event: progress
-data: {"phase":"thinking"}
+data: {"kind":"tool","label":"正在检索站内文章"}
 
 event: sources
 data: {"sources":["postgresql-notes"]}
@@ -131,7 +130,7 @@ AI 每小时分批清除结束超过 24 小时的临时正文，保留执行与�
 ## 实现验收
 
 - 一次正常发送只产生一个浏览器 POST。分别记录点击到受理事件、点击到第一个正文增量的耗时，确认经本机 Nuxt 和 Spring 代理时能逐事件到达。
-- 推理模型在正文前收到真实进度，重连可恢复当前阶段。进度只带阶段，普通模型可直接开始正文。
-- 分别在首个受理事件前和正文输出中断开，恢复后使用同一执行 ID。模型调用次数保持为一，正文无缺失或重复。
+- 推理或检索在正文前发出实际进度，重连可恢复当前阶段。直答可直接开始正文。
+- 分别在首个受理事件前和正文输出中断开，恢复后使用同一执行 ID。直答为一次模型调用，检索回答为两拍生成，重连不追加模型调用，正文无缺失或重复。
 - 关闭页面后，Spring 仍保存最终结果。终态到达浏览器时，网站会话详情已能读到同一结果。
 - 匿名刷新和重复初始化复用当前会话。主动停止与模型失败保留已接收正文，其他身份无法访问或停止执行。

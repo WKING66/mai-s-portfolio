@@ -6,6 +6,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -28,6 +29,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -217,6 +219,55 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
 
         cancel(conversation, requestId, "accepted");
         cancel(conversation, requestId, "interrupted");
+    }
+
+    @Test
+    void executionProgressSurvivesReconnectAndIsOmittedAfterTerminal() throws Exception {
+        Conversation conversation = createConversation();
+        String requestId = UUID.randomUUID().toString();
+        String executionId = conversation.id();
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted(executionId, "accepted"));
+        assertAccepted(conversation, requestId);
+
+        String activeSnapshot = """
+                {"requestId":"%s","executionId":"%s","status":"running","text":"",
+                 "publicProgress":{"kind":"tool","label":"正在检索站内文章"}}
+                """.formatted(requestId, executionId);
+        String executionPath = API_PATH + "/executions/" + executionId;
+        String progress = """
+                {"kind":"tool","label":"正在检索站内文章","reasoning":"private fixture"}
+                """;
+        try (AgentAiClient wireClient = new AgentAiClient("http://localhost", "", jsonMapper)) {
+            when(agentAiClient.get(executionId)).thenReturn(wireClient.snapshot(activeSnapshot));
+            when(agentAiClient.snapshot(activeSnapshot)).thenReturn(wireClient.snapshot(activeSnapshot));
+            when(agentAiClient.publicProgress(progress)).thenReturn(wireClient.publicProgress(progress));
+            doAnswer(invocation -> {
+                BiConsumer<String, String> receive = invocation.getArgument(1);
+                receive.accept("snapshot", activeSnapshot);
+                receive.accept("progress", progress);
+                return null;
+            }).when(agentAiClient).events(eq(executionId), any(), any());
+
+            mvc.perform(get(executionPath).cookie(conversation.cookie()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.publicProgress.kind").value("tool"))
+                    .andExpect(jsonPath("$.data.publicProgress.label").value("正在检索站内文章"));
+            MvcResult reconnected = mvc.perform(get(executionPath + "/events").cookie(conversation.cookie()))
+                    .andExpect(request().asyncStarted()).andReturn();
+            String events = mvc.perform(asyncDispatch(reconnected))
+                    .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+            assertThat(events)
+                    .contains("event: snapshot\n", "\"publicProgress\":{\"kind\":\"tool\",\"label\":\"正在检索站内文章\"}")
+                    .contains("event: progress\ndata: {\"kind\":\"tool\",\"label\":\"正在检索站内文章\"}\n\n")
+                    .doesNotContain("private fixture");
+
+            when(agentAiClient.get(executionId)).thenReturn(wireClient.snapshot(
+                    activeSnapshot.replace("running", "completed").replace("\"text\":\"\"", "\"text\":\"回答\"")));
+            mvc.perform(get(executionPath).cookie(conversation.cookie()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("completed"))
+                    .andExpect(jsonPath("$.data.publicProgress").doesNotExist());
+        }
     }
 
     @Test

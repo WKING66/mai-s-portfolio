@@ -11,9 +11,9 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT_TERMINAL;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_NOT_FOUND;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_TEXT_EXPIRED;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_ASSISTANT_LENGTH_LIMIT;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_TURN_LIMIT;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.MAX_RECOVERY_SKIP_ROUNDS;
-import static dev.amai.portfolio.agent.constant.AgentConversationConstants.MESSAGE_LENGTH_LIMIT;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.RECOVERY_BATCH_SIZE;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.RECOVERY_BUDGET_SECONDS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.RECOVERY_DELAY_MILLIS;
@@ -587,7 +587,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 : new AgentExecutionSnapshot.ExecutionError("EXECUTION_FAILED", turn.getErrorMes(), turn.getRequestId());
         return new AgentExecutionSnapshot(turn.getRequestId(), executionIdText(turn),
                 turn.getStatus().getApiValue(), turn.getAnswer(), turn.getSources(), error,
-                turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus());
+                turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus(), null);
     }
 
     private static AgentTurn matching(AgentTurn turn, Long conversation, String question) {
@@ -623,11 +623,10 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             boolean firstAttempt) {}
 
     private static String boundedHistory(String text) {
-        if (text.length() <= MESSAGE_LENGTH_LIMIT) {
+        int characters = text.codePointCount(0, text.length());
+        if (characters <= HISTORY_ASSISTANT_LENGTH_LIMIT) {
             return text;
         }
-        int lastIndex = MESSAGE_LENGTH_LIMIT - 1;
-        int end = Character.isHighSurrogate(text.charAt(lastIndex)) ? lastIndex : MESSAGE_LENGTH_LIMIT;
-        return text.substring(0, end);
+        return text.substring(0, text.offsetByCodePoints(0, HISTORY_ASSISTANT_LENGTH_LIMIT));
     }
 }

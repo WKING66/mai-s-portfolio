@@ -6,7 +6,8 @@ public final class AgentConversationConstants {
             "(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
     public static final int CONVERSATION_PAGE_SIZE = 20;
     public static final int CONVERSATION_TURN_LIMIT = 100;
-    public static final int HISTORY_TURN_LIMIT = 5;
+    public static final int HISTORY_TURN_LIMIT = 3;
+    public static final int HISTORY_ASSISTANT_LENGTH_LIMIT = 900;
     public static final int MESSAGE_LENGTH_LIMIT = 300;
     public static final int ACCEPTANCE_WINDOW_SECONDS = 8;
     public static final int BUSY_RETRY_AFTER_SECONDS = 2;

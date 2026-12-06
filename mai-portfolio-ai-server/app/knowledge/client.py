@@ -106,6 +106,30 @@ class _KnowledgeResponse(BaseModel):
     data: dict[str, object]
 
 
+class CatalogBlog(WireModel):
+    title: str
+    tags: list[str]
+
+
+class CatalogProject(WireModel):
+    title: str
+    summary: str
+
+
+class CatalogProfile(WireModel):
+    display_name: str
+    headline: str
+    tech_stack: list[str]
+
+
+class SiteCatalog(WireModel):
+    """仅允许 Java 公开目录契约定义的标题、标签和摘要进入上下文。"""
+
+    blogs: list[CatalogBlog]
+    projects: list[CatalogProject]
+    profile: CatalogProfile | None
+
+
 class KnowledgeClient:
     """以 AI 服务令牌访问 Java 知识端点，供同步和 RAG 共用。"""
 
@@ -128,6 +152,13 @@ class KnowledgeClient:
         response.raise_for_status()
         envelope = _KnowledgeResponse.model_validate_json(response.content)
         return model.model_validate(envelope.data)
+
+    async def site_catalog(self) -> SiteCatalog:
+        """从 Java 的进程内快照读取公开目录，复用知识接口连接。"""
+        async with asyncio.timeout(1.5):
+            response = await self.http.get(self.base_url + "/site-catalog", headers=self.headers)
+            response.raise_for_status()
+            return SiteCatalog.model_validate(_KnowledgeResponse.model_validate_json(response.content).data)
 
     async def rebuild_sources(self) -> list[SourceVersion]:
         """读取所有当前可索引的版本标识，Java HTTP 错误向上抛出。"""

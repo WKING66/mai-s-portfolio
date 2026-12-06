@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from time import monotonic
@@ -15,43 +14,31 @@ from app.knowledge.store import Evidence, KnowledgeStore
 from app.provider.model_routing import Candidate, ModelRouting
 
 logger = logging.getLogger(__name__)
-QuestionRoute = Literal["direct", "semantic"]
+RetrievalStatus = Literal["found", "empty", "unavailable"]
 EVIDENCE_LIMIT = 6
 EVIDENCE_BUDGET = 5500
 COMPETING_SOURCE_LIMIT = 3
 
 
-def route_question(question: str) -> QuestionRoute:
-    """根据问题文本选择直接回答或文档语义检索。"""
-    normalized = re.sub(r"[\s?!？！。,.，]+", " ", question.casefold()).strip()
-    if normalized in {
-        "你好", "您好", "嗨", "谢谢", "在吗", "你是谁", "你是什么模型", "介绍一下你自己",
-        "hi", "hello", "hey", "thanks", "who are you", "what model are you",
-    }:
-        return "direct"
-    return "semantic"
-
-
 async def retrieve_knowledge(
     store: KnowledgeStore, routing: ModelRouting, candidates: list[Candidate],
-    route: QuestionRoute, question: str, *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
-) -> list[Evidence]:
-    """按 route 从 store 获取本地候选，语义检索使用 question 与模型候选。
+    question: str, *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
+) -> list[Evidence] | None:
+    """用 question 获取本地候选，当前空间缺少可用的嵌入路由时返回 None。
 
     语义检索需要与活动文档兼容的向量空间，沿用存储层的距离阈值，无匹配时返回空列表。
     模型或数据库异常向上抛出。返回的候选须经 Java 授权后才能使用。
     """
-    if route == "direct" or not candidates:
-        return []
     pointer = await store.pointer()
-    if not pointer.has_documents or pointer.space_key is None or pointer.preprocess_version is None:
+    if not pointer.has_documents:
         return []
+    if pointer.space_key is None or pointer.preprocess_version is None:
+        return None
     version = pointer.preprocess_version
     matched = [candidate for candidate, space in routing.embedding_options(candidates, version)
                if space.space_key == pointer.space_key]
     if not matched:
-        return []
-    question = question.strip()
+        return None
     query = await routing.embed(matched, question, before_dispatch=before_dispatch, preprocess_version=version)
     return await store.retrieve(query=query, question=question)
 
@@ -63,6 +50,12 @@ class VerifiedEvidence:
     evidence: Evidence
     title: str
     slug: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalResult:
+    status: RetrievalStatus
+    evidence: tuple[VerifiedEvidence, ...] = ()
 
 
 async def validate_knowledge(
@@ -184,41 +177,42 @@ def log_stage(request_id: UUID | None, stage: str, started: float, outcome: str)
 
 @dataclass(frozen=True, slots=True)
 class KnowledgeRag:
-    """编排聊天知识检索和授权复核，故障时让聊天继续走原回答路径。"""
+    """执行一次站内检索及授权复核，将检索结果显式交给聊天。"""
 
     store: KnowledgeStore
     client: KnowledgeClient
     candidates: Callable[[], Awaitable[list[Candidate]]]
 
-    async def evidence(
+    async def search(
         self, routing: ModelRouting, question: str, request_id: UUID | None, *,
         before_dispatch: Callable[[], Awaitable[None]] | None = None,
-    ) -> list[VerifiedEvidence]:
+    ) -> RetrievalResult:
         """对 question 获取可进入模型上下文的授权证据，request_id 用于关联阶段日志。
 
-        检索超时、检索或授权失败时返回空列表，任务取消向上抛出。
+        正常无证据返回 empty，检索或授权失败返回 unavailable，任务取消向上抛出。
         """
-        # 1. 先选路，再在两秒预算内获取本地候选。仅语义检索需要读取模型配置。
-        route = route_question(question)
+        # 1. 第一拍选定检索后，在两秒预算内获取本地候选。
         started = monotonic()
         try:
             async with asyncio.timeout(2):
-                candidates = await self.candidates() if route == "semantic" else []
                 retrieved = await retrieve_knowledge(
-                    self.store, routing, candidates, route, question, before_dispatch=before_dispatch,
+                    self.store, routing, await self.candidates(), question, before_dispatch=before_dispatch,
                 )
         except Exception as error:  # noqa: BLE001 - 检索故障时保留原聊天路径
             log_stage(request_id, "retrieve", started, type(error).__name__)
-            return []
+            return RetrievalResult("unavailable")
+        if retrieved is None:
+            log_stage(request_id, "retrieve", started, "unavailable")
+            return RetrievalResult("unavailable")
         log_stage(request_id, "retrieve", started, "found" if retrieved else "empty")
         if not retrieved:
-            return []
+            return RetrievalResult("empty")
         # 2. Java 复核当前来源可见性和变更序号，通过后才将切块交给聊天侧。
         started = monotonic()
         try:
             verified = await validate_knowledge(self.client, retrieved)
         except Exception as error:  # noqa: BLE001 - 授权异常一律丢弃本轮候选
             log_stage(request_id, "validate", started, type(error).__name__)
-            return []
+            return RetrievalResult("unavailable")
         log_stage(request_id, "validate", started, "verified" if verified else "denied")
-        return verified
+        return RetrievalResult("found", tuple(verified)) if verified else RetrievalResult("empty")

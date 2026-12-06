@@ -1,5 +1,6 @@
 package dev.amai.portfolio.agent.service.impl;
 
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_TURN_LIMIT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -215,11 +216,33 @@ class AgentConversationRecoveryTest {
     }
 
     @Test
-    void publicProgressDiscardsProviderDetailsAndUnknownPhases() {
-        try (var client = new AgentAiClient("http://localhost", "", JsonMapper.builder().build())) {
-            assertEquals("{\"phase\":\"thinking\"}", client.publicProgress(
-                    "{\"phase\":\"thinking\",\"reasoning_content\":\"private fixture\",\"model\":\"fixture\"}"));
-            assertNull(client.publicProgress("{\"phase\":\"unknown\"}"));
+    void publicProgressDiscardsProviderDetailsAndRejectsUnlistedLabels() {
+        try (AgentAiClient aiClient = new AgentAiClient("http://localhost", "", JsonMapper.builder().build())) {
+            assertEquals("{\"kind\":\"thinking\",\"label\":\"正在思考问题\"}", aiClient.publicProgress("""
+                    {"kind":"thinking","label":"正在思考\\n问题","reasoning_content":"private fixture","model":"fixture"}
+                    """));
+            assertNull(aiClient.publicProgress("{\"kind\":\"preparing\",\"label\":\"正在准备回答\"}"));
+            assertNull(aiClient.publicProgress("{\"kind\":\"tool\",\"label\":\"search_knowledge\"}"));
+            assertNull(aiClient.publicProgress("{\"kind\":\"tool\",\"label\":\"私有推理细节\"}"));
+            assertNull(aiClient.publicProgress("{\"kind\":\"tool\",\"label\":true}"));
+            assertNull(aiClient.publicProgress("{invalid"));
+        }
+    }
+
+    @Test
+    void upstreamSnapshotOnlyExposesValidatedProgressWhileActive() {
+        try (AgentAiClient aiClient = new AgentAiClient("http://localhost", "", JsonMapper.builder().build())) {
+            String snapshotJson = """
+                    {"requestId":"request","executionId":"11","status":"running","text":"",
+                     "publicProgress":{"kind":"tool","label":"正在检索站内文章","reasoning":"private fixture"}}
+                    """;
+            AgentExecutionSnapshot active = aiClient.snapshot(snapshotJson);
+            assertEquals("tool", active.publicProgress().kind());
+            assertEquals("正在检索站内文章", active.publicProgress().label());
+            assertNull(aiClient.snapshot(snapshotJson.replace("正在检索站内文章", "私有推理细节")).publicProgress());
+            assertEquals(active.publicProgress(),
+                    aiClient.snapshot(snapshotJson.replace("\"text\":\"\"", "\"text\":\"正文\"")).publicProgress());
+            assertNull(aiClient.snapshot(snapshotJson.replace("running", "interrupted")).publicProgress());
         }
     }
 
@@ -422,7 +445,7 @@ class AgentConversationRecoveryTest {
     void exhaustedSubmissionBudgetDoesNotSendPost() {
         AgentTurn pending = pendingTurn();
         givenExistingPending(pending);
-        when(agentTurnMapper.recentCompleted(1L, 5)).thenAnswer(invocation -> {
+        when(agentTurnMapper.recentCompleted(1L, HISTORY_TURN_LIMIT)).thenAnswer(invocation -> {
             nanoTime.set(Duration.ofSeconds(6).toNanos());
             return List.of();
         });

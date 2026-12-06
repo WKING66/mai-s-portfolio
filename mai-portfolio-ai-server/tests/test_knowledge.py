@@ -36,7 +36,6 @@ from app.knowledge.rag import (
     KnowledgeRag,
     VerifiedEvidence,
     assemble_evidence,
-    route_question,
     validate_knowledge,
 )
 from app.knowledge.store import (
@@ -883,14 +882,8 @@ def test_release_follows_confirmed_sequence_and_preserves_withdrawal_payload(iso
 
 
 def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.LogCaptureFixture) -> None:
-    assert route_question("你是谁？") == "direct"
-    assert route_question("介绍一下站长") == "semantic"
-    assert route_question("站长的邮箱是什么") == "semantic"
-    assert route_question("作者介绍的 PostgreSQL 索引怎么做的") == "semantic"
-    assert route_question("博主在博客里介绍过 Docker 吗") == "semantic"
-    assert route_question("who is the author of this PostgreSQL article?") == "semantic"
-    assert route_question("who is the author?") == "semantic"
-    assert route_question("站内项目的数据库设计") == "semantic"
+    from chat_provider import chat_sse, search_frames
+
     caplog.set_level(logging.INFO, logger="app.knowledge.rag")
 
     async def scenario() -> None:
@@ -908,21 +901,24 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             if request.url.path.endswith("/embeddings"):
                 events.append("embed")
                 return embed_response(request, batches)
-            events.append("generate")
-            messages = json.loads(request.content)["messages"]
+            payload = json.loads(request.content)
+            messages = payload["messages"]
             prompts.append(messages[0]["content"])
-            assert messages[1]["content"] == "旧消息中的来源卡"
-            frame = {
-                "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "chat",
-                "choices": [{"index": 0, "delta": {"content": answer}, "finish_reason": "stop"}],
-            }
-            return httpx.Response(
-                200, content=f"data: {json.dumps(frame)}\n\ndata: [DONE]\n\n".encode(),
-                headers={"content-type": "text/event-stream"},
-            )
+            if "tools" in payload:
+                events.append("route")
+                assert messages[1]["content"] == "旧消息中的来源卡"
+                if "你是谁？" not in messages[-1]["content"]:
+                    return chat_sse(*search_frames('{"query":"数据库设计"}'))
+            else:
+                events.append("generate")
+                assert messages[1]["content"] == "旧消息中的来源卡"
+            return chat_sse(({"content": answer}, "stop"))
 
         def java(request: httpx.Request) -> httpx.Response:
             nonlocal seen
+            if request.url.path.endswith("/site-catalog"):
+                events.append("catalog")
+                return java_response({"blogs": [{"title": "目录条目", "tags": []}], "projects": [], "profile": None})
             seen += 1
             events.append("validate")
             assert request.url.path == "/internal/v1/knowledge/auth/validate"
@@ -999,7 +995,9 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                 assert configured.sources == expected_sources
 
             await run("站内项目的数据库设计", ["verified-slug"], "回答 [1]")
-            assert events == ["embed", "validate", "validate", "generate"]
+            assert events == ["catalog", "route", "embed", "validate", "validate", "generate"]
+            assert "目录条目" in prompts[-2] and "目录条目" not in prompts[-1]
+            assert "本轮站内检索结果：found" in prompts[-1]
             assert all(value in prompts[-1] for value in ("verified-body", "确认标题", '"citation": "[1]"'))
             assert "verified-slug" not in prompts[-1]
             assert "wrong-space" not in prompts[-1]
@@ -1007,36 +1005,38 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             for mode in ("timeout", "withdrawn", "stale", "invalid-envelope"):
                 events.clear()
                 await run("继续说一下数据库设计", [])
-                assert events == ["embed", "validate", "generate"]
+                assert events == ["catalog", "route", "embed", "validate", "generate"]
+                status = "unavailable" if mode in ("timeout", "invalid-envelope") else "empty"
+                assert f"本轮站内检索结果：{status}" in prompts[-1]
                 assert "verified-body" not in prompts[-1]
             # 常规修订期间新版本尚未入库，旧生效版本继续可引用，改文不出现检索空窗。
             mode = "ready"
             events.clear()
             await run("数据库设计", ["verified-slug"], "回答 [1]")
-            assert events == ["embed", "validate", "generate"] and "verified-body" in prompts[-1]
+            assert events == ["catalog", "route", "embed", "validate", "generate"] and "verified-body" in prompts[-1]
             # 既不是当前序号也不是生效序号的僵尸代际仍被严格拒绝。
             mode = "zombie"
             events.clear()
             await run("数据库设计", [])
-            assert events == ["embed", "validate", "generate"]
+            assert events == ["catalog", "route", "embed", "validate", "generate"]
             assert "verified-body" not in prompts[-1]
             mode = "authorized"
             events.clear()
             await run("介绍一下站长", ["verified-slug"], "回答 [1]")
-            assert events == ["embed", "validate", "generate"] and "verified-body" in prompts[-1]
+            assert events == ["catalog", "route", "embed", "validate", "generate"] and "verified-body" in prompts[-1]
             events.clear()
             await run("你是谁？", [])
-            assert events == ["generate"]
+            assert events == ["catalog", "route"]
             await apply_online(store, claim(2, action=3, source_id=50))
             events.clear()
             await run("数据库设计", [])
-            assert events == ["embed", "generate"]
+            assert events == ["catalog", "route", "embed", "generate"]
             assert "unrelated-body" not in prompts[-1]
             await apply_online(store, claim(2, action=3, source_id=52))
             assert await indexed_keys(store) == {other.space_key}
             events.clear()
             await run("数据库设计", [])
-            assert events == ["generate"]
+            assert events == ["catalog", "route", "generate"]
 
             mode = "ordered"
             for source_id in (61, 62, 63, 64, 65):
@@ -1374,8 +1374,8 @@ def test_rebuild_cutover_rollback_incremental_sync_and_purge(isolated_store) -> 
                 assert response.status_code == 200 and overview["status"] == "AVAILABLE"
                 assert overview["configuredSpace"]["preprocessVersion"] == expected.preprocess_version
                 assert overview["activeSpace"]["fingerprint"] == expected.space_key.hex()
-                hits = await rag.evidence(routing, "V23 切块", None)
-                assert hits and hits[0].evidence.text.startswith(marker)
+                result = await rag.search(routing, "V23 切块", None)
+                assert result.status == "found" and result.evidence[0].evidence.text.startswith(marker)
 
             prefix = "/internal/v1/knowledge"
             headers = {"Authorization": f"Bearer {TOKEN}"}
