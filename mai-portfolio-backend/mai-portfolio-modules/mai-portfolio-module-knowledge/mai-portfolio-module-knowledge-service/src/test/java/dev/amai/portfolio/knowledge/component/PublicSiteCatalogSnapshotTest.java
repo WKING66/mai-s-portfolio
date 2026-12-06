@@ -85,6 +85,18 @@ class PublicSiteCatalogSnapshotTest {
         assertThat(catalog.projects()).containsExactly(new PublicSiteCatalogSnapshot.ProjectEntry("P", projectSummary));
     }
 
+    @Test
+    void missingTitlesUseEmptyTextWithoutInterruptingTheCatalog() {
+        when(mapper.blogEntries(1)).thenReturn(List.of(new KnowledgeCatalogRow(1L, null, "Java")));
+        when(portfolio.projects(null)).thenReturn(List.of(project(null, "摘要")));
+        when(portfolio.profile()).thenReturn(profile());
+        PublicSiteCatalogSnapshot snapshot = new PublicSiteCatalogSnapshot(mapper, portfolio);
+
+        PublicSiteCatalogSnapshot.Catalog catalog = snapshot.catalog();
+        assertThat(catalog.blogs()).containsExactly(new PublicSiteCatalogSnapshot.BlogEntry("", List.of("Java")));
+        assertThat(catalog.projects()).containsExactly(new PublicSiteCatalogSnapshot.ProjectEntry("", "摘要"));
+    }
+
     private static PublicPortfolioQuery.Project project(String title, String summary) {
         return new PublicPortfolioQuery.Project("slug", title, summary, null, null, null, List.of(), List.of());
     }

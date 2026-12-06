@@ -20,7 +20,7 @@ ALTER TABLE knowledge_source_sync_queue
     DROP CONSTRAINT knowledge_source_sync_queue_attempt_count_check,
     ADD CONSTRAINT knowledge_source_sync_queue_attempt_count_check CHECK (attempt_count >= 0);
 
--- ????????????????????????????????
+-- 瞬时故障耗尽尝试次数的历史任务立即恢复重试；投影错误继续保持终止状态。
 UPDATE knowledge_source_sync_queue
 SET status = 2, due_at = now(), updated_at = now()
 WHERE status = 4 AND attempt_count >= 5 AND COALESCE(last_error, 0) <> 3;

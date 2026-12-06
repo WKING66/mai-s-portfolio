@@ -111,10 +111,11 @@ public class PublicSiteCatalogSnapshot {
         for (KnowledgeCatalogRow row : knowledgeCatalogMapper.blogEntries(ContentStage.PUBLISHED.code())) {
             BlogEntry existing = entries.get(row.documentId());
             if (existing == null) {
-                if (entries.size() == BLOG_LIMIT || !budget.include(row.title())) {
+                String title = row.title() == null ? "" : row.title();
+                if (entries.size() == BLOG_LIMIT || !budget.include(title)) {
                     break;
                 }
-                entries.put(row.documentId(), new BlogEntry(row.title(), new ArrayList<>()));
+                entries.put(row.documentId(), new BlogEntry(title, new ArrayList<>()));
                 existing = entries.get(row.documentId());
             }
             if (row.tag() != null && existing.tags().size() < BLOG_TAG_LIMIT && budget.include(row.tag())) {
@@ -130,11 +131,12 @@ public class PublicSiteCatalogSnapshot {
     private List<ProjectEntry> projects(TextBudget budget) {
         List<ProjectEntry> entries = new ArrayList<>();
         for (PublicPortfolioQuery.Project project : publicPortfolioQuery.projects(null)) {
+            String title = project.title() == null ? "" : project.title();
             String summary = project.summary() == null ? "" : project.summary();
-            if (!budget.include(project.title(), summary)) {
+            if (!budget.include(title, summary)) {
                 break;
             }
-            entries.add(new ProjectEntry(project.title(), summary));
+            entries.add(new ProjectEntry(title, summary));
         }
         return List.copyOf(entries);
     }
