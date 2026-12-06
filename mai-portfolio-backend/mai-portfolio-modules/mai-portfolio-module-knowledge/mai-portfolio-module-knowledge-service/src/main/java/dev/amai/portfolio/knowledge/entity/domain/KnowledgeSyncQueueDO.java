@@ -32,11 +32,11 @@ public class KnowledgeSyncQueueDO {
     //构建目标的投影指纹，清理任务为空
     private byte[] projectionHash;
 
+    //当前检索生效的变更序号，尚未构建成功或已撤回时为空
+    private Long readyChangeSeq;
+
     //同步动作编码
     private Integer action;
-
-    //调度模式编码
-    private Integer buildMode;
 
     //队列状态编码
     private Integer status;

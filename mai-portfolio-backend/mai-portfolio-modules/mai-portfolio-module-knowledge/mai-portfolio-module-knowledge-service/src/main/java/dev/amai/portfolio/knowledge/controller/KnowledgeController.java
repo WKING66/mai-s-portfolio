@@ -2,6 +2,7 @@ package dev.amai.portfolio.knowledge.controller;
 
 import dev.amai.portfolio.common.R;
 import dev.amai.portfolio.knowledge.component.DocumentAuthSnapshot;
+import dev.amai.portfolio.knowledge.component.PublicSiteCatalogSnapshot;
 import dev.amai.portfolio.knowledge.service.KnowledgeSyncService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -43,6 +44,8 @@ public class KnowledgeController {
     private static final Logger log = LoggerFactory.getLogger(KnowledgeController.class);
 
     public static final String PREFIX = "/internal/v1/knowledge";
+
+    public static final String SITE_CATALOG_PATH = "/site-catalog";
 
     public static final String BEARER_SCHEME = "knowledgeBearer";
 
@@ -222,9 +225,13 @@ public class KnowledgeController {
 
     private final DocumentAuthSnapshot auth;
 
-    public KnowledgeController(KnowledgeSyncService knowledgeSyncService, DocumentAuthSnapshot auth) {
+    private final PublicSiteCatalogSnapshot siteCatalog;
+
+    public KnowledgeController(KnowledgeSyncService knowledgeSyncService, DocumentAuthSnapshot auth,
+            PublicSiteCatalogSnapshot siteCatalog) {
         this.knowledgeSyncService = knowledgeSyncService;
         this.auth = auth;
+        this.siteCatalog = siteCatalog;
     }
 
     @Operation(summary = "领取知识同步任务", description = "领取到期任务并返回下一次调度时间")
@@ -317,6 +324,14 @@ public class KnowledgeController {
                 input.errorKind(), input.permanent()));
     }
 
+    @Operation(summary = "读取公开站点内容目录", description = "返回公开且允许索引的标题级目录，供问答侧复用")
+    @ApiResponse(responseCode = "200", description = "当前公开内容目录快照")
+    @ApiResponse(responseCode = "403", description = "拒绝带浏览器 Origin 的请求")
+    @GetMapping(SITE_CATALOG_PATH)
+    public R<PublicSiteCatalogSnapshot.Catalog> siteCatalog() {
+        return R.ok(siteCatalog.catalog());
+    }
+
     @Operation(summary = "批量校验检索引用授权", description = "依请求顺序返回当前授权判定")
     @ApiResponse(responseCode = "200", description = "依请求顺序返回当前授权判定")
     @PostMapping("/auth/validate")
@@ -330,10 +345,10 @@ public class KnowledgeController {
                 .toList())));
     }
 
-    @Operation(summary = "手动重试知识同步任务", description = "重新登记已变化的目标或重试已终止的目标")
-    @ApiResponse(responseCode = "200", description = "重新登记已变化的目标或重试已终止的目标")
+    @Operation(summary = "手动重试知识同步任务", description = "重新登记已变化的目标，或立即重排重试中和已终止的任务")
+    @ApiResponse(responseCode = "200", description = "任务已重新进入即时队列")
     @ApiResponse(responseCode = "404", description = "文档尚未入队")
-    @ApiResponse(responseCode = "409", description = "队列目标未变化且任务尚未终止")
+    @ApiResponse(responseCode = "409", description = "队列目标未变化且任务未处于重试或终止状态")
     @PostMapping("/sync/retry")
     public R<KnowledgeSyncService.Retry> retry(
             @io.swagger.v3.oas.annotations.parameters.RequestBody(description = "需要重新安排同步的文档")

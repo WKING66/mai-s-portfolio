@@ -25,7 +25,7 @@ class SiteProfileServiceImplTest {
             AssetUsage.IMAGE, null, "image.png", "image/png", 12L, "https://oss.test/avatar", expiry)));
         when(assets.findReady(20L, AssetType.DOCUMENT)).thenReturn(Optional.of(new AssetResourceData(20L, AssetType.DOCUMENT,
             AssetUsage.ATTACHMENT, null, "resume.pdf", "application/pdf", 12L, "https://oss.test/resume", expiry)));
-        var result = new SiteProfileServiceImpl(mapper, taxonomy, assets).profile();
+        var result = new SiteProfileServiceImpl(mapper, taxonomy, assets, mock(org.springframework.context.ApplicationEventPublisher.class)).profile();
         assertThat(result.displayName()).isEqualTo("site author");
         assertThat(result.avatarUrl()).isEqualTo("https://oss.test/avatar");
         assertThat(result.resumeUrl()).isEqualTo("https://oss.test/resume");

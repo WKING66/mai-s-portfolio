@@ -8,9 +8,9 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import dev.amai.portfolio.document.api.DocumentKnowledgeSource;
-import dev.amai.portfolio.knowledge.api.KnowledgeBuildMode;
 import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncAction;
+import dev.amai.portfolio.knowledge.api.KnowledgeSyncError;
 import dev.amai.portfolio.knowledge.api.KnowledgeSyncStatus;
 import dev.amai.portfolio.knowledge.component.KnowledgeProjections;
 import dev.amai.portfolio.knowledge.component.KnowledgeSchedule;
@@ -48,29 +48,28 @@ class KnowledgeSyncServiceTest {
         expiredQueueRow.setChangeSeq(1L);
         expiredQueueRow.setProjectionHash(new byte[] {1});
         expiredQueueRow.setAction(KnowledgeSyncAction.BUILD.code());
-        expiredQueueRow.setBuildMode(KnowledgeBuildMode.OFF_PEAK.code());
         expiredQueueRow.setStatus(KnowledgeSyncStatus.PENDING.code());
         expiredQueueRow.setDueAt(Instant.EPOCH);
         expiredQueueRow.setAttemptCount(0);
         when(knowledgeQueueMapper.expired(any(), anyInt())).thenReturn(List.of());
         when(knowledgeQueueMapper.due(any(), anyInt(), anyInt())).thenReturn(List.of(expiredQueueRow));
-        when(knowledgeSchedule.due(any(), eq(KnowledgeBuildMode.OFF_PEAK.code())))
-                .thenAnswer(inv -> inv.getArgument(0, Instant.class).plusSeconds(60));
 
         KnowledgeSyncService.Claims claimBatch = knowledgeSyncService.claim(1);
 
+        // 投影已失配的构建按投影失效终止，同一行再次出现时立即停止，不会无限领取。
         assertThat(claimBatch.claims()).isEmpty();
         ArgumentCaptor<Instant> nowCaptor = ArgumentCaptor.forClass(Instant.class);
         verify(knowledgeQueueMapper).expired(nowCaptor.capture(), eq(1));
         assertThat(nowCaptor.getValue().getNano() % 1_000).isZero();
         verify(knowledgeQueueMapper, times(2)).due(eq(nowCaptor.getValue()), eq(1), eq(1));
-        ArgumentCaptor<LambdaUpdateWrapper<KnowledgeSyncQueueDO>> updateCaptor = ArgumentCaptor.<LambdaUpdateWrapper<KnowledgeSyncQueueDO>>captor();
+        ArgumentCaptor<LambdaUpdateWrapper<KnowledgeSyncQueueDO>> updateCaptor =
+                ArgumentCaptor.<LambdaUpdateWrapper<KnowledgeSyncQueueDO>>captor();
         verify(knowledgeQueueMapper).update(updateCaptor.capture());
         LambdaUpdateWrapper<KnowledgeSyncQueueDO> queueUpdate = updateCaptor.getValue();
-        assertThat(queueUpdate.getSqlSet()).contains("due_at=");
+        assertThat(queueUpdate.getSqlSet()).contains("status=", "last_error=");
         assertThat(queueUpdate.getSqlSegment()).contains("id =");
         assertThat(queueUpdate.getParamNameValuePairs().values())
-                .contains(10L, nowCaptor.getValue().plusSeconds(60));
+                .contains(10L, KnowledgeSyncStatus.TERMINAL.code(), KnowledgeSyncError.PROJECTION.code());
     }
 
     @Test

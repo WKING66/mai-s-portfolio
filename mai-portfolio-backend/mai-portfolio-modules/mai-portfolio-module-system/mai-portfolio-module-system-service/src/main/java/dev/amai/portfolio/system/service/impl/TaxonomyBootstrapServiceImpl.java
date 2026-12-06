@@ -1,8 +1,10 @@
 package dev.amai.portfolio.system.service.impl;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import dev.amai.portfolio.common.event.PublicSiteCatalogChanged;
 import dev.amai.portfolio.system.api.TagKind;
 import dev.amai.portfolio.system.entity.domain.TagDO;
+import dev.amai.portfolio.system.entity.event.TagCatalogChanged;
 import dev.amai.portfolio.system.enums.FeaturedStatus;
 import dev.amai.portfolio.system.enums.TechGroup;
 import dev.amai.portfolio.system.mapper.TagMapper;
@@ -11,6 +13,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -18,8 +21,11 @@ import org.springframework.transaction.annotation.Transactional;
 public class TaxonomyBootstrapServiceImpl implements TaxonomyBootstrapService {
     private final TagMapper tagMapper;
 
-    public TaxonomyBootstrapServiceImpl(TagMapper tagMapper) {
+    private final ApplicationEventPublisher events;
+
+    public TaxonomyBootstrapServiceImpl(TagMapper tagMapper, ApplicationEventPublisher events) {
         this.tagMapper = tagMapper;
+        this.events = events;
     }
 
     @Override
@@ -37,6 +43,7 @@ public class TaxonomyBootstrapServiceImpl implements TaxonomyBootstrapService {
                         .map(TagDO::getSlug)
                         .collect(Collectors.toSet());
         // 3. 按预设分类与展示顺序写入；顺序值是预设数据，不由调用方推断。
+        boolean changed = false;
         for (Tech tech : TECH_STACK) {
             String slug = "tech-" + tech.slug();
             if (existingSlugs.contains(slug)) {
@@ -51,6 +58,11 @@ public class TaxonomyBootstrapServiceImpl implements TaxonomyBootstrapService {
             tag.setIsFeatured(FeaturedStatus.FEATURED.code());
             tag.setSortOrder(tech.order());
             tagMapper.insert(tag);
+            changed = true;
+        }
+        if (changed) {
+            events.publishEvent(new TagCatalogChanged());
+            events.publishEvent(new PublicSiteCatalogChanged());
         }
     }
 

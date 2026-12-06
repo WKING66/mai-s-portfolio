@@ -3,7 +3,6 @@
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from itertools import batched
 from typing import Literal, Self
 
 from app.contracts.wire import WireModel
@@ -102,6 +101,5 @@ class KnowledgeOverviewReader:
 
         result.active_space = SpaceConfiguration.from_space(active)
         versions: list[SourceVersion] = [version for space, version in indexed if space == active.space_key]
-        for batch in batched(versions, 50):
-            result.retrievable_documents += len(await authorized_versions(self.rag_client, list(batch)))
+        result.retrievable_documents = len(await authorized_versions(self.rag_client, versions))
         return result

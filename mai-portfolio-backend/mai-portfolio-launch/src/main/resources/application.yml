@@ -85,10 +85,9 @@ site-guide:
   ai-server-token: ${SITE_GUIDE_AI_TOKEN:}
 
 knowledge:
-  off-peak:
-    zone: ${KNOWLEDGE_OFF_PEAK_ZONE:Asia/Shanghai}
-    start: ${KNOWLEDGE_OFF_PEAK_START:02:00}
-    end: ${KNOWLEDGE_OFF_PEAK_END:05:00}
+  site-catalog:
+    # 公开站点内容目录快照的本地有效期；写操作提交后会立即失效。
+    cache-ttl: ${KNOWLEDGE_SITE_CATALOG_TTL:PT5M}
 
 portfolio:
   media:

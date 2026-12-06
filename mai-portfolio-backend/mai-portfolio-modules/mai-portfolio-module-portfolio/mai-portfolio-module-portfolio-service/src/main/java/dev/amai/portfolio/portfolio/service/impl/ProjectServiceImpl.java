@@ -10,6 +10,7 @@ import dev.amai.portfolio.asset.api.AssetType;
 import dev.amai.portfolio.asset.api.AssetUsage;
 import dev.amai.portfolio.common.ContentListRequest;
 import dev.amai.portfolio.common.PageRequest;
+import dev.amai.portfolio.common.event.PublicSiteCatalogChanged;
 import dev.amai.portfolio.common.ViewPageVO;
 import dev.amai.portfolio.portfolio.constant.ProjectConstants;
 import dev.amai.portfolio.portfolio.constant.ProjectMessageConstants;
@@ -51,6 +52,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -65,19 +67,22 @@ public class ProjectServiceImpl implements ProjectService {
     private final TaxonomyQueryService taxonomyQueryService;
     private final ProjectMediaMapper projectMediaMapper;
     private final AssetQueryService assetQueryService;
+    private final ApplicationEventPublisher events;
     public ProjectServiceImpl(
             ProjectMapper projectMapper,
             ProjectLinkMapper projectLinkMapper,
             ProjectTagMapper projectTagMapper,
             TaxonomyQueryService taxonomyQueryService,
             ProjectMediaMapper projectMediaMapper,
-            AssetQueryService assetQueryService) {
+            AssetQueryService assetQueryService,
+            ApplicationEventPublisher events) {
         this.projectMapper = projectMapper;
         this.projectLinkMapper = projectLinkMapper;
         this.projectTagMapper = projectTagMapper;
         this.taxonomyQueryService = taxonomyQueryService;
         this.projectMediaMapper = projectMediaMapper;
         this.assetQueryService = assetQueryService;
+        this.events = events;
     }
 
     @Override
@@ -132,6 +137,8 @@ public class ProjectServiceImpl implements ProjectService {
             throw conflict(ProjectMessageConstants.SLUG_CONFLICT);
         }
         replaceRelations(project.getId(), request);
+        // 项目属于公开目录内容，提交后使目录快照失效。
+        events.publishEvent(new PublicSiteCatalogChanged());
         return get(project.getId());
     }
 
@@ -174,6 +181,7 @@ public class ProjectServiceImpl implements ProjectService {
         }
         // 3. 只替换项目持有的关联，不修改 Asset 或删除 OSS 对象。
         replaceRelations(id, request);
+        events.publishEvent(new PublicSiteCatalogChanged());
         return get(id);
     }
 
@@ -219,6 +227,8 @@ public class ProjectServiceImpl implements ProjectService {
         if (projectMapper.update(null, update) != 1) {
             throw conflict(ProjectMessageConstants.CONFLICT);
         }
+        // 上架与下架直接改变公开项目目录。
+        events.publishEvent(new PublicSiteCatalogChanged());
         return get(id);
     }
 

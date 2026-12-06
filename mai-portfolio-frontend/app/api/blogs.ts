@@ -4,7 +4,7 @@ import { useAuthState } from '../composables/useAuthState'
 import { ApiRequestError } from './request'
 import type { ApiResponse } from './types'
 import { AUTH_ACCESS } from '../constants/auth'
-import type { KnowledgeBuildModeCode, KnowledgeVisibilityCode } from './knowledgeAdmin'
+import type { KnowledgeVisibilityCode } from './knowledgeAdmin'
 import { invalidateBlogPublicCache } from '../utils/blog/publicCache'
 import { assetUrlsFresh } from '../utils/assets/urls'
 import {
@@ -121,8 +121,6 @@ export interface Blog extends BlogCard {
 export interface BlogRevisionInput {
   revision: number
   requestId: string
-  /** 发布或恢复文章时可选指定单次构建调度时机（1=立即，2=离峰）。 */
-  indexBuildMode?: KnowledgeBuildModeCode
   /** 下架文章时可选指定是否通过同步队列彻底清理历史向量。 */
   purgeVectorPayload?: boolean
 }
@@ -168,8 +166,6 @@ export interface BlogPropertiesInput {
   visibilityLevel?: KnowledgeVisibilityCode
   /** 是否允许 AI 检索本文；省略时后端保留当前开关。 */
   aiIndexEnabled?: boolean
-  /** 本次构建调度时机编码（1=立即，2=离峰）；仅作用于本次同步登记或调整。 */
-  indexBuildMode?: KnowledgeBuildModeCode
   /** 本次失去索引资格时是否彻底清理向量数据。 */
   purgeVectorPayload?: boolean
 }

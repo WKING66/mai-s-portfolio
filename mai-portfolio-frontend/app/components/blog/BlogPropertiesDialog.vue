@@ -9,7 +9,7 @@ import {
   validateBlogProperties,
   type BlogProperties,
 } from '../../utils/blog/properties'
-import { buildModeToCode, visibilityLevelToCode } from '../../utils/knowledge/presentation'
+import { visibilityLevelToCode } from '../../utils/knowledge/presentation'
 
 /**
  * 博客属性弹窗：统一用于博客管理列表与知识索引管理列表。
@@ -38,7 +38,6 @@ const fields = reactive<CanvasMetadata & BlogProperties>({
   remoteRightsConfirmed: false,
   visibilityLevel: undefined,
   aiIndexEnabled: undefined,
-  indexBuildMode: undefined,
   purgeVectorPayload: undefined,
 })
 
@@ -62,7 +61,6 @@ function snapshotFields(): BlogProperties {
     allowDownload: fields.allowDownload,
     visibilityLevel: fields.visibilityLevel,
     aiIndexEnabled: fields.aiIndexEnabled,
-    indexBuildMode: fields.indexBuildMode,
     purgeVectorPayload: fields.purgeVectorPayload,
   }
 }
@@ -71,13 +69,11 @@ function applyKnowledgeSnapshot(doc: KnowledgeDocumentIndex | null) {
   if (!doc) {
     fields.visibilityLevel = undefined
     fields.aiIndexEnabled = undefined
-    fields.indexBuildMode = undefined
     fields.purgeVectorPayload = undefined
     return
   }
   fields.visibilityLevel = visibilityLevelToCode(doc.visibilityLevel)
   fields.aiIndexEnabled = doc.aiIndexEnabled
-  fields.indexBuildMode = buildModeToCode(doc.indexBuildMode)
   // 清理历史向量为单次操作开关，每次打开默认关闭，避免改标题时误触清理。
   fields.purgeVectorPayload = false
 }
@@ -129,7 +125,6 @@ async function retryKnowledge() {
       ...baseline.value,
       visibilityLevel: fields.visibilityLevel,
       aiIndexEnabled: fields.aiIndexEnabled,
-      indexBuildMode: fields.indexBuildMode,
       purgeVectorPayload: fields.purgeVectorPayload,
     }
   }

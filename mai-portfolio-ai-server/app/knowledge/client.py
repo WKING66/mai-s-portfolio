@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime
+from itertools import batched
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -13,6 +14,7 @@ from app.contracts.wire import WireModel
 PositiveId = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 DOCUMENT_SOURCE_TYPE = 1
 AUTH_TIMEOUT = httpx.Timeout(1.5, connect=1.0)
+AUTH_BATCH_SIZE = 50
 
 
 class SourceVersion(WireModel):
@@ -33,10 +35,9 @@ class Claim(SourceVersion):
 
     queue_id: PositiveId
     action: Annotated[int, Field(strict=True, ge=1, le=3)]
-    build_mode: Annotated[int, Field(strict=True, ge=1, le=2)]
     lease_token: UUID
     lease_until: AwareDatetime
-    attempt_count: Annotated[int, Field(strict=True, ge=1, le=5)]
+    attempt_count: Annotated[int, Field(strict=True, ge=1)]
     projection_hash: str | None = None
     projection: dict[str, object] | None = None
 
@@ -49,10 +50,11 @@ class Claims(WireModel):
 
 
 class Authorization(SourceVersion):
-    """Java 对候选版本的授权判断，附当前序号与可展示的公开元数据。"""
+    """Java 对候选版本的授权判断，附当前序号、生效序号与可展示的公开元数据。"""
 
     authorized: bool = Field(strict=True)
     current_change_seq: PositiveId | None = None
+    ready_change_seq: PositiveId | None = None
     title: str | None = None
     slug: str | None = None
     visibility_level: Literal[1, 2, 3] | None = None
@@ -61,7 +63,7 @@ class Authorization(SourceVersion):
 class Authorizations(WireModel):
     """批量授权响应，至多包含 50 条来源版本结果。"""
 
-    items: list[Authorization] = Field(max_length=50)
+    items: list[Authorization] = Field(max_length=AUTH_BATCH_SIZE)
 
 
 class Renewed(WireModel):
@@ -81,7 +83,7 @@ class Failed(WireModel):
     """失败回执，记录已尝试次数及重试调度状态。"""
 
     status: Literal["retryScheduled", "terminal"]
-    attempt_count: Annotated[int, Field(strict=True, ge=1, le=5)]
+    attempt_count: Annotated[int, Field(strict=True, ge=1)]
     due_at: datetime | None = None
 
 
@@ -159,14 +161,17 @@ class KnowledgeClient:
     async def validate(self, items: list[SourceVersion]) -> list[Authorization]:
         """批量复核候选来源版本，返回 Java 提供的授权结果。
 
-        items 须符合接口的 50 条上限。连接建立失败重试一次，总时限为 3.5 秒。
+        去重后按接口上限分批发送。连接建立失败重试一次，总时限为 3.5 秒。
         超时、HTTP 错误和响应校验错误向上抛出，调用方据此丢弃本轮候选。
         """
-        body = {"items": [item.model_dump(mode="json") for item in items]}
-        # 限制总耗时，防止对方持续发送少量字节而延长单次读取。
+        unique = {item.key: item for item in items}
+        decisions = []
         async with asyncio.timeout(3.5):
-            try:
-                response = await self._post("/auth/validate", body, AUTH_TIMEOUT, Authorizations)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                response = await self._post("/auth/validate", body, AUTH_TIMEOUT, Authorizations)
-        return response.items
+            for batch in batched(unique.values(), AUTH_BATCH_SIZE):
+                body = {"items": [item.model_dump(mode="json") for item in batch]}
+                try:
+                    response = await self._post("/auth/validate", body, AUTH_TIMEOUT, Authorizations)
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    response = await self._post("/auth/validate", body, AUTH_TIMEOUT, Authorizations)
+                decisions.extend(response.items)
+        return decisions

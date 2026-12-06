@@ -472,7 +472,7 @@ public class BlogServiceImpl implements BlogService {
     public BlogVo transition(long id, BlogRevisionRequest request, BlogAction action) {
         var initial = required(id);
         DocumentPublicationOptions publicationOptions = request.publicationOptions(action == BlogAction.UNPUBLISH);
-        String command = publicationOptions.equals(new DocumentPublicationOptions(null, null, null, false))
+        String command = publicationOptions.equals(new DocumentPublicationOptions(null, null, false))
                 ? action.name() : action.name() + publicationOptions;
         String actionHash = sha256(command.getBytes(StandardCharsets.UTF_8));
         transactionTemplate.executeWithoutResult(status -> {

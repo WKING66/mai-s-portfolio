@@ -150,20 +150,14 @@ class KnowledgeStore:
                 found[content_hash] = space.vector(type_cast(list[float], vector))
         return found
 
-    async def _clear(self, connection: AsyncConnection, source: SourceVersion, retain: int) -> None:
-        """持有来源状态行锁时，保留最新 retain 代载荷并清空其余载荷。"""
+    async def _clear(
+        self, connection: AsyncConnection, source: SourceVersion, *conditions: ColumnElement[bool],
+    ) -> None:
+        """在来源行锁内清空指定代际的载荷，保留切块标识和摘要。"""
         live = (*_source_match(KnowledgeChunk, source), KnowledgeChunk.cleared_at.is_(None))
-        retained = (
-            select(KnowledgeChunk.change_seq)
-            .where(*live)
-            .distinct()
-            .order_by(KnowledgeChunk.change_seq.desc())
-            .limit(retain)
-        )
-        # 保留切块标识和摘要，清掉正文与向量，已清理版本不参与保留配额。
         await connection.execute(
             update(KnowledgeChunk)
-            .where(*live, KnowledgeChunk.change_seq.not_in(retained))
+            .where(*live, *conditions)
             .values(chunk_text=None, embedding=None, cleared_at=func.now())
         )
 
@@ -246,9 +240,27 @@ class KnowledgeStore:
             if active and await self._insert_chunks(connection, claim, space_key, chunks) != count:
                 raise KnowledgeValidationError("Knowledge chunk write count mismatch.")
 
-            # 3. 按动作保留 2、1 或 0 代载荷，随水位一同提交。
-            await self._clear(connection, claim, {1: 2, 2: 1, 3: 0}[claim.action])
+            # 3. 构建保留已授权代直到收到回执；撤回保留最新载荷，彻底清除不保留载荷。
+            if claim.action == 2:
+                newest = select(func.max(KnowledgeChunk.change_seq)).where(
+                    *_source_match(KnowledgeChunk, claim), KnowledgeChunk.cleared_at.is_(None),
+                ).scalar_subquery()
+                await self._clear(connection, claim, KnowledgeChunk.change_seq < newest)
+            elif claim.action == 3:
+                await self._clear(connection, claim)
         return count
+
+    async def release(self, confirmed: SourceVersion) -> None:
+        """收到 BUILD 的完成确认后，清理严格早于确认序号的载荷。"""
+        async with self.engine.begin() as connection:
+            active = await connection.scalar(
+                select(KnowledgeSourceState.is_active)
+                .where(*_source_match(KnowledgeSourceState, confirmed))
+                .with_for_update()
+            )
+            # 撤回已按自己的保留规则处理载荷，迟到的构建回执不再修改该来源。
+            if active:
+                await self._clear(connection, confirmed, KnowledgeChunk.change_seq < confirmed.change_seq)
 
     async def _already_applied(
         self, connection: AsyncConnection, claim: Claim, space_key: bytes | None,
@@ -310,14 +322,14 @@ class KnowledgeStore:
             return {type_cast(bytes, space_key) for space_key in spaces}
 
     async def retrieve(
-        self, *, query: EmbeddingResult, limit: int = 6, max_distance: float = 0.65,
+        self, *, query: EmbeddingResult, max_distance: float = 0.65,
     ) -> list[Evidence]:
-        """返回余弦距离不超过 max_distance 的最近 limit 个文档切块候选。
+        """按余弦距离返回同空间内满足 max_distance 的候选。
 
-        默认要求余弦相似度至少为 0.35。limit 须为非负整数。
-        读取或向量运算错误向上抛出，调用方负责复核授权。
+        默认要求余弦相似度至少为 0.35。读取或向量运算错误向上抛出。
+        调用方在复核授权并按来源选定版本后再截取前 K 条。
         """
-        # 1. 仅检索活动文档水位指向的版本，并筛出与查询向量同空间、同维度的切块。
+        # 1. 读取活动来源在当前空间仍有载荷的代际，候选不得超过本地水位。
         # MATERIALIZED 确保优化器不会在维度过滤前计算余弦距离。
         matching = (
             select(
@@ -328,7 +340,7 @@ class KnowledgeStore:
             .join(KnowledgeChunk, and_(
                 KnowledgeChunk.source_type == KnowledgeSourceState.source_type,
                 KnowledgeChunk.source_id == KnowledgeSourceState.source_id,
-                KnowledgeChunk.change_seq == KnowledgeSourceState.change_seq,
+                KnowledgeChunk.change_seq <= KnowledgeSourceState.change_seq,
                 KnowledgeChunk.space_key == KnowledgeSourceState.space_key,
             ))
             .where(
@@ -351,8 +363,7 @@ class KnowledgeStore:
                 matching.c.ordinal, matching.c.chunk_text,
             )
             .where(distance <= max_distance)
-            .order_by(distance, matching.c.source_type, matching.c.source_id, matching.c.ordinal)
-            .limit(limit)
+            .order_by(distance, matching.c.source_type, matching.c.source_id, matching.c.ordinal, matching.c.change_seq)
         )
         async with self.engine.connect() as connection:
             rows = (await connection.execute(statement)).all()

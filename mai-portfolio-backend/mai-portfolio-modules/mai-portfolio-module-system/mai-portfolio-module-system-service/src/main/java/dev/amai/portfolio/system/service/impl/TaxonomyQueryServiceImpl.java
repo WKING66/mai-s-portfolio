@@ -21,6 +21,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.stream.Collectors;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.event.TransactionalEventListener;
 
@@ -85,7 +86,8 @@ public class TaxonomyQueryServiceImpl implements TaxonomyQueryService {
         return tags;
     }
 
-    /** 新标签提交后再使目录失效；回滚不清缓存，监听与加载串行，避免正在加载的旧目录覆盖清除结果。 */
+    /** 标签提交后先清除底层标签快照，再由站点目录清除依赖该快照的资料摘要。 */
+    @Order(0)
     @TransactionalEventListener
     public synchronized void clearCatalog(TagCatalogChanged event) {
         cachedCatalog = null;

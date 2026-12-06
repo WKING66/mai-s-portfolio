@@ -56,6 +56,9 @@ public class DocumentAuthSnapshot {
             @Schema(description = "当前队列序号，尚未入队时为空")
             Long currentChangeSeq,
 
+            @Schema(description = "当前检索生效的序号，尚未构建成功或已撤回时为空")
+            Long readyChangeSeq,
+
             @Schema(description = "授权成功时的引用标题")
             String title,
 
@@ -87,13 +90,16 @@ public class DocumentAuthSnapshot {
             //当前来源可见性
             DocumentVisibilityLevel visibilityLevel) {}
 
-    //授权快照中单个来源的资格和队列序号。
+    //授权快照中单个来源的资格和队列版本。
     private record Entry(
             //引用权限和元数据
             Access access,
 
             //当前队列变更序号，尚未入队时为空
-            Long seq) {}
+            Long seq,
+
+            //当前检索生效的序号，尚未构建成功或已撤回时为空
+            Long readySeq) {}
 
     private final KnowledgeQueueMapper knowledgeQueueMapper;
 
@@ -141,10 +147,13 @@ public class DocumentAuthSnapshot {
         Entry sourceEntry = entries.get(new SourceKey(item.sourceType(), item.sourceId()));
         Access citationAccess = sourceEntry == null ? null : sourceEntry.access();
         Long currentChangeSeq = sourceEntry == null ? null : sourceEntry.seq();
+        Long readyChangeSeq = sourceEntry == null ? null : sourceEntry.readySeq();
+        // 常规修订期间队列序号已前进而新向量尚未入库，此时旧生效版本继续可引用；
+        // 既不等于当前序号也不等于生效序号的僵尸代际仍被拒绝。
         boolean authorized = citationAccess != null && citationAccess.permitted()
-                && currentChangeSeq != null && currentChangeSeq == item.changeSeq();
+                && (longEquals(currentChangeSeq, item.changeSeq()) || longEquals(readyChangeSeq, item.changeSeq()));
         return new Decision(item.sourceType(), item.sourceId(), item.changeSeq(), authorized, currentChangeSeq,
-                authorized ? citationAccess.title() : null,
+                readyChangeSeq, authorized ? citationAccess.title() : null,
                 authorized && citationAccess.visibilityLevel() == DocumentVisibilityLevel.L1 ? citationAccess.slug() : null,
                 citationAccess == null ? null : citationAccess.visibilityLevel().code());
     }
@@ -205,9 +214,13 @@ public class DocumentAuthSnapshot {
                         permitted && blogMetadata != null ? blogMetadata.slug() : null,
                         DocumentVisibilityLevel.fromCode(documentAccess.visibilityLevel()));
             }
-            entries.put(sourceKey, new Entry(citationAccess, queueRow.getChangeSeq()));
+            entries.put(sourceKey, new Entry(citationAccess, queueRow.getChangeSeq(), queueRow.getReadyChangeSeq()));
         }
         return entries;
+    }
+
+    private static boolean longEquals(Long value, long expected) {
+        return value != null && value == expected;
     }
 
     private boolean matches(KnowledgeSyncQueueDO row, KnowledgeProjections.Projection projection) {

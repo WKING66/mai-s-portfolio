@@ -17,6 +17,7 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEventPublisher;
 
 class DocumentServiceLifecycleTest {
     private final DocumentMapper documentMapper = mock(DocumentMapper.class);
@@ -25,7 +26,8 @@ class DocumentServiceLifecycleTest {
     private final DocumentContentTagMapper documentContentTagMapper = mock(DocumentContentTagMapper.class);
     private final DocumentServiceImpl documentService = new DocumentServiceImpl(documentMapper,
             documentContentMapper, documentResourceMapper, documentContentTagMapper,
-            mock(AssetQueryService.class), mock(KnowledgeSyncRegistrar.class));
+            mock(AssetQueryService.class), mock(KnowledgeSyncRegistrar.class),
+            mock(ApplicationEventPublisher.class));
 
     @BeforeAll
     static void initializeMetadata() {

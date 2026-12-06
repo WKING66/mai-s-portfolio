@@ -2,7 +2,6 @@
 import { computed } from 'vue'
 import type { BlogTag } from '../../api/blogs'
 import type {
-  KnowledgeBuildModeCode,
   KnowledgeDocumentStatus,
   KnowledgeIndexStatus,
   KnowledgeVisibilityCode,
@@ -12,7 +11,6 @@ import { BLOG_INPUT_LIMITS } from '../../constants/blogs'
 import {
   canPurgeOnPropertiesSave,
   describeBlogKnowledgeEffect,
-  KNOWLEDGE_BUILD_MODE_OPTIONS,
   KNOWLEDGE_INDEX_STATUS_META,
   KNOWLEDGE_VISIBILITY_OPTIONS,
   visibilityOptionByCode,
@@ -44,8 +42,7 @@ const hasKnowledgeFields = computed(
   () =>
     Boolean(props.knowledgeEnabled) &&
     fields.value.visibilityLevel !== undefined &&
-    fields.value.aiIndexEnabled !== undefined &&
-    fields.value.indexBuildMode !== undefined,
+    fields.value.aiIndexEnabled !== undefined,
 )
 
 const currentVisibility = computed(() => visibilityOptionByCode(fields.value.visibilityLevel ?? 1))
@@ -60,7 +57,6 @@ const effectSummary = computed(() =>
   describeBlogKnowledgeEffect({
     visibilityLevel: fields.value.visibilityLevel ?? 1,
     aiIndexEnabled: fields.value.aiIndexEnabled ?? true,
-    indexBuildMode: fields.value.indexBuildMode ?? 1,
     purgeVectorPayload: fields.value.purgeVectorPayload ?? false,
     documentStatus: props.knowledgeDocumentStatus ?? undefined,
     indexStatus: props.knowledgeIndexStatus ?? undefined,
@@ -68,19 +64,6 @@ const effectSummary = computed(() =>
     baselineAiIndexEnabled: props.baselineAiIndexEnabled,
   }),
 )
-
-const buildModeUnavailableHint = computed(() => {
-  if (props.knowledgeDocumentStatus === 'UNPUBLISHED') {
-    return '草稿保存不会触发索引构建，也无需提前指定时机；请在发布草稿时选择立即或离峰更新。'
-  }
-  if (props.knowledgeDocumentStatus === 'OFFLINE') {
-    return '文章处于已下架状态，本次保存不会触发构建；请在恢复上架时选择构建时机。'
-  }
-  if (isL3Selected.value || fields.value.aiIndexEnabled === false) {
-    return '当前配置不会进入 AI 索引，无需选择构建时机。'
-  }
-  return '当前文章已完成或正在执行同步；仅调整标题、摘要或标签时不会重新登记构建任务。'
-})
 
 const purgeSwitchDescription = computed(() => {
   if (props.knowledgeDocumentStatus === 'OFFLINE') {
@@ -116,13 +99,6 @@ function selectVisibility(code: KnowledgeVisibilityCode) {
     return
   }
   updatePolicy({ visibilityLevel: code })
-}
-
-function selectBuildMode(code: KnowledgeBuildModeCode) {
-  if (props.disabled || !effectSummary.value.canScheduleBuildMode) {
-    return
-  }
-  fields.value = { ...fields.value, indexBuildMode: code }
 }
 
 function visibilityCardClass(code: KnowledgeVisibilityCode): string {
@@ -287,39 +263,6 @@ function visibilityCardClass(code: KnowledgeVisibilityCode): string {
             @update:model-value="updatePolicy({ aiIndexEnabled: $event })"
           />
         </div>
-
-        <div v-if="effectSummary.canScheduleBuildMode" class="space-y-2">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="text-xs font-medium text-highlighted">本次索引更新时机</span>
-            <span class="text-xs text-muted">仅对本次登记或未领取的同步任务生效</span>
-          </div>
-          <div class="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="本次索引更新时机">
-            <button
-              v-for="option in KNOWLEDGE_BUILD_MODE_OPTIONS"
-              :key="option.code"
-              type="button"
-              role="radio"
-              :aria-checked="fields.indexBuildMode === option.code"
-              :disabled="disabled"
-              class="flex flex-col gap-1 rounded-lg border px-3 py-2.5 text-left transition-colors"
-              :class="
-                fields.indexBuildMode === option.code
-                  ? 'border-primary bg-primary/10'
-                  : 'border-default bg-default hover:border-primary/50'
-              "
-              @click="selectBuildMode(option.code)"
-            >
-              <span class="text-xs font-semibold text-highlighted">{{ option.label }}</span>
-              <span class="text-xs leading-5 text-muted">{{ option.description }}</span>
-            </button>
-          </div>
-        </div>
-        <p
-          v-else
-          class="rounded-lg border border-dashed border-default bg-default/70 px-3 py-2 text-xs text-muted"
-        >
-          {{ buildModeUnavailableHint }}
-        </p>
 
         <div
           class="rounded-lg border px-3.5 py-2.5 transition-colors"

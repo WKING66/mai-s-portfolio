@@ -25,19 +25,14 @@ public record BlogRevisionRequest(
         //是否启用 AI 索引，省略时保留当前开关
         Boolean aiIndexEnabled,
 
-        //构建调度模式编码
-        @Min(1)
-        @Max(2)
-        Integer indexBuildMode,
-
         //失去索引资格时是否彻底清除向量数据
         Boolean purgeVectorPayload) {
     public BlogRevisionRequest(Long revision, String requestId) {
-        this(revision, requestId, null, null, null, null);
+        this(revision, requestId, null, null, null);
     }
 
     public DocumentPublicationOptions publicationOptions(boolean allowPurge) {
-        return new DocumentPublicationOptions(visibilityLevel, aiIndexEnabled, indexBuildMode,
+        return new DocumentPublicationOptions(visibilityLevel, aiIndexEnabled,
                 allowPurge && Boolean.TRUE.equals(purgeVectorPayload));
     }
 }

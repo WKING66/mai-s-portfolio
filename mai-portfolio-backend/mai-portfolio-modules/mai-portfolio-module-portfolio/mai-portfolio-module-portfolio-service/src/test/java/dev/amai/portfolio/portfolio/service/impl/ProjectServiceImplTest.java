@@ -23,6 +23,7 @@ import dev.amai.portfolio.web.exception.ApiException;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -34,7 +35,8 @@ class ProjectServiceImplTest {
     private final TaxonomyQueryService taxonomy = mock(TaxonomyQueryService.class);
     private final ProjectMediaMapper media = mock(ProjectMediaMapper.class);
     private final AssetQueryService assets = mock(AssetQueryService.class);
-    private final ProjectServiceImpl service = new ProjectServiceImpl(projects, links, tags, taxonomy, media, assets);
+    private final ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
+    private final ProjectServiceImpl service = new ProjectServiceImpl(projects, links, tags, taxonomy, media, assets, events);
 
     @BeforeEach
     void catalog() {

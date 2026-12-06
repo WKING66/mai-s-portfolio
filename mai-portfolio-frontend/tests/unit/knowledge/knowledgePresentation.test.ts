@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  buildModeCodeToMode,
-  buildModeToCode,
   canPurgeOnPropertiesSave,
-  canScheduleBuildModeOnPropertiesSave,
+  canSyncOnPropertiesSave,
   describeBlogKnowledgeEffect,
   formatKnowledgeTimestamp,
   KNOWLEDGE_CLEANUP_ACTION_META,
@@ -26,11 +24,6 @@ describe('知识索引展示映射与属性策略规则', () => {
     expect(visibilityCodeToLevel(1)).toBe('L1')
     expect(visibilityCodeToLevel(2)).toBe('L2')
     expect(visibilityCodeToLevel(3)).toBe('L3')
-
-    expect(buildModeToCode('IMMEDIATE')).toBe(1)
-    expect(buildModeToCode('OFF_PEAK')).toBe(2)
-    expect(buildModeCodeToMode(1)).toBe('IMMEDIATE')
-    expect(buildModeCodeToMode(2)).toBe('OFF_PEAK')
   })
 
   it('所有状态、清理动作、失败原因与向量状态均提供可读中文标签，不暴露代码标识符', () => {
@@ -107,7 +100,6 @@ describe('知识索引展示映射与属性策略规则', () => {
     const offlineL1Purge = describeBlogKnowledgeEffect({
       visibilityLevel: 1,
       aiIndexEnabled: true,
-      indexBuildMode: 1,
       purgeVectorPayload: true,
       documentStatus: 'OFFLINE',
       indexStatus: 'DISABLED',
@@ -115,7 +107,6 @@ describe('知识索引展示映射与属性策略规则', () => {
       baselineAiIndexEnabled: true,
     })
     expect(offlineL1Purge.canPurge).toBe(true)
-    expect(offlineL1Purge.canScheduleBuildMode).toBe(false)
     expect(offlineL1Purge.actionLabel).toBe('本次保存即彻底清理历史向量')
     expect(offlineL1Purge.actionColor).toBe('error')
     expect(offlineL1Purge.cleanupText).toContain('已下架')
@@ -123,7 +114,6 @@ describe('知识索引展示映射与属性策略规则', () => {
     const offlineNoPurge = describeBlogKnowledgeEffect({
       visibilityLevel: 1,
       aiIndexEnabled: true,
-      indexBuildMode: 2,
       purgeVectorPayload: false,
       documentStatus: 'OFFLINE',
       indexStatus: 'DISABLED',
@@ -131,14 +121,13 @@ describe('知识索引展示映射与属性策略规则', () => {
       baselineAiIndexEnabled: true,
     })
     expect(offlineNoPurge.canPurge).toBe(true)
-    expect(offlineNoPurge.canScheduleBuildMode).toBe(false)
     expect(offlineNoPurge.actionLabel).toBe('已保存策略，恢复上架后生效')
   })
 
-  it('仅在本次保存确实会登记或调整构建任务时允许调度，避免草稿或已同步改标题误导', () => {
-    // 1. 未发布草稿：不调度，也不可清理未入队草稿
+  it('仅在本次保存确实会推进索引同步时提示入队，避免草稿或已同步改标题误导', () => {
+    // 1. 未发布草稿：不同步，也不可清理未入队草稿
     expect(
-      canScheduleBuildModeOnPropertiesSave({
+      canSyncOnPropertiesSave({
         documentStatus: 'UNPUBLISHED',
         indexStatus: 'DISABLED',
         visibilityLevel: 1,
@@ -158,50 +147,43 @@ describe('知识索引展示映射与属性策略规则', () => {
     const syncedTitleOnly = describeBlogKnowledgeEffect({
       visibilityLevel: 1,
       aiIndexEnabled: true,
-      indexBuildMode: 1,
       purgeVectorPayload: false,
       documentStatus: 'PUBLISHED',
       indexStatus: 'SYNCED',
       baselineVisibilityLevel: 1,
       baselineAiIndexEnabled: true,
     })
-    expect(syncedTitleOnly.canScheduleBuildMode).toBe(false)
     expect(syncedTitleOnly.canPurge).toBe(false)
     expect(syncedTitleOnly.actionLabel).toBe('保持当前索引状态')
 
-    // 3. 已发布且尚未领取（DEFERRED/PENDING）或策略变化（L1 -> L2）：可调度
-    const deferredReschedule = describeBlogKnowledgeEffect({
+    // 3. 已发布且尚未领取（PENDING）或策略变化（L1 -> L2）：立即入队
+    const pendingReschedule = describeBlogKnowledgeEffect({
       visibilityLevel: 1,
       aiIndexEnabled: true,
-      indexBuildMode: 1,
       purgeVectorPayload: false,
       documentStatus: 'PUBLISHED',
-      indexStatus: 'DEFERRED',
+      indexStatus: 'PENDING',
       baselineVisibilityLevel: 1,
       baselineAiIndexEnabled: true,
     })
-    expect(deferredReschedule.canScheduleBuildMode).toBe(true)
-    expect(deferredReschedule.actionLabel).toBe('立即加入同步队列')
+    expect(pendingReschedule.actionLabel).toBe('立即加入同步队列')
 
-    const l1ToL2OffPeak = describeBlogKnowledgeEffect({
+    const l1ToL2 = describeBlogKnowledgeEffect({
       visibilityLevel: 2,
       aiIndexEnabled: true,
-      indexBuildMode: 2,
       purgeVectorPayload: false,
       documentStatus: 'PUBLISHED',
       indexStatus: 'SYNCED',
       baselineVisibilityLevel: 1,
       baselineAiIndexEnabled: true,
     })
-    expect(l1ToL2OffPeak.canScheduleBuildMode).toBe(true)
-    expect(l1ToL2OffPeak.actionLabel).toBe('排入离峰延迟同步')
-    expect(l1ToL2OffPeak.citationText).toContain('不暴露正文链接')
+    expect(l1ToL2.actionLabel).toBe('立即加入同步队列')
+    expect(l1ToL2.citationText).toContain('不暴露正文链接')
 
     // 4. L3 + 清理开关
     const l3Purge = describeBlogKnowledgeEffect({
       visibilityLevel: 3,
       aiIndexEnabled: true,
-      indexBuildMode: 1,
       purgeVectorPayload: true,
       documentStatus: 'PUBLISHED',
       indexStatus: 'SYNCED',
@@ -209,7 +191,6 @@ describe('知识索引展示映射与属性策略规则', () => {
       baselineAiIndexEnabled: true,
     })
     expect(l3Purge.canPurge).toBe(true)
-    expect(l3Purge.canScheduleBuildMode).toBe(false)
     expect(l3Purge.actionLabel).toBe('撤销检索并清理历史向量')
     expect(l3Purge.actionColor).toBe('error')
   })
