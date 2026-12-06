@@ -84,3 +84,65 @@ def test_single_oversized_table_header_or_row_keeps_a_valid_table() -> None:
     assert all(any(token.type == "table_open" for token in block) for block in tokens)
     assert sum(chunk.count("数据") for chunk in chunks) >= 840
     assert any("单元" in chunk for chunk in chunks)
+
+
+def test_oversized_list_item_keeps_nested_code_table_and_formula() -> None:
+    code = [f"# line {i} " + "x" * 75 for i in range(20)]
+    rows = [f"| row-{i} | {'表' * 75} |" for i in range(20)]
+    indent = "\n  "
+    source = (
+        "# 列表\n\n- " + "列表说明。" * 320
+        + "\n\n  ```py" + indent + indent.join(code) + indent + "```"
+        + "\n\n  | Name | Value |\n  |---|---|" + indent + indent.join(rows)
+        + "\n\n  $$\n  a + b\n  $$"
+    )
+    chunks = list(markdown_chunks(source))
+    assert all(0 < len(chunk) <= HARD_LIMIT for chunk in chunks)
+    tokens = [token for chunk in chunks for token in MARKDOWN.parse(chunk)]
+    fences = [token for token in tokens if token.type == "fence"]
+    assert len(fences) > 1 and all(token.info == "py" for token in fences)
+    assert [line for token in fences for line in token.content.splitlines()] == code
+    assert [line.lstrip() for chunk in chunks for line in chunk.splitlines() if "| row-" in line] == rows
+    assert sum(token.type == "table_open" for token in tokens) > 1
+    assert [token.content for token in tokens if token.type == "math_block"] == ["a + b"]
+
+
+def test_oversized_html_block_preserves_all_payload() -> None:
+    source = "<div>\n" + "x" * 2750 + "\n</div>"
+    assert MARKDOWN.parse(source)[0].type == "html_block"
+    chunks = list(markdown_chunks(source))
+    assert all(0 < len(chunk) <= HARD_LIMIT for chunk in chunks)
+    assert "".join(chunks).replace("\n", "") == source.replace("\n", "")
+
+
+def test_deep_heading_and_oversized_fence_keep_all_code() -> None:
+    headings = "\n\n".join("#" * level + " " + "段" * 100 for level in range(1, 7))
+    fence = chr(96) * 900
+    code = [chr(96) * 3, *(f"line-{i} " + "x" * 78 for i in range(20))]
+    source = headings + f"\n\n{fence}python\n" + "\n".join(code) + f"\n{fence}"
+    chunks = list(markdown_chunks(source))
+    assert all(0 < len(chunk) <= HARD_LIMIT for chunk in chunks)
+    fences = [token for chunk in chunks for token in MARKDOWN.parse(chunk) if token.type == "fence"]
+    assert len(fences) > 1 and all(token.info == "python" for token in fences)
+    assert [line for token in fences for line in token.content.splitlines()] == code
+
+
+@pytest.mark.parametrize("with_values", [True, False], ids=["with-rows", "header-only"])
+def test_deep_heading_and_very_wide_table_keep_all_columns(with_values: bool) -> None:
+    headings = "\n\n".join("#" * level + " " + "段" * 100 for level in range(1, 7))
+    headers = [f"heading-{i:03}" for i in range(200)]
+    values = [f"value-{i:03}" for i in range(200)]
+    rows = [headers, ["---"] * len(headers)]
+    if with_values:
+        rows.append(values)
+    table = "\n".join("| " + " | ".join(cells) + " |" for cells in rows)
+    chunks = list(markdown_chunks(headings + "\n\n" + table))
+    assert all(0 < len(chunk) <= HARD_LIMIT for chunk in chunks)
+    cells = [
+        token.content
+        for chunk in chunks
+        for token in MARKDOWN.parse(chunk.split("\n\n", 1)[1])
+        if token.type == "inline"
+    ]
+    assert {cell for cell in cells if cell.startswith("heading-")} == set(headers)
+    assert [cell for cell in cells if cell.startswith("value-")] == (values if with_values else [])

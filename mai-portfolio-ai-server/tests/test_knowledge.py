@@ -310,6 +310,14 @@ def test_overview_reports_only_current_authorized_vectors_and_detects_configurat
         async with isolated_store() as store, httpx.AsyncClient(transport=httpx.MockTransport(java)) as java_http:
             routing = ModelRouting(java_http)
             current_space = routing.embedding_space(CANDIDATE)
+            reader = KnowledgeOverviewReader(store, routing, candidates, KnowledgeClient(java_http, "http://java", TOKEN))
+            empty = await reader.read()
+            assert empty.status == "EMPTY" and empty.active_space is None
+            assert empty.configured_space is not None
+            assert empty.configured_space.preprocess_version == STRUCTURED_PREPROCESS_VERSION
+            assert empty.configured_space.fingerprint == routing.embedding_space(
+                CANDIDATE, STRUCTURED_PREPROCESS_VERSION,
+            ).space_key.hex()
             for source_id in (42, 43):
                 projection = {**document("# Body"), "documentId": source_id}
                 chunks = legacy_chunks(source_id, projection)
@@ -323,9 +331,7 @@ def test_overview_reports_only_current_authorized_vectors_and_detects_configurat
                 "ai_database_url": "postgresql://unused@localhost/unused", "ai_server_token": TOKEN,
             })
             app = create_app(settings)
-            app.state.knowledge_overview = KnowledgeOverviewReader(
-                store, routing, candidates, KnowledgeClient(java_http, "http://java", TOKEN),
-            )
+            app.state.knowledge_overview = reader
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://ai",
             ) as client:
@@ -1240,6 +1246,74 @@ def test_evidence_budget_diversity_and_overlap() -> None:
     assert [item.evidence.source.source_id for item in multiple] == [1, 1, 1, 2, 2, 2]
     big = assemble_evidence(candidates(1, 10, 1000))
     assert 4 <= len(big) < 6 and sum(len(item.evidence.text) for item in big) <= 5500
+
+
+def test_cutover_retires_document_withdrawn_after_offline_rebuild(isolated_store) -> None:
+    async def scenario() -> None:
+        online = ModelRouting.embedding_space(CANDIDATE)
+        target = ModelRouting.embedding_space(CANDIDATE, STRUCTURED_PREPROCESS_VERSION)
+        withdrawn = claim(1, source_id=42)
+        retained = claim(1, source_id=43)
+
+        async def current_versions() -> list[SourceVersion]:
+            return [retained]
+
+        async with isolated_store() as store:
+            for source in (withdrawn, retained):
+                await apply_online(store, source, online, [PreparedChunk(Chunk(0, "v1"), online.vector([1, 0]))])
+                await store.apply(source, target, [PreparedChunk(Chunk(0, "v2"), target.vector([1, 0]))], offline=True)
+            await apply_online(store, claim(2, action=2, source_id=42))
+
+            await store.cutover(target, current_versions)
+            assert (await store.pointer()).space_key == target.space_key
+            async with store.engine.connect() as connection:
+                rows = (await connection.execute(text("""
+                    SELECT state.space_key, state.is_active, state.chunk_count,
+                           chunk.chunk_text, chunk.embedding IS NULL, chunk.cleared_at IS NOT NULL
+                    FROM knowledge_source_state state
+                    JOIN knowledge_chunk chunk USING (space_key, source_type, source_id)
+                    WHERE state.source_id = 42
+                """))).all()
+            assert {tuple(row) for row in rows} == {
+                (online.space_key, False, 0, "v1", False, False),
+                (target.space_key, False, 0, None, True, True),
+            }
+            _, indexed = await store.indexed_snapshot()
+            assert {(space, source.source_id) for space, source in indexed} == {
+                (online.space_key, 43), (target.space_key, 43),
+            }
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
+
+
+@pytest.mark.parametrize("offline_sequence", [1, 3], ids=["older-offline", "newer-offline"])
+def test_purge_updates_cross_space_state_and_preserves_newer_versions(isolated_store, offline_sequence: int) -> None:
+    async def scenario() -> None:
+        online = ModelRouting.embedding_space(CANDIDATE)
+        offline = ModelRouting.embedding_space(CANDIDATE, STRUCTURED_PREPROCESS_VERSION)
+        async with isolated_store() as store:
+            await apply_online(store, claim(1), online, [PreparedChunk(Chunk(0, "v1"), online.vector([1, 0]))])
+            await store.apply(
+                claim(offline_sequence), offline, [PreparedChunk(Chunk(0, "v2"), offline.vector([1, 0]))],
+                offline=True,
+            )
+            await apply_online(store, claim(2, action=3))
+            await apply_online(store, claim(2, action=3))
+            async with store.engine.connect() as connection:
+                rows = (await connection.execute(text("""
+                    SELECT state.space_key, state.change_seq, state.is_active, state.chunk_count,
+                           chunk.chunk_text, chunk.embedding IS NULL, chunk.cleared_at IS NOT NULL
+                    FROM knowledge_source_state state
+                    JOIN knowledge_chunk chunk USING (space_key, source_type, source_id)
+                    WHERE state.source_id = 42
+                """))).all()
+            expected_offline = ((offline.space_key, 1, False, 0, None, True, True) if offline_sequence == 1
+                                else (offline.space_key, 3, True, 1, "v2", False, False))
+            assert {tuple(row) for row in rows} == {
+                (online.space_key, 2, False, 0, None, True, True), expected_offline,
+            }
+
+    asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 
 
 def test_rebuild_cutover_rollback_incremental_sync_and_purge(isolated_store) -> None:

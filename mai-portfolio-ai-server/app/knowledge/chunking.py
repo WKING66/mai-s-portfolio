@@ -50,7 +50,11 @@ MARKDOWN.block.ruler.before(
 
 def _wrapped_rows(rows: list[str], first: str, last: str, limit: int) -> Iterator[str]:
     """按行装箱；仅在单行自身超限时切其正文。"""
-    room = limit - len(first) - len(last)
+    if len(first) + len(last) >= limit:
+        # 无法重复包装时，仍按原顺序保留包装行和正文。
+        rows = [*first.splitlines(), *rows, *last.splitlines()]
+        first = last = ""
+    room = max(1, limit - len(first) - len(last))
     current = ""
     for row in rows:
         for offset in range(0, max(1, len(row)), room):
@@ -72,10 +76,62 @@ def _table_rows(rows: list[str], limit: int) -> Iterator[str]:
         if len(row) <= limit:
             yield row
             continue
-        cells = _table_cells(row)
+        cells = [cell.strip() for cell in _table_cells(row)]
         width = max(1, (limit - 2 - 3 * len(cells)) // len(cells))
         for offset in range(0, max(1, max(map(len, cells))), width):
-            yield "| " + " | ".join(cell[offset:offset + width].strip() for cell in cells) + " |"
+            yield "| " + " | ".join(cell[offset:offset + width] for cell in cells) + " |"
+
+
+def _fenced_blocks(content: str, marker: str, info: str, limit: int) -> Iterator[str]:
+    rows = content.removesuffix("\n").split("\n")
+    if 2 * len(marker) + len(info) + 2 >= limit:
+        # 短围栏须避开正文里的同类标记，包括超长行被切开后的片段。
+        for char in ("~", "`"):
+            if char == "`" and "`" in info:
+                continue
+            longest = max((len(match[0]) for match in re.finditer(re.escape(char) + "+", content)), default=0)
+            marker_size = max(3, longest + 1)
+            candidate_info = " " + info if info.startswith(char) else info
+            if 2 * marker_size + len(candidate_info) + 2 < limit:
+                marker, info = char * marker_size, candidate_info
+                break
+        else:
+            # 两种围栏都装不下时，用缩进代码保留正文字符。
+            for row in rows:
+                for offset in range(0, max(1, len(row)), limit - 4):
+                    yield "    " + row[offset:offset + limit - 4]
+            return
+    yield from _wrapped_rows(rows, f"{marker}{info}\n", f"\n{marker}", limit)
+
+
+def _table_blocks(rows: list[str], limit: int) -> Iterator[str]:
+    table = "\n".join(rows)
+    if len(table) <= limit:
+        yield table
+        return
+
+    delimiter_cells = [cell.strip() for cell in _table_cells(rows[1])]
+    # 列分隔符本身也占预算。极宽表格分列，给每组的表头和正文都留出空间。
+    column_limit = max(1, (limit // 2 - 8) // 16)
+    if len(delimiter_cells) > column_limit:
+        cells = [_table_cells(row) for row in rows]
+        for start in range(0, len(delimiter_cells), column_limit):
+            yield from _table_blocks([
+                "|" + "|".join(row[start:start + column_limit]) + "|" for row in cells
+            ], limit)
+        return
+
+    head = "\n".join(rows[:2]).strip() + "\n"
+    if len(head) + 5 * len(delimiter_cells) + 4 >= limit:
+        delimiter = "|" + "|".join(
+            f"{':' if cell.startswith(':') else ''}---{':' if cell.endswith(':') else ''}"
+            for cell in delimiter_cells
+        ) + "|"
+        header_fragments = list(_table_rows(rows[:1], limit // 2 - len(delimiter) - 1))
+        for heading in header_fragments:
+            yield f"{heading}\n{delimiter}"
+        head = f"{header_fragments[0]}\n{delimiter}\n"
+    yield from _wrapped_rows(list(_table_rows(rows[2:], limit - len(head) - 1)), head, "", limit)
 
 
 def _blocks(markdown: str, title: str) -> Iterator[tuple[str, bool, str]]:
@@ -83,7 +139,7 @@ def _blocks(markdown: str, title: str) -> Iterator[tuple[str, bool, str]]:
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     tokens = MARKDOWN.parse(markdown)
     headings: dict[str, str] = {"h1": title} if title else {}
-    prefix = f"# {title}\n\n" if title else ""
+    prefix = f"# {title[:200]}\n\n" if title else ""
     cursor = 0
     for index, token in enumerate(tokens):
         if token.map is None or token.map[0] < cursor:
@@ -104,32 +160,16 @@ def _blocks(markdown: str, title: str) -> Iterator[tuple[str, bool, str]]:
             marker = token.markup or "```"
             # 保留语法标识及围栏，超长代码按行组成可单独解析的续块。
             info = token.info.rstrip()[:200]
-            yield from ((prefix, False, value) for value in _wrapped_rows(
-                token.content.removesuffix("\n").split("\n"), f"{marker}{info}\n", f"\n{marker}", limit,
-            ))
-        elif token.type == "math_block" and len(raw) > limit:
+            yield from ((prefix, False, value) for value in _fenced_blocks(token.content, marker, info, limit))
+        elif token.type == "math_block" and (len(raw) > limit or token.level > 0):
             closing = "$$" if token.markup == "$$" else r"\]"
             yield from ((prefix, False, value) for value in _wrapped_rows(
                 token.content.split("\n"), token.markup + "\n", "\n" + closing, limit,
             ))
-        elif token.type == "table_open" and len(raw) > limit:
-            rows = [re.sub(r"^\s*(?:>\s*)+", "", line) for line in lines[start:end]]
-            head = "\n".join(rows[:2]).strip() + "\n"
-            # 极长表头先拆成带原列分隔符的片段，后续数据保留首段表头。
-            delimiter_cells = [cell.strip() for cell in _table_cells(rows[1])]
-            if len(head) + 4 * len(delimiter_cells) >= limit:
-                delimiter = "|" + "|".join(
-                    f"{':' if cell.startswith(':') else ''}---{':' if cell.endswith(':') else ''}"
-                    for cell in delimiter_cells
-                ) + "|"
-                header_fragments = list(_table_rows(rows[:1], limit // 2 - len(delimiter) - 1))
-                for heading in header_fragments:
-                    yield prefix, False, f"{heading}\n{delimiter}"
-                head = f"{header_fragments[0]}\n{delimiter}\n"
-            yield from ((prefix, False, value) for value in _wrapped_rows(
-                list(_table_rows(rows[2:], limit - len(head) - 1)), head, "", limit,
-            ))
-        elif token.type in {"bullet_list_open", "ordered_list_open", "blockquote_open"} and len(raw) > limit:
+        elif token.type == "table_open" and (len(raw) > limit or token.level > 0):
+            rows = [re.sub(r"^\s*(?:>\s*)+", "", line).lstrip() for line in lines[start:end]]
+            yield from ((prefix, False, value) for value in _table_blocks(rows, limit))
+        elif token.type in {"bullet_list_open", "ordered_list_open", "list_item_open", "blockquote_open"} and len(raw) > limit:
             # 让内部语法节点各自处理长块，避免在任意字符处拆断内嵌原子块。
             cursor = start
         elif token.type == "paragraph_open":
@@ -138,6 +178,8 @@ def _blocks(markdown: str, title: str) -> Iterator[tuple[str, bool, str]]:
                 piece = raw[offset:offset + width].strip()
                 if piece:
                     yield prefix, True, piece
+        elif len(raw) > limit:
+            yield from ((prefix, False, value) for value in _wrapped_rows(raw.split("\n"), "", "", limit))
         elif raw:
             yield prefix, False, raw
 

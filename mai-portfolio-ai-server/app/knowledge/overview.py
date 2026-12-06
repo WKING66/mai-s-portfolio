@@ -9,7 +9,11 @@ from app.contracts.wire import WireModel
 from app.knowledge.client import KnowledgeClient, SourceVersion
 from app.knowledge.rag import authorized_versions
 from app.knowledge.store import KnowledgeStore
-from app.provider.embedding import EmbeddingSpace, InvalidEmbedding
+from app.provider.embedding import (
+    STRUCTURED_PREPROCESS_VERSION,
+    EmbeddingSpace,
+    InvalidEmbedding,
+)
 from app.provider.model_routing import Candidate, ModelRouting
 
 
@@ -73,11 +77,9 @@ class KnowledgeOverviewReader:
                 result.status = "NO_CONFIGURATION"
             return result
 
+        version = pointer.preprocess_version or STRUCTURED_PREPROCESS_VERSION
         try:
-            configured = (
-                self.routing.embedding_space(candidates[0], pointer.preprocess_version)
-                if pointer.preprocess_version is not None else self.routing.embedding_space(candidates[0])
-            )
+            configured = self.routing.embedding_space(candidates[0], version)
         except InvalidEmbedding:
             configured = None
         if configured is not None:
@@ -85,10 +87,7 @@ class KnowledgeOverviewReader:
         if self.rag_client is None:
             return result
         try:
-            options = (
-                self.routing.embedding_options(candidates, pointer.preprocess_version)
-                if pointer.preprocess_version is not None else self.routing.embedding_options(candidates)
-            )
+            options = self.routing.embedding_options(candidates, version)
         except InvalidEmbedding:
             result.status = "INVALID_CONFIGURATION"
             return result

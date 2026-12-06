@@ -214,7 +214,12 @@ class KnowledgeStore:
                                       WHERE {_SCOPE} AND cleared_at IS NULL)
                 """), params)
             elif action == 3:
-                # Java 的彻底清除适用于所有空间，即使旧空间仍保留供回切。
+                # 所有空间都停用已被彻底清除的来源水位，保留较新的版本。
+                await connection.execute(text("""
+                    UPDATE knowledge_source_state SET is_active = false, chunk_count = 0, applied_at = now()
+                    WHERE source_type = :source_type AND source_id = :source_id
+                      AND change_seq <= :seq AND is_active
+                """), params)
                 await connection.execute(text("""
                     UPDATE knowledge_chunk SET chunk_text = NULL, embedding = NULL, cleared_at = now()
                     WHERE source_type = :source_type AND source_id = :source_id
@@ -269,6 +274,19 @@ class KnowledgeStore:
             indexed = {tuple(row) for row in rows}
             if not versions or any(version.key not in indexed for version in versions):
                 raise ExecutionRejected(409, "KNOWLEDGE_SPACE_INCOMPLETE", "Target space is missing current documents.")
+            # 离线构建与切流之间可能有文档撤回。清理目标空间的残留后再开放读取。
+            await connection.execute(text("""
+                WITH retired AS (
+                    UPDATE knowledge_source_state SET is_active = false, chunk_count = 0, applied_at = now()
+                    WHERE space_key = :space_key AND source_type = 1 AND is_active
+                      AND NOT (source_id = ANY(CAST(:source_ids AS bigint[])))
+                    RETURNING source_id
+                )
+                UPDATE knowledge_chunk chunk SET chunk_text = NULL, embedding = NULL, cleared_at = now()
+                FROM retired
+                WHERE chunk.space_key = :space_key AND chunk.source_type = 1
+                  AND chunk.source_id = retired.source_id AND chunk.cleared_at IS NULL
+            """), {"space_key": space.space_key, "source_ids": [version.source_id for version in versions]})
             await self._activate(connection, space)
 
     async def purge(self, space_key: bytes) -> int:
