@@ -11,9 +11,9 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT_TERMINAL;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_NOT_FOUND;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_TEXT_EXPIRED;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_ASSISTANT_LENGTH_LIMIT;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_TURN_LIMIT;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.MAX_RECOVERY_SKIP_ROUNDS;
-import static dev.amai.portfolio.agent.constant.AgentConversationConstants.MESSAGE_LENGTH_LIMIT;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.RECOVERY_BATCH_SIZE;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.RECOVERY_BUDGET_SECONDS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.RECOVERY_DELAY_MILLIS;
@@ -44,6 +44,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
@@ -407,6 +408,8 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             output.accept(EVENT_TERMINAL, value);
             return;
         }
+        // 首段正文出现后不再转发晚到的公开进度，避免覆盖已开始输出的正文状态。
+        var bodyStarted = new AtomicBoolean(false);
         agentAiClient.events(executionIdText(turn), (event, eventJson) -> {
             if (EVENT_TERMINAL.equals(event)) {
                 // 先提交网站正式结果。持久化失败时关闭流，浏览器按原执行编号恢复。
@@ -414,13 +417,22 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 output.accept(event, agentAiClient.json(saved));
             } else if (EVENT_SNAPSHOT.equals(event)) {
                 AgentExecutionSnapshot snapshot = agentAiClient.snapshot(eventJson);
+                if (snapshot.text() != null && !snapshot.text().isEmpty()) {
+                    bodyStarted.set(true);
+                }
                 output.accept(event, agentAiClient.json(snapshot));
             } else if (EVENT_PROGRESS.equals(event)) {
+                if (bodyStarted.get()) {
+                    return;
+                }
                 String progressJson = agentAiClient.publicProgress(eventJson);
                 if (progressJson != null) {
                     output.accept(EVENT_PROGRESS, progressJson);
                 }
-            } else if (EVENT_DELTA.equals(event) || EVENT_SOURCES.equals(event)) {
+            } else if (EVENT_DELTA.equals(event)) {
+                bodyStarted.set(true);
+                output.accept(event, eventJson);
+            } else if (EVENT_SOURCES.equals(event)) {
                 output.accept(event, eventJson);
             }
         }, keepAlive);
@@ -587,7 +599,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 : new AgentExecutionSnapshot.ExecutionError("EXECUTION_FAILED", turn.getErrorMes(), turn.getRequestId());
         return new AgentExecutionSnapshot(turn.getRequestId(), executionIdText(turn),
                 turn.getStatus().getApiValue(), turn.getAnswer(), turn.getSources(), error,
-                turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus());
+                turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus(), null);
     }
 
     private static AgentTurn matching(AgentTurn turn, Long conversation, String question) {
@@ -623,11 +635,10 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             boolean firstAttempt) {}
 
     private static String boundedHistory(String text) {
-        if (text.length() <= MESSAGE_LENGTH_LIMIT) {
+        int characters = text.codePointCount(0, text.length());
+        if (characters <= HISTORY_ASSISTANT_LENGTH_LIMIT) {
             return text;
         }
-        int lastIndex = MESSAGE_LENGTH_LIMIT - 1;
-        int end = Character.isHighSurrogate(text.charAt(lastIndex)) ? lastIndex : MESSAGE_LENGTH_LIMIT;
-        return text.substring(0, end);
+        return text.substring(0, text.offsetByCodePoints(0, HISTORY_ASSISTANT_LENGTH_LIMIT));
     }
 }

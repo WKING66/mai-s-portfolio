@@ -9,6 +9,7 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.SSE_E
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
+import dev.amai.portfolio.agent.entity.AgentPublicProgress;
 import dev.amai.portfolio.agent.entity.request.QuoteSource;
 import jakarta.annotation.PreDestroy;
 import java.io.BufferedReader;
@@ -400,13 +401,14 @@ public class AgentAiClient implements AutoCloseable {
         executionTimeouts.shutdownNow();
     }
 
-    /** 进度只向浏览器公开阶段，其他上游字段不进入网站流。 */
+    /** 以快照同一规则校验 AI 进度，非法事件丢弃，其余上游字段不进入网站流。 */
     public String publicProgress(String data) {
-        String phase = jsonMapper.readTree(data).path("phase").asText();
-        return switch (phase) {
-            case "queued", "preparing", "thinking" -> json(Map.of("phase", phase));
-            default -> null;
-        };
+        try {
+            AgentPublicProgress progress = AgentPublicProgress.fromJson(jsonMapper.readTree(data));
+            return progress == null ? null : json(progress);
+        } catch (JacksonException error) {
+            return null;
+        }
     }
 
     public String json(Object value) {

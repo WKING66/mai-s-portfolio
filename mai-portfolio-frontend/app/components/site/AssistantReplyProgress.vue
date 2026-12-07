@@ -1,170 +1,335 @@
 <script setup lang="ts">
-import type { ChatProgressPhase, TurnStatus } from '../../api/agentChat'
-import type { DisplayPhase } from '../../composables/useSiteAssistant'
+import { isActiveTurnStatus } from '../../api/agentChat'
+import type { ChatProgressKind, ChatPublicProgress, TurnStatus } from '../../api/agentChat'
+import type { ActiveTurnProgress } from '../../composables/useSiteAssistant'
 
+/**
+ * 站内助手单轮回复的公开进度展示：
+ * - 首字正文前：展示简洁的单行动态状态条，实时平滑更新当前阶段文案与轻量加载指示；
+ * - 首字正文到达、断线恢复已进入正文或回复结束时：自动折叠为紧凑摘要，可按需展开回看；
+ * - 无公开进度事件时不渲染多余空白占位，停止/出错/超时后干净结束动态指示。
+ */
 const props = defineProps<{
-  livePhases?: DisplayPhase[]
-  finishedPhases?: ChatProgressPhase[]
+  activeProgress?: ActiveTurnProgress
+  finishedStages?: ChatPublicProgress[]
   status: TurnStatus
 }>()
 
-const labels: Record<DisplayPhase, string> = {
-  queued: '等待开始',
-  preparing: '正在准备回答',
-  thinking: '正在思考',
-  output: '正在输出回答',
+const SUMMARY_STEP_LABELS: Readonly<Record<ChatProgressKind, string>> = {
+  queued: '排队等待',
+  thinking: '思考问题',
+  tool: '检索站内文章',
 }
 
-const current = computed(() => props.livePhases?.at(-1))
-const stages = computed(
-  () => props.livePhases?.filter((phase) => phase !== 'output') ?? props.finishedPhases ?? [],
+const BRIEF_STEP_LABELS: Readonly<Record<ChatProgressKind, string>> = {
+  queued: '排队',
+  thinking: '思考',
+  tool: '站内检索',
+}
+
+const isLive = computed(() =>
+  Boolean(
+    isActiveTurnStatus(props.status) &&
+    props.activeProgress &&
+    !props.activeProgress.outputStarted &&
+    props.activeProgress.current,
+  ),
 )
-const expandedByDefault = computed(() => Boolean(current.value && current.value !== 'output'))
-const summary = computed(() => {
-  if (expandedByDefault.value && current.value) {
-    return labels[current.value]
+
+const liveStage = computed(() => (isLive.value ? (props.activeProgress?.current ?? null) : null))
+
+const stages = computed(() => props.activeProgress?.stages ?? props.finishedStages ?? [])
+
+const summaryText = computed(() => {
+  const list = stages.value
+  if (!list.length) {
+    return ''
   }
+  if (props.status === 'interrupted' || props.status === 'failed') {
+    const prefix = props.status === 'interrupted' ? '已停止' : '未完成'
+    const brief = list.map((stage) => BRIEF_STEP_LABELS[stage.kind]).join(' · ')
+    return `${prefix} · ${brief}`
+  }
+  const kinds = new Set(list.map((stage) => stage.kind))
+  if (kinds.has('thinking') && kinds.has('tool')) {
+    return '已思考并检索站内文章'
+  }
+  if (kinds.has('tool')) {
+    return '已检索站内文章'
+  }
+  if (kinds.has('thinking')) {
+    return '已完成思考'
+  }
+  return '已完成排队'
+})
+
+const summaryIcon = computed(() => {
   if (props.status === 'interrupted') {
-    return '已停止生成 · 查看进度'
+    return 'i-lucide-minus'
   }
   if (props.status === 'failed') {
-    return '回答未完成 · 查看进度'
+    return 'i-lucide-circle-alert'
   }
-  return '已完成准备 · 查看进度'
+  return 'i-lucide-check'
 })
+
+const summarySteps = computed(() =>
+  stages.value.map((stage) => ({
+    kind: stage.kind,
+    label: SUMMARY_STEP_LABELS[stage.kind],
+  })),
+)
 </script>
 
 <template>
-  <details v-if="stages.length" class="reply-progress" :open="expandedByDefault">
+  <div v-if="isLive && liveStage" class="reply-progress-live">
+    <progress class="reply-progress-spinner" aria-hidden="true" />
+    <span class="reply-progress-live-text" role="status" aria-live="polite" aria-atomic="true">
+      <Transition name="reply-progress-swap" mode="out-in">
+        <span :key="liveStage.kind" class="reply-progress-label">{{ liveStage.label }}</span>
+      </Transition>
+    </span>
+  </div>
+  <details v-else-if="stages.length" class="reply-progress-summary">
     <summary>
-      <span
-        class="reply-progress-indicator"
-        :class="{ 'is-active': expandedByDefault }"
+      <UIcon
+        class="reply-progress-status-icon"
+        :class="`is-${status}`"
+        :name="summaryIcon"
         aria-hidden="true"
-      >
-        <UIcon :name="expandedByDefault ? 'i-lucide-sparkles' : 'i-lucide-list-checks'" />
-      </span>
-      <span role="status">{{ summary }}</span>
+      />
+      <span class="reply-progress-summary-text">{{ summaryText }}</span>
       <UIcon class="reply-progress-chevron" name="i-lucide-chevron-right" aria-hidden="true" />
     </summary>
-    <ol aria-label="回答阶段">
-      <li
-        v-for="phase in stages"
-        :key="phase"
-        :aria-current="phase === current ? 'step' : undefined"
-      >
-        {{ labels[phase] }}
+    <ol class="reply-progress-steps" aria-label="本次回答过程">
+      <li v-for="step in summarySteps" :key="step.kind">
+        {{ step.label }}
       </li>
     </ol>
   </details>
-  <p v-else-if="current === 'output'" class="reply-progress-output" role="status">
-    {{ labels.output }}
-  </p>
 </template>
 
 <style scoped>
-.reply-progress,
-.reply-progress-output {
-  width: fit-content;
-  max-width: 100%;
-  margin: 0.65rem 0;
-  color: var(--site-muted);
-  font-size: 0.8125rem;
-  line-height: 1.45;
-}
-.reply-progress summary {
-  display: flex;
-  width: fit-content;
-  max-width: 100%;
-  min-height: 2rem;
+.reply-progress-live {
+  display: inline-flex;
   align-items: center;
   gap: 0.45rem;
-  padding: 0.125rem 0.375rem;
+  max-width: 100%;
+  min-height: 1.75rem;
+  margin: 0.5rem 0 0.25rem;
+  padding: 0.125rem 0.625rem 0.125rem 0.45rem;
+  border: 1px solid color-mix(in srgb, var(--site-line) 85%, transparent);
+  border-radius: 999px;
+  background: var(--site-bg-muted);
+  color: var(--site-muted);
+  font-size: 0.78125rem;
+  line-height: 1.4;
+}
+
+progress.reply-progress-spinner:indeterminate::-webkit-progress-bar,
+progress.reply-progress-spinner:indeterminate::-webkit-progress-value,
+progress.reply-progress-spinner:indeterminate::-moz-progress-bar,
+progress.reply-progress-spinner:indeterminate::slider-fill {
+  display: none;
+  background: none;
+}
+
+progress.reply-progress-spinner:indeterminate {
+  --size: 0.8125rem;
+  --thickness: 1.75px;
+  --spinner-color: var(--site-accent);
+  --track-color: color-mix(in srgb, var(--site-accent) 22%, transparent);
+  --spinner-duration: 1.05s;
+  --_used-spinner-duration: var(--spinner-duration);
+
+  flex: none;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  appearance: none;
+  background: conic-gradient(from 90deg, var(--spinner-color) 120deg, transparent 0)
+    var(--track-color);
+  animation: reply-progress-spin var(--_used-spinner-duration) linear infinite;
+}
+
+@supports (background-clip: border-area) {
+  progress.reply-progress-spinner:indeterminate {
+    background-clip: border-area;
+    border: var(--thickness) solid transparent;
+    background-origin: border-box;
+  }
+}
+
+@supports not (background-clip: border-area) {
+  progress.reply-progress-spinner:indeterminate {
+    --clip-boundary: calc(100% - var(--thickness));
+    mask-image: radial-gradient(
+      farthest-side,
+      transparent var(--clip-boundary),
+      black var(--clip-boundary)
+    );
+    border: 0;
+  }
+}
+
+@media (forced-colors: active) {
+  progress.reply-progress-spinner:indeterminate {
+    forced-color-adjust: none;
+    --spinner-color: CanvasText;
+    --track-color: Canvas;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.reply-progress-spinner:indeterminate {
+    --_used-spinner-duration: 6s;
+  }
+}
+
+.reply-progress-live-text {
+  display: inline-flex;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.reply-progress-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reply-progress-summary {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0.45rem 0 0.25rem;
+  color: var(--site-muted);
+  font-size: 0.78125rem;
+  line-height: 1.45;
+}
+
+.reply-progress-summary summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+  min-height: 1.75rem;
+  padding: 0.125rem 0.45rem 0.125rem 0.35rem;
   border-radius: 0.375rem;
   list-style: none;
   cursor: pointer;
   transition:
-    background-color 150ms ease,
-    color 150ms ease;
+    background-color 140ms ease,
+    color 140ms ease;
 }
-.reply-progress summary::-webkit-details-marker {
+
+.reply-progress-summary summary::-webkit-details-marker {
   display: none;
 }
-.reply-progress summary:hover,
-.reply-progress summary:focus-visible {
+
+.reply-progress-summary summary:hover,
+.reply-progress-summary summary:focus-visible {
   color: var(--site-accent);
-  background: var(--site-bg-elevated);
+  background: var(--site-bg-muted);
 }
-.reply-progress summary:focus-visible {
+
+.reply-progress-summary summary:focus-visible {
   outline: 2px solid var(--site-accent);
   outline-offset: 2px;
 }
-.reply-progress-indicator,
+
+.reply-progress-status-icon,
 .reply-progress-chevron {
-  display: inline-flex;
   flex: none;
 }
-.reply-progress-indicator.is-active {
+
+.reply-progress-status-icon {
   color: var(--site-accent);
 }
-.reply-progress-chevron {
-  transition: transform 150ms ease;
+
+.reply-progress-status-icon.is-interrupted {
+  color: var(--site-muted);
 }
-.reply-progress[open] .reply-progress-chevron {
-  transform: rotate(90deg);
+
+.reply-progress-status-icon.is-failed {
+  color: var(--site-cite);
 }
-.reply-progress ol {
+
+.reply-progress-summary-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reply-progress-summary[open] .reply-progress-chevron {
+  rotate: 90deg;
+}
+
+.reply-progress-summary::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.reply-progress-summary:not([open])::details-content {
+  block-size: 0;
+}
+
+.reply-progress-steps {
   list-style: none;
-  margin: 0.25rem 0 0.75rem 0.8rem;
+  margin: 0.2rem 0 0.4rem 0.65rem;
   padding: 0;
 }
-.reply-progress li {
+
+.reply-progress-steps li {
   position: relative;
   border-inline-start: 1px solid var(--site-line);
-  padding: 0.25rem 0.875rem 0.375rem;
+  padding: 0.18rem 0.75rem 0.24rem;
 }
-.reply-progress li::before {
+
+.reply-progress-steps li::before {
   position: absolute;
-  inset-inline-start: -0.24rem;
-  inset-block-start: 0.66rem;
-  width: 0.42rem;
-  height: 0.42rem;
+  inset-inline-start: -0.21rem;
+  inset-block-start: 0.56rem;
+  width: 0.36rem;
+  height: 0.36rem;
   border-radius: 50%;
-  background: currentColor;
+  background: color-mix(in srgb, var(--site-accent) 70%, var(--site-muted));
   content: '';
 }
-.reply-progress [aria-current='step'] {
-  color: var(--site-accent);
-  font-weight: 600;
-}
-@media (prefers-reduced-motion: reduce) {
-  .reply-progress summary,
-  .reply-progress-chevron {
-    transition: none;
-  }
-}
+
 @media (prefers-reduced-motion: no-preference) {
-  .reply-progress[open] ol,
-  .reply-progress[open] li:last-child {
-    animation: progress-enter 180ms ease-out both;
+  .reply-progress-chevron {
+    transition: rotate 160ms ease;
   }
-  .reply-progress-indicator.is-active {
-    animation: progress-pulse 1.65s ease-in-out 2;
+
+  .reply-progress-summary::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 0.2s;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
   }
-}
-@keyframes progress-enter {
-  from {
+
+  .reply-progress-swap-enter-active,
+  .reply-progress-swap-leave-active {
+    transition:
+      opacity 140ms ease,
+      translate 140ms ease;
+  }
+
+  .reply-progress-swap-enter-from {
     opacity: 0;
-    transform: translateY(-3px);
+    translate: 0 3px;
   }
-  to {
-    opacity: 1;
-    transform: translateY(0);
+
+  .reply-progress-swap-leave-to {
+    opacity: 0;
+    translate: 0 -3px;
   }
 }
-@keyframes progress-pulse {
-  50% {
-    opacity: 0.48;
+
+@keyframes reply-progress-spin {
+  to {
+    rotate: 1turn;
   }
 }
 </style>

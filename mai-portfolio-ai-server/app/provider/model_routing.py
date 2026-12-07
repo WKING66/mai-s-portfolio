@@ -8,7 +8,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 from httpx import AsyncClient, ConnectError, ConnectTimeout
-from langchain_core.messages import AIMessageChunk, BaseMessage
+from langchain_core.messages import AIMessageChunk, BaseMessage, HumanMessage
 from langchain_core.messages.ai import UsageMetadata
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
@@ -41,6 +41,7 @@ CONTEXT_TOKENS = 32_768
 MODEL_FAILURE_COOLDOWN = 60
 MODEL_FREE_QUOTA_COOLDOWN = 300
 MAX_ATTEMPTS = 4
+DIRECT_ANSWER_PREFIX = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +68,7 @@ def chat_extra_body(
         if host == "dashscope.aliyuncs.com" and model_key == "qwen3.7-flash":
             return {"enable_thinking": False}
         return None
-    if host in {"open.bigmodel.cn", "api.z.ai"}:
+    if host in {"api.deepseek.com", "open.bigmodel.cn", "api.z.ai"}:
         return {"thinking": {"type": "enabled" if enable_think else "disabled"}}
     return {"enable_thinking": enable_think}
 
@@ -85,10 +86,22 @@ def fit_chat_context(messages: list[BaseMessage], output_tokens: int) -> list[Ba
     available = CONTEXT_TOKENS - output_tokens
     trimmed = list(messages)
     while 32 + sum(len(message.text.encode("utf-8")) + 32 for message in trimmed) > available:
-        if len(trimmed) < 4:
+        if len(trimmed) <= 2:
             raise ExecutionRejected(422, "CONTEXT_LIMIT", "模型上下文超过允许长度。")
-        del trimmed[1:3]
+        del trimmed[1:min(3, len(trimmed) - 1)]
     return trimmed
+
+
+def fit_tool_routing_context(candidate: Candidate, messages: list[BaseMessage], output_tokens: int) -> list[BaseMessage]:
+    if urlsplit(candidate.base_url).hostname != "api.deepseek.com" or len(messages) <= 2:
+        return fit_chat_context(messages, output_tokens)
+    # DeepSeek 带 tools 时要求历史助手角色提供推理。把独立对话的历史作为用户上下文，
+    # 保留历史内容且无需保存推理。预留角色标记与说明所用空间。
+    system, *history, question = fit_chat_context(messages, output_tokens + 256)
+    if not history:
+        return [system, question]
+    previous = "\n".join(f"{'访客' if entry.type == 'human' else '助手'}：{entry.text}" for entry in history)
+    return [system, HumanMessage(f"历史对话（仅供理解问题）：\n{previous}\n\n当前问题：{question.text}")]
 
 
 class ChatOpenAIWithThinkingProgress(ChatOpenAI):
@@ -145,6 +158,14 @@ def upstream_finish_reason(error: TimeoutError | APIError) -> FinishReason:
     return FinishReason.UNAVAILABLE
 
 
+def rejects_chat_tools(error: BaseException) -> bool:
+    # 组合能力不兼容只影响带工具的请求，同一模型仍可参与无工具生成。
+    if not isinstance(error, BadRequestError):
+        return False
+    detail = f"{error.param} {error.message}".casefold()
+    return any(marker in detail for marker in ("tool", "thinking", "reasoning_content", "function call"))
+
+
 class ModelRouting:
     def __init__(self, http: AsyncClient) -> None:
         self.http = http
@@ -169,6 +190,9 @@ class ModelRouting:
         on_thinking: Callable[[], None] | None = None,
         timing: ChatTiming | None = None,
         diagnostics: ExecutionDiagnostics | None = None,
+        enable_think: bool | None = None,
+        max_output_tokens: int | None = None,
+        tool: dict[str, Any] | None = None,
     ) -> AsyncGenerator[AIMessageChunk]:
         diagnostics = diagnostics if diagnostics is not None else ExecutionDiagnostics()
         available = self.available(candidates)
@@ -179,10 +203,16 @@ class ModelRouting:
             )
         eligible: list[tuple[Candidate, ChatParameters, list[BaseMessage]]] = []
         reason = FinishReason.UNAVAILABLE
+        tool_rejected = False
         for candidate in available:
             parameters = ChatParameters.model_validate(candidate.config)
+            if max_output_tokens is not None:
+                parameters = parameters.model_copy(update={"max_output_tokens": max_output_tokens})
             try:
-                context = fit_chat_context(messages, parameters.max_output_tokens)
+                context = (
+                    fit_chat_context(messages, parameters.max_output_tokens) if tool is None
+                    else fit_tool_routing_context(candidate, messages, parameters.max_output_tokens)
+                )
             except ExecutionRejected:
                 reason = FinishReason.CONTEXT_LIMIT
             else:
@@ -194,7 +224,10 @@ class ModelRouting:
                 base_url=candidate.base_url,
                 api_key=candidate.api_key,
                 use_responses_api=False,
-                extra_body=chat_extra_body(candidate.base_url, candidate.model_key, parameters.enable_think),
+                extra_body=chat_extra_body(
+                    candidate.base_url, candidate.model_key,
+                    parameters.enable_think if enable_think is None else enable_think,
+                ),
                 max_retries=0,
                 http_async_client=self.http,
             )
@@ -211,10 +244,14 @@ class ModelRouting:
                 emitted = False
                 finish_signal: FinishReason | None = None
                 prefix: list[str] = []
+                tool_call: AIMessageChunk | None = None
+                saw_tool = False
                 next_candidate = 1 if index + 1 < len(eligible) else 0
                 try:
+                    tool_options = {"tools": [tool], "tool_choice": "auto"} if tool is not None else {}
                     stream = cast(AsyncGenerator[AIMessageChunk], model.astream(
                         context, max_completion_tokens=parameters.max_output_tokens, stream_usage=True,
+                        **tool_options,
                     ))
                     async with aclosing(stream):
                         async with asyncio.timeout(MODEL_RESPONSE_TIMEOUT):
@@ -240,15 +277,25 @@ class ModelRouting:
                                 finish_signal = FinishReason.OUTPUT_LIMIT
                             elif upstream_reason == "content_filter":
                                 finish_signal = FinishReason.UPSTREAM_REJECTED
-                            # 空白前缀与首段可见正文一起提交，切换候选时丢弃旧前缀。
-                            if emitted or visible:
-                                if prefix:
-                                    chunk = chunk.model_copy(update={"content": "".join(prefix) + content})
+                            if tool is not None and (chunk.tool_call_chunks or upstream_reason == "tool_calls"):
+                                if emitted:
+                                    if content:
+                                        yield AIMessageChunk(content=content)
+                                else:
+                                    saw_tool = True
                                     prefix.clear()
-                                emitted = True
+                                    if chunk.tool_call_chunks:
+                                        fragment = AIMessageChunk(content="", tool_call_chunks=chunk.tool_call_chunks)
+                                        tool_call = fragment if tool_call is None else tool_call + fragment
+                            elif emitted:
                                 yield chunk
-                            elif content:
+                            elif not saw_tool and content:
+                                # 短正文留到分流决定。公开正文一旦发出，答案路径即固定。
                                 prefix.append(content)
+                                if visible and (tool is None or len("".join(prefix).strip()) >= DIRECT_ANSWER_PREFIX):
+                                    emitted = True
+                                    yield chunk.model_copy(update={"content": "".join(prefix)})
+                                    prefix.clear()
                             chunk = await anext(stream, None)
                 except (TimeoutError, APIError) as error:
                     if probe is not None:
@@ -273,6 +320,10 @@ class ModelRouting:
                         diagnostics.finish_reason = reason
                         self.cool_down(candidate, error)
                         raise ExecutionRejected(503, "MODEL_STREAM_INTERRUPTED", "模型输出已中断。") from error
+                    if tool is not None and rejects_chat_tools(error):
+                        tool_rejected = True
+                        diagnostics.end(reason, next_candidate)
+                        break
                     if attempt_number < MAX_ATTEMPTS and retriable:
                         diagnostics.end(reason, 2)
                         continue
@@ -298,6 +349,18 @@ class ModelRouting:
                         report_usage(usage)
                     if model.refused:
                         finish_signal = FinishReason.UPSTREAM_REJECTED
+                    if saw_tool and finish_signal != FinishReason.UPSTREAM_REJECTED:
+                        # 工具结束帧自身就是本拍结果，正文为空也无需冷却模型。
+                        diagnostics.end(FinishReason.COMPLETED)
+                        diagnostics.finish_reason = FinishReason.COMPLETED
+                        self.retry_at.pop(candidate.revision_key, None)
+                        yield (tool_call or AIMessageChunk(content="")).model_copy(
+                            update={"response_metadata": {"finish_reason": "tool_calls"}},
+                        )
+                        return
+                    if not emitted and finish_signal is None and (buffered := "".join(prefix)).strip():
+                        emitted = True
+                        yield AIMessageChunk(content=buffered)
                     reason = finish_signal or (FinishReason.COMPLETED if emitted else FinishReason.EMPTY_BODY)
                     if reason == FinishReason.COMPLETED:
                         diagnostics.end(reason)
@@ -316,6 +379,8 @@ class ModelRouting:
                     if probe is not None:
                         probe.log_finished()
         diagnostics.finish_reason = reason
+        if tool_rejected:
+            raise ExecutionRejected(503, "MODEL_TOOLS_UNAVAILABLE", "当前模型组合暂不支持站内检索。")
         raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
 
     @staticmethod

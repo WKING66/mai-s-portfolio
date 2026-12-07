@@ -4,13 +4,14 @@ from contextlib import aclosing
 from importlib import import_module
 from os import getenv
 from sys import platform
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from chat_provider import chat_sse, search_frames
 from fastapi import FastAPI
 from langchain_core.messages import HumanMessage
 from psycopg import Connection, sql
@@ -18,8 +19,8 @@ from pydantic import SecretStr, ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.routes.model_catalog import router
-from app.knowledge.client import SourceVersion
-from app.knowledge.rag import KnowledgeRag, VerifiedEvidence
+from app.knowledge.client import SiteCatalog, SourceVersion
+from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence
 from app.knowledge.store import Evidence
 from app.provider.model_routing import Candidate, ModelRouting
 from app.service.execution import SubmitExecution
@@ -162,12 +163,15 @@ def test_stream_aligns_footnotes_only_after_generation(
     parts: list[str], final_text: str, sources: list[str], close_stream: bool,
 ) -> None:
     knowledge = Mock(spec=KnowledgeRag)
-    knowledge.evidence.return_value = [
+    knowledge.client = Mock(site_catalog=AsyncMock(return_value=SiteCatalog(blogs=[], projects=[], profile=None)))
+    knowledge.search.return_value = RetrievalResult("found", tuple(
         VerifiedEvidence(Evidence(SourceVersion(source_type=1, source_id=index, change_seq=1), 0, slug), slug, slug)
         for index, slug in enumerate(("first", "second"), start=1)
-    ]
+    ))
 
-    def respond(_: httpx.Request) -> httpx.Response:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if "tools" in json.loads(request.content):
+            return chat_sse(*search_frames('{"query":"站长经历"}'))
         frames = []
         for index, part in enumerate(parts):
             chunk = {

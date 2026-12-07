@@ -1,5 +1,6 @@
 package dev.amai.portfolio.agent.service.impl;
 
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_TURN_LIMIT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -215,11 +216,44 @@ class AgentConversationRecoveryTest {
     }
 
     @Test
-    void publicProgressDiscardsProviderDetailsAndUnknownPhases() {
-        try (var client = new AgentAiClient("http://localhost", "", JsonMapper.builder().build())) {
-            assertEquals("{\"phase\":\"thinking\"}", client.publicProgress(
-                    "{\"phase\":\"thinking\",\"reasoning_content\":\"private fixture\",\"model\":\"fixture\"}"));
-            assertNull(client.publicProgress("{\"phase\":\"unknown\"}"));
+    void publicProgressDiscardsProviderDetailsAndRejectsUnlistedLabels() {
+        try (AgentAiClient aiClient = new AgentAiClient("http://localhost", "", JsonMapper.builder().build())) {
+            assertEquals("{\"kind\":\"thinking\",\"label\":\"正在思考问题\"}", aiClient.publicProgress("""
+                    {"kind":"thinking","label":"正在思考\\n问题","reasoning_content":"private fixture","model":"fixture"}
+                    """));
+            assertNull(aiClient.publicProgress("{\"kind\":\"preparing\",\"label\":\"正在准备回答\"}"));
+            assertNull(aiClient.publicProgress("{\"kind\":\"tool\",\"label\":\"search_knowledge\"}"));
+            assertNull(aiClient.publicProgress("{\"kind\":\"tool\",\"label\":\"私有推理细节\"}"));
+            assertNull(aiClient.publicProgress("{\"kind\":\"tool\",\"label\":true}"));
+            assertNull(aiClient.publicProgress("{invalid"));
+        }
+    }
+
+    @Test
+    void upstreamSnapshotOnlyExposesValidatedProgressWhileActive() {
+        try (AgentAiClient aiClient = new AgentAiClient("http://localhost", "", JsonMapper.builder().build())) {
+            String snapshotJson = """
+                    {"requestId":"request","executionId":"11","status":"running","text":"",
+                     "publicProgress":{"kind":"tool","label":"正在检索站内文章","reasoning":"private fixture"}}
+                    """;
+            AgentExecutionSnapshot active = aiClient.snapshot(snapshotJson);
+            assertEquals("tool", active.publicProgress().kind());
+            assertEquals("正在检索站内文章", active.publicProgress().label());
+            assertNull(aiClient.snapshot(snapshotJson.replace("正在检索站内文章", "私有推理细节")).publicProgress());
+            AgentExecutionSnapshot emptyProgress = aiClient.snapshot("""
+                    {"requestId":"request","executionId":"11","status":"running","text":"","publicProgress":{}}
+                    """);
+            assertEquals("11", emptyProgress.executionId());
+            assertNull(emptyProgress.publicProgress());
+            AgentExecutionSnapshot nonStringProgress = aiClient.snapshot("""
+                    {"requestId":"request","executionId":"11","status":"running","text":"",
+                     "publicProgress":{"kind":"tool","label":true}}
+                    """);
+            assertEquals("11", nonStringProgress.executionId());
+            assertNull(nonStringProgress.publicProgress());
+            assertEquals(active.publicProgress(),
+                    aiClient.snapshot(snapshotJson.replace("\"text\":\"\"", "\"text\":\"正文\"")).publicProgress());
+            assertNull(aiClient.snapshot(snapshotJson.replace("running", "interrupted")).publicProgress());
         }
     }
 
@@ -261,6 +295,46 @@ class AgentConversationRecoveryTest {
 
         assertEquals(List.of("sources", "delta"), events);
         assertEquals(List.of(sources, delta), payloads);
+    }
+
+    @Test
+    void suppressesLateProgressAfterNonEmptySnapshotOrDelta() {
+        AgentTurn turn = boundTurn(11L);
+        String emptySnapshotJson = "{\"requestId\":\"r\",\"executionId\":\"11\",\"status\":\"running\",\"text\":\"\"}";
+        String bodySnapshotJson = "{\"requestId\":\"r\",\"executionId\":\"11\",\"status\":\"running\",\"text\":\"已有正文\"}";
+        String progressJson = "{\"kind\":\"tool\",\"label\":\"正在检索站内文章\"}";
+        String deltaJson = "{\"offset\":0,\"text\":\"正文\"}";
+        AgentExecutionSnapshot emptySnapshot = new AgentExecutionSnapshot("r", "11", "running", "", List.of(), null);
+        AgentExecutionSnapshot bodySnapshot = new AgentExecutionSnapshot("r", "11", "running", "已有正文", List.of(), null);
+        when(agentAiClient.snapshot(emptySnapshotJson)).thenReturn(emptySnapshot);
+        when(agentAiClient.json(emptySnapshot)).thenReturn(emptySnapshotJson);
+        when(agentAiClient.snapshot(bodySnapshotJson)).thenReturn(bodySnapshot);
+        when(agentAiClient.json(bodySnapshot)).thenReturn(bodySnapshotJson);
+        when(agentAiClient.publicProgress(progressJson)).thenReturn(progressJson);
+
+        doAnswer(invocation -> {
+            BiConsumer<String, String> receive = invocation.getArgument(1);
+            receive.accept("snapshot", emptySnapshotJson);
+            receive.accept("progress", progressJson);
+            receive.accept("delta", deltaJson);
+            receive.accept("progress", progressJson);
+            return null;
+        }).when(agentAiClient).events(eq("11"), any(), any());
+
+        List<String> deltaEvents = new ArrayList<>();
+        agentConversationService.events(turn, (event, payload) -> deltaEvents.add(event), () -> {});
+        assertEquals(List.of("snapshot", "progress", "delta"), deltaEvents);
+
+        doAnswer(invocation -> {
+            BiConsumer<String, String> receive = invocation.getArgument(1);
+            receive.accept("snapshot", bodySnapshotJson);
+            receive.accept("progress", progressJson);
+            return null;
+        }).when(agentAiClient).events(eq("11"), any(), any());
+
+        List<String> snapshotEvents = new ArrayList<>();
+        agentConversationService.events(turn, (event, payload) -> snapshotEvents.add(event), () -> {});
+        assertEquals(List.of("snapshot"), snapshotEvents);
     }
 
     @Test
@@ -422,7 +496,7 @@ class AgentConversationRecoveryTest {
     void exhaustedSubmissionBudgetDoesNotSendPost() {
         AgentTurn pending = pendingTurn();
         givenExistingPending(pending);
-        when(agentTurnMapper.recentCompleted(1L, 5)).thenAnswer(invocation -> {
+        when(agentTurnMapper.recentCompleted(1L, HISTORY_TURN_LIMIT)).thenAnswer(invocation -> {
             nanoTime.set(Duration.ofSeconds(6).toNanos());
             return List.of();
         });

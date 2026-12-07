@@ -6,6 +6,25 @@ const base = '/api/agent/v1'
 
 export type TurnStatus = 'pending' | 'accepted' | 'running' | 'completed' | 'failed' | 'interrupted'
 
+export type ChatProgressKind = 'queued' | 'thinking' | 'tool'
+
+/** 首段正文前的公开进度，仅允许后端冻结的阶段枚举与固定公开文案。 */
+export interface ChatPublicProgress {
+  kind: ChatProgressKind
+  label: string
+}
+
+export const CHAT_PROGRESS_LABELS: Readonly<Record<ChatProgressKind, string>> = {
+  queued: '正在排队等待',
+  thinking: '正在思考问题',
+  tool: '正在检索站内文章',
+}
+
+/** 判断单轮问答是否仍处于非终态执行阶段。 */
+export function isActiveTurnStatus(status: TurnStatus): boolean {
+  return status === 'pending' || status === 'accepted' || status === 'running'
+}
+
 /** 提交单轮问答的请求体；quote（<=200 字）与 source 为独立字段，不挤占 question（<=300 字）额度。 */
 export interface SubmitTurnRequest {
   requestId: string
@@ -22,6 +41,7 @@ export interface ChatSnapshot {
   text: string
   sources?: string[]
   errorMes?: string | null
+  publicProgress?: ChatPublicProgress
 }
 
 /** 会话历史中的单轮问答记录，旧记录未携带 sources 时在入口兜底为空数组。 */
@@ -44,16 +64,34 @@ export interface ConversationDetails {
   turns: SavedTurn[]
 }
 
-export type ChatProgressPhase = 'queued' | 'preparing' | 'thinking'
+const PROGRESS_CONTROL_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu
 
-function readProgress(data: string): ChatProgressPhase | undefined {
+function isChatProgressKind(value: unknown): value is ChatProgressKind {
+  return value === 'queued' || value === 'thinking' || value === 'tool'
+}
+
+/** 严格校验并规范化公开进度载荷；仅接受固定枚举与公开文案，非法载荷静默忽略。 */
+export function normalizePublicProgress(raw: unknown): ChatPublicProgress | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined
+  }
+  const { kind, label } = raw as { kind?: unknown; label?: unknown }
+  if (!isChatProgressKind(kind) || typeof label !== 'string') {
+    return undefined
+  }
+  const sanitized = label.replace(PROGRESS_CONTROL_CHARS, '').trim()
+  if (sanitized !== CHAT_PROGRESS_LABELS[kind]) {
+    return undefined
+  }
+  return { kind, label: sanitized }
+}
+
+function readProgress(data: string): ChatPublicProgress | undefined {
   try {
-    const phase: unknown = JSON.parse(data)?.phase
-    if (phase === 'queued' || phase === 'preparing' || phase === 'thinking') {
-      return phase
-    }
+    return normalizePublicProgress(JSON.parse(data))
   } catch {
-    // Invalid optional progress does not interrupt the answer stream.
+    // 非法可选进度帧不中断回答流。
+    return undefined
   }
 }
 
@@ -72,8 +110,8 @@ function readSources(data: string): string[] | undefined {
   }
 }
 
-type ChatEvent =
-  | { kind: 'progress'; value: { phase: ChatProgressPhase } }
+export type ChatEvent =
+  | { kind: 'progress'; value: ChatPublicProgress }
   | { kind: 'sources'; value: { sources: string[] } }
   | { kind: 'accepted'; value: Pick<ChatSnapshot, 'requestId' | 'executionId' | 'status'> }
   | { kind: 'snapshot' | 'terminal'; value: ChatSnapshot }
@@ -100,14 +138,19 @@ function readSnapshotErrorMessage(raw: {
 }
 
 function normalizeSnapshot<T extends ChatSnapshot>(
-  snapshot: T & { error?: { message?: unknown } | null },
+  snapshot: T & { error?: { message?: unknown } | null; publicProgress?: unknown },
 ): T {
+  const { publicProgress: rawPublicProgress, ...rest } = snapshot
   const errorMes = readSnapshotErrorMessage(snapshot)
+  const publicProgress = isActiveTurnStatus(snapshot.status)
+    ? normalizePublicProgress(rawPublicProgress)
+    : undefined
   return {
-    ...snapshot,
+    ...rest,
     sources: normalizeCitationSources(snapshot.sources),
     ...(errorMes !== undefined ? { errorMes } : {}),
-  }
+    ...(publicProgress ? { publicProgress } : {}),
+  } as T
 }
 
 export class AgentChatError extends Error {
@@ -202,9 +245,9 @@ export function createAgentChatApi(csrfToken: () => string) {
             .map((line) => line.slice(5).trimStart())
             .join('\n')
           if (data && kind === 'progress') {
-            const phase = readProgress(data)
-            if (phase) {
-              receive({ kind, value: { phase } })
+            const progress = readProgress(data)
+            if (progress) {
+              receive({ kind, value: progress })
             }
           } else if (data && kind === 'sources') {
             const sources = readSources(data)
@@ -277,6 +320,10 @@ export function createAgentChatApi(csrfToken: () => string) {
         {},
       )
     },
+    execution: async (id: string, signal?: AbortSignal) =>
+      normalizeSnapshot(
+        await json<ChatSnapshot>(`/executions/${encodeURIComponent(id)}`, 'GET', undefined, signal),
+      ),
     resume: (id: string, receive: (event: ChatEvent) => void, signal: AbortSignal) =>
       events(`/executions/${encodeURIComponent(id)}/events`, receive, signal),
     stop: async (id: string) =>

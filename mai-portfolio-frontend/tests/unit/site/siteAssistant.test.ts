@@ -7,6 +7,8 @@ import { AgentChatError, type createAgentChatApi } from '../../../app/api/agentC
 import {
   ASSISTANT_NETWORK_ERROR_MESSAGE,
   ASSISTANT_STREAM_INTERRUPTED_MESSAGE,
+  ASSISTANT_TIMEOUT_ERROR_MESSAGE,
+  FIRST_TOKEN_EXTENDED_TIMEOUT_MS,
   FIRST_TOKEN_TIMEOUT_MS,
   isActiveTurnStatus,
   useSiteAssistant,
@@ -33,6 +35,7 @@ const api = vi.hoisted(() => ({
   read: vi.fn<ChatApi['read']>(),
   submit: vi.fn<ChatApi['submit']>(),
   cancel: vi.fn<ChatApi['cancel']>(),
+  execution: vi.fn<ChatApi['execution']>(),
   resume: vi.fn<ChatApi['resume']>(),
   stop: vi.fn<ChatApi['stop']>(),
 }))
@@ -211,29 +214,54 @@ describe('清空聊天内容', () => {
   })
 })
 
-describe('回答进度', () => {
-  it('跳过未收到的阶段，收起后保留本轮实际进度供回看', async () => {
+describe('回答进度与自动折叠摘要', () => {
+  it('按 kind 去重、首字到达自动折叠并仅保留内存摘要，无进度轮次不写空白记录', async () => {
     const chat = setup()
     await chat.bootstrap()
-    api.submit.mockImplementation(async (_id, body, receive) => {
-      receive({ kind: 'progress', value: { phase: 'preparing' } })
-      receive({ kind: 'progress', value: { phase: 'preparing' } })
-      receive({ kind: 'progress', value: { phase: 'thinking' } })
-      expect(chat.progress.value?.phases).toEqual(['preparing', 'thinking'])
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({ kind: 'progress', value: { kind: 'thinking', label: '正在思考问题' } })
+      receive({ kind: 'progress', value: { kind: 'thinking', label: '正在思考问题' } })
+      receive({ kind: 'progress', value: { kind: 'tool', label: '正在检索站内文章' } })
+      expect(chat.progress.value).toEqual({
+        requestId: body.requestId,
+        current: { kind: 'tool', label: '正在检索站内文章' },
+        stages: [
+          { kind: 'thinking', label: '正在思考问题' },
+          { kind: 'tool', label: '正在检索站内文章' },
+        ],
+        outputStarted: false,
+      })
+
       receive({ kind: 'delta', value: { offset: 0, text: '答' } })
-      receive({ kind: 'progress', value: { phase: 'queued' } })
-      expect(chat.progress.value?.phases).toEqual(['preparing', 'thinking', 'output'])
+      // 首字正文到达后自动折叠（current=null, outputStarted=true），并忽略迟到 progress。
+      receive({ kind: 'progress', value: { kind: 'queued', label: '正在排队等待' } })
+      expect(chat.progress.value).toEqual({
+        requestId: body.requestId,
+        current: null,
+        stages: [
+          { kind: 'thinking', label: '正在思考问题' },
+          { kind: 'tool', label: '正在检索站内文章' },
+        ],
+        outputStarted: true,
+      })
+
       receive({
         kind: 'terminal',
         value: { requestId: body.requestId, executionId: '27', status: 'completed', text: '答案' },
       })
       expect(chat.progress.value).toBeUndefined()
     })
+
     await chat.send('问题')
     expect(chat.latest.value?.text).toBe('答案')
     expect(chat.error.value).toBe('')
     const finished = chat.latest.value!
-    expect(chat.finishedProgress.get(finished)).toEqual(['preparing', 'thinking'])
+    expect(chat.finishedProgress.get(finished)).toEqual([
+      { kind: 'thinking', label: '正在思考问题' },
+      { kind: 'tool', label: '正在检索站内文章' },
+    ])
+    // 进度仅保留内存态，不写入 localStorage。
+    expect([...values.entries()]).toEqual([[ANONYMOUS_CONVERSATION_KEY, '12']])
 
     api.submit.mockImplementationOnce(async (_id, body, receive) => {
       receive({
@@ -247,8 +275,100 @@ describe('回答进度', () => {
       })
     })
     await chat.send('下一问')
-    expect(chat.finishedProgress.get(finished)).toEqual(['preparing', 'thinking'])
+    expect(chat.finishedProgress.get(finished)).toEqual([
+      { kind: 'thinking', label: '正在思考问题' },
+      { kind: 'tool', label: '正在检索站内文章' },
+    ])
     expect(chat.finishedProgress.get(chat.latest.value!)).toBeUndefined()
+  })
+
+  it('断线重连通过 snapshot.publicProgress 恢复进度，对同 kind 去重并在已进入正文时直接折叠摘要', async () => {
+    values.set(ANONYMOUS_CONVERSATION_KEY, '12')
+    api.read.mockResolvedValueOnce({
+      turns: [
+        { ...oldTurn, requestId: 'resume-1', executionId: '41', text: '', status: 'running' },
+      ],
+    })
+    api.resume.mockImplementationOnce(async (_executionId, receive) => {
+      receive({
+        kind: 'snapshot',
+        value: {
+          requestId: 'resume-1',
+          executionId: '41',
+          status: 'running',
+          text: '',
+          sources: [],
+          publicProgress: { kind: 'tool', label: '正在检索站内文章' },
+        },
+      })
+      receive({ kind: 'progress', value: { kind: 'tool', label: '正在检索站内文章' } })
+      expect(chat.progress.value).toEqual({
+        requestId: 'resume-1',
+        current: { kind: 'tool', label: '正在检索站内文章' },
+        stages: [{ kind: 'tool', label: '正在检索站内文章' }],
+        outputStarted: false,
+      })
+      receive({ kind: 'delta', value: { offset: 0, text: '恢复正文' } })
+      expect(chat.progress.value?.current).toBeNull()
+      expect(chat.progress.value?.outputStarted).toBe(true)
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: 'resume-1',
+          executionId: '41',
+          status: 'completed',
+          text: '恢复正文',
+          sources: [],
+        },
+      })
+    })
+
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.progress.value).toBeUndefined()
+    expect(chat.finishedProgress.get(chat.latest.value!)).toEqual([
+      { kind: 'tool', label: '正在检索站内文章' },
+    ])
+
+    // 场景 B：重连快照已进入正文阶段，同时携带最近 publicProgress，直接收敛为折叠摘要。
+    api.read.mockResolvedValueOnce({
+      turns: [
+        { ...oldTurn, requestId: 'resume-2', executionId: '42', text: '', status: 'running' },
+      ],
+    })
+    let finishMidStream!: () => void
+    api.resume.mockImplementationOnce(async (_executionId, receive) => {
+      receive({
+        kind: 'snapshot',
+        value: {
+          requestId: 'resume-2',
+          executionId: '42',
+          status: 'running',
+          text: '已输出片段',
+          sources: [],
+          publicProgress: { kind: 'tool', label: '正在检索站内文章' },
+        },
+      })
+      await new Promise<void>((resolve) => {
+        finishMidStream = resolve
+      })
+    })
+    await chat.open('12')
+    await vi.waitFor(() => expect(chat.progress.value?.outputStarted).toBe(true))
+    expect(chat.progress.value).toEqual({
+      requestId: 'resume-2',
+      current: null,
+      stages: [{ kind: 'tool', label: '正在检索站内文章' }],
+      outputStarted: true,
+    })
+
+    await chat.stop()
+    finishMidStream()
+    expect(chat.progress.value).toBeUndefined()
+    expect(chat.generating.value).toBe(false)
+    expect(chat.finishedProgress.get(chat.latest.value!)).toEqual([
+      { kind: 'tool', label: '正在检索站内文章' },
+    ])
   })
 })
 
@@ -605,7 +725,7 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
         kind: 'accepted',
         value: { requestId: body.requestId, executionId: '27', status: 'accepted' },
       })
-      receive({ kind: 'progress', value: { phase: 'thinking' } })
+      receive({ kind: 'progress', value: { kind: 'thinking', label: '正在思考问题' } })
       await new Promise<void>((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true })
       })
@@ -615,6 +735,7 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
     await vi.advanceTimersByTimeAsync(10)
     expect(chat.canCancelWait.value).toBe(true)
     expect(chat.canStop.value).toBe(false)
+    expect(chat.progress.value?.current).toEqual({ kind: 'thinking', label: '正在思考问题' })
     const cancelledRequestId = chat.latest.value!.requestId
 
     await chat.stop()
@@ -622,6 +743,10 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
 
     expect(submitSignal?.aborted).toBe(true)
     expect(chat.generating.value).toBe(false)
+    expect(chat.progress.value).toBeUndefined()
+    expect(chat.finishedProgress.get(chat.latest.value!)).toEqual([
+      { kind: 'thinking', label: '正在思考问题' },
+    ])
     expect(chat.canCancelWait.value).toBe(false)
     expect(chat.latest.value?.status).toBe('interrupted')
     expect(chat.latest.value?.text).toBe('')
@@ -820,8 +945,8 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
   })
 })
 
-describe('短超时回退与首字后断流（ATDD #4 & #5）', () => {
-  it('ATDD #4：首字未出超过 10s 短超时后中止请求、后台静默 cancel、撤回气泡并提示网络异常', async () => {
+describe('方案 A（10s/20s）首字超时与首字后断流（ATDD #4 & #5）', () => {
+  it('门禁 1（ATDD #4）：无 thinking/tool 进度且无可见正文，10s 干净超时中止、撤回气泡并提示超时', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const chat = setup()
     await chat.bootstrap()
@@ -847,7 +972,166 @@ describe('短超时回退与首字后断流（ATDD #4 & #5）', () => {
     expect(api.cancel).toHaveBeenCalledExactlyOnceWith('12', requestId)
     expect(api.read).not.toHaveBeenCalled()
     expect(chat.turns.value).toEqual([])
-    expect(chat.error.value).toBe(ASSISTANT_NETWORK_ERROR_MESSAGE)
+    expect(chat.progress.value).toBeUndefined()
+    expect(chat.error.value).toBe(ASSISTANT_TIMEOUT_ERROR_MESSAGE)
+    expect(chat.generating.value).toBe(false)
+  })
+
+  it('门禁 1：仅收到 queued 进度时不放宽至 20s，仍在 10s 干净触发快失败超时', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const chat = setup()
+    await chat.bootstrap()
+    let submitSignal: AbortSignal | undefined
+    api.submit.mockImplementationOnce(async (_id, body, receive, signal) => {
+      submitSignal = signal
+      receive({
+        kind: 'accepted',
+        value: { requestId: body.requestId, executionId: '51', status: 'accepted' },
+      })
+      receive({
+        kind: 'snapshot',
+        value: {
+          requestId: body.requestId,
+          executionId: '51',
+          status: 'accepted',
+          text: '',
+          sources: [],
+          publicProgress: { kind: 'queued', label: '正在排队等待' },
+        },
+      })
+      receive({ kind: 'progress', value: { kind: 'queued', label: '正在排队等待' } })
+      await new Promise<void>((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    })
+
+    const sending = chat.send('排队卡死')
+    await vi.advanceTimersByTimeAsync(FIRST_TOKEN_TIMEOUT_MS - 1)
+    expect(chat.generating.value).toBe(true)
+    expect(chat.progress.value?.current).toEqual({ kind: 'queued', label: '正在排队等待' })
+
+    await vi.advanceTimersByTimeAsync(1)
+    const outcome = await sending
+
+    expect(outcome).toEqual({ status: 'rolled_back', reason: 'timeout' })
+    expect(submitSignal?.aborted).toBe(true)
+    expect(api.cancel).toHaveBeenCalledTimes(1)
+    expect(chat.turns.value).toEqual([])
+    expect(chat.progress.value).toBeUndefined()
+    expect(chat.error.value).toBe(ASSISTANT_TIMEOUT_ERROR_MESSAGE)
+    expect(chat.generating.value).toBe(false)
+  })
+
+  it('门禁 2：10s 内收到 thinking 或 tool 进度后 10s 不误超时，10s–20s 收到首字正文后正常流式完成', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const chat = setup()
+    await chat.bootstrap()
+
+    for (const stage of [
+      { kind: 'thinking', label: '正在思考问题' } as const,
+      { kind: 'tool', label: '正在检索站内文章' } as const,
+    ]) {
+      let receiveRef!: Parameters<ChatApi['submit']>[2]
+      let finishStream!: () => void
+      let requestId = ''
+      api.submit.mockImplementationOnce(async (_id, body, receive, signal) => {
+        requestId = body.requestId
+        receiveRef = receive
+        receive({
+          kind: 'accepted',
+          value: { requestId: body.requestId, executionId: '52', status: 'accepted' },
+        })
+        await new Promise<void>((resolve, reject) => {
+          finishStream = resolve
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })
+
+      const sending = chat.send(`慢首字-${stage.kind}`)
+      // 第 4s 收到 thinking / tool 公开进度 -> 放宽至 20s 总上限。
+      await vi.advanceTimersByTimeAsync(4_000)
+      receiveRef({ kind: 'progress', value: stage })
+      expect(chat.progress.value?.current).toEqual(stage)
+
+      // 跨过 10s 门槛不误超时。
+      await vi.advanceTimersByTimeAsync(7_000)
+      expect(chat.generating.value).toBe(true)
+      expect(chat.progress.value?.current).toEqual(stage)
+
+      // 第 15s 收到首字可见正文 -> 清除超时计时器并自动折叠摘要。
+      await vi.advanceTimersByTimeAsync(4_000)
+      receiveRef({ kind: 'delta', value: { offset: 0, text: '首段回答' } })
+      expect(chat.progress.value?.outputStarted).toBe(true)
+      expect(chat.progress.value?.current).toBeNull()
+
+      // 首字已出后即使跨过 20s 也不会超时，正常完成终态。
+      await vi.advanceTimersByTimeAsync(10_000)
+      receiveRef({
+        kind: 'terminal',
+        value: {
+          requestId,
+          executionId: '52',
+          status: 'completed',
+          text: '首段回答……完成',
+          sources: [],
+        },
+      })
+      finishStream()
+      const outcome = await sending
+      expect(outcome).toEqual({ status: 'completed' })
+      expect(chat.latest.value?.text).toBe('首段回答……完成')
+      expect(chat.progress.value).toBeUndefined()
+      expect(chat.finishedProgress.get(chat.latest.value!)).toEqual([stage])
+      expect(chat.error.value).toBe('')
+    }
+  })
+
+  it('门禁 2：10s 内收到 thinking/tool 但卡死至 20s 仍无可见正文，不无限续期并在 20s 干净终止', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const chat = setup()
+    await chat.bootstrap()
+    let receiveRef!: Parameters<ChatApi['submit']>[2]
+    let submitSignal: AbortSignal | undefined
+    api.submit.mockImplementationOnce(async (_id, body, receive, signal) => {
+      receiveRef = receive
+      submitSignal = signal
+      receive({
+        kind: 'accepted',
+        value: { requestId: body.requestId, executionId: '53', status: 'accepted' },
+      })
+      await new Promise<void>((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    })
+
+    const sending = chat.send('20s 硬上限测试')
+    const requestId = chat.turns.value[0]!.requestId
+
+    // 第 4s 收到 thinking -> 总上限放宽至第 20s。
+    await vi.advanceTimersByTimeAsync(4_000)
+    receiveRef({ kind: 'progress', value: { kind: 'thinking', label: '正在思考问题' } })
+
+    // 第 12s 又收到 tool（以及仅空白的 delta）-> 不得把总上限无限续期到 32s，也不视空白为可见正文。
+    await vi.advanceTimersByTimeAsync(8_000)
+    receiveRef({ kind: 'progress', value: { kind: 'tool', label: '正在检索站内文章' } })
+    receiveRef({ kind: 'delta', value: { offset: 0, text: '   \n' } })
+    expect(chat.generating.value).toBe(true)
+    expect(chat.progress.value?.current).toEqual({ kind: 'tool', label: '正在检索站内文章' })
+
+    // 第 19_999ms 仍在等待；第 20_000ms 严格触发硬上限终止。
+    await vi.advanceTimersByTimeAsync(FIRST_TOKEN_EXTENDED_TIMEOUT_MS - 12_000 - 1)
+    expect(chat.generating.value).toBe(true)
+    expect(submitSignal?.aborted).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(1)
+    const outcome = await sending
+
+    expect(outcome).toEqual({ status: 'rolled_back', reason: 'timeout' })
+    expect(submitSignal?.aborted).toBe(true)
+    expect(api.cancel).toHaveBeenCalledExactlyOnceWith('12', requestId)
+    expect(chat.turns.value).toEqual([])
+    expect(chat.progress.value).toBeUndefined()
+    expect(chat.error.value).toBe(ASSISTANT_TIMEOUT_ERROR_MESSAGE)
     expect(chat.generating.value).toBe(false)
   })
 
@@ -1236,6 +1520,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
           registerDrawerHost: () => () => undefined,
         }),
         ASSISTANT_NETWORK_ERROR_MESSAGE,
+        ASSISTANT_TIMEOUT_ERROR_MESSAGE,
         isActiveTurnStatus,
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
         createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
@@ -1390,5 +1675,109 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
       const pageSource = readFileSync(new URL(pagePath, import.meta.url), 'utf8')
       expect(pageSource).not.toContain('<SiteHomeAssistant')
     }
+  })
+
+  it('AssistantReplyProgress 单行状态条、自动折叠摘要与终态无死转圈行为校验', () => {
+    const source = readFileSync(
+      new URL('../../../app/components/site/AssistantReplyProgress.vue', import.meta.url),
+      'utf8',
+    )
+    const rawScript = source.split('<script setup lang="ts">')[1]!.split('</script>')[0]!
+    const scriptBody = rawScript.replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '').trim()
+    const compiled = transpileModule(scriptBody, {}).outputText
+
+    function evaluateProgressProps(initialProps: {
+      activeProgress?: {
+        requestId: string
+        current: { kind: 'queued' | 'thinking' | 'tool'; label: string } | null
+        stages: { kind: 'queued' | 'thinking' | 'tool'; label: string }[]
+        outputStarted: boolean
+      }
+      finishedStages?: { kind: 'queued' | 'thinking' | 'tool'; label: string }[]
+      status: 'pending' | 'accepted' | 'running' | 'completed' | 'failed' | 'interrupted'
+    }) {
+      const reactiveProps = ref(initialProps)
+      return runInNewContext(
+        compiled + ';({ isLive, liveStage, stages, summaryText, summaryIcon, summarySteps });',
+        {
+          computed,
+          isActiveTurnStatus,
+          defineProps: () =>
+            new Proxy(
+              {},
+              {
+                get: (_target, prop) => reactiveProps.value[prop as keyof typeof initialProps],
+              },
+            ),
+        },
+      )
+    }
+
+    // 1. 首字前：展示单行动态状态条。
+    const live = evaluateProgressProps({
+      status: 'running',
+      activeProgress: {
+        requestId: 'r1',
+        current: { kind: 'tool', label: '正在检索站内文章' },
+        stages: [
+          { kind: 'thinking', label: '正在思考问题' },
+          { kind: 'tool', label: '正在检索站内文章' },
+        ],
+        outputStarted: false,
+      },
+    })
+    expect(live.isLive.value).toBe(true)
+    expect(live.liveStage.value).toEqual({ kind: 'tool', label: '正在检索站内文章' })
+
+    // 2. 首字到达后：自动折叠为紧凑摘要（无动态加载态）。
+    const collapsedStreaming = evaluateProgressProps({
+      status: 'running',
+      activeProgress: {
+        requestId: 'r1',
+        current: null,
+        stages: [
+          { kind: 'thinking', label: '正在思考问题' },
+          { kind: 'tool', label: '正在检索站内文章' },
+        ],
+        outputStarted: true,
+      },
+    })
+    expect(collapsedStreaming.isLive.value).toBe(false)
+    expect(collapsedStreaming.summaryText.value).toBe('已思考并检索站内文章')
+    expect(collapsedStreaming.summaryIcon.value).toBe('i-lucide-check')
+    expect(collapsedStreaming.summarySteps.value).toEqual([
+      { kind: 'thinking', label: '思考问题' },
+      { kind: 'tool', label: '检索站内文章' },
+    ])
+
+    // 3. 停止生成 / 失败终态：无动态加载态，显示紧凑终止摘要与对应语义图标。
+    const stopped = evaluateProgressProps({
+      status: 'interrupted',
+      finishedStages: [{ kind: 'thinking', label: '正在思考问题' }],
+    })
+    expect(stopped.isLive.value).toBe(false)
+    expect(stopped.summaryText.value).toBe('已停止 · 思考')
+    expect(stopped.summaryIcon.value).toBe('i-lucide-minus')
+
+    const failed = evaluateProgressProps({
+      status: 'failed',
+      finishedStages: [{ kind: 'tool', label: '正在检索站内文章' }],
+    })
+    expect(failed.isLive.value).toBe(false)
+    expect(failed.summaryText.value).toBe('未完成 · 站内检索')
+    expect(failed.summaryIcon.value).toBe('i-lucide-circle-alert')
+
+    // 4. 无进度事件（直答）：既非动态也不渲染摘要占位。
+    const direct = evaluateProgressProps({
+      status: 'completed',
+    })
+    expect(direct.isLive.value).toBe(false)
+    expect(direct.stages.value).toEqual([])
+    expect(direct.summaryText.value).toBe('')
+
+    // 5. 模板不强制展开 details，且样式尊重 prefers-reduced-motion。
+    expect(source).not.toContain(':open=')
+    expect(source).toContain('prefers-reduced-motion: reduce')
+    expect(source).toContain('prefers-reduced-motion: no-preference')
   })
 })

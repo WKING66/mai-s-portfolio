@@ -47,6 +47,30 @@ class OpenApiContractTest extends AuthKeyTestSupport {
     @Autowired Environment environment;
 
     @Test
+    void documentsOptionalPublicProgressInAgentExecutionSnapshot() throws Exception {
+        byte[] body = mvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        JsonNode schemas = json.readTree(body).at("/components/schemas");
+        JsonNode snapshots = schemas.path("AgentExecutionSnapshot");
+        assertThat(snapshots.at("/properties/publicProgress/$ref").asText())
+                .isEqualTo("#/components/schemas/AgentPublicProgress");
+        assertThat(snapshots.path("required").values())
+                .extracting(JsonNode::stringValue)
+                .doesNotContain("publicProgress");
+        JsonNode progressSchema = schemas.path("AgentPublicProgress");
+        assertThat(progressSchema.path("required").values())
+                .extracting(JsonNode::stringValue)
+                .containsExactlyInAnyOrder("kind", "label");
+        JsonNode progress = progressSchema.path("properties");
+        assertThat(progress.path("kind").path("enum").values())
+                .extracting(JsonNode::stringValue)
+                .containsExactly("queued", "thinking", "tool");
+        assertThat(progress.path("label").path("minLength").asInt()).isEqualTo(2);
+        assertThat(progress.path("label").path("maxLength").asInt()).isEqualTo(24);
+    }
+
+    @Test
     void documentsOwnerKnowledgeOperationsAndBlogIndexOptions() throws Exception {
         byte[] body = mvc.perform(get("/v3/api-docs"))
                 .andExpect(status().isOk())

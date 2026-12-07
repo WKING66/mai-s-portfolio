@@ -1,8 +1,9 @@
 import { useNuxtApp, useState, type NuxtApp } from '#app'
 import { computed, effectScope, reactive, ref, watch, type EffectScope } from 'vue'
-import { AgentChatError, createAgentChatApi } from '../api/agentChat'
+import { AgentChatError, createAgentChatApi, isActiveTurnStatus } from '../api/agentChat'
 import type {
-  ChatProgressPhase,
+  ChatProgressKind,
+  ChatPublicProgress,
   ChatSnapshot,
   ConversationSummary,
   SavedTurn,
@@ -21,18 +22,36 @@ import {
   restoreAnonymousConversation,
 } from '../utils/site/assistantStorage'
 
-export type DisplayPhase = ChatProgressPhase | 'output'
+export { isActiveTurnStatus }
 
-/** 首字正文出现前的等待/待确认短超时上限（严格晚于后端 8s 过期释放窗口）。 */
+/** 当前活动轮次的内存态公开进度；不写入本地持久化或数据库。 */
+export interface ActiveTurnProgress {
+  requestId: string
+  /** 首字可见正文前的当前活跃阶段；首字到达后置为 null 并自动折叠为摘要。 */
+  current: ChatPublicProgress | null
+  /** 本轮已到达的阶段列表（按 kind 去重保序），供首字后或终态折叠摘要使用。 */
+  stages: ChatPublicProgress[]
+  /** 是否已收到首个可见正文片段。 */
+  outputStarted: boolean
+}
+
+/** 首字可见正文前的第一道快速超时门槛（10s）：无 thinking/tool 进度且无正文时快失败。 */
 export const FIRST_TOKEN_TIMEOUT_MS = 10_000
-/** 首字未出阶段超时或网络失败的统一轻量提示文案。 */
+/** 10s 内收到 thinking/tool 进度后，等待首字可见正文的绝对总硬上限（20s，从本轮开始计时）。 */
+export const FIRST_TOKEN_EXTENDED_TIMEOUT_MS = 20_000
+/** 首字未出阶段超时的统一友好恢复提示文案。 */
+export const ASSISTANT_TIMEOUT_ERROR_MESSAGE = '等待回答超时，请稍后重试。'
+/** 首字未出阶段网络异常的统一轻量提示文案。 */
 export const ASSISTANT_NETWORK_ERROR_MESSAGE = '网络异常，请稍后再试'
 /** 首字已出后断流的统一中断提示文案。 */
 export const ASSISTANT_STREAM_INTERRUPTED_MESSAGE = '回答连接已中断，已输出内容保留。'
 
-/** 判断单轮问答是否仍处于非终态执行阶段。 */
-export function isActiveTurnStatus(status: SavedTurn['status']): boolean {
-  return status === 'pending' || status === 'accepted' || status === 'running'
+function hasVisibleText(text: string): boolean {
+  return text.trim().length > 0
+}
+
+function extendsFirstTokenTimeout(kind: ChatProgressKind): boolean {
+  return kind === 'thinking' || kind === 'tool'
 }
 
 /** 单次发送的结果；rolled_back 表示首字未出前因超时或网络异常撤回了临时气泡。 */
@@ -66,6 +85,8 @@ interface ActiveRun {
   fromSend: boolean
   cancelledByUser: boolean
   timedOut: boolean
+  startedAt: number
+  timeoutExtended: boolean
   firstTokenTimer: ReturnType<typeof setTimeout> | undefined
   firstTokenDeadline: number
 }
@@ -101,9 +122,9 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const statusLoaded = ref(false)
   const turns = ref<SavedTurn[]>([])
   const generating = ref(false)
-  const progress = ref<{ requestId: string; phases: DisplayPhase[] }>()
-  // 阶段时间线仅属于当前展示中的轮次，不作为会话内容持久化。
-  const finishedProgress = reactive(new WeakMap<SavedTurn, ChatProgressPhase[]>())
+  const progress = ref<ActiveTurnProgress>()
+  // 阶段摘要仅属于当前展示中的轮次内存态，不作为会话内容持久化。
+  const finishedProgress = reactive(new WeakMap<SavedTurn, ChatPublicProgress[]>())
   const error = ref('')
   const restoring = ref(false)
   const opening = ref(false)
@@ -123,9 +144,9 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const activeTurn = computed(() =>
     generating.value ? turns.value.find((turn) => isActiveTurnStatus(turn.status)) : undefined,
   )
-  const canStop = computed(() => Boolean(activeTurn.value && activeTurn.value.text.length > 0))
+  const canStop = computed(() => Boolean(activeTurn.value && hasVisibleText(activeTurn.value.text)))
   const canCancelWait = computed(() =>
-    Boolean(activeTurn.value && activeTurn.value.text.length === 0),
+    Boolean(activeTurn.value && !hasVisibleText(activeTurn.value.text)),
   )
   const canClearContent = computed(
     () =>
@@ -168,6 +189,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     turn.status = snapshot.status
     turn.text = snapshot.text
     turn.sources = snapshot.sources ?? []
+    turn.publicProgress = snapshot.publicProgress
     if (snapshot.errorMes !== undefined) {
       turn.errorMes = snapshot.errorMes
     }
@@ -179,9 +201,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     if (current?.requestId !== turn.requestId) {
       return
     }
-    const stages = current.phases.filter((phase) => phase !== 'output')
-    if (stages.length) {
-      finishedProgress.set(turn, stages)
+    if (current.stages.length) {
+      finishedProgress.set(turn, [...current.stages])
     }
     progress.value = undefined
   }
@@ -193,17 +214,55 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
-  function startFirstTokenTimer(runState: ActiveRun) {
+  function scheduleFirstTokenTimer(runState: ActiveRun, delayMs: number, deadline: number) {
     clearFirstTokenTimer(runState)
-    runState.firstTokenDeadline = performance.now() + FIRST_TOKEN_TIMEOUT_MS
+    runState.firstTokenDeadline = deadline
     runState.firstTokenTimer = setTimeout(() => {
       runState.firstTokenTimer = undefined
-      if (activeRun !== runState || runState.cancelledByUser || runState.turn.text.length > 0) {
+      if (
+        activeRun !== runState ||
+        runState.cancelledByUser ||
+        hasVisibleText(runState.turn.text)
+      ) {
         return
       }
       runState.timedOut = true
       runState.controller.abort()
-    }, FIRST_TOKEN_TIMEOUT_MS)
+    }, delayMs)
+  }
+
+  function startFirstTokenTimer(runState: ActiveRun) {
+    const now = performance.now()
+    runState.startedAt = now
+    const alreadyExtended = Boolean(
+      runState.turn.publicProgress && extendsFirstTokenTimeout(runState.turn.publicProgress.kind),
+    )
+    runState.timeoutExtended = alreadyExtended
+    const budgetMs = alreadyExtended ? FIRST_TOKEN_EXTENDED_TIMEOUT_MS : FIRST_TOKEN_TIMEOUT_MS
+    scheduleFirstTokenTimer(runState, budgetMs, now + budgetMs)
+  }
+
+  /**
+   * 方案 A 第二道门槛：10s 内收到 thinking/tool 进度后，将本轮等待首字可见正文的
+   * 绝对硬上限平滑放宽至 20s（从本轮开始计时，不因后续进度事件无限续期）。
+   */
+  function extendFirstTokenTimer(runState: ActiveRun) {
+    if (
+      runState.timeoutExtended ||
+      runState.timedOut ||
+      runState.cancelledByUser ||
+      hasVisibleText(runState.turn.text)
+    ) {
+      return
+    }
+    const now = performance.now()
+    if (now - runState.startedAt >= FIRST_TOKEN_TIMEOUT_MS) {
+      return
+    }
+    const extendedDeadline = runState.startedAt + FIRST_TOKEN_EXTENDED_TIMEOUT_MS
+    const remainingMs = Math.max(0, extendedDeadline - now)
+    runState.timeoutExtended = true
+    scheduleFirstTokenTimer(runState, remainingMs, extendedDeadline)
   }
 
   function abortActiveRun() {
@@ -241,17 +300,44 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
 
   async function runTurn(runState: ActiveRun, owner: number): Promise<SendTurnOutcome> {
     const { turn, controller: runController } = runState
-    progress.value = { requestId: turn.requestId, phases: [] }
+    const alreadyHasVisibleText = hasVisibleText(turn.text)
+    progress.value = {
+      requestId: turn.requestId,
+      current: alreadyHasVisibleText ? null : (turn.publicProgress ?? null),
+      stages: turn.publicProgress ? [turn.publicProgress] : [],
+      outputStarted: alreadyHasVisibleText,
+    }
     generating.value = true
     error.value = ''
-    if (!turn.text.length) {
+    if (!alreadyHasVisibleText) {
       startFirstTokenTimer(runState)
     }
 
-    function recordPhase(phase: DisplayPhase) {
-      const phases = progress.value?.phases
-      if (phases && !phases.includes(phase) && !phases.includes('output')) {
-        phases.push(phase)
+    function recordStage(stage: ChatPublicProgress, options?: { fromSnapshot?: boolean }) {
+      const state = progress.value
+      if (!state || state.requestId !== turn.requestId) {
+        return
+      }
+      if (state.outputStarted && !options?.fromSnapshot) {
+        return
+      }
+      if (!state.stages.some((item) => item.kind === stage.kind)) {
+        state.stages.push(stage)
+      }
+      if (!state.outputStarted) {
+        state.current = stage
+        if (extendsFirstTokenTimeout(stage.kind)) {
+          extendFirstTokenTimer(runState)
+        }
+      }
+    }
+
+    function markOutputStarted() {
+      clearFirstTokenTimer(runState)
+      const state = progress.value
+      if (state && state.requestId === turn.requestId) {
+        state.outputStarted = true
+        state.current = null
       }
     }
 
@@ -267,7 +353,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
           break
         case 'progress':
           if (isActiveTurnStatus(turn.status)) {
-            recordPhase(event.value.phase)
+            recordStage(event.value)
           }
           break
         case 'sources':
@@ -281,9 +367,13 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
           if (event.kind === 'terminal' || !isActiveTurnStatus(turn.status)) {
             clearFirstTokenTimer(runState)
             finishProgress(turn)
-          } else if (turn.text.length) {
-            clearFirstTokenTimer(runState)
-            recordPhase('output')
+          } else {
+            if (event.value.publicProgress) {
+              recordStage(event.value.publicProgress, { fromSnapshot: true })
+            }
+            if (hasVisibleText(turn.text)) {
+              markOutputStarted()
+            }
           }
           break
         case 'delta':
@@ -294,9 +384,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
             throw new AgentChatError('回答连接已中断。', 0)
           }
           turn.text += event.value.text
-          if (event.value.text.length) {
-            clearFirstTokenTimer(runState)
-            recordPhase('output')
+          if (hasVisibleText(turn.text)) {
+            markOutputStarted()
           }
           break
       }
@@ -356,7 +445,6 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
 
     activeRun = undefined
-    progress.value = undefined
     generating.value = false
 
     // 1. 服务端已返回明确终态（completed / interrupted / failed）。
@@ -378,7 +466,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       if (
         runState.fromSend &&
         !turn.executionId &&
-        !turn.text.length &&
+        !hasVisibleText(turn.text) &&
         failureCause.code === 'CAPACITY_EXHAUSTED'
       ) {
         silentCancelTurn(runState.conversation, turn.requestId)
@@ -388,7 +476,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
 
     // 3. 首字已出后断流：保留已生成正文并提示中断，不撤回气泡、不覆盖输入框、不进入恢复轮询。
-    if (turn.text.length > 0) {
+    if (hasVisibleText(turn.text)) {
       turn.status = 'interrupted'
       turn.errorMes = ASSISTANT_STREAM_INTERRUPTED_MESSAGE
       error.value = ASSISTANT_STREAM_INTERRUPTED_MESSAGE
@@ -399,19 +487,23 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     // 4. 首字未出阶段超时或网络异常：中止请求、后台静默取消、撤回临时气泡并解锁提交。
     runController.abort()
     silentCancelTurn(runState.conversation, turn.requestId)
+    const failureMessage = runState.timedOut
+      ? ASSISTANT_TIMEOUT_ERROR_MESSAGE
+      : ASSISTANT_NETWORK_ERROR_MESSAGE
     if (runState.fromSend) {
+      progress.value = undefined
       const index = turns.value.indexOf(turn)
       if (index !== -1) {
         turns.value.splice(index, 1)
       }
-      error.value = ASSISTANT_NETWORK_ERROR_MESSAGE
+      error.value = failureMessage
       return { status: 'rolled_back', reason: runState.timedOut ? 'timeout' : 'network' }
     }
 
     // 打开已有会话时续接失败（非本轮新发送），保留历史轮次并标为中断。
     turn.status = 'interrupted'
-    turn.errorMes = ASSISTANT_NETWORK_ERROR_MESSAGE
-    error.value = ASSISTANT_NETWORK_ERROR_MESSAGE
+    turn.errorMes = failureMessage
+    error.value = failureMessage
     finishProgress(turn)
     return { status: 'interrupted' }
   }
@@ -445,6 +537,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
           fromSend: false,
           cancelledByUser: false,
           timedOut: false,
+          startedAt: 0,
+          timeoutExtended: false,
           firstTokenTimer: undefined,
           firstTokenDeadline: 0,
         }
@@ -521,6 +615,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       fromSend: true,
       cancelledByUser: false,
       timedOut: false,
+      startedAt: 0,
+      timeoutExtended: false,
       firstTokenTimer: undefined,
       firstTokenDeadline: 0,
     }
@@ -540,7 +636,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     if (!turn) {
       return
     }
-    const hasText = turn.text.length > 0
+    const hasText = hasVisibleText(turn.text)
     const conversation = runState?.conversation ?? conversationId.value
     if (runState) {
       runState.cancelledByUser = true

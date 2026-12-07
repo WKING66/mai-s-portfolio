@@ -6,11 +6,12 @@ from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from chat_provider import chat_sse, search_frames
 from langchain_core.messages import BaseMessage
 from pydantic import AnyHttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import delete
@@ -21,12 +22,13 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.chat_timing import ChatTiming
 from app.config import Settings
 from app.contracts.execution_diagnostics import FinishReason
+from app.contracts.progress import Progress
 from app.contracts.wire import ExecutionRejected
-from app.knowledge.client import SourceVersion
-from app.knowledge.rag import KnowledgeRag, VerifiedEvidence
+from app.knowledge.client import KnowledgeClient, SiteCatalog, SourceVersion
+from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence
 from app.knowledge.store import Evidence
 from app.main import create_app
-from app.provider.model_routing import ModelRouting
+from app.provider.model_routing import Candidate, ModelRouting
 from app.service.execution import (
     Execution,
     ExecutionCode,
@@ -59,7 +61,7 @@ class ScriptedChat(ConfiguredChat):
         self.chunks = chunks
 
     async def stream(
-        self, state: ChatState, *, on_thinking: Callable[[], None] | None = None,
+        self, state: ChatState, *, on_progress: Callable[[Progress], None] | None = None,
         timing: ChatTiming | None = None,
     ) -> AsyncGenerator[str]:
         self.diagnostics.start(1, 0)
@@ -72,13 +74,15 @@ class ScriptedChat(ConfiguredChat):
 class CitedScriptedChat(ConfiguredChat):
     def __init__(self, http: httpx.AsyncClient, chunks: Callable[[], AsyncGenerator[str]]) -> None:
         knowledge = Mock(spec=KnowledgeRag)
-        knowledge.evidence.return_value = citation_evidence()
-        super().__init__(ModelRouting(http), [], knowledge=knowledge)
+        knowledge.client = Mock(site_catalog=AsyncMock(return_value=SiteCatalog(blogs=[], projects=[], profile=None)))
+        knowledge.search.return_value = RetrievalResult("found", tuple(citation_evidence()))
+        candidate = Candidate(1, 0, 0, "fixture", "https://example.test/v1", SecretStr("fixture"), {})
+        super().__init__(ModelRouting(http), [candidate], knowledge=knowledge)
         self.chunks = chunks
 
     async def generate_answer(
         self, messages: list[BaseMessage], *, on_thinking: Callable[[], None] | None,
-        timing: ChatTiming | None,
+        timing: ChatTiming | None, after_routing: bool,
     ) -> AsyncGenerator[str]:
         self.diagnostics.start(1, 0)
         async for text in self.chunks():
@@ -133,7 +137,10 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                 raise ExecutionRejected(503, "MODEL_STREAM_INTERRUPTED", "fixture")
 
         try:
-            async with httpx.AsyncClient() as http:
+            provider = httpx.MockTransport(lambda _: chat_sse(
+                ({"reasoning_content": "private"}, None), *search_frames('{"query":"正文"}'),
+            ))
+            async with httpx.AsyncClient(transport=provider) as http:
                 chat = CitedScriptedChat(http, chunks)
 
                 async def configure(_: AsyncSession) -> tuple[ConfiguredChat, str]:
@@ -153,10 +160,14 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                         active_snapshot = await service.get(execution_id)
                         assert active_snapshot.text == first
                         assert active_snapshot.sources == ["z-first", "a-second"]
+                        assert active_snapshot.public_progress == Progress.stage("tool")
                         if exit_path == "complete":
                             async with aclosing(service.events(snapshot)) as events:
                                 assert (await anext(events))[0] == "snapshot"
-                                assert (await anext(events))[0] == "progress"
+                                for kind in ("queued", "thinking", "tool"):
+                                    event, progress = await anext(events)
+                                    assert event == "progress" and isinstance(progress, Progress)
+                                    assert progress.kind == kind
                                 event, payload = await anext(events)
                                 assert event == "sources"
                                 assert payload.model_dump() == {"sources": ["z-first", "a-second"]}
@@ -243,7 +254,7 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                         assert row.finish_reason == expected_reason
                         assert row.worker_id is None and row.lease_expires_at is None
                         if exit_path.startswith("stop") or exit_path == "shutdown":
-                            assert row.attempts is not None and row.attempts[0]["outcome"] == 13
+                            assert row.attempts is not None and row.attempts[-1]["outcome"] == 13
                         assert await service.stop(execution_id) == terminal
                     finally:
                         await service.close()
@@ -406,32 +417,31 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CHAT_BASE_URL", "https://ignored.example.invalid/v1")
     monkeypatch.setenv("CHAT_API_KEY", "ignored-environment-key")
     assert TEST_DATABASE
-    def reply(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            content=(
-                'data: {"id":"fixture","created":0,"model":"fixture","choices":[{"index":0,'
-                '"delta":{"role":"assistant","content":"回答 [2]"}}]}\n\n'
-                'data: {"id":"fixture","created":0,"model":"fixture","choices":[],'
-                '"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n'
-                'data: [DONE]\n\n'
-            ).encode(),
-            headers={"Content-Type": "text/event-stream"},
-        )
+    generating, release = asyncio.Event(), asyncio.Event()
+
+    async def reply(request: httpx.Request) -> httpx.Response:
+        if "tools" in json.loads(request.content):
+            return chat_sse(*search_frames('{"query":"正文"}'), usage=(2, 3))
+        generating.set()
+        await release.wait()
+        return chat_sse(({"role": "assistant", "content": "回答 [2]"}, "stop"), usage=(5, 2))
 
     monkeypatch.setattr(
         "app.main.provider_http_client",
         lambda: httpx.AsyncClient(transport=httpx.MockTransport(reply)),
     )
 
-    async def evidence(
+    async def search(
         _rag: KnowledgeRag, _routing: ModelRouting, _question: str, _request_id: UUID | None,
         *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
-    ) -> list[VerifiedEvidence]:
+    ) -> RetrievalResult:
         assert before_dispatch is not None
-        return citation_evidence()
+        return RetrievalResult("found", tuple(citation_evidence()))
 
-    monkeypatch.setattr(KnowledgeRag, "evidence", evidence)
+    monkeypatch.setattr(KnowledgeRag, "search", search)
+    monkeypatch.setattr(KnowledgeClient, "site_catalog", AsyncMock(
+        return_value=SiteCatalog(blogs=[], projects=[], profile=None),
+    ))
     server_token = "e" * 32
     settings = Settings(
         ai_database_url=PostgresDsn(TEST_DATABASE),
@@ -444,11 +454,19 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     app = create_app(settings)
 
+    async def observed_app(scope, receive, send) -> None:
+        async def observe(message) -> None:
+            await send(message)
+            if b"event: progress" in message.get("body", b""):
+                release.set()
+
+        await app(scope, receive, observe)
+
     async def check() -> None:
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
+                transport=httpx.ASGITransport(app=observed_app),
                 base_url="http://test",
                 headers={"Authorization": f"Bearer {server_token}"},
             ) as client,
@@ -495,7 +513,12 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             assert response.status_code == 202, response.text
             assert set(response.json()) == {"executionId", "status"}
             execution_path = f"{path}/{response.json()['executionId']}"
-            response = await client.get(f"{execution_path}/events")
+            async with asyncio.timeout(5):
+                await generating.wait()
+                active = await client.get(execution_path)
+            assert active.json()["publicProgress"] == {"kind": "tool", "label": "正在检索站内文章"}
+            async with asyncio.timeout(5):
+                response = await client.get(f"{execution_path}/events")
             assert response.headers["content-type"].startswith("text/event-stream")
             assert "no-store" in response.headers["cache-control"]
             frames = {
@@ -504,6 +527,8 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
                 for event, data in [frame.splitlines()]
             }
             assert "snapshot" in frames
+            assert frames["progress"] == {"kind": "tool", "label": "正在检索站内文章"}
+            assert "publicProgress" not in frames["terminal"]
             assert frames["terminal"]["text"] == "回答 [1]"
             sources = ["a-second"]
             assert frames["terminal"]["sources"] == sources
@@ -533,7 +558,7 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             stopped = await client.post(f"{execution_path}/stop")
             assert lookup.json() == stopped.json()
             assert stopped.json()["status"] == "completed"
-            assert (stopped.json()["inputTokens"], stopped.json()["outputTokens"]) == (5, 2)
+            assert (stopped.json()["inputTokens"], stopped.json()["outputTokens"]) == (7, 5)
             assert stopped.json()["usageStatus"] == 1
             service: Executions = app.state.executions
             async with service.sessions() as session:
@@ -541,8 +566,8 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
                 assert row.finish_reason == FinishReason.COMPLETED
                 assert row.is_body_committed is True
                 assert (row.text, row.sources) == ("回答 [1]", sources)
-                assert row.attempts is not None and len(row.attempts) == 1
-                assert row.attempts[0]["outcome"] == FinishReason.COMPLETED
+                assert row.attempts is not None and len(row.attempts) == 2
+                assert all(attempt["outcome"] == FinishReason.COMPLETED for attempt in row.attempts)
             assert set(stopped.json()) == {
                 "requestId",
                 "executionId",

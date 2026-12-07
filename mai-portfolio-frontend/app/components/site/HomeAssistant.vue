@@ -5,6 +5,7 @@ import AssistantTurnQuestion from './AssistantTurnQuestion.vue'
 import { useAssistantCitations } from '../../composables/useAssistantCitations'
 import {
   ASSISTANT_NETWORK_ERROR_MESSAGE,
+  ASSISTANT_TIMEOUT_ERROR_MESSAGE,
   isActiveTurnStatus,
   useSiteAssistant,
 } from '../../composables/useSiteAssistant'
@@ -266,7 +267,11 @@ async function submit(question: string, source?: 'draft' | 'external') {
       }
     }
     if (!drawerOpen.value) {
-      feedback.error(ASSISTANT_NETWORK_ERROR_MESSAGE)
+      feedback.error(
+        outcome.reason === 'timeout'
+          ? ASSISTANT_TIMEOUT_ERROR_MESSAGE
+          : ASSISTANT_NETWORK_ERROR_MESSAGE,
+      )
     }
   }
 }
@@ -285,7 +290,9 @@ watch(
     () => latest.value?.text,
     () => latest.value?.sources?.join('\0'),
     () => latest.value?.status,
-    () => progress.value?.phases.length,
+    () => progress.value?.current?.kind,
+    () => progress.value?.stages.length,
+    () => progress.value?.outputStarted,
   ],
   async () => {
     await nextTick()
@@ -654,8 +661,8 @@ onBeforeUnmount(() => {
             <div class="assistant-answer">
               <small>✳ AI 向导</small>
               <AssistantReplyProgress
-                :live-phases="progress?.requestId === turn.requestId ? progress.phases : undefined"
-                :finished-phases="finishedProgress.get(turn)"
+                :active-progress="progress?.requestId === turn.requestId ? progress : undefined"
+                :finished-stages="finishedProgress.get(turn)"
                 :status="turn.status"
               />
               <AssistantTurnAnswer
@@ -666,22 +673,24 @@ onBeforeUnmount(() => {
                 :show-caret="
                   Boolean(
                     progress?.requestId === turn.requestId &&
-                    progress.phases.includes('output') &&
-                    turn.text,
+                    progress.outputStarted &&
+                    turn.text.trim(),
                   )
                 "
                 @navigate="close"
               />
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
                 {{
-                  turn.errorMes || (turn.text ? '已停止生成，已输出内容保留。' : '你中止了本次回答')
+                  turn.errorMes ||
+                  (turn.text.trim() ? '已停止生成，已输出内容保留。' : '你中止了本次回答')
                 }}
               </p>
               <p
                 v-if="
                   turn.status === 'pending' &&
                   progress?.requestId === turn.requestId &&
-                  !progress.phases.length &&
+                  !progress.current &&
+                  !progress.outputStarted &&
                   generating
                 "
                 class="assistant-status"
