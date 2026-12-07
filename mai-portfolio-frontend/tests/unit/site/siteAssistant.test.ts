@@ -1698,7 +1698,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     }) {
       const reactiveProps = ref(initialProps)
       return runInNewContext(
-        compiled + ';({ isLive, liveStage, stages, summaryText, summarySteps });',
+        compiled + ';({ isLive, liveStage, stages, summaryText, summaryIcon, summarySteps });',
         {
           computed,
           isActiveTurnStatus,
@@ -1744,18 +1744,28 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     })
     expect(collapsedStreaming.isLive.value).toBe(false)
     expect(collapsedStreaming.summaryText.value).toBe('已思考并检索站内文章')
+    expect(collapsedStreaming.summaryIcon.value).toBe('i-lucide-check')
     expect(collapsedStreaming.summarySteps.value).toEqual([
       { kind: 'thinking', label: '思考问题' },
       { kind: 'tool', label: '检索站内文章' },
     ])
 
-    // 3. 停止生成 / 失败终态：无动态加载态，显示紧凑终止摘要。
+    // 3. 停止生成 / 失败终态：无动态加载态，显示紧凑终止摘要与对应语义图标。
     const stopped = evaluateProgressProps({
       status: 'interrupted',
       finishedStages: [{ kind: 'thinking', label: '正在思考问题' }],
     })
     expect(stopped.isLive.value).toBe(false)
     expect(stopped.summaryText.value).toBe('已停止 · 思考')
+    expect(stopped.summaryIcon.value).toBe('i-lucide-minus')
+
+    const failed = evaluateProgressProps({
+      status: 'failed',
+      finishedStages: [{ kind: 'tool', label: '正在检索站内文章' }],
+    })
+    expect(failed.isLive.value).toBe(false)
+    expect(failed.summaryText.value).toBe('未完成 · 站内检索')
+    expect(failed.summaryIcon.value).toBe('i-lucide-circle-alert')
 
     // 4. 无进度事件（直答）：既非动态也不渲染摘要占位。
     const direct = evaluateProgressProps({

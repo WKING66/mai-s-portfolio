@@ -681,7 +681,8 @@ onBeforeUnmount(() => {
               />
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
                 {{
-                  turn.errorMes || (turn.text ? '已停止生成，已输出内容保留。' : '你中止了本次回答')
+                  turn.errorMes ||
+                  (turn.text.trim() ? '已停止生成，已输出内容保留。' : '你中止了本次回答')
                 }}
               </p>
               <p

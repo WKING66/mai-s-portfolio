@@ -63,6 +63,16 @@ const summaryText = computed(() => {
   return '已完成排队'
 })
 
+const summaryIcon = computed(() => {
+  if (props.status === 'interrupted') {
+    return 'i-lucide-minus'
+  }
+  if (props.status === 'failed') {
+    return 'i-lucide-circle-alert'
+  }
+  return 'i-lucide-check'
+})
+
 const summarySteps = computed(() =>
   stages.value.map((stage) => ({
     kind: stage.kind,
@@ -82,7 +92,12 @@ const summarySteps = computed(() =>
   </div>
   <details v-else-if="stages.length" class="reply-progress-summary">
     <summary>
-      <UIcon class="reply-progress-check" name="i-lucide-check" aria-hidden="true" />
+      <UIcon
+        class="reply-progress-status-icon"
+        :class="`is-${status}`"
+        :name="summaryIcon"
+        aria-hidden="true"
+      />
       <span class="reply-progress-summary-text">{{ summaryText }}</span>
       <UIcon class="reply-progress-chevron" name="i-lucide-chevron-right" aria-hidden="true" />
     </summary>
@@ -222,13 +237,21 @@ progress.reply-progress-spinner:indeterminate {
   outline-offset: 2px;
 }
 
-.reply-progress-check,
+.reply-progress-status-icon,
 .reply-progress-chevron {
   flex: none;
 }
 
-.reply-progress-check {
+.reply-progress-status-icon {
   color: var(--site-accent);
+}
+
+.reply-progress-status-icon.is-interrupted {
+  color: var(--site-muted);
+}
+
+.reply-progress-status-icon.is-failed {
+  color: var(--site-cite);
 }
 
 .reply-progress-summary-text {
