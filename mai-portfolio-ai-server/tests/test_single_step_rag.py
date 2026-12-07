@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from chat_provider import chat_sse, search_frames
+from langchain_core.messages.tool import tool_call_chunk
 from pydantic import SecretStr, ValidationError
 
 from app.contracts.execution_diagnostics import FinishReason
@@ -17,6 +18,7 @@ from app.workflow.chat_graph import (
     ConfiguredChat,
     HistoryEntry,
     bounded_history,
+    search_query,
 )
 
 
@@ -31,6 +33,102 @@ def candidate(host: str, model_id: int = 1) -> Candidate:
     return Candidate(model_id, 0, 0, host, f"https://{host}/v1", SecretStr("fixture"), {
         "max_output_tokens": 512, "enable_think": False,
     })
+
+
+@pytest.mark.parametrize(("calls", "expected"), [
+    ([], None),
+    ([("search_knowledge", '{"query":"散列冲突"}')], "散列冲突"),
+    ([("search_knowledge", '{"query":"散列冲突"}')] * 2, "散列冲突"),
+    ([("other_tool", '{"query":"散列冲突"}')], None),
+    ([("search_knowledge", '{"query":"散列冲突"')], None),
+    ([
+        ("search_knowledge", '{"query":"散列冲突"}'),
+        ("other_tool", '{"query":"忽略"}'),
+        ("search_knowledge", '{"query":"未闭合"'),
+        ("search_knowledge", '{"query":"导入去重"}'),
+        ("search_knowledge", '{"query":" 散列冲突 "}'),
+    ], "散列冲突 导入去重"),
+    ([
+        ("search_knowledge", json.dumps({"query": "散" * 400})),
+        ("search_knowledge", '{"query":"导入去重"}'),
+    ], "散" * 395 + " 导入去重"),
+    ([
+        ("search_knowledge", json.dumps({"query": "散" * 400})),
+        ("search_knowledge", json.dumps({"query": "导" * 400})),
+    ], "散" * 199 + " " + "导" * 200),
+    ([
+        ("search_knowledge", json.dumps({"query": "散" * 401})),
+        ("search_knowledge", '{"query":"导入去重"}'),
+    ], "导入去重"),
+])
+def test_search_query_accepts_only_complete_known_calls(
+    calls: list[tuple[str, str]], expected: str | None,
+) -> None:
+    chunks = [tool_call_chunk(name=name, args=args) for name, args in calls]
+    assert search_query(chunks) == expected
+
+
+@pytest.mark.parametrize(("host", "argument_fragments", "expected_query"), [
+    (
+        "api.deepseek.com",
+        (
+            ('{"', 'query', '"', ': "', "文档", "导入", "去", "重", " ", "散", "列", "冲突", " ", "合并", "策略", '"', "}"),
+            ('{"', 'query', '"', ': "', "散", "列", "冲突", " ", "哈希", "冲突", " ", "数据结构", "与", "算法", '"', "}"),
+        ),
+        "文档导入去重 散列冲突 合并策略 散列冲突 哈希冲突 数据结构与算法",
+    ),
+    (
+        "dashscope.aliyuncs.com",
+        (
+            ("{", '"query": "散列', "冲突 哈希冲突", ' 处理方法"}'),
+            ("{", '"query": "文档', "导入", " 去重 实现", " 重复", '内容判定"}'),
+        ),
+        "散列冲突 哈希冲突 处理方法 文档导入 去重 实现 重复内容判定",
+    ),
+])
+def test_two_provider_tool_calls_trigger_one_search(
+    host: str, argument_fragments: tuple[tuple[str, ...], ...], expected_query: str,
+) -> None:
+    # 回放两条线路的实测结构。每个调用先发名称和 ID，再按相同 index 续传参数。
+    frames: list[tuple[dict, str | None]] = [({"role": "assistant", "reasoning_content": "思考"}, None)]
+    for index, fragments in enumerate(argument_fragments):
+        frames.append(({"tool_calls": [{
+            "index": index, "id": f"call-{index + 1}", "type": "function",
+            "function": {"name": "search_knowledge", "arguments": ""},
+        }]}, None))
+        for fragment in fragments:
+            frames.append(({"tool_calls": [{
+                "index": index, "id": None, "type": "function" if host == "dashscope.aliyuncs.com" else None,
+                "function": {"name": None, "arguments": fragment},
+            }]}, None))
+    frames.append(({}, "tool_calls"))
+    model_requests = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        model_requests.append(body)
+        if "tools" in body:
+            return chat_sse(*frames)
+        return chat_sse(({"content": "已完成对比。"}, "stop"))
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+            knowledge = Mock(spec=KnowledgeRag)
+            knowledge.client = Mock(site_catalog=AsyncMock(return_value=None))
+            knowledge.search.return_value = RetrievalResult("empty")
+            chat = ConfiguredChat(ModelRouting(http), [candidate(host)], knowledge=knowledge)
+            progress = []
+            question = {**state(), "question": "对照散列冲突和导入去重，两者何时合并？"}
+            assert [text async for text in chat.stream(question, on_progress=progress.append)] == ["已完成对比。"]
+            assert [event.kind for event in progress] == ["thinking", "tool"]
+            knowledge.search.assert_awaited_once()
+            assert knowledge.search.await_args.args[1] == expected_query
+
+    asyncio.run(check())
+    first, answer = model_requests
+    assert first["tools"][0]["function"]["name"] == "search_knowledge"
+    assert "tools" not in answer
+    assert "本轮站内检索结果：empty" in answer["messages"][0]["content"]
 
 
 @pytest.mark.parametrize("host", ["api.deepseek.com", "dashscope.aliyuncs.com", "api.siliconflow.cn"])
