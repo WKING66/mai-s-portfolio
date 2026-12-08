@@ -140,6 +140,51 @@ WRAPPED_CASES = [
     ("https://example.com/[标题]([cite:other])", "https://example.com/[标题]([cite:other])", []),
 ]
 
+REVIEW_CASES = [
+    ("前文[标题]([cite:bad\n下一行推荐[cite:other]。", "前文标题\n下一行推荐[1]。", ["other"]),
+    (
+        "前文[标题]([cite:bad\n下一行正常内容。\n第三行[cite:other]",
+        "前文标题\n下一行正常内容。\n第三行[1]",
+        ["other"],
+    ),
+    ("[标题](\n\n[cite:other])", "[标题](\n\n[1])", ["other"]),
+    ("[标题]([cite:bad\r\n\t])。", "标题。", []),
+    ("[标题]([cite:bad\\\n后文[cite:other]。", "标题\n后文[1]。", ["other"]),
+    ("[标题]([cite:bad\n\n])。", "标题\n\n])。", []),
+    ("[标题]([cite:bad]\n后文[cite:other]。", "标题\n后文[1]。", ["other"]),
+    ("[[a](b]([cite:other]) 后文[cite:long-slug]", "[a](b [1] 后文[2]", ["other", "long-slug"]),
+    ("[[a](b]([cite:fake]) 后文[cite:long-slug]", "[a](b 后文[1]", ["long-slug"]),
+    ('[[a](b "未闭合]([cite:other]) 后文[cite:long-slug]', '[a](b "未闭合[1] 后文[2]', ["other", "long-slug"]),
+    ("[https://example.com/]([cite:fake])正文[cite:other]", "https://example.com/ 正文[1]", ["other"]),
+    (
+        "[https://example.com/` a`]([cite:other]) 后文[cite:long-slug]",
+        "https://example.com/` a\\`[1] 后文[2]",
+        ["other", "long-slug"],
+    ),
+    (
+        "[https://example.com/` a`]([cite:other]) 后文[cite:long-slug]\n`[99]`",
+        "https://example.com/` a\\`[1] 后文[2]\n`[99]`",
+        ["other", "long-slug"],
+    ),
+    ("[[a](b` ) c`]([cite:other]) 后文[cite:long-slug]", "[a](b` ) c`[1] 后文[2]", ["other", "long-slug"]),
+    (
+        "[[a](b`) c`]([cite:other]) 后文[cite:long-slug]\n`[99]`",
+        "[a](b`) c\\`[1] 后文[2]\n`[99]`",
+        ["other", "long-slug"],
+    ),
+    ("[~~~foo]([cite:other])\n正文[cite:long-slug]", "\\~~~foo [1]\n正文[2]", ["other", "long-slug"]),
+    ("  [~~~foo]([cite:other])\n正文[cite:long-slug]", "  \\~~~foo [1]\n正文[2]", ["other", "long-slug"]),
+    ("\t[~~~foo]([cite:other])\n正文[cite:long-slug]", "\t\\~~~foo [1]\n正文[2]", ["other", "long-slug"]),
+    ("正文 [~~~foo]([cite:other])", "正文 ~~~foo [1]", ["other"]),
+    ("[[ref]: url]([cite:other]) 后文[cite:long-slug]", "\\[ref]: url [1] 后文[2]", ["other", "long-slug"]),
+    ("[foo [bar]]([cite:fake])[cite:other]", "foo [bar] [1]", ["other"]),
+    (f"[foo [bar]]([cite:{'x' * 600}])[cite:other]", "foo [bar] [1]", ["other"]),
+    ("[标签 [cite:other]]([cite:fake])(推荐)", "标签 [1] (推荐)", ["other"]),
+    ("[[cite:other]]([cite:fake]): 推荐", "[1] : 推荐", ["other"]),
+    ("[!]([cite:other])[ref]", "![1] [ref]", ["other"]),
+    ("[!]([cite:other])[cite:datastruct]", "![1] [2]", ["other", "datastruct"]),
+]
+
 
 def render_wrapped_chunks(chunks: list[str], *, interrupted: bool = False) -> tuple[str, list[str]]:
     citations = StreamingCitations(WRAPPED_SLUGS)
@@ -147,11 +192,15 @@ def render_wrapped_chunks(chunks: list[str], *, interrupted: bool = False) -> tu
     return body, citations.sources
 
 
-@pytest.mark.parametrize(("raw", "expected", "sources"), WRAPPED_CASES)
-def test_markdown_wrapped_citation(raw: str, expected: str, sources: list[str]) -> None:
+def wrapped_chunkings(raw: str) -> list[list[str]]:
     chunkings = [[raw[:index], raw[index:]] for index in range(len(raw) + 1)]
     chunkings.extend([raw[index:index + step] for index in range(0, len(raw), step)] for step in (1, 2, 3, 5, 13))
-    for chunks in chunkings:
+    return chunkings
+
+
+@pytest.mark.parametrize(("raw", "expected", "sources"), [*WRAPPED_CASES, *REVIEW_CASES])
+def test_markdown_wrapped_citation(raw: str, expected: str, sources: list[str]) -> None:
+    for chunks in wrapped_chunkings(raw):
         result = render_wrapped_chunks(chunks)
         assert result == (expected, sources), chunks
         aligned = align_citations(*result)
@@ -159,10 +208,21 @@ def test_markdown_wrapped_citation(raw: str, expected: str, sources: list[str]) 
         assert align_citations(*aligned) == aligned, chunks
 
 
+@pytest.mark.parametrize("raw", [case[0] for case in REVIEW_CASES])
+def test_review_cases_do_not_leak_protocol_when_interrupted(raw: str) -> None:
+    partial_marker_end = raw.index("[cite:") + len("[cite:")
+    for prefix in (raw[:partial_marker_end], raw[:partial_marker_end + 1], raw):
+        expected = render_wrapped_chunks([prefix], interrupted=True)
+        assert "[cite:" not in expected[0]
+        assert align_citations(*expected) == expected
+        for chunks in wrapped_chunkings(prefix):
+            assert render_wrapped_chunks(chunks, interrupted=True) == expected, chunks
+
+
 def test_random_wrapped_citation_chunks() -> None:
     rng = random.Random(152)
     for _ in range(300):
-        raw = "\n".join(rng.choice(WRAPPED_CASES)[0] for _ in range(rng.randint(1, 8)))
+        raw = "\n".join(rng.choice([*WRAPPED_CASES, *REVIEW_CASES])[0] for _ in range(rng.randint(1, 8)))
         expected = render_wrapped_chunks([raw])
         boundaries = sorted(rng.sample(range(1, len(raw)), rng.randrange(len(raw))))
         chunks = [raw[left:right] for left, right in zip([0, *boundaries], [*boundaries, len(raw)])]
@@ -212,6 +272,8 @@ def test_wrapped_destination_with_already_emitted_long_label(
     (("正文", "[标题]( <[ci", "blem>"), ("正文", "", "[标题]( <[ciblem>")),
     (("正文", "[标题](https", "://example.com)"), ("正文", "[标题](https", "://example.com)")),
     (("正文", "[Redis]([cite:other])", "。"), ("正文", "", "Redis [1]。")),
+    (("正文", "[标题]([cite:bad\n", "下一行"), ("正文", "", "标题\n下一行")),
+    (("正文", "[标题](\n", "\n后文"), ("正文", "[标题](\n", "\n后文")),
 ])
 def test_wrapped_citation_lookahead_releases_text_as_soon_as_determined(
     parts: tuple[str, ...], output: tuple[str, ...],

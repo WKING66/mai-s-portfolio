@@ -29,7 +29,12 @@ from app.provider.model_routing import (
     extract_cached_tokens,
 )
 from app.service.prompt_catalog import DEFAULT_SCOPE_POLICY, DEFAULT_TOOL_ROUTING
-from app.workflow.citation_stream import StreamingCitations
+from app.workflow.citation_stream import (
+    MARKDOWN_INLINE_LITERAL,
+    MARKDOWN_LINK_LABEL,
+    MARKDOWN_URL,
+    StreamingCitations,
+)
 from app.workflow.portfolio_mcp import PROMPT_BYTES, PortfolioMcp, PortfolioToolResult
 
 logger = logging.getLogger(__name__)
@@ -120,19 +125,15 @@ FENCED_CODE_PATTERN = re.compile(
     r"(?s:.*?)(?:^[ \t]{0,3}(?P=fence)(?P=marker)*[ \t]*\r?$|\Z)",
     re.MULTILINE,
 )
-MARKDOWN_LINK_LABEL = r"(?:\\.|[^\\\[\]\r\n]|\[[^\[\]\r\n]*\])*"
 # 保护的片段优先匹配。[2][1] 视为连续脚注，文字标签 [文档][1] 视为引用式链接；
 # 允许空目标 CommonMark 链接 [2]()；仅对 https? 局部忽略大小写，确保 (?<![A-Za-z0-9_]) 严格仅匹配 ASCII。
 CITATION_PATTERN = re.compile(rf"""
     ^[ \t]{{0,3}} \[[^\]\r\n]+\]: [ \t]* (?:\S[^\n]*)?
-    | (?<!`) (?P<ticks>`+) (?!`) (?s:.*?) (?<!`) (?P=ticks) (?!`)
-    | \\ [\s\S]
-    | !? \[ {MARKDOWN_LINK_LABEL} \] \( [^)\s]* (?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))? \)
+    | {MARKDOWN_INLINE_LITERAL}
     | !\[ {MARKDOWN_LINK_LABEL} \] \[ {MARKDOWN_LINK_LABEL} \]
     | \[ [1-9][0-9]* \] :
     | \[ (?![1-9][0-9]*\]) [^\[\]\r\n]+ \] \[ [1-9][0-9]* \]
-    | <(?i:https?)://[^>]+>
-    | (?<![A-Za-z0-9_]) (?i:https?)://[^\s<>'"\u3000-\u303f\uff00-\uffef]+
+    | {MARKDOWN_URL}
     | (?<![A-Za-z0-9_]) \[ (?P<number>[1-9][0-9]*) \]
 """, re.VERBOSE | re.MULTILINE)
 
