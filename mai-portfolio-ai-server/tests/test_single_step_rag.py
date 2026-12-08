@@ -584,6 +584,93 @@ def test_kv_cache_ratio_ignores_unreported_beats_and_preserves_last_non_null_fra
     assert "observed_beats=1 total_beats=2" in turn_log
 
 
+def test_kv_cache_beat_counts_when_second_beat_omits_usage_entirely(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """第一拍有缓存、第二拍完全无 usage 帧时：total_beats 仍准确计为 2，observed_beats 为 1。"""
+    caplog.set_level(logging.INFO, logger="app.workflow.chat_graph")
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if "tools" in json.loads(request.content):
+            return chat_sse(*search_frames('{"query":"索引"}'), usage=(2000, 30), cached_tokens=1500)
+        return chat_sse(({"content": "第二拍未上报 usage。"}, "stop"))
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+            knowledge = Mock(spec=KnowledgeRag)
+            knowledge.client = Mock(site_catalog=AsyncMock(return_value=SiteCatalog(blogs=[], projects=[], profile=None)))
+            knowledge.search = AsyncMock(return_value=RetrievalResult("empty"))
+            chat = ConfiguredChat(ModelRouting(http), [candidate("api.deepseek.com")], knowledge=knowledge)
+            _ = [part async for part in chat.stream(state())]
+            assert chat.total_beats == 2
+            assert chat.observed_beats == 1
+            assert chat.observed_input_tokens == 2000
+            assert chat.cached_tokens == 1500
+
+    asyncio.run(check())
+    turn_log = [
+        record.getMessage() for record in caplog.records
+        if record.getMessage().startswith("chat_kv_cache scope=turn")
+    ][-1]
+    assert "input_tokens=2000 observed_input_tokens=2000 cached_tokens=1500 cache_hit_ratio=0.75" in turn_log
+    assert "observed_beats=1 total_beats=2" in turn_log
+
+
+def test_deepseek_two_beat_prefix_stays_identical_when_long_context_trims_history() -> None:
+    """极长上下文触发历史裁剪时，第二拍沿用第一拍裁剪后的共享历史切片，不在两拍间分叉。"""
+    calls = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if "tools" in body:
+            return chat_sse(*search_frames('{"query":"限流"}'))
+        return chat_sse(({"content": "已完成回答。"}, "stop"))
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+            large_catalog = SiteCatalog(
+                blogs=[
+                    CatalogBlog(title="大型博客条目" * 8 + str(i), tags=["架构"], slug=f"b-{i}", summary="摘" * 35)
+                    for i in range(60)
+                ],
+                projects=[],
+                profile=None,
+            )
+            knowledge = Mock(spec=KnowledgeRag)
+            knowledge.client = Mock(site_catalog=AsyncMock(return_value=large_catalog))
+            knowledge.search = AsyncMock(return_value=RetrievalResult("empty"))
+            chat = ConfiguredChat(ModelRouting(http), [candidate("api.deepseek.com")], knowledge=knowledge)
+            long_history = [
+                HistoryEntry(role="user", text="第一轮历史提问-" + "甲" * 500),
+                HistoryEntry(role="assistant", text="第一轮历史回答-" + "乙" * 800),
+                HistoryEntry(role="user", text="第二轮历史提问-" + "丙" * 500),
+                HistoryEntry(role="assistant", text="第二轮历史回答-" + "丁" * 800),
+                HistoryEntry(role="user", text="第三轮历史提问-" + "戊" * 100),
+                HistoryEntry(role="assistant", text="第三轮历史回答-" + "己" * 100),
+            ]
+            reply = "".join([part async for part in chat.stream({
+                "execution_id": 101,
+                "question": "请讲讲限流实现？",
+                "history": long_history,
+                "persona": "人" * 1200,
+                "scope_policy": "范" * 1200,
+                "tool_routing": "路" * 1200,
+            })])
+            assert reply == "已完成回答。"
+
+    asyncio.run(check())
+    assert len(calls) == 2
+    first, second = calls
+    assert first["messages"][0]["content"] == second["messages"][0]["content"]
+    assert [m["role"] for m in first["messages"]] == ["system", "user"]
+    assert [m["role"] for m in second["messages"]] == ["system", "user"]
+    # 第一轮历史在第一拍已被裁掉，第二拍不得反向恢复；实际发往 DeepSeek 的两拍消息前缀严格字节级一致。
+    assert "第一轮历史提问-" not in first["messages"][1]["content"]
+    assert "第一轮历史提问-" not in second["messages"][1]["content"]
+    assert second["messages"][1]["content"].startswith(first["messages"][1]["content"] + "\n\n")
+
+
 def test_max_three_slots_with_six_chinese_rag_chunks_marks_omissions_cleanly() -> None:
     """3 槽位均满 2000 中文字 + 6 条 ~800 字中文切块时：不报 422，有省略时显式标注，不静默假装完整。"""
     six_chunks = tuple(
@@ -667,6 +754,35 @@ def test_catalog_still_works_when_rag_disabled_and_routing_matches_enabled_tools
     system_text = calls[0]["messages"][0]["content"]
     assert "限流设计" in system_text
     assert "search_knowledge" not in system_text
+
+
+def test_custom_tool_routing_gets_explicit_priority_override_when_rag_disabled() -> None:
+    """关闭 RAG 且存在自定义 tool_routing 时：保留自定义正文并追加高优先级覆盖说明。"""
+    calls = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        return chat_sse(({"content": "仅使用目录与开放工具回答。"}, "stop"))
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+            catalog_client = Mock(spec=KnowledgeClient)
+            catalog_client.site_catalog = AsyncMock(return_value=SiteCatalog(blogs=[], projects=[], profile=None))
+            portfolio = Mock(spec=PortfolioMcp)
+            chat = ConfiguredChat(
+                ModelRouting(http), [candidate("dashscope.aliyuncs.com")],
+                knowledge=None, portfolio=portfolio, catalog_client=catalog_client,
+            )
+            custom_policy = "遇到技术问题优先调用 search_knowledge 检索正文。"
+            _ = [part async for part in chat.stream({**state(), "tool_routing": custom_policy})]
+
+    asyncio.run(check())
+    system_text = calls[0]["messages"][0]["content"]
+    assert "遇到技术问题优先调用 search_knowledge 检索正文。" in system_text
+    assert "运行时工具可用性覆盖（高优先级）" in system_text
+    assert "当前环境未开放 search_knowledge，请忽略上方任何调用博客正文检索或未开放工具的指示" in system_text
+    assert "仅从当前已注册工具（get_site_profile、list_public_projects）中选择" in system_text
 
 
 def test_tool_exception_is_isolated_without_breaking_sibling_tools() -> None:

@@ -19,7 +19,7 @@ const INLINE_REF_DEF_PATTERN = /\[[1-9][0-9]*\]:/y
 const AUTOLINK_PATTERN = /<https?:\/\/[^>]+>/iy
 const BARE_URL_PATTERN = /https?:\/\/[^\s<>'"\u3000-\u303f\uff00-\uffef]+/iy
 const INLINE_LINK_OR_IMAGE_PATTERN =
-  /!?\[(?:[^[\]\r\n]|\[[^[\]\r\n]*\])*\]\([^)\s\r\n]*(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)/y
+  /!?\[(?:\\.|[^\\[\]\r\n]|\[(?:\\.|[^\\[\]\r\n])*\])*\]\([^)\s\r\n]*(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)/y
 const IMAGE_REF_LINK_PATTERN = /!\[[^[\]\r\n]*\]\[[^[\]\r\n]*\]/y
 const TEXT_REF_LINK_PATTERN = /\[(?![1-9][0-9]*\])[^[\]\r\n]+\]\[[1-9][0-9]*\]/y
 const DEFAULT_CITATION_TYPE_LABEL = '博客'

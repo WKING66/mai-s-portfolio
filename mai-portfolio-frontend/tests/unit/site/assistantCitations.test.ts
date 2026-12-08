@@ -253,6 +253,17 @@ describe('来源引用组装与脚注解析', () => {
       { kind: 'citation', index: 2, slug: 'rag-notes', label: '[2]' },
       { kind: 'text', text: '，空链接 [2]()。' },
     ])
+
+    // 与后端局部 (?i:https?) 对齐：Unicode K (\u212a) 不视为 ASCII 下标前缀，转义空目标链接 [甲\] [1]]() 完整保护。
+    const unicodeAndEscaped = parseAnswerCitationSegments(
+      '温度 \u212a[1] 与转义空链接 [甲\\] [1]]()',
+      sources,
+    )
+    expect(unicodeAndEscaped).toEqual([
+      { kind: 'text', text: '温度 \u212a' },
+      { kind: 'citation', index: 1, slug: 'arch-guide', label: '[1]' },
+      { kind: 'text', text: ' 与转义空链接 [甲\\] [1]]()' },
+    ])
   })
 })
 

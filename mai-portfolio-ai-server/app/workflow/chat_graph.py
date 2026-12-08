@@ -22,7 +22,12 @@ from app.contracts.quote import QuoteSource
 from app.contracts.wire import ExecutionRejected
 from app.knowledge.client import CatalogBlog, KnowledgeClient, SiteCatalog
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence, log_stage
-from app.provider.model_routing import Candidate, ModelRouting, extract_cached_tokens
+from app.provider.model_routing import (
+    CONTEXT_TOKENS,
+    Candidate,
+    ModelRouting,
+    extract_cached_tokens,
+)
 from app.service.prompt_catalog import DEFAULT_SCOPE_POLICY, DEFAULT_TOOL_ROUTING
 from app.workflow.portfolio_mcp import PROMPT_BYTES, PortfolioMcp, PortfolioToolResult
 
@@ -116,7 +121,7 @@ FENCED_CODE_PATTERN = re.compile(
 )
 MARKDOWN_LINK_LABEL = r"(?:\\.|[^\\\[\]\r\n]|\[[^\[\]\r\n]*\])*"
 # 保护的片段优先匹配。[2][1] 视为连续脚注，文字标签 [文档][1] 视为引用式链接；
-# 允许空目标 CommonMark 链接 [2]()；脚注前加 (?<![A-Za-z0-9_]) 避免误伤 arr[1]、items_0[2] 等数组下标。
+# 允许空目标 CommonMark 链接 [2]()；仅对 https? 局部忽略大小写，确保 (?<![A-Za-z0-9_]) 严格仅匹配 ASCII。
 CITATION_PATTERN = re.compile(rf"""
     ^[ \t]{{0,3}} \[[^\]\r\n]+\]: [ \t]* (?:\S[^\n]*)?
     | (?<!`) (?P<ticks>`+) (?!`) (?s:.*?) (?<!`) (?P=ticks) (?!`)
@@ -125,10 +130,10 @@ CITATION_PATTERN = re.compile(rf"""
     | !\[ {MARKDOWN_LINK_LABEL} \] \[ {MARKDOWN_LINK_LABEL} \]
     | \[ [1-9][0-9]* \] :
     | \[ (?![1-9][0-9]*\]) [^\[\]\r\n]+ \] \[ [1-9][0-9]* \]
-    | <https?://[^>]+>
-    | (?<![A-Za-z0-9_]) https?://[^\s<>'"\u3000-\u303f\uff00-\uffef]+
+    | <(?i:https?)://[^>]+>
+    | (?<![A-Za-z0-9_]) (?i:https?)://[^\s<>'"\u3000-\u303f\uff00-\uffef]+
     | (?<![A-Za-z0-9_]) \[ (?P<number>[1-9][0-9]*) \]
-""", re.VERBOSE | re.IGNORECASE | re.MULTILINE)
+""", re.VERBOSE | re.MULTILINE)
 
 
 class HistoryEntry(BaseModel):
@@ -366,14 +371,35 @@ def _merge_project_results(results: list[PortfolioToolResult]) -> PortfolioToolR
     return PortfolioToolResult("unavailable" if any_unavailable else "empty")
 
 
+def _fit_shared_history(
+    system_prompt: str,
+    history: list[BaseMessage],
+    user_turn: str,
+    *,
+    reserve_tokens: int,
+) -> list[BaseMessage]:
+    """按第一拍最严格预算（含 DeepSeek 历史折叠余量）裁剪历史，供两拍共享同一历史切片以防前缀分叉。"""
+    available = CONTEXT_TOKENS - reserve_tokens
+    trimmed: list[BaseMessage] = [SystemMessage(system_prompt), *history, HumanMessage(user_turn)]
+    while len(trimmed) > 2 and 32 + sum(len(message.text.encode("utf-8")) + 32 for message in trimmed) > available:
+        del trimmed[1:min(3, len(trimmed) - 1)]
+    return trimmed[1:-1]
+
+
 def _resolve_tool_routing(raw_policy: str, available_tools: Collection[str] | None) -> str:
     """确保路由文案与当前实际开放的工具一致，避免在关闭 RAG 等场景误导模型调用未注册工具。"""
     if available_tools is None:
         return raw_policy
     enabled = [name for name in ALL_TOOL_NAMES if name in available_tools]
+    disabled = [name for name in ALL_TOOL_NAMES if name not in available_tools]
     if not enabled:
-        return "当前未开放站内工具调用，请直接基于常驻公开站点目录与已知公开信息作答。"
-    if len(enabled) == len(ALL_TOOL_NAMES):
+        if not raw_policy or raw_policy == DEFAULT_TOOL_ROUTING:
+            return "当前未开放站内工具调用，请直接基于常驻公开站点目录与已知公开信息作答。"
+        return (
+            f"{raw_policy}\n\n【运行时工具可用性覆盖（高优先级）】当前环境未开放任何站内工具调用，"
+            "请忽略上方任何调用工具的指示，直接基于常驻公开站点目录与已知公开信息作答。"
+        )
+    if not disabled:
         return raw_policy
     if raw_policy == DEFAULT_TOOL_ROUTING:
         lines = [
@@ -387,7 +413,15 @@ def _resolve_tool_routing(raw_policy: str, available_tools: Collection[str] | No
         return "\n".join(lines)
     if not raw_policy:
         return ""
-    return f"{raw_policy}\n（当前实际仅开放工具：{'、'.join(enabled)}；未开放的工具不可调用。）"
+    disabled_note = (
+        "请忽略上方任何调用博客正文检索或未开放工具的指示"
+        if "search_knowledge" in disabled
+        else "请忽略上方任何调用未开放工具的指示"
+    )
+    return (
+        f"{raw_policy}\n\n【运行时工具可用性覆盖（高优先级）】当前环境未开放 {'、'.join(disabled)}，"
+        f"{disabled_note}，仅从当前已注册工具（{'、'.join(enabled)}）中选择。"
+    )
 
 
 def _build_base_system_prompt(state: ChatState, available_tools: Collection[str] | None = None) -> str:
@@ -565,6 +599,7 @@ def chat_messages(
     catalog: SiteCatalog | None = None,
     tool_results: ToolExecutionResults | None = None,
     available_tools: Collection[str] | None = None,
+    history_messages: list[BaseMessage] | None = None,
 ) -> tuple[list[BaseMessage], list[str]]:
     """按 KV Cache 友好分层组装模型上下文与统一去重的公开来源列表。
 
@@ -579,23 +614,25 @@ def chat_messages(
     catalog_budget = max(0, min(CATALOG_MAX_BYTES, STATIC_SYSTEM_MAX_BYTES - base_system_bytes))
     catalog_section, catalog_citations = build_catalog_section(catalog, max_bytes=catalog_budget)
     system_prompt = f"{base_system}\n\n{catalog_section}"
+    history = list(history_messages) if history_messages is not None else bounded_history(state["history"])
     user_turn = _build_user_turn(state)
 
     if tool_results is None:
         messages: list[BaseMessage] = [
             SystemMessage(system_prompt),
-            *bounded_history(state["history"]),
+            *history,
             HumanMessage(user_turn),
         ]
         return messages, list(catalog_citations)
 
     tool_block, citation_numbers = _build_tool_results_block(tool_results, catalog_citations)
     system_bytes = len(system_prompt.encode("utf-8"))
+    history_bytes = sum(len(message.text.encode("utf-8")) + 32 for message in history)
     user_bytes = len(user_turn.encode("utf-8"))
     tool_bytes = len(tool_block.encode("utf-8"))
 
-    # 常态下静态前缀保持字节级不变；极端超限时按「目录摘要 → 目录条目 → 工具上限显式省略」顺序收缩，优先保全已核验正文。
-    if system_bytes + user_bytes + tool_bytes + 2 > BEAT2_CONTEXT_MAX_BYTES:
+    # 常态下静态前缀与共享历史保持字节级不变；极端超限时优先收缩目录摘要→目录条目→工具上限，不反向恢复已裁历史。
+    if system_bytes + history_bytes + user_bytes + tool_bytes + 2 > BEAT2_CONTEXT_MAX_BYTES:
         catalog_section, catalog_citations = build_catalog_section(
             catalog, max_bytes=catalog_budget, include_summaries=False,
         )
@@ -604,11 +641,11 @@ def chat_messages(
         tool_block, citation_numbers = _build_tool_results_block(tool_results, catalog_citations)
         tool_bytes = len(tool_block.encode("utf-8"))
 
-        if system_bytes + user_bytes + tool_bytes + 2 > BEAT2_CONTEXT_MAX_BYTES:
+        if system_bytes + history_bytes + user_bytes + tool_bytes + 2 > BEAT2_CONTEXT_MAX_BYTES:
             catalog_overhead = len(build_catalog_section(None, max_bytes=0)[0].encode("utf-8")) + 2
             reduced_catalog_budget = max(
                 0,
-                BEAT2_CONTEXT_MAX_BYTES - base_system_bytes - catalog_overhead - user_bytes - tool_bytes - 480,
+                BEAT2_CONTEXT_MAX_BYTES - base_system_bytes - catalog_overhead - history_bytes - user_bytes - tool_bytes - 480,
             )
             catalog_section, catalog_citations = build_catalog_section(
                 catalog, max_bytes=reduced_catalog_budget, include_summaries=False,
@@ -616,7 +653,7 @@ def chat_messages(
             system_prompt = f"{base_system}\n\n{catalog_section}"
             available_tool_bytes = max(
                 1024,
-                BEAT2_CONTEXT_MAX_BYTES - len(system_prompt.encode("utf-8")) - user_bytes - 64,
+                BEAT2_CONTEXT_MAX_BYTES - len(system_prompt.encode("utf-8")) - history_bytes - user_bytes - 64,
             )
             tool_block, citation_numbers = _build_tool_results_block(
                 tool_results, catalog_citations, max_bytes=available_tool_bytes,
@@ -624,7 +661,7 @@ def chat_messages(
 
     messages = [
         SystemMessage(system_prompt),
-        *bounded_history(state["history"]),
+        *history,
         HumanMessage(f"{user_turn}\n\n{tool_block}"),
     ]
     return messages, list(citation_numbers)
@@ -688,6 +725,7 @@ class ConfiguredChat:
         self._request_id: UUID | None = None
         self._execution_id: int | None = None
         self._current_beat: int = 1
+        self._beat_cache_observations: dict[int, tuple[int, int]] = {}
 
     def record_usage(self, usage: UsageMetadata | None) -> None:
         if usage is None:
@@ -696,13 +734,14 @@ class ConfiguredChat:
         beat_input = usage["input_tokens"]
         beat_output = usage["output_tokens"]
         beat_cached = extract_cached_tokens(usage)
-        self.total_beats += 1
         self.input_tokens = (self.input_tokens or 0) + beat_input
         self.output_tokens = (self.output_tokens or 0) + beat_output
         if beat_cached is not None:
-            self.observed_beats += 1
-            self.observed_input_tokens += beat_input
-            self.cached_tokens = (self.cached_tokens or 0) + beat_cached
+            # 每拍仅保留最后一次有效缓存观测，避免同拍重试重复计入导致 observed_beats > total_beats。
+            self._beat_cache_observations[self._current_beat] = (beat_input, beat_cached)
+            self.observed_beats = len(self._beat_cache_observations)
+            self.observed_input_tokens = sum(inp for inp, _ in self._beat_cache_observations.values())
+            self.cached_tokens = sum(cached for _, cached in self._beat_cache_observations.values())
         self.usage_status = 2
         ratio = round(beat_cached / beat_input, 4) if beat_cached is not None and beat_input > 0 else None
         logger.info(
@@ -799,10 +838,18 @@ class ConfiguredChat:
                     log_stage(request_id, "site_catalog", started, type(error).__name__)
 
             tool_results: ToolExecutionResults | None = None
+            shared_history: list[BaseMessage] | None = None
             if tools:
+                self._current_beat = 1
+                self.total_beats = 1
                 messages, self.sources = chat_messages(
                     state, catalog=catalog, available_tools=available_tool_names,
                 )
+                # 按第一拍最严格预算（3072 输出 + 256 DeepSeek 折叠余量）固定历史切片，第二拍直接复用，防止前缀分叉。
+                shared_history = _fit_shared_history(
+                    messages[0].text, messages[1:-1], messages[-1].text, reserve_tokens=3072 + 256,
+                )
+                messages = [messages[0], *shared_history, messages[-1]]
                 tool_chunks: list[ToolCallChunk] | None = None
                 tools_unavailable = False
                 try:
@@ -839,12 +886,17 @@ class ConfiguredChat:
                         tool_results = await self._execute_tools(planned, request_id)
 
                 self._current_beat = 2
+                self.total_beats = 2
+            else:
+                self._current_beat = 1
+                self.total_beats = 1
 
             messages, self.sources = chat_messages(
                 state,
                 catalog=catalog,
                 tool_results=tool_results,
                 available_tools=available_tool_names,
+                history_messages=shared_history,
             )
             async with aclosing(self.generate_answer(
                 messages, on_thinking=thinking if tool_results is None else None, timing=timing,

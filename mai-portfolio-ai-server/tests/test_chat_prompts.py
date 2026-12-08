@@ -143,6 +143,7 @@ def test_align_citations_keeps_adjacent_and_multidigit_footnotes() -> None:
     "[2]()",
     "![2]()",
     "[items[2]]()",
+    r"[甲\] [1]]()",
     "![2](https://example.com/image.png)",
     "[items[2]](https://example.com)",
     '[2](https://example.com "文档 [1]")',
@@ -167,6 +168,10 @@ def test_align_citations_strips_out_of_range_footnotes_even_without_sources() ->
     )
     assert align_citations("有效 [2]，越界 [9]，下标 arr[2]。", ["first", "second"]) == (
         "有效 [1]，越界 ，下标 arr[2]。", ["second"],
+    )
+    # 仅 ASCII [A-Za-z0-9_] 视为下标前缀；Unicode K (\u212a) 后紧跟 [1] 与前端一致按脚注处理。
+    assert align_citations("温度单位 \u212a[1] 与转义空链接 [甲\\] [1]]()", ["kelvin-post"]) == (
+        "温度单位 \u212a[1] 与转义空链接 [甲\\] [1]]()", ["kelvin-post"],
     )
 
 
@@ -401,7 +406,7 @@ def test_three_prompt_slots_migration_hot_reload_and_fallback() -> None:
                 assert [item["versionNo"] for item in persona_versions] == [2, 1]
                 assert persona_versions[1]["id"] == first_id
 
-                # 后台发布 scope_policy v2，新请求快照即时生效。
+                # 后台发布 scope_policy v2 与 tool_routing v2，新请求快照即时生效。
                 scope_id = by_key["scope_policy"]["id"]
                 scope_v1_id = by_key["scope_policy"]["activeVersionId"]
                 published_scope = await client.post(f"/catalog/prompts/{scope_id}/versions", json={
@@ -409,6 +414,16 @@ def test_three_prompt_slots_migration_hot_reload_and_fallback() -> None:
                 })
                 assert published_scope.status_code == 201
                 assert published_scope.json()["versionNo"] == 2
+
+                tool_id = by_key["tool_routing"]["id"]
+                tool_v1_id = by_key["tool_routing"]["activeVersionId"]
+                custom_tool_routing = "优先结合目录回答，仅在需要原文细节时调用工具。"
+                published_tool = await client.post(f"/catalog/prompts/{tool_id}/versions", json={
+                    "content": custom_tool_routing, "expectedActiveVersionId": tool_v1_id,
+                })
+                assert published_tool.status_code == 201
+                assert published_tool.json()["versionNo"] == 2
+                tool_v2_id = published_tool.json()["id"]
 
                 # 后台回滚 persona 到 v1，不切回 v2，验证降级与再次升级均保留维护者选择且不重复插版本。
                 v2_id = by_key["persona"]["activeVersionId"]
@@ -420,24 +435,33 @@ def test_three_prompt_slots_migration_hot_reload_and_fallback() -> None:
                     rolled_snapshot = await active_prompts(session)
                 assert rolled_snapshot.persona == "旧版自定义人设。"
                 assert rolled_snapshot.scope_policy == "仅回答站内主题，礼貌转场。"
+                assert rolled_snapshot.tool_routing == custom_tool_routing
 
-            # 非破坏性降级与再次升级：零数据丢失，自定义 scope_policy v2 与人工选中的 persona v1 完整保留，且不重复插版本。
-            async with engine.begin() as connection:
-                await connection.run_sync(downgrade_0017)
-                await connection.run_sync(upgrade_0017)
-            async with sessions() as session:
-                assert await active_persona(session) == "旧版自定义人设。"
-                after_roundtrip = await active_prompts(session)
-            assert after_roundtrip.persona == "旧版自定义人设。"
-            assert after_roundtrip.scope_policy == "仅回答站内主题，礼貌转场。"
-            assert "list_public_projects" in after_roundtrip.tool_routing
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://test",
-            ) as client:
-                versions_after = (await client.get(f"/catalog/prompts/{prompt_id}/versions")).json()["versions"]
-                assert [item["versionNo"] for item in versions_after] == [2, 1]
-                scope_versions = (await client.get(f"/catalog/prompts/{scope_id}/versions")).json()["versions"]
-                assert [item["versionNo"] for item in scope_versions] == [2, 1]
+            # 非破坏性降级与再次升级：分别在 downgrade 0016 后与 re-upgrade head 后断言自定义版本与激活指针零变化。
+            for step in (downgrade_0017, upgrade_0017):
+                async with engine.begin() as connection:
+                    await connection.run_sync(step)
+                async with sessions() as session:
+                    assert await active_persona(session) == "旧版自定义人设。"
+                    after_step = await active_prompts(session)
+                assert after_step.persona == "旧版自定义人设。"
+                assert after_step.scope_policy == "仅回答站内主题，礼貌转场。"
+                assert after_step.tool_routing == custom_tool_routing
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test",
+                ) as client:
+                    prompts_now = {
+                        item["promptKey"]: item
+                        for item in (await client.get("/catalog/prompts")).json()["prompts"]
+                    }
+                    assert prompts_now["tool_routing"]["activeVersionId"] == tool_v2_id
+                    versions_after = (await client.get(f"/catalog/prompts/{prompt_id}/versions")).json()["versions"]
+                    assert [item["versionNo"] for item in versions_after] == [2, 1]
+                    scope_versions = (await client.get(f"/catalog/prompts/{scope_id}/versions")).json()["versions"]
+                    assert [item["versionNo"] for item in scope_versions] == [2, 1]
+                    tool_versions = (await client.get(f"/catalog/prompts/{tool_id}/versions")).json()["versions"]
+                    assert [item["versionNo"] for item in tool_versions] == [2, 1]
+                    assert tool_versions[0]["id"] == tool_v2_id
         finally:
             await engine.dispose()
 
