@@ -1,5 +1,6 @@
 """将模型引用标记转成正文脚注，并在输出脚注前登记公开来源。"""
 
+import re
 import string
 from collections.abc import Iterable
 
@@ -10,6 +11,8 @@ MAX_MARKER = 160
 MAX_LABEL_LOOKAHEAD = 512
 ASCII_WORD = frozenset(string.ascii_letters + string.digits + "_")
 URL_END = frozenset("<>'\"") | frozenset(chr(i) for i in range(0x3000, 0x3040))
+DESTINATION_DELIMITER = re.compile(r"\\[\s\S]|[()\]]")
+DESTINATION_DISCARD_END = re.compile(r"[)\r\n]")
 
 
 def _positive_number(value: str) -> bool:
@@ -48,6 +51,7 @@ class StreamingCitations:
         self._fence_tail = False
         self._squares = 0
         self._label_at_line_start = False
+        self._label_is_image = False
         self._after_label = False
         self._destination = 0
         self._destination_quote = ""
@@ -56,6 +60,7 @@ class StreamingCitations:
         self._url = False
         self._url_prefix = ""
         self._discard_marker = False
+        self._discard_destination = False
 
     def allow(self, slugs: Iterable[str]) -> None:
         """替换为当前模型请求实际看到的目录和证据，保留已发出的脚注编号。"""
@@ -75,6 +80,14 @@ class StreamingCitations:
         index = 0
         while index < len(text):
             char = text[index]
+            if self._discard_destination:
+                boundary = DESTINATION_DISCARD_END.search(text, index)
+                if not boundary:
+                    index = len(text)
+                    break
+                self._discard_destination = False
+                index = boundary.end() if boundary[0] == ")" else boundary.start()
+                continue
             if self._discard_marker and char not in "]\r\n":
                 index += 1
                 continue
@@ -99,18 +112,17 @@ class StreamingCitations:
                 self._run_length = 1
                 self._run_at_line_start = self._line_indent <= 3
 
-            if char == "[" and not self._protected():
-                result = self._marker(text, index, eof=eof)
+            opens_label = char == "[" and not self._protected()
+            opens_destination = char == "(" and self._after_label and not self._label_is_image
+            if opens_label or opens_destination:
+                result = self._wrapped_citation(text, index, eof=eof)
+                if opens_label and result is not None and result[0] == index:
+                    result = self._marker(text, index, eof=eof)
                 if result is None:
                     break
                 end, replacement = result
                 if end > index:
                     output.append(replacement)
-                    if replacement:
-                        # 替换自身的方括号已配对，不能消费外层标签的右括号。
-                        self._previous = "]"
-                        self._line_indent = 4
-                        self._url_prefix = ""
                     index = end
                     continue
 
@@ -184,6 +196,7 @@ class StreamingCitations:
             elif char == "[":
                 if not self._squares:
                     self._label_at_line_start = at_line_start
+                    self._label_is_image = self._previous == "!"
                 self._squares += 1
             elif char == "]" and self._squares:
                 self._squares -= 1
@@ -197,19 +210,20 @@ class StreamingCitations:
             self._url_prefix = ""
         self._previous = char
 
-    def _within_link_label(self, tail: str, *, eof: bool) -> bool | None:
-        """仅当外层方括号闭合并紧跟链接语法时，保留标签里的引用原文。"""
-        depth = self._squares
+    @staticmethod
+    def _label_end(tail: str, depth: int, *, eof: bool) -> int | None:
+        """在单行限制内定位标签右括号。None 等待下一片，-1 表示放弃后瞻。"""
         ticks = 0
         index = 0
-        while index < min(len(tail), MAX_LABEL_LOOKAHEAD):
+        limit = min(len(tail), MAX_LABEL_LOOKAHEAD)
+        while index < limit:
             char = tail[index]
             index += 1
             if char in "\r\n":
-                return False
+                return -1
             if char == "`":
                 start = index - 1
-                while index < len(tail) and tail[index] == "`":
+                while index < limit and tail[index] == "`":
                     index += 1
                 run_length = index - start
                 if not ticks:
@@ -224,11 +238,111 @@ class StreamingCitations:
                 elif char == "]":
                     depth -= 1
                     if depth == 0:
-                        following = tail[index:index + 1]
-                        if following:
-                            return following in {"(", "["} or (following == ":" and self._label_at_line_start)
-                        break
-        return None if not eof and len(tail) <= MAX_LABEL_LOOKAHEAD else False
+                        return index - 1
+        return None if not eof and len(tail) <= MAX_LABEL_LOOKAHEAD else -1
+
+    def _within_link_label(self, tail: str, *, eof: bool) -> bool | None:
+        """仅当外层方括号闭合并紧跟链接语法时，保留标签里的引用原文。"""
+        end = self._label_end(tail, self._squares, eof=eof)
+        if end is None:
+            return None
+        if end < 0:
+            return False
+        following = tail[end + 1:end + 2]
+        if not following and not eof:
+            return None
+        return following in {"(", "["} or (following == ":" and self._label_at_line_start)
+
+    def _wrapped_citation(self, text: str, index: int, *, eof: bool) -> tuple[int, str] | None:
+        """只解包普通链接标签及其显式引用目标，其他链接交回原有解析。"""
+        stop = index
+        if text[index] == "[":
+            if self._previous == "!":
+                return index, ""
+            label_tail = text[index + 1:index + MAX_LABEL_LOOKAHEAD + 2]
+            label_end = self._label_end(label_tail, 1, eof=eof)
+            if label_end is None:
+                return None
+            if label_end < 0:
+                return index, ""
+            stop = index + 2 + label_end
+            if stop == len(text) and not eof:
+                return None
+            if text[stop:stop + 1] != "(":
+                return index, ""
+
+        destination = self._citation_destination(text, stop + 1, eof=eof)
+        if destination is None:
+            return None
+        end, payload = destination
+        if end == stop + 1:
+            return index, ""
+        if self._squares:
+            within_link = self._within_link_label(text[end:end + MAX_LABEL_LOOKAHEAD + 1], eof=eof)
+            if within_link is None:
+                return None
+            if within_link:
+                return index, ""
+
+        slug = payload if payload in self._allowed else None
+        if slug is not None and end == len(text) and not eof:
+            # 下一字符可能把编号变成链接目标或引用定义的一部分。
+            return None
+
+        # 标签超过后瞻上限时已按字面发送。此时只净化剩余目标并用空格隔开脚注。
+        label = self._consume(text[index + 1:stop - 1], eof=True) if stop > index else ""
+        self._after_label = False
+        self._discard_destination = payload is None
+        if slug is None:
+            return end, label
+        if self._run_length:
+            self._finish_code_delimiter()
+        # 脚注紧贴右括号会变为 Markdown 引用式链接，紧贴 ASCII 单词会变为数组下标。
+        space = self._previous == "]" or self._url
+        self._url = False
+        suffix = " " if text[end:end + 1] in {"(", ":"} else ""
+        return end, label + self._footnote(slug, space=space) + suffix
+
+    @staticmethod
+    def _citation_destination(text: str, start: int, *, eof: bool) -> tuple[int, str | None] | None:
+        """目标前缀不匹配时立即放行，已确认的畸形协议在固定窗口内剥离。"""
+        window = text[start:start + MAX_LABEL_LOOKAHEAD]
+        oversized = len(window) == MAX_LABEL_LOOKAHEAD
+        can_wait = not oversized and not eof
+        target = window.lstrip()
+        angle = target.startswith("<")
+        if angle:
+            target = target[1:].lstrip()
+        if not target.startswith(CITE_PREFIX):
+            return None if can_wait and CITE_PREFIX.startswith(target) else (start, "")
+
+        target_start = start + len(window) - len(target)
+        depth = 0
+        for delimiter in DESTINATION_DELIMITER.finditer(target, len(CITE_PREFIX)):
+            stop = target_start + delimiter.end()
+            if delimiter[0] == "(":
+                depth += 1
+            elif delimiter[0] == ")":
+                if not depth:
+                    return stop, ""
+                depth -= 1
+            elif delimiter[0] == "]" and not depth:
+                rest = target[delimiter.end():]
+                suffix = rest.lstrip("]").lstrip()
+                closed_angle = suffix.startswith(">")
+                if angle and closed_angle:
+                    suffix = suffix[1:].lstrip()
+                if suffix.startswith(")"):
+                    balanced = angle == closed_angle and not rest.startswith("]")
+                    payload = target[len(CITE_PREFIX):delimiter.start()] if balanced else ""
+                    return start + len(window) - len(suffix) + 1, payload
+                if suffix:
+                    return start, ""
+                break
+        if can_wait:
+            return None
+        # 超长目标已不是合法 slug，丢弃剩余目标时只扫描分隔符，不再累积缓冲。
+        return start + len(window), None if oversized else ""
 
     def _marker(self, text: str, index: int, *, eof: bool) -> tuple[int, str] | None:
         """返回消费终点和替换文案。终点等于起点表示普通方括号。"""
@@ -279,9 +393,15 @@ class StreamingCitations:
                 return index, ""
         if not allowed_slug:
             return stop, ""
+        return stop, self._footnote(payload)
+
+    def _footnote(self, payload: str, *, space: bool = False) -> str:
         if payload not in self._numbers:
             self.sources.append(payload)
             self._numbers[payload] = len(self.sources)
-        # 前端保留 ASCII 标识符紧邻的数字下标。显式引用插入空格以保留脚注语义。
-        spacer = " " if self._previous in ASCII_WORD else ""
-        return stop, f"{spacer}[{self._numbers[payload]}]"
+        spacer = " " if space or self._previous in ASCII_WORD else ""
+        # 替换自身的方括号已配对，不能消费外层标签的右括号。
+        self._previous = "]"
+        self._line_indent = 4
+        self._url_prefix = ""
+        return f"{spacer}[{self._numbers[payload]}]"

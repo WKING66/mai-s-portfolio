@@ -1,3 +1,5 @@
+import random
+
 import pytest
 
 from app.workflow.chat_graph import HistoryEntry, align_citations, bounded_history
@@ -72,17 +74,157 @@ def test_citation_boundaries_match_across_chunks(raw: str, expected: str, source
 def test_unclosed_label_stops_buffering_at_lookahead_limit() -> None:
     citations = StreamingCitations(["long-slug"])
     padding = "长" * MAX_LABEL_LOOKAHEAD
-    assert citations.feed("[前缀 [cite:long-slug]") == "[前缀 "
-    assert citations.feed(padding) == ""
+    assert citations.feed("[前缀 [cite:long-slug]") == ""
+    assert citations.feed(padding) == "[前缀 "
     assert citations.feed("文") == "[1]" + padding + "文"
     assert citations.sources == ["long-slug"]
     assert citations.flush() == ""
 
 
+WRAPPED_SLUGS = ["datastruct", "rate-limiter-token-bucket-math", "long-slug", "other"]
+WRAPPED_CASES = [
+    (
+        "站里有一篇专升本时期的[数据结构与算法]([cite:datastruct])笔记",
+        "站里有一篇专升本时期的数据结构与算法[1]笔记",
+        ["datastruct"],
+    ),
+    (
+        (
+            "- [从令牌桶到滑动窗口：高并发网关限流算法的数学模型与 Redis Lua 实现]"
+            "([cite:rate-limiter-token-bucket-math]) —— 五种限流算法的对比与 Redis Lua 原子实现"
+        ),
+        (
+            "- 从令牌桶到滑动窗口：高并发网关限流算法的数学模型与 Redis Lua 实现[1]"
+            " —— 五种限流算法的对比与 Redis Lua 原子实现"
+        ),
+        ["rate-limiter-token-bucket-math"],
+    ),
+    ("[《标题》]([cite:datastruct])", "《标题》[1]", ["datastruct"]),
+    ("[Redis]([cite:long-slug])", "Redis [1]", ["long-slug"]),
+    ("[foo [bar]]([cite:datastruct])", "foo [bar] [1]", ["datastruct"]),
+    ("[**《标题》**]([cite:datastruct])", "**《标题》**[1]", ["datastruct"]),
+    ("[]([cite:datastruct])", "[1]", ["datastruct"]),
+    ("Redis[]([cite:datastruct])", "Redis [1]", ["datastruct"]),
+    ("][]([cite:datastruct])", "] [1]", ["datastruct"]),
+    ("[标题]([cite:fake])", "标题", []),
+    ("[]([cite:fake])", "", []),
+    ("[ \t]([cite:fake])", " \t", []),
+    ("[标题]([cite:bad\n])。", "标题。", []),
+    ("[标题]([cite:bad)。", "标题。", []),
+    ("[标题]([cite:bad(paren)])。", "标题。", []),
+    ("[标题]([cite:bad]])。", "标题。", []),
+    ("[标题]([cite:bad", "标题", []),
+    ("[标题]( \t[cite:long-slug]  )", "标题[1]", ["long-slug"]),
+    ("[标题]( \t< [cite:long-slug] >  )", "标题[1]", ["long-slug"]),
+    ("[标题](<[cite:long-slug])", "标题", []),
+    ("[`[cite:other] [99]`]([cite:long-slug])", "`[cite:other] [99]`[1]", ["long-slug"]),
+    (r"[标签 \[cite:other\] \]]([cite:long-slug])", r"标签 \[cite:other\] \] [1]", ["long-slug"]),
+    ("[标签 [cite:other] [99]]([cite:long-slug])", "标签 [1] [2]", ["other", "long-slug"]),
+    ("[[cite:other]]([cite:long-slug])", "[1] [2]", ["other", "long-slug"]),
+    ("[[cite:other]]([cite:other])", "[1] [1]", ["other"]),
+    ("[[cite:fake] [99]]([cite:other])", " [1]", ["other"]),
+    ("[标签 [cite:other]]([cite:fake])", "标签 [1]", ["other"]),
+    ("[标签[path]]([cite:long-slug])[cite:other]", "标签[path] [1][2]", ["long-slug", "other"]),
+    ("[外层 [标题]([cite:other])]", "[外层 标题[1]]", ["other"]),
+    ("[标题]([cite:other])(推荐)", "标题[1] (推荐)", ["other"]),
+    ("[标题]([cite:other]): 推荐", "标题[1] : 推荐", ["other"]),
+    ("[https://example.com/]([cite:other])", "https://example.com/ [1]", ["other"]),
+    ("[标题](https://example.com)", "[标题](https://example.com)", []),
+    ("[doc](readme)", "[doc](readme)", []),
+    ("[doc]([cite:other]/readme)", "[doc]([cite:other]/readme)", []),
+    ('[doc]([cite:other] "title")', '[doc]([cite:other] "title")', []),
+    ("![alt](url) ![alt]([cite:long-slug])", "![alt](url) ![alt]([cite:long-slug])", []),
+    ("`[标题]([cite:other])`", "`[标题]([cite:other])`", []),
+    ("```md\n[标题]([cite:other])\n```", "```md\n[标题]([cite:other])\n```", []),
+    ("[ref]: [标题]([cite:other])", "[ref]: [标题]([cite:other])", []),
+    ("https://example.com/[标题]([cite:other])", "https://example.com/[标题]([cite:other])", []),
+]
+
+
+def render_wrapped_chunks(chunks: list[str], *, interrupted: bool = False) -> tuple[str, list[str]]:
+    citations = StreamingCitations(WRAPPED_SLUGS)
+    body = "".join(citations.feed(chunk) for chunk in chunks) + citations.flush(interrupted=interrupted)
+    return body, citations.sources
+
+
+@pytest.mark.parametrize(("raw", "expected", "sources"), WRAPPED_CASES)
+def test_markdown_wrapped_citation(raw: str, expected: str, sources: list[str]) -> None:
+    chunkings = [[raw[:index], raw[index:]] for index in range(len(raw) + 1)]
+    chunkings.extend([raw[index:index + step] for index in range(0, len(raw), step)] for step in (1, 2, 3, 5, 13))
+    for chunks in chunkings:
+        result = render_wrapped_chunks(chunks)
+        assert result == (expected, sources), chunks
+        aligned = align_citations(*result)
+        assert aligned == result, chunks
+        assert align_citations(*aligned) == aligned, chunks
+
+
+def test_random_wrapped_citation_chunks() -> None:
+    rng = random.Random(152)
+    for _ in range(300):
+        raw = "\n".join(rng.choice(WRAPPED_CASES)[0] for _ in range(rng.randint(1, 8)))
+        expected = render_wrapped_chunks([raw])
+        boundaries = sorted(rng.sample(range(1, len(raw)), rng.randrange(len(raw))))
+        chunks = [raw[left:right] for left, right in zip([0, *boundaries], [*boundaries, len(raw)])]
+        assert render_wrapped_chunks(chunks) == expected, chunks
+        assert align_citations(*expected) == expected, chunks
+
+
+@pytest.mark.parametrize("target", ["(", "([ci", "([cite:", "( <[cite:long", "([cite:long-slug]", "( <[cite:other]>  "])
+def test_interrupted_markdown_wrapped_citation_keeps_only_emitted_body(target: str) -> None:
+    raw = "正文[cite:datastruct]。推荐[标题]" + target
+    for chunks in ([raw], list(raw), *([raw[:index], raw[index:]] for index in range(len(raw)))):
+        assert render_wrapped_chunks(chunks, interrupted=True) == ("正文[1]。推荐", ["datastruct"]), chunks
+
+
+def test_oversized_wrapped_destination_is_discarded_without_buffering_its_tail() -> None:
+    citations = StreamingCitations(WRAPPED_SLUGS)
+    assert citations.feed("[标题]([cite:" + "长" * MAX_LABEL_LOOKAHEAD) == "标题"
+    assert citations.feed("长" * MAX_LABEL_LOOKAHEAD) == ""
+    assert citations.feed("])后文[cite:other]。") == "后文[1]。"
+    assert citations.flush() == ""
+    assert citations.sources == ["other"]
+
+
+@pytest.mark.parametrize(("prefix", "expected", "sources"), [
+    ("", " [1]", ["other"]),
+    ("!", "([cite:other])", []),
+])
+def test_wrapped_destination_with_already_emitted_long_label(
+    prefix: str, expected: str, sources: list[str],
+) -> None:
+    label = prefix + "[" + "长" * (MAX_LABEL_LOOKAHEAD + 1) + "]"
+    raw = label + "([cite:other])"
+    chunkings = [[raw[:index], raw[index:]] for index in range(len(raw) + 1)]
+    chunkings.extend([raw[index:index + step] for index in range(0, len(raw), step)] for step in (1, 2, 5, 13))
+    for chunks in chunkings:
+        result = render_wrapped_chunks(chunks)
+        assert result == (label + expected, sources)
+        assert align_citations(*result) == result
+
+    if not prefix:
+        assert render_wrapped_chunks([label, "([cite:ot"], interrupted=True) == (label, [])
+
+
+@pytest.mark.parametrize(("parts", "output"), [
+    (("正文", "[标题]", "。"), ("正文", "", "[标题]。")),
+    (("正文", "[未闭合", "\n后文"), ("正文", "", "[未闭合\n后文")),
+    (("正文", "[标题]( <[ci", "blem>"), ("正文", "", "[标题]( <[ciblem>")),
+    (("正文", "[标题](https", "://example.com)"), ("正文", "[标题](https", "://example.com)")),
+    (("正文", "[Redis]([cite:other])", "。"), ("正文", "", "Redis [1]。")),
+])
+def test_wrapped_citation_lookahead_releases_text_as_soon_as_determined(
+    parts: tuple[str, ...], output: tuple[str, ...],
+) -> None:
+    citations = StreamingCitations(WRAPPED_SLUGS)
+    assert tuple(citations.feed(part) for part in parts) == output
+    assert citations.flush() == ""
+
+
 def test_footnotes_are_emitted_in_order_without_waiting_for_eof() -> None:
     citations = StreamingCitations(["first-post", "second-post"])
-    assert citations.feed("普通 [推") == "普通 [推"
-    assert citations.feed("荐]。") == "荐]。"
+    assert citations.feed("普通 [推") == "普通 "
+    assert citations.feed("荐]。") == "[推荐]。"
     for char in "[cite:second-post]":
         assert citations.feed(char) == ""
         assert citations.sources == []
