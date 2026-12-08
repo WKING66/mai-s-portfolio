@@ -23,7 +23,7 @@ export const DOCUMENT_RESOURCE_STATUS_LABELS = {
 export const BLOG_INPUT_LIMITS = {
   title: 200,
   slug: 160,
-  summary: 2000,
+  summary: 60,
 } as const
 
 /** 给浏览器时间接管下载，再释放临时地址；不是 OSS 签名有效期。 */

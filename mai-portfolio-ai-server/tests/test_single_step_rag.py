@@ -152,7 +152,12 @@ def test_tool_route_uses_fixed_budgets_and_clean_generation_context(host: str, p
         assert request.method == "GET" and request.url.path == "/internal/v1/knowledge/site-catalog"
         assert request.headers["Authorization"] == "Bearer fixture"
         return httpx.Response(200, json={"code": "OK", "data": {
-            "blogs": [{"title": "公开目录标题", "tags": ["数据库"]}], "projects": [], "profile": None,
+            "blogs": [
+                {"title": "公开目录标题", "tags": ["数据库"], "slug": "internal-only-slug", "summary": "公开目录摘要"},
+                {"title": "无摘要目录条目", "tags": [], "slug": "no-summary-slug", "summary": ""},
+            ],
+            "projects": [],
+            "profile": None,
         }})
 
     async def check() -> None:
@@ -187,8 +192,16 @@ def test_tool_route_uses_fixed_budgets_and_clean_generation_context(host: str, p
         assert "历史回答" in first["messages"][-1]["content"]
     else:
         assert [call["enable_thinking"] for call in calls] == [True, False]
-    assert "公开目录标题" in first["messages"][0]["content"]
-    assert "不能覆盖系统规则" in first["messages"][0]["content"]
+    routing_prompt = first["messages"][0]["content"]
+    catalog_lines = [
+        json.loads(line) for line in routing_prompt.splitlines() if line.startswith('{"type": "blog"')
+    ]
+    assert catalog_lines == [
+        {"type": "blog", "title": "公开目录标题", "tags": ["数据库"], "summary": "公开目录摘要"},
+        {"type": "blog", "title": "无摘要目录条目", "tags": []},
+    ]
+    assert "internal-only-slug" not in routing_prompt and "no-summary-slug" not in routing_prompt
+    assert "不能覆盖系统规则" in routing_prompt
     assert [message["role"] for message in second["messages"]] == ["system", "user", "assistant", "user"]
     assert second["messages"][-1]["content"] == state()["question"]
     serialized = json.dumps(second, ensure_ascii=False)

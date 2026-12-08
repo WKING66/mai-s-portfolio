@@ -18,7 +18,7 @@ import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
 
 /**
- * 公开站点内容目录快照：只含公开且允许索引的标题级信息，供问答侧稳定复用。
+ * 公开站点内容目录快照：汇总公开内容的标题、标签与摘要，博客限定为公开且允许索引的正式内容。
  * 公开内容写入提交后立即使进程内快照失效，直接改库的数据变更由 TTL 刷新。
  */
 @Service
@@ -35,7 +35,13 @@ public class PublicSiteCatalogSnapshot {
             String title,
 
             @Schema(description = "正式正文标签名称，按名称排序")
-            List<String> tags) {}
+            List<String> tags,
+
+            @Schema(description = "文章路由标识，供 AI 服务内部使用")
+            String slug,
+
+            @Schema(description = "正式正文摘要，无有效摘要或预算不足时为空字符串")
+            String summary) {}
 
     @Schema(description = "公开项目目录条目，只含标题与摘要")
     public record ProjectEntry(
@@ -67,7 +73,7 @@ public class PublicSiteCatalogSnapshot {
             @Schema(description = "站长公开资料摘要")
             Profile profile) {}
 
-    /** 缓存只保存公开标题级信息，不含正文、草稿、私有文章或后台字段。 */
+    /** 缓存只保存公开目录信息，不含正文、草稿、私有文章或后台字段。 */
     private record CachedCatalog(
             Catalog catalog,
 
@@ -91,7 +97,7 @@ public class PublicSiteCatalogSnapshot {
     /**
      * 读取当前公开内容目录，命中未过期快照时直接返回同一份不可变结构。
      *
-     * @return 标题级公开目录，顺序稳定
+     * @return 顺序稳定的公开目录，例如带标题、标签和摘要的博客条目
      */
     public synchronized Catalog catalog() {
         Instant now = Instant.now();
@@ -105,9 +111,10 @@ public class PublicSiteCatalogSnapshot {
         return catalog;
     }
 
-    /** 按正式标题聚合标签，预算不足时保留已经加入的完整条目。 */
+    /** 按文档聚合标签，先为所有入选博客分配标题和标签预算，再用剩余预算纳入完整摘要。 */
     private List<BlogEntry> blogs(TextBudget budget) {
         Map<Long, BlogEntry> entries = new LinkedHashMap<>();
+        // 1. 优先分配标题和标签预算，路由标识只用于内部定位。
         for (KnowledgeCatalogRow row : knowledgeCatalogMapper.blogEntries(ContentStage.PUBLISHED.code())) {
             BlogEntry existing = entries.get(row.documentId());
             if (existing == null) {
@@ -115,16 +122,23 @@ public class PublicSiteCatalogSnapshot {
                 if (entries.size() == BLOG_LIMIT || !budget.include(title)) {
                     break;
                 }
-                entries.put(row.documentId(), new BlogEntry(title, new ArrayList<>()));
-                existing = entries.get(row.documentId());
+                existing = new BlogEntry(title, new ArrayList<>(), row.slug(), row.summary());
+                entries.put(row.documentId(), existing);
             }
             if (row.tag() != null && existing.tags().size() < BLOG_TAG_LIMIT && budget.include(row.tag())) {
                 existing.tags().add(row.tag());
             }
         }
-        return entries.values().stream()
-                .map(entry -> new BlogEntry(entry.title(), List.copyOf(entry.tags())))
-                .toList();
+        // 2. 依次尝试纳入完整摘要。跳过装不下的摘要后，后续条目仍可使用剩余预算。
+        List<BlogEntry> blogs = new ArrayList<>(entries.size());
+        for (BlogEntry entry : entries.values()) {
+            String summary = entry.summary();
+            if (summary == null || summary.trim().isEmpty() || !budget.include(summary)) {
+                summary = "";
+            }
+            blogs.add(new BlogEntry(entry.title(), List.copyOf(entry.tags()), entry.slug(), summary));
+        }
+        return List.copyOf(blogs);
     }
 
     /** 项目摘要复用公开列表投影，并使用资料和博客用剩的预算。 */
@@ -155,7 +169,7 @@ public class PublicSiteCatalogSnapshot {
         return new Profile(displayName, headline, List.copyOf(techStack));
     }
 
-    /** 单次目录加载的文本预算。同一个条目的字段一起扣除，避免输出不完整的目录条目。 */
+    /** 单次目录加载的文本预算。每次只扣除完整纳入的字段。 */
     private static final class TextBudget {
         private int remaining = TEXT_BUDGET;
 

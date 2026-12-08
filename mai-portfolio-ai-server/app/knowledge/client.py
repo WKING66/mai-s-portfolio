@@ -109,6 +109,8 @@ class _KnowledgeResponse(BaseModel):
 class CatalogBlog(WireModel):
     title: str
     tags: list[str]
+    slug: str = ""
+    summary: str = ""
 
 
 class CatalogProject(WireModel):
@@ -123,7 +125,7 @@ class CatalogProfile(WireModel):
 
 
 class SiteCatalog(WireModel):
-    """仅允许 Java 公开目录契约定义的标题、标签和摘要进入上下文。"""
+    """Java 的公开目录契约，含供 AI 服务内部使用的博客路由标识。"""
 
     blogs: list[CatalogBlog]
     projects: list[CatalogProject]

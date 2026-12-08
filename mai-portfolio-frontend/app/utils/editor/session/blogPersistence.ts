@@ -211,11 +211,11 @@ export function createBlogPersistence(
         if (issue) {
           throw new Error(issue)
         }
-        if (
-          properties.title.length > BLOG_INPUT_LIMITS.title ||
-          properties.summary.length > BLOG_INPUT_LIMITS.summary
-        ) {
-          throw new Error('标题或摘要超出长度限制，请修改后保存。')
+        if (properties.title.length > BLOG_INPUT_LIMITS.title) {
+          throw new Error(`标题最多 ${BLOG_INPUT_LIMITS.title} 字。`)
+        }
+        if (properties.summary.length > BLOG_INPUT_LIMITS.summary) {
+          throw new Error(`摘要最多 ${BLOG_INPUT_LIMITS.summary} 字。`)
         }
         const payloadProperties = { ...properties, ...knowledge }
         const fingerprint = JSON.stringify(['properties', payloadProperties])

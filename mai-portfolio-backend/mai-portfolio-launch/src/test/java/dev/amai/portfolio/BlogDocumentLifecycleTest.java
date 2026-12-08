@@ -923,6 +923,8 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                 .extracting(row -> row.required("title").stringValue())
                 .containsExactly("Catalog Public");
         assertThat(catalog.at("/blogs/0/tags").isArray()).isTrue();
+        assertThat(catalog.at("/blogs/0/slug").stringValue()).isEqualTo("catalog-public");
+        assertThat(catalog.at("/blogs/0/summary").stringValue()).isEqualTo("summary");
         assertThat(catalog.at("/profile/displayName").stringValue()).isEqualTo("公开站长");
         assertThat(catalog.at("/projects").isArray()).isTrue();
         assertThat(body).asString(StandardCharsets.UTF_8).doesNotContain("Catalog Link Only", "Catalog Private",

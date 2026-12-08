@@ -167,7 +167,11 @@ def catalog_prompt(catalog: SiteCatalog | None) -> str:
         )
         for kind, entries in sections:
             for entry in entries:
-                record = json.dumps({"type": kind, **entry.model_dump()}, ensure_ascii=False)
+                if kind == "blog":
+                    fields = entry.model_dump(exclude={"slug"}, exclude_defaults=True)
+                else:
+                    fields = entry.model_dump()
+                record = json.dumps({"type": kind, **fields}, ensure_ascii=False)
                 cost = len(record.encode("utf-8")) + 1
                 if cost <= remaining:
                     records.append(record)

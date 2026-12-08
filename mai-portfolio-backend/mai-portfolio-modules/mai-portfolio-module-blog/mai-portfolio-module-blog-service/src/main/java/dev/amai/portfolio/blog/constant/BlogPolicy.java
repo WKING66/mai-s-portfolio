@@ -8,7 +8,7 @@ public final class BlogPolicy {
     public static final int VISITOR_DOWNLOAD_DISABLED = 0, VISITOR_DOWNLOAD_ENABLED = 1;
 
     public static final int MAX_TITLE_LENGTH = 200,
-            MAX_SUMMARY_LENGTH = 2000,
+            MAX_SUMMARY_LENGTH = 60,
             MAX_SLUG_LENGTH = 160;
 
     public static final int MAX_TAGS = 100;
