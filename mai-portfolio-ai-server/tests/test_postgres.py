@@ -116,21 +116,23 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
         )
         request_id = uuid4()
         no_citations = exit_path.endswith("no-citations")
-        first = "首 `items[2]`" if no_citations else "首😀 [2]"
+        first = "首 `items[2]`" if no_citations else "首😀 [1]。"
+        first_from_model = first if no_citations else "首😀 [cite:a-second]。"
+        threshold = "a" if no_citations else "a 后文[2]。"
         partial = "你" * 85  # 255 字节，追加一个 ASCII 字节时触发阈值。
 
         async def chunks() -> AsyncGenerator[str]:
             yield ""
-            yield first
+            yield first_from_model
             reached_first.set()
             await release_first.wait()
             yield partial
             reached_partial.set()
             await release_partial.wait()
-            yield "a"
+            yield "a" if no_citations else "a 后文[cite:z-first]。"
             reached_threshold.set()
             await release_threshold.wait()
-            yield "尾"
+            yield "尾[cite:truncated"
             reached_tail.set()
             await release_tail.wait()
             if exit_path.startswith("failure"):
@@ -159,7 +161,8 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                         await reached_first.wait()
                         active_snapshot = await service.get(execution_id)
                         assert active_snapshot.text == first
-                        assert active_snapshot.sources == ["z-first", "a-second"]
+                        active_sources = [] if no_citations else ["a-second"]
+                        assert active_snapshot.sources == active_sources
                         assert active_snapshot.public_progress == Progress.stage("tool")
                         if exit_path == "complete":
                             async with aclosing(service.events(snapshot)) as events:
@@ -170,14 +173,14 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                                     assert progress.kind == kind
                                 event, payload = await anext(events)
                                 assert event == "sources"
-                                assert payload.model_dump() == {"sources": ["z-first", "a-second"]}
+                                assert payload.model_dump() == {"sources": active_sources}
                                 event, payload = await anext(events)
                                 assert event == "delta"
                                 assert payload.model_dump() == {"offset": 0, "text": first}
                             async with aclosing(service.events(active_snapshot)) as events:
                                 event, payload = await anext(events)
                                 assert event == "snapshot"
-                                assert payload.model_dump()["sources"] == ["z-first", "a-second"]
+                                assert payload.model_dump()["sources"] == active_sources
                         async with sessions() as session:
                             active = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
                             assert active.is_body_committed is True
@@ -193,14 +196,16 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             async with aclosing(service.events(active_snapshot)) as subscriber:
                                 assert (await anext(subscriber))[0] == "snapshot"
                                 kind, delta = await anext(subscriber)
-                                assert kind == "delta" and delta.offset == 7 and delta.text == partial
+                                assert kind == "delta" and delta.offset == 8 and delta.text == partial
                             assert not reached_threshold.is_set()
                         else:
                             assert (await service.get(execution_id)).text == first
                         release_partial.set()
                         await reached_threshold.wait()
                         if exit_path != "deadline":
-                            assert (await service.get(execution_id)).text == first + partial + "a"
+                            threshold_snapshot = await service.get(execution_id)
+                            assert threshold_snapshot.text == first + partial + threshold
+                            assert threshold_snapshot.sources == ([] if no_citations else ["a-second", "z-first"])
                         release_threshold.set()
                         await reached_tail.wait()
                         if exit_path.startswith("stop"):
@@ -218,16 +223,16 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             release_tail.set()
                             await service.tasks[execution_id]
                         terminal = await service.get(execution_id)
-                        if no_citations:
-                            assert chat.final_text is None
-                            assert terminal.text == first + partial + "a尾"
-                            assert terminal.sources == []
-                        else:
-                            assert terminal.text == "首😀 [1]" + partial + "a尾"
-                            assert terminal.sources == ["a-second"]
-                        assert [event async for event in service.events(active_snapshot)] == [
-                            ("snapshot", active_snapshot), ("terminal", terminal),
+                        assert chat.final_text is None
+                        assert terminal.text == first + partial + threshold + "尾"
+                        assert terminal.sources == ([] if no_citations else ["a-second", "z-first"])
+                        observed = [event async for event in service.events(active_snapshot)]
+                        assert observed[0] == ("snapshot", active_snapshot)
+                        assert observed[-1] == ("terminal", terminal)
+                        assert [kind for kind, _ in observed] == [
+                            "snapshot", *([] if no_citations else ["sources"]), "delta", "terminal",
                         ]
+                        assert observed[-2][1].text == partial + threshold + "尾"
                         if exit_path.startswith("failure"):
                             assert terminal.status == "failed"
                             assert terminal.error is not None
@@ -424,7 +429,7 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             return chat_sse(*search_frames('{"query":"正文"}'), usage=(2, 3))
         generating.set()
         await release.wait()
-        return chat_sse(({"role": "assistant", "content": "回答 [2]"}, "stop"), usage=(5, 2))
+        return chat_sse(({"role": "assistant", "content": "回答 [cite:a-second]"}, "stop"), usage=(5, 2))
 
     monkeypatch.setattr(
         "app.main.provider_http_client",
@@ -607,7 +612,8 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_stripped_empty_answer_settles_as_failed_empty_body_and_updates_sse() -> None:
+@pytest.mark.parametrize("discarded", ["[1]", " [cite:fake] [1]", "[cite:incomplete"])
+def test_stripped_empty_answer_settles_as_failed_empty_body_and_updates_sse(discarded: str) -> None:
     """模型仅输出无来源越界编号 [1] 剥离后为空正文时，不落库为 COMPLETED 空答复，而是按 EMPTY_BODY 失败并推送终态。"""
     assert TEST_DATABASE
     database_url = TEST_DATABASE
@@ -617,7 +623,7 @@ def test_stripped_empty_answer_settles_as_failed_empty_body_and_updates_sse() ->
         sessions = Sessions(engine, class_=AsyncSession)
         request_id = uuid4()
         try:
-            provider = httpx.MockTransport(lambda _: chat_sse(({"content": "[1]"}, "stop")))
+            provider = httpx.MockTransport(lambda _: chat_sse(({"content": discarded}, "stop")))
             async with httpx.AsyncClient(transport=provider) as http:
                 candidate = Candidate(1, 0, 0, "fixture", "https://example.test/v1", SecretStr("fixture"), {})
                 chat = ConfiguredChat(ModelRouting(http), [candidate])

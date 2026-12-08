@@ -87,8 +87,6 @@ def test_on_demand_mcp_tools_use_streamable_http_and_spring_ai_arguments() -> No
 
 
 def test_mcp_tool_trims_to_prompt_bytes_and_degrades_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(portfolio_mcp, "MCP_TIMEOUT", 0.05)
-
     async def check() -> None:
         server = FastMCP(
             "portfolio-budget", stateless_http=True, json_response=True,
@@ -115,6 +113,7 @@ def test_mcp_tool_trims_to_prompt_bytes_and_degrades_on_timeout(monkeypatch: pyt
             assert 0 < len(trimmed.records) < 10
             assert sum(len(item.encode("utf-8")) + 1 for item in trimmed.records) <= portfolio_mcp.PROMPT_BYTES
 
+            monkeypatch.setattr(portfolio_mcp, "MCP_TIMEOUT", 0.05)
             timed_out = await portfolio.list_public_projects("slow")
             assert timed_out == PortfolioToolResult("unavailable")
 
