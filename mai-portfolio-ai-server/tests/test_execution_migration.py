@@ -5,10 +5,83 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from psycopg import Connection, sql
 from psycopg.errors import CheckViolation
 
+from app.service.prompt_catalog import DEFAULT_TOOL_ROUTING
+
 TEST_DATABASE = os.getenv("AI_TEST_DATABASE_URL")
+
+
+@pytest.mark.skipif(not TEST_DATABASE, reason="Requires isolated PostgreSQL.")
+@pytest.mark.parametrize("custom_legacy", [None, "优先使用目录。推荐编号 [k]。"])
+def test_cite_slug_migration_keeps_prompt_versions_and_activates_once(
+    custom_legacy: str | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert TEST_DATABASE
+    schema = f"cite_slug_migration_{uuid4().hex}"
+    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE)
+    monkeypatch.setenv("AI_DB_SCHEMA", schema)
+    monkeypatch.setenv("AI_SERVER_TOKEN", "migration-test-only-aaaaaaaaaaaaaaaa")
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    config.set_main_option("path_separator", "os")
+
+    with Connection.connect(TEST_DATABASE, autocommit=True) as connection:
+        connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        try:
+            command.upgrade(config, "0017")
+            prompt_id = connection.execute(
+                "SELECT id FROM prompt_config WHERE prompt_key = 'tool_routing'"
+            ).fetchone()[0]
+
+            def publish(content: str) -> int:
+                version_id = connection.execute("""
+                    INSERT INTO prompt_version (prompt_config_id, version_no, content, created_at)
+                    SELECT %s, max(version_no) + 1, %s, now() FROM prompt_version
+                    WHERE prompt_config_id = %s RETURNING id
+                """, (prompt_id, content, prompt_id)).fetchone()[0]
+                connection.execute(
+                    "UPDATE prompt_config SET active_version_id = %s WHERE id = %s",
+                    (version_id, prompt_id),
+                )
+                return version_id
+
+            def versions() -> list[tuple]:
+                return connection.execute("""
+                    SELECT version.id, version.version_no, version.content, version.id = config.active_version_id
+                    FROM prompt_version AS version JOIN prompt_config AS config ON config.id = version.prompt_config_id
+                    WHERE config.id = %s ORDER BY version.version_no
+                """, (prompt_id,)).fetchall()
+
+            if custom_legacy:
+                publish(custom_legacy)
+            before = versions()
+            command.upgrade(config, "0018")
+            migrated = versions()
+            assert [row[:3] for row in migrated[:-1]] == [row[:3] for row in before]
+            assert migrated[-1][1] == before[-1][1] + 1
+            assert [row[-1] for row in migrated] == [False] * len(before) + [True]
+            if custom_legacy:
+                assert migrated[-1][2].startswith("优先使用目录。推荐标记 [cite:slug]。\n")
+            else:
+                assert migrated[-1][2] == DEFAULT_TOOL_ROUTING
+
+            command.downgrade(config, "0017")
+            assert versions() == migrated
+            command.upgrade(config, "0018")
+            assert versions() == migrated
+
+            maintained = "维护者新策略。使用相应的 [cite:slug] 标记。"
+            new_version = publish(maintained)
+            custom = versions()
+            command.downgrade(config, "0017")
+            command.upgrade(config, "0018")
+            assert versions() == custom
+            assert custom[-1] == (new_version, migrated[-1][1] + 1, maintained, True)
+        finally:
+            connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
 
 
 @pytest.mark.skipif(not TEST_DATABASE, reason="Requires isolated PostgreSQL.")
@@ -124,7 +197,7 @@ def test_execution_lease_migration_from_empty_or_0013(prior_revision: str | None
                            (%s, 'fixture', 2, '终态', 5, 4, 1, 1, now(), true, '[]')
                 """, (uuid4(), uuid4()))
             upgrade("head")
-            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0017",)
+            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0018",)
             prompt_keys = connection.execute(
                 "SELECT prompt_key FROM prompt_config WHERE active_version_id IS NOT NULL ORDER BY prompt_key"
             ).fetchall()

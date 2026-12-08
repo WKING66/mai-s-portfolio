@@ -1005,7 +1005,8 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             chat_candidate = replace(CANDIDATE, model_id=10, model_key="chat", config={})
             from app.workflow.chat_graph import HistoryEntry
 
-            async def run(question: str, expected_sources: list[str], reply: str = "回答") -> None:
+            async def run(question: str, expected_sources: list[str], reply: str = "回答", *,
+                          expected_text: str | None = None) -> None:
                 nonlocal answer
                 answer = reply
                 configured = ConfiguredChat(routing, [chat_candidate], knowledge=rag)
@@ -1013,16 +1014,16 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                     execution_id=2, request_id=request_id, question=question, persona="",
                     history=[HistoryEntry(role="assistant", text="旧消息中的来源卡")],
                 )
-                assert [piece async for piece in configured.stream(state)] == [reply]
+                assert "".join([piece async for piece in configured.stream(state)]) == (expected_text or reply)
                 assert configured.sources == expected_sources
 
-            await run("站内项目的数据库设计", ["verified-slug"], "回答 [1]")
+            await run("站内项目的数据库设计", ["verified-slug"], "回答 [cite:verified-slug]", expected_text="回答 [1]")
             assert events == ["catalog", "route", "embed", "validate", "validate", "generate"]
             assert "目录条目" in system_prompts[-2] and system_prompts[-2] == system_prompts[-1]
             assert "博客正文检索（search_knowledge）：found" in user_prompts[-1]
-            assert all(value in user_prompts[-1] for value in ("verified-body", "确认标题", '"citation": "[1]"'))
+            assert all(value in user_prompts[-1] for value in ("verified-body", "确认标题", '"citation": "[cite:verified-slug]"'))
             assert "verified-body" not in system_prompts[-1]
-            assert "verified-slug" not in user_prompts[-1] and "verified-slug" not in system_prompts[-1]
+            assert "verified-slug" not in system_prompts[-1]
             assert "wrong-space" not in user_prompts[-1]
             assert "unrelated-body" not in user_prompts[-1]
             for mode in ("timeout", "withdrawn", "stale", "invalid-envelope"):
@@ -1035,7 +1036,7 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             # 常规修订期间新版本尚未入库，旧生效版本继续可引用，改文不出现检索空窗。
             mode = "ready"
             events.clear()
-            await run("数据库设计", ["verified-slug"], "回答 [1]")
+            await run("数据库设计", ["verified-slug"], "回答 [cite:verified-slug]", expected_text="回答 [1]")
             assert events == ["catalog", "route", "embed", "validate", "generate"] and "verified-body" in user_prompts[-1]
             # 既不是当前序号也不是生效序号的僵尸代际仍被严格拒绝。
             mode = "zombie"
@@ -1045,7 +1046,7 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             assert "verified-body" not in user_prompts[-1]
             mode = "authorized"
             events.clear()
-            await run("介绍一下站长", ["verified-slug"], "回答 [1]")
+            await run("介绍一下站长", ["verified-slug"], "回答 [cite:verified-slug]", expected_text="回答 [1]")
             assert events == ["catalog", "route", "embed", "validate", "generate"] and "verified-body" in user_prompts[-1]
             events.clear()
             await run("你是谁？", [])
@@ -1067,11 +1068,11 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                 await add(source_id, {
                     "documentId": source_id, "title": "Doc", "markdown": markdown, "tags": [],
                 }, space, [1, 0])
-            await run("数据库设计", ["z-first", "a-second"], "回答 [1] [2]")
+            await run("数据库设计", ["z-first", "a-second"], "回答 [cite:z-first] [cite:a-second]", expected_text="回答 [1] [2]")
             records = [json.loads(line) for line in user_prompts[-1].splitlines() if line.startswith("{")]
-            assert [record["citation"] for record in records[:3]] == ["[1]", "[1]", "[2]"]
+            assert [record["citation"] for record in records[:3]] == ["[cite:z-first]", "[cite:z-first]", "[cite:a-second]"]
             assert records[-1]["text"].endswith("短文-65")
-            assert records[-1]["citation"] == "仅背景参考（不可输出编号或链接）"
+            assert records[-1]["citation"] == "仅背景参考（不可输出引用标记或链接）"
             assert "private-slug" not in user_prompts[-1] and "private-slug" not in system_prompts[-1]
             assert str(request_id) in caplog.text
             assert all(f"stage={stage}" in caplog.text for stage in ("retrieve", "validate", "generate"))

@@ -84,7 +84,7 @@ def test_static_system_prompt_layers_follow_fixed_order(persona: str) -> None:
     assert sources == []
 
 
-def test_citations_follow_kept_public_sources_and_reuse_numbers_for_chunks() -> None:
+def test_citations_follow_kept_public_sources_and_reuse_slugs_for_chunks() -> None:
     def verified(source_id: int, ordinal: int, text: str, slug: str | None) -> VerifiedEvidence:
         source = SourceVersion(source_type=1, source_id=source_id, change_seq=1)
         return VerifiedEvidence(Evidence(source, ordinal, text), f"文档 {source_id}", slug)
@@ -107,18 +107,19 @@ def test_citations_follow_kept_public_sources_and_reuse_numbers_for_chunks() -> 
     human_prompt = messages[-1].text
     assert "公开资料一" not in system_prompt
     rows = [json.loads(line) for line in human_prompt.splitlines() if line.startswith("{")]
-    background = "仅背景参考（不可输出编号或链接）"
+    background = "仅背景参考（不可输出引用标记或链接）"
     assert sources == ["z-first", "a-second"]
     assert [(row["text"], row["citation"]) for row in rows] == [
-        ("公开资料一", "[1]"),
+        ("公开资料一", "[cite:z-first]"),
         ("L2 背景", background),
-        ("公开资料二", "[2]"),
-        ("公开资料一的后续片段", "[1]"),
+        ("公开资料二", "[cite:a-second]"),
+        ("公开资料一的后续片段", "[cite:z-first]"),
         ("空 Slug 资料", background),
     ]
-    assert "严禁编造编号、沿用历史编号，或输出原始链接与 slug" in system_prompt
-    assert all(slug not in system_prompt and slug not in human_prompt for slug in (*sources, "cut-by-budget"))
-    assert "[9]" not in system_prompt and "[9]" not in human_prompt
+    assert "严禁编造 slug、输出 [1]、[2] 等数字编号" in system_prompt
+    assert "cut-by-budget" not in system_prompt + human_prompt
+    assert all("slug" not in row for row in rows)
+    assert messages[1].text == "上一轮答案 "
 
 
 def test_align_citations_keeps_adjacent_and_multidigit_footnotes() -> None:
@@ -187,16 +188,15 @@ def test_align_citations_skips_unclosed_fenced_code(fence: str) -> None:
 
 
 @pytest.mark.parametrize(("parts", "final_text", "sources"), [
-    (["只引用 [1]"], "只引用 [1]", ["first"]),
-    (["只引用 [", "2]"], "只引用 [1]", ["second"]),
-    (["先 [2]，后 [1]，再 [2]"], "先 [1]，后 [2]，再 [1]", ["second", "first"]),
+    (["只引用 [cite:first]"], "只引用 [1]", ["first"]),
+    (["只引用 [", "cite:", "sec", "ond", "]"], "只引用 [1]", ["second"]),
+    (["先 [cite:second]，后 [cite:first]，再 [cite:second]"], "先 [1]，后 [2]，再 [1]", ["second", "first"]),
     (["普通 [text]、[9]、[01]、[0]"], "普通 [text]、、[01]、[0]", []),
-    (["混合 [text]、[2]、[99]、[１]"], "混合 [text]、[1]、、[１]", ["second"]),
+    (["混合 [text]、[second]、[99]、[１]"], "混合 [text]、[1]、、[１]", ["second"]),
     (["`items[2]` ", "arr[1] ", "https://example.com?ids[1]=2"], "`items[2]` arr[1] https://example.com?ids[1]=2", []),
 ])
-@pytest.mark.parametrize("close_stream", [False, True])
-def test_stream_aligns_footnotes_only_after_generation(
-    parts: list[str], final_text: str, sources: list[str], close_stream: bool,
+def test_second_beat_streams_converted_footnotes_with_sources(
+    parts: list[str], final_text: str, sources: list[str],
 ) -> None:
     knowledge = Mock(spec=KnowledgeRag)
     knowledge.client = Mock(site_catalog=AsyncMock(return_value=SiteCatalog(blogs=[], projects=[], profile=None)))
@@ -231,12 +231,11 @@ def test_stream_aligns_footnotes_only_after_generation(
                 "execution_id": 1, "question": "站长做了什么？", "history": [], "persona": "",
             })) as output:
                 async for part in output:
-                    assert chat.sources == ["first", "second"]
                     streamed.append(part)
-                    if close_stream and len(streamed) == len(parts):
-                        break
-            assert streamed == parts
-            assert chat.final_text == (None if final_text == "".join(parts) else final_text)
+                    prefix = "".join(streamed)
+                    assert chat.sources == [slug for number, slug in enumerate(sources, 1) if f"[{number}]" in prefix]
+            assert "".join(streamed) == final_text
+            assert chat.final_text is None
             assert chat.sources == sources
 
     asyncio.run(check())
@@ -244,7 +243,7 @@ def test_stream_aligns_footnotes_only_after_generation(
 
 def test_stream_strips_out_of_range_citation_when_sources_are_empty() -> None:
     def respond(_: httpx.Request) -> httpx.Response:
-        return chat_sse(({"content": "这里只聊本站内容，不代写冒泡排序。[1] 示例下标 arr[1]。"}, "stop"))
+        return chat_sse(({"content": "这里只聊本站内容，不代写冒泡排序。[1] [cite:fake]示例下标 arr[1]。"}, "stop"))
 
     async def check() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
@@ -253,8 +252,8 @@ def test_stream_strips_out_of_range_citation_when_sources_are_empty() -> None:
             streamed = [part async for part in chat.stream({
                 "execution_id": 1, "question": "用 Java 写冒泡排序", "history": [], "persona": "",
             })]
-            assert "".join(streamed) == "这里只聊本站内容，不代写冒泡排序。[1] 示例下标 arr[1]。"
-            assert chat.final_text == "这里只聊本站内容，不代写冒泡排序。 示例下标 arr[1]。"
+            assert "".join(streamed) == "这里只聊本站内容，不代写冒泡排序。 示例下标 arr[1]。"
+            assert chat.final_text is None
             assert chat.sources == []
 
     asyncio.run(check())
@@ -280,7 +279,7 @@ def test_quoted_question_keeps_its_own_budget_and_unlinked_project_results(sourc
     assert isinstance(messages[-1], HumanMessage)
     assert "公开项目" in messages[-1].text
     assert messages[-1].text.count("testkkkk") == 1
-    assert "无博客编号" in messages[-1].text
+    assert "无博客引用标记" in messages[-1].text
     assert "问" * 300 in messages[-1].text
     assert "摘" * 200 in messages[-1].text
     quote_line = messages[-1].text.splitlines()[0]

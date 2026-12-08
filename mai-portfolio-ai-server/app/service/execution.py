@@ -631,14 +631,8 @@ class Executions:
         async with short_transaction(self.sessions, "finish") as session:
             sources, aligned = graph.sources, graph.final_text
             if status == ExecutionCode.INTERRUPTED:
-                # 停止先提交终态，再取消生成器。只按已刷库的正文对齐，排除尚未接收的片段。
-                sources, aligned = [], None
-                if body.committed:
-                    text = await session.scalar(select(col(Execution.text)).where(col(Execution.id) == execution_id))
-                    if text:
-                        cleaned, sources = align_citations(text, body.sources)
-                        if cleaned != text:
-                            aligned = cleaned
+                # 停止入口已提交接收的正文和来源，生成器可能另有尚未接收的片段。
+                sources, aligned = body.sources, None
             if status == ExecutionCode.FAILED and reason == FinishReason.EMPTY_BODY:
                 # 越界编号剥离后若无剩余有效正文，按空正文失败收尾，避免推给前端空 COMPLETED 答复。
                 sources = []
@@ -712,12 +706,11 @@ class Executions:
                 *self.owned_execution(execution_id, ExecutionCode.RUNNING),
                 func.char_length(col(Execution.text)) == expected,
             )
-            .values(text=col(Execution.text) + text, lease_expires_at=self.renewed_expiry())
+            .values(text=col(Execution.text) + text, sources=body.sources, lease_expires_at=self.renewed_expiry())
             .returning(col(Execution.id))
         )
         if visible and not body.committed:
-            # 首段可见正文与本轮来源一起提交，中断和重连读取同一份已保存结果。
-            statement = statement.values(is_body_committed=True, sources=body.sources)
+            statement = statement.values(is_body_committed=True)
         loop = asyncio.get_running_loop()
         saved = False
         started = loop.time()
@@ -808,8 +801,8 @@ class Executions:
                         async with body.changed:
                             if body.closed:
                                 break
-                            if not body.committed:
-                                body.sources = graph.sources
+                            # 固定当前已接收片段的来源，避免停止时带上尚未接收的下一个脚注。
+                            body.sources = graph.sources.copy()
                             body.parts.append(text)
                             body.size += len(text.encode())
                             if loop.time() >= body.deadline or body.size >= BODY_FLUSH_BYTES:
@@ -954,9 +947,9 @@ class Executions:
                     sent += 1
                     yield "progress", stage
             if snapshot.status not in ACTIVE and (
-                snapshot.sources != previous_sources or not snapshot.text.startswith(previous)
+                snapshot.sources[:len(previous_sources)] != previous_sources or not snapshot.text.startswith(previous)
             ):
-                # 引用变化可能改写已发正文，交给终态快照同时替换正文与来源。
+                # 历史记录清理可能改写已发正文或移除来源，此时用终态快照整体替换。
                 break
             if snapshot.sources != previous_sources:
                 yield "sources", Sources(sources=snapshot.sources)
