@@ -691,8 +691,8 @@ def align_citations(text: str, sources: list[str]) -> tuple[str, list[str]]:
 class ConfiguredChat:
     """一次受理固定候选和三槽位 Prompt，管理页随后改动只影响新执行。
 
-    sources 流式期间保留候选，退出生成后统一经 align_citations 重排并裁剪为实际引用。
-    final_text 仅在脚注重编号或越界编号剥离改写正文时提供替换文本。
+    流式输出脚注时按首次引用顺序递增编号并登记 sources。
+    final_text 仅在清洗后正文为空时设置为 ""。
     """
 
     def __init__(

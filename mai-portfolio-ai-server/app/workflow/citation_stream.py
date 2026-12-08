@@ -6,12 +6,26 @@ from collections.abc import Iterable
 CITE_PREFIX = "[cite:"
 # 公开博客 slug 最长 120 字符。额外空间覆盖协议前后缀和短后瞻。
 MAX_MARKER = 160
+# 外层链接标签可能在引用之后才闭合。只后瞻同一行的有限字符。
+MAX_LABEL_LOOKAHEAD = 512
 ASCII_WORD = frozenset(string.ascii_letters + string.digits + "_")
 URL_END = frozenset("<>'\"") | frozenset(chr(i) for i in range(0x3000, 0x3040))
 
 
 def _positive_number(value: str) -> bool:
     return bool(value) and value[0] in "123456789" and value.isascii() and value.isdecimal()
+
+
+def _adjacent_citation(tail: str, *, eof: bool) -> bool | None:
+    """区分相邻的模型引用标记与普通 Markdown 引用标签。"""
+    if tail.startswith(CITE_PREFIX):
+        return True
+    end = tail.find("]")
+    if end != -1:
+        return _positive_number(tail[1:end])
+    if not eof and len(tail) <= MAX_MARKER and (CITE_PREFIX.startswith(tail) or _positive_number(tail[1:])):
+        return None
+    return False
 
 
 class StreamingCitations:
@@ -93,7 +107,10 @@ class StreamingCitations:
                 if end > index:
                     output.append(replacement)
                     if replacement:
-                        self._literal(replacement[-1])
+                        # 替换自身的方括号已配对，不能消费外层标签的右括号。
+                        self._previous = "]"
+                        self._line_indent = 4
+                        self._url_prefix = ""
                     index = end
                     continue
 
@@ -126,13 +143,15 @@ class StreamingCitations:
     def _protected(self) -> bool:
         return bool(
             self._fence_length or self._inline_ticks or self._escaped or self._url or self._destination
-            or self._definition or self._squares or self._after_label or self._previous == "!"
+            or self._definition or self._after_label
         )
 
     def _literal(self, char: str) -> None:
         after_label, self._after_label = self._after_label, False
         at_line_start = self._line_indent <= 3
         if char == "\n":
+            self._squares = self._destination = 0
+            self._destination_quote = ""
             if self._fence_tail:
                 self._fence_length = 0
             self._fence_tail = self._definition = self._url = self._escaped = False
@@ -169,8 +188,6 @@ class StreamingCitations:
             elif char == "]" and self._squares:
                 self._squares -= 1
                 self._after_label = self._squares == 0
-            elif char == "\n":
-                self._squares = 0
 
         # URL 前缀随正文发送，识别 scheme 后才关闭对方括号的处理。
         if not self._protected():
@@ -179,6 +196,39 @@ class StreamingCitations:
         else:
             self._url_prefix = ""
         self._previous = char
+
+    def _within_link_label(self, tail: str, *, eof: bool) -> bool | None:
+        """仅当外层方括号闭合并紧跟链接语法时，保留标签里的引用原文。"""
+        depth = self._squares
+        ticks = 0
+        index = 0
+        while index < min(len(tail), MAX_LABEL_LOOKAHEAD):
+            char = tail[index]
+            index += 1
+            if char in "\r\n":
+                return False
+            if char == "`":
+                start = index - 1
+                while index < len(tail) and tail[index] == "`":
+                    index += 1
+                run_length = index - start
+                if not ticks:
+                    ticks = run_length
+                elif run_length == ticks:
+                    ticks = 0
+            elif not ticks:
+                if char == "\\" and tail[index:index + 1] not in {"\r", "\n"}:
+                    index += 1
+                elif char == "[":
+                    depth += 1
+                elif char == "]":
+                    depth -= 1
+                    if depth == 0:
+                        following = tail[index:index + 1]
+                        if following:
+                            return following in {"(", "["} or (following == ":" and self._label_at_line_start)
+                        break
+        return None if not eof and len(tail) <= MAX_LABEL_LOOKAHEAD else False
 
     def _marker(self, text: str, index: int, *, eof: bool) -> tuple[int, str] | None:
         """返回消费终点和替换文案。终点等于起点表示普通方括号。"""
@@ -214,18 +264,18 @@ class StreamingCitations:
         if following in {"(", ":"}:
             return index, ""
         if following == "[":
-            # 连续显式引用及连续数字脚注不是 Markdown 的 [标签][引用]。
-            next_marker = text[stop:stop + MAX_MARKER + 1]
-            next_end = next_marker.find("]")
-            if explicit and CITE_PREFIX.startswith(next_marker) and not eof:
+            if self._previous == "!" or not (explicit or number):
+                return index, ""
+            adjacent = _adjacent_citation(text[stop:stop + MAX_MARKER + 1], eof=eof)
+            if adjacent is None:
                 return None
-            if number and next_end == -1 and not eof and (
-                next_marker == "[" or _positive_number(next_marker[1:])
-            ) and len(next_marker) <= MAX_MARKER:
+            if not adjacent:
+                return index, ""
+        if self._squares:
+            within_link = self._within_link_label(text[stop:stop + MAX_LABEL_LOOKAHEAD + 1], eof=eof)
+            if within_link is None:
                 return None
-            if not (explicit and next_marker.startswith(CITE_PREFIX)) and not (
-                number and next_end != -1 and _positive_number(next_marker[1:next_end])
-            ):
+            if within_link:
                 return index, ""
         if not allowed_slug:
             return stop, ""

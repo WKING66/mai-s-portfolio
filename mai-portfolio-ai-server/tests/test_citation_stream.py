@@ -1,7 +1,7 @@
 import pytest
 
 from app.workflow.chat_graph import HistoryEntry, align_citations, bounded_history
-from app.workflow.citation_stream import StreamingCitations
+from app.workflow.citation_stream import MAX_LABEL_LOOKAHEAD, StreamingCitations
 
 
 @pytest.mark.parametrize("protected", [
@@ -31,6 +31,52 @@ def test_literal_markdown_is_preserved_across_every_boundary(protected: str) -> 
         actual = "".join(citations.feed(chunk) for chunk in chunks) + citations.flush()
         assert actual == expected, chunks
         assert citations.sources == ["long-slug"]
+
+
+@pytest.mark.parametrize(("raw", "expected", "sources"), [
+    ("值得一读![cite:long-slug]", "值得一读![1]", ["long-slug"]),
+    ("值得一读![1]", "值得一读!", []),
+    ("![cite:long-slug](url)", "![cite:long-slug](url)", []),
+    ("![cite:long-slug][ref]", "![cite:long-slug][ref]", []),
+    ("![cite:long-slug][cite:other]", "![cite:long-slug][cite:other]", []),
+    ("![1][2]", "![1][2]", []),
+    ("[参考](https://example.com\n下一段推荐[cite:long-slug]", "[参考](https://example.com\n下一段推荐[1]", ["long-slug"]),
+    ('[参考](url "title\n下一段推荐[cite:long-slug]', '[参考](url "title\n下一段推荐[1]', ["long-slug"]),
+    ("[参考](url 'title\n下段[2] [cite:long-slug]", "[参考](url 'title\n下段 [1]", ["long-slug"]),
+    ("[参考](url 'it's)\n下段[cite:long-slug]", "[参考](url 'it's)\n下段[1]", ["long-slug"]),
+    ("[note `code\n` 下一段[cite:long-slug]", "[note `code\n` 下一段[1]", ["long-slug"]),
+    ("[1][cite:long-slug]", "[1]", ["long-slug"]),
+    ("[cite:long-slug][1]", "[1]", ["long-slug"]),
+    ("[1][cite:other][2][cite:long-slug][3]", "[1][2]", ["other", "long-slug"]),
+    ("[long-slug][1]，[文档][1]", "[long-slug][1]，[文档][1]", []),
+    ("[[cite:long-slug]]", "[[1]]", ["long-slug"]),
+    ("[前缀 [cite:long-slug]]", "[前缀 [1]]", ["long-slug"]),
+    ("区间 [0, 1) 详见 [cite:long-slug] [99]", "区间 [0, 1) 详见 [1] ", ["long-slug"]),
+    ("[标签 [cite:long-slug]](https://example.com)", "[标签 [cite:long-slug]](https://example.com)", []),
+    ("[标签 [cite:long-slug]][ref]", "[标签 [cite:long-slug]][ref]", []),
+    (r"[标签 [cite:long-slug] \] `]([1])`](url)", r"[标签 [cite:long-slug] \] `]([1])`](url)", []),
+    ("[引用 [cite:long-slug]] [标签 [cite:other]](url)", "[引用 [1]] [标签 [cite:other]](url)", ["long-slug"]),
+])
+def test_citation_boundaries_match_across_chunks(raw: str, expected: str, sources: list[str]) -> None:
+    chunkings = [[raw[:index], raw[index:]] for index in range(len(raw) + 1)]
+    chunkings.extend([raw[index:index + step] for index in range(0, len(raw), step)] for step in (1, 2, 3, 5))
+    for chunks in chunkings:
+        citations = StreamingCitations(["long-slug", "other"])
+        actual = "".join(citations.feed(chunk) for chunk in chunks) + citations.flush()
+        assert (actual, citations.sources) == (expected, sources), chunks
+        first_pass = align_citations(actual, citations.sources)
+        assert first_pass == (expected, sources), chunks
+        assert align_citations(*first_pass) == first_pass, chunks
+
+
+def test_unclosed_label_stops_buffering_at_lookahead_limit() -> None:
+    citations = StreamingCitations(["long-slug"])
+    padding = "长" * MAX_LABEL_LOOKAHEAD
+    assert citations.feed("[前缀 [cite:long-slug]") == "[前缀 "
+    assert citations.feed(padding) == ""
+    assert citations.feed("文") == "[1]" + padding + "文"
+    assert citations.sources == ["long-slug"]
+    assert citations.flush() == ""
 
 
 def test_footnotes_are_emitted_in_order_without_waiting_for_eof() -> None:
