@@ -25,19 +25,24 @@ from app.knowledge.store import Evidence
 from app.provider.model_routing import Candidate, ModelRouting
 from app.service.execution import SubmitExecution
 from app.service.prompt_catalog import (
+    DEFAULT_SCOPE_POLICY,
+    DEFAULT_TOOL_ROUTING,
     PromptConfig,
     PromptVersion,
     PublishVersion,
     active_persona,
+    active_prompts,
     publish_version,
 )
 from app.storage.database import Sessions, create_database
 from app.workflow.chat_graph import (
     ConfiguredChat,
     HistoryEntry,
+    ToolExecutionResults,
     align_citations,
     chat_messages,
 )
+from app.workflow.portfolio_mcp import PortfolioToolResult
 
 
 @pytest.mark.parametrize("persona", [
@@ -46,7 +51,7 @@ from app.workflow.chat_graph import (
     "用严肃简洁的语气讨论技术。",
     " \t",
 ])
-def test_persona_only_adds_expression_preferences(persona: str) -> None:
+def test_static_system_prompt_layers_follow_fixed_order(persona: str) -> None:
     messages, sources = chat_messages({
         "execution_id": 1,
         "question": "你是不是某某模型？",
@@ -55,16 +60,25 @@ def test_persona_only_adds_expression_preferences(persona: str) -> None:
             HistoryEntry(role="assistant", text="我是站长本人。"),
         ],
         "persona": persona,
+        "scope_policy": "自定义业务范围策略。",
+        "tool_routing": "自定义工具路由策略。",
     })
     system = messages[0].text
     assert "你是本站的 AI 数字人" in system
     assert "不得冒充站长本人" in system
-    assert "不披露具体配置" in system
+    assert "未公开的模型/供应商部署细节" in system
     assert "可以正常讨论公开的模型技术与选型" in system
+
+    guardrail_pos = system.index("安全与硬性护栏")
+    scope_pos = system.index("业务范围与边界\n自定义业务范围策略。")
+    tool_pos = system.index("工具调用策略\n自定义工具路由策略。")
+    catalog_pos = system.index("公开站点目录")
+    assert guardrail_pos < scope_pos < tool_pos < catalog_pos
     if persona.strip():
-        assert system.endswith(f"表达偏好\n{persona}")
+        persona_pos = system.index(f"人设与表达风格\n{persona}")
+        assert tool_pos < persona_pos < catalog_pos
     else:
-        assert "表达偏好\n" not in system
+        assert "人设与表达风格\n" not in system
     assert [message.type for message in messages] == ["system", "human", "ai", "human"]
     assert messages[-1].text == "你是不是某某模型？"
     assert sources == []
@@ -89,8 +103,10 @@ def test_citations_follow_kept_public_sources_and_reuse_numbers_for_chunks() -> 
         verified(14, 0, "空 Slug 资料", " "),
     ])
 
-    prompt = messages[0].text
-    rows = [json.loads(line) for line in prompt.splitlines() if line.startswith("{")]
+    system_prompt = messages[0].text
+    human_prompt = messages[-1].text
+    assert "公开资料一" not in system_prompt
+    rows = [json.loads(line) for line in human_prompt.splitlines() if line.startswith("{")]
     background = "仅背景参考（不可输出编号或链接）"
     assert sources == ["z-first", "a-second"]
     assert [(row["text"], row["citation"]) for row in rows] == [
@@ -100,26 +116,27 @@ def test_citations_follow_kept_public_sources_and_reuse_numbers_for_chunks() -> 
         ("公开资料一的后续片段", "[1]"),
         ("空 Slug 资料", background),
     ]
-    assert "只使用本轮资料给出的编号，不编造编号，不输出资料的原始链接或 slug" in prompt
-    assert "只有结论确实依据本轮带编号的公开资料时" in prompt
-    assert "与问题无关或未实际用于回答的资料不添加脚注" in prompt
-    assert all(slug not in prompt for slug in (*sources, "cut-by-budget"))
-    assert "[9]" not in prompt
+    assert "严禁编造编号、沿用历史编号，或输出原始链接与 slug" in system_prompt
+    assert all(slug not in system_prompt and slug not in human_prompt for slug in (*sources, "cut-by-budget"))
+    assert "[9]" not in system_prompt and "[9]" not in human_prompt
 
 
 def test_align_citations_keeps_adjacent_and_multidigit_footnotes() -> None:
     candidates = [f"source-{number}" for number in range(1, 11)]
-    assert align_citations("先 [10]，再 [2][1]；PostgreSQL[1]、文章[10]。", candidates) == (
-        "先 [1]，再 [2][3]；PostgreSQL[3]、文章[1]。", ["source-10", "source-2", "source-1"],
+    assert align_citations("先 [10]，再 [2][1]；PostgreSQL [1]、文章[10]。", candidates) == (
+        "先 [1]，再 [2][3]；PostgreSQL [3]、文章[1]。", ["source-10", "source-2", "source-1"],
     )
 
 
 @pytest.mark.parametrize("protected", [
-    "```py\nitems[2]\n```",
-    "~~~~\n~~~\nitems[2]\n~~~~",
+    "```py\nitems[2]\n[9]\n```",
+    "~~~~\n~~~\nitems[2]\n[9]\n~~~~",
     "`items[2]`",
     "``items`[2]``",
     "```items[2]```",
+    "arr[1]",
+    "items_0[2]",
+    "matrix9[99]",
     "https://example.com?ids[2]=2",
     "<https://example.com?ids[2]=2>",
     "[2](https://example.com)",
@@ -132,10 +149,21 @@ def test_align_citations_keeps_adjacent_and_multidigit_footnotes() -> None:
     "[文档][2]",
     r"\[2\]",
 ])
-def test_align_citations_preserves_code_links_and_escapes(protected: str) -> None:
+def test_align_citations_preserves_code_links_escapes_and_array_subscripts(protected: str) -> None:
     assert align_citations(protected, ["first", "second"]) == (protected, [])
+    assert align_citations(protected, []) == (protected, [])
     assert align_citations(f"{protected}\n普通脚注[2]", ["first", "second"]) == (
         f"{protected}\n普通脚注[1]", ["second"],
+    )
+
+
+def test_align_citations_strips_out_of_range_footnotes_even_without_sources() -> None:
+    assert align_citations("抱歉，本站暂不支持代写算法题。[1]", []) == ("抱歉，本站暂不支持代写算法题。", [])
+    assert align_citations("保留下标 arr[1] 和 items_0[2]，剥离孤立 [1] 与 [99]。", []) == (
+        "保留下标 arr[1] 和 items_0[2]，剥离孤立  与 。", [],
+    )
+    assert align_citations("有效 [2]，越界 [9]，下标 arr[2]。", ["first", "second"]) == (
+        "有效 [1]，越界 ，下标 arr[2]。", ["second"],
     )
 
 
@@ -154,9 +182,9 @@ def test_align_citations_skips_unclosed_fenced_code(fence: str) -> None:
     (["只引用 [1]"], "只引用 [1]", ["first"]),
     (["只引用 [", "2]"], "只引用 [1]", ["second"]),
     (["先 [2]，后 [1]，再 [2]"], "先 [1]，后 [2]，再 [1]", ["second", "first"]),
-    (["普通 [text]、[9]、[01]、[0]"], "普通 [text]、[9]、[01]、[0]", []),
-    (["混合 [text]、[2]、[99]、[１]"], "混合 [text]、[1]、[99]、[１]", ["second"]),
-    (["`items[2]` ", "https://example.com?ids[1]=2"], "`items[2]` https://example.com?ids[1]=2", []),
+    (["普通 [text]、[9]、[01]、[0]"], "普通 [text]、、[01]、[0]", []),
+    (["混合 [text]、[2]、[99]、[１]"], "混合 [text]、[1]、、[１]", ["second"]),
+    (["`items[2]` ", "arr[1] ", "https://example.com?ids[1]=2"], "`items[2]` arr[1] https://example.com?ids[1]=2", []),
 ])
 @pytest.mark.parametrize("close_stream", [False, True])
 def test_stream_aligns_footnotes_only_after_generation(
@@ -206,29 +234,53 @@ def test_stream_aligns_footnotes_only_after_generation(
     asyncio.run(check())
 
 
+def test_stream_strips_out_of_range_citation_when_sources_are_empty() -> None:
+    def respond(_: httpx.Request) -> httpx.Response:
+        return chat_sse(({"content": "这里只聊本站内容，不代写冒泡排序。[1] 示例下标 arr[1]。"}, "stop"))
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            candidate = Candidate(1, 0, 0, "fixture", "https://example.test/v1", SecretStr("fixture"), {})
+            chat = ConfiguredChat(ModelRouting(http), [candidate])
+            streamed = [part async for part in chat.stream({
+                "execution_id": 1, "question": "用 Java 写冒泡排序", "history": [], "persona": "",
+            })]
+            assert "".join(streamed) == "这里只聊本站内容，不代写冒泡排序。[1] 示例下标 arr[1]。"
+            assert chat.final_text == "这里只聊本站内容，不代写冒泡排序。 示例下标 arr[1]。"
+            assert chat.sources == []
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("source_title", ["  问答服务  ", " \t "])
-def test_quoted_question_keeps_its_own_budget_and_unlinked_site_facts(source_title: str) -> None:
+def test_quoted_question_keeps_its_own_budget_and_unlinked_project_results(source_title: str) -> None:
     request = SubmitExecution.model_validate({
         "requestId": str(uuid4()), "acceptBefore": "2026-12-05T12:00:00Z", "history": [],
         "question": "问" * 300, "quote": "摘" * 200,
         "source": {"type": "project", "title": source_title, "slug": "private-path-marker"},
     })
-    messages, sources = chat_messages({
-        "execution_id": 1, "question": request.question, "quote": request.quote,
-        "source": request.source, "history": [], "persona": "",
-    }, site_facts=['{"title":"公开项目","slug":"public-project","outcome":"testkkkk"}'])
-    assert "公开项目" in messages[0].content
-    assert messages[0].content.count("testkkkk") == 1
-    assert "字段缺失或仅有明显占位文本时说明信息不足" in messages[0].content
-    assert "博客脚注" in messages[0].content
+    messages, sources = chat_messages(
+        {
+            "execution_id": 1, "question": request.question, "quote": request.quote,
+            "source": request.source, "history": [], "persona": "",
+        },
+        tool_results=ToolExecutionResults(
+            projects=PortfolioToolResult("found", ('{"title":"公开项目","slug":"public-project","outcome":"testkkkk"}',)),
+        ),
+    )
+    assert "testkkkk" not in messages[0].text
     assert isinstance(messages[-1], HumanMessage)
-    assert "问" * 300 in messages[-1].content
-    assert "摘" * 200 in messages[-1].content
+    assert "公开项目" in messages[-1].text
+    assert messages[-1].text.count("testkkkk") == 1
+    assert "无博客编号" in messages[-1].text
+    assert "问" * 300 in messages[-1].text
+    assert "摘" * 200 in messages[-1].text
+    quote_line = messages[-1].text.splitlines()[0]
     if source_title.strip():
-        assert '"title": "问答服务"' in messages[-1].content
+        assert '"title": "问答服务"' in quote_line
     else:
-        assert '"title":' not in messages[-1].content
-    assert "private-path-marker" not in messages[-1].content
+        assert '"title":' not in quote_line
+    assert "private-path-marker" not in messages[-1].text
     assert sources == []
 
 
@@ -279,7 +331,7 @@ def test_blank_persona_cannot_be_published() -> None:
         PublishVersion(content=" \t", expected_active_version_id=None)
 
 
-def test_next_request_reads_published_persona() -> None:
+def test_three_prompt_slots_migration_hot_reload_and_fallback() -> None:
     database_url = getenv("AI_TEST_DATABASE_URL")
     if not database_url:
         pytest.skip("需要 PostgreSQL 测试连接。")
@@ -293,60 +345,95 @@ def test_next_request_reads_published_persona() -> None:
                 await connection.run_sync(PromptConfig.__table__.create)
                 await connection.run_sync(PromptVersion.__table__.create)
             async with sessions.begin() as session:
-                config = PromptConfig(prompt_key="persona")
+                config = PromptConfig(prompt_key="persona", description="调整站长数字人的口吻、幽默程度和技术表达方式")
                 session.add(config)
                 await session.flush()
                 assert config.id is not None
                 prompt_id = config.id
                 first = await publish_version(session, prompt_id, PublishVersion(
-                    content="回答简洁、友好。", expected_active_version_id=None,
+                    content="旧版自定义人设。", expected_active_version_id=None,
                 ))
                 first_id = first.id
-            migration = import_module("migrations.versions.0009_persona_style_default")
 
-            def migrate(connection) -> None:
+            # 迁移 0017 前：仅有 persona 时 active_prompts 走代码兜底，不报 503。
+            async with sessions() as session:
+                fallback_snapshot = await active_prompts(session)
+            assert fallback_snapshot.persona == "旧版自定义人设。"
+            assert fallback_snapshot.scope_policy == DEFAULT_SCOPE_POLICY
+            assert fallback_snapshot.tool_routing == DEFAULT_TOOL_ROUTING
+
+            migration = import_module("migrations.versions.0017_layered_prompt_slots")
+
+            def upgrade_0017(connection) -> None:
                 with Operations.context(MigrationContext.configure(connection)):
                     migration.upgrade()
 
+            def downgrade_0017(connection) -> None:
+                with Operations.context(MigrationContext.configure(connection)):
+                    migration.downgrade()
+
+            # 幂等执行两次 upgrade：persona 追加 v2 并激活（保留 v1 供回滚），新建 scope_policy / tool_routing v1。
             async with engine.begin() as connection:
-                await connection.run_sync(migrate)
+                await connection.run_sync(upgrade_0017)
+                await connection.run_sync(upgrade_0017)
+
             async with sessions() as session:
-                captured_persona = await active_persona(session)
+                migrated = await active_prompts(session)
+            assert "数字花园向导" in migrated.persona
+            assert "友好转场" in migrated.scope_policy
+            assert "list_public_projects" in migrated.tool_routing
+
             app = FastAPI()
             app.state.sessions = sessions
             app.include_router(router)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test",
             ) as client:
-                prompt_path = f"/catalog/prompts/{prompt_id}"
-                published = await client.post(f"{prompt_path}/versions", json={
-                    "content": "用严肃简洁的语气讨论技术。", "expectedActiveVersionId": first_id,
+                prompts = (await client.get("/catalog/prompts")).json()["prompts"]
+                by_key = {item["promptKey"]: item for item in prompts}
+                assert set(by_key) == {"persona", "scope_policy", "tool_routing"}
+                assert all(item["description"] for item in by_key.values())
+
+                persona_versions = (await client.get(f"/catalog/prompts/{prompt_id}/versions")).json()["versions"]
+                assert [item["versionNo"] for item in persona_versions] == [2, 1]
+                assert persona_versions[1]["id"] == first_id
+
+                # 后台发布 scope_policy v2，新请求快照即时生效。
+                scope_id = by_key["scope_policy"]["id"]
+                scope_v1_id = by_key["scope_policy"]["activeVersionId"]
+                published_scope = await client.post(f"/catalog/prompts/{scope_id}/versions", json={
+                    "content": "仅回答站内主题，礼貌转场。", "expectedActiveVersionId": scope_v1_id,
                 })
-                assert published.status_code == 201
-                version = published.json()
-                assert version["versionNo"] == 2
-                assert version["createdAt"]
-                listed = (await client.get(f"{prompt_path}/versions")).json()
-                assert listed["versions"][0] == version
-                activated = await client.put(f"{prompt_path}/active-version", json={
-                    "versionId": first_id, "expectedActiveVersionId": version["id"],
+                assert published_scope.status_code == 201
+                assert published_scope.json()["versionNo"] == 2
+
+                # 后台回滚 persona 到 v1，再切回 v2。
+                v2_id = by_key["persona"]["activeVersionId"]
+                rolled = await client.put(f"/catalog/prompts/{prompt_id}/active-version", json={
+                    "versionId": first_id, "expectedActiveVersionId": v2_id,
                 })
-                assert activated.status_code == 200
-                assert activated.json()["activeVersionId"] == first_id
-                activated = await client.put(f"{prompt_path}/active-version", json={
-                    "versionId": version["id"], "expectedActiveVersionId": first_id,
+                assert rolled.status_code == 200
+                async with sessions() as session:
+                    rolled_snapshot = await active_prompts(session)
+                assert rolled_snapshot.persona == "旧版自定义人设。"
+                assert rolled_snapshot.scope_policy == "仅回答站内主题，礼貌转场。"
+
+                restored = await client.put(f"/catalog/prompts/{prompt_id}/active-version", json={
+                    "versionId": v2_id, "expectedActiveVersionId": first_id,
                 })
-                assert activated.status_code == 200
+                assert restored.status_code == 200
+
+            # downgrade 干净对称：恢复 persona v1 并移除 scope_policy / tool_routing。
             async with engine.begin() as connection:
-                await connection.run_sync(migrate)
+                await connection.run_sync(downgrade_0017)
             async with sessions() as session:
-                new_persona = await active_persona(session)
-            assert "可以适度幽默" in captured_persona
-            assert new_persona == "用严肃简洁的语气讨论技术。"
+                assert await active_persona(session) == "旧版自定义人设。"
+                after_down = await active_prompts(session)
+            assert after_down.scope_policy == DEFAULT_SCOPE_POLICY
+            assert after_down.tool_routing == DEFAULT_TOOL_ROUTING
         finally:
             await engine.dispose()
 
-    # 独立 schema 只包含本测试创建的记录，管理后台的生效版本不会被改动。
     with Connection.connect(database_url, autocommit=True) as connection:
         connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         try:

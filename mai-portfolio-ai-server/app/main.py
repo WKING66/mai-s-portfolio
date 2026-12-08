@@ -25,7 +25,7 @@ from app.provider.model_routing import Candidate, ModelRouting
 from app.provider.provider_http import provider_http_client
 from app.service.execution import Executions
 from app.service.model_catalog import load_candidates
-from app.service.prompt_catalog import active_persona
+from app.service.prompt_catalog import PromptSnapshot, active_prompts
 from app.storage.database import Sessions, create_database, short_transaction
 from app.workflow.chat_graph import ConfiguredChat
 from app.workflow.portfolio_mcp import PortfolioMcp
@@ -85,7 +85,7 @@ def create_app(settings: Settings) -> FastAPI:
         try:
             await wait_for_database(sessions)
 
-            async def configured_chat(session: AsyncSession) -> tuple[ConfiguredChat, str] | None:
+            async def configured_chat(session: AsyncSession) -> tuple[ConfiguredChat, PromptSnapshot] | None:
                 candidates = await load_candidates(session, settings, RouteType.CHAT_REPLY)
                 if not candidates:
                     return None
@@ -93,7 +93,7 @@ def create_app(settings: Settings) -> FastAPI:
                     raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
                 return (
                     ConfiguredChat(routing, candidates, knowledge=knowledge, portfolio=portfolio),
-                    await active_persona(session),
+                    await active_prompts(session),
                 )
 
             async def embedding_candidates() -> list[Candidate]:

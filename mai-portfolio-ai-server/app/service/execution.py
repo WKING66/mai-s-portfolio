@@ -39,6 +39,7 @@ from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReas
 from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
 from app.contracts.wire import ExecutionRejected, WireModel
+from app.service.prompt_catalog import PromptSnapshot
 from app.storage.database import CONTROL_TIMEOUT, Sessions, short_transaction
 from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, align_citations
 
@@ -223,7 +224,7 @@ class Executions:
     def __init__(
         self,
         sessions: Sessions,
-        build_configured: Callable[[AsyncSession], Awaitable[tuple[ConfiguredChat, str] | None]],
+        build_configured: Callable[[AsyncSession], Awaitable[tuple[ConfiguredChat, str | PromptSnapshot] | None]],
         *,
         concurrency: int,
         queue_limit: int,
@@ -357,7 +358,7 @@ class Executions:
                         raise ExecutionRejected(409, "REQUEST_CONFLICT", "Request ID is in use.")
                     return self.snapshot(previous)
 
-                # 2. 固定受理时的模型及 Persona。读配置耗时计入同一受理窗口。
+                # 2. 固定受理时的模型及三槽位提示词快照。读配置耗时计入同一受理窗口。
                 await self.check_acceptance(session, request.accept_before)
                 configured = await self.build_configured(session)
                 await self.check_acceptance(session, request.accept_before)
@@ -365,7 +366,8 @@ class Executions:
                     raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "Chat is unavailable.")
                 if len(self.tasks) >= self.capacity:
                     raise ExecutionRejected(429, "CAPACITY_EXHAUSTED", "Chat is busy.")
-                graph, persona = configured
+                graph, raw_prompts = configured
+                prompts = PromptSnapshot(persona=raw_prompts) if isinstance(raw_prompts, str) else raw_prompts
                 execution_id = await session.scalar(
                     insert(Execution).values(
                         request_id=request.request_id,
@@ -381,7 +383,7 @@ class Executions:
             timing = ChatTiming(request.request_id, execution_id) if self.chat_timing_enabled else None
             body = BodyBatch(timing, graph)
             self.body_batches[execution_id] = body
-            task = asyncio.create_task(self.run(execution_id, request, persona, body))
+            task = asyncio.create_task(self.run(execution_id, request, prompts, body))
             self.tasks[execution_id] = task
             self.confirm_lease(execution_id, body, started)
 
@@ -492,8 +494,10 @@ class Executions:
             .execution_options(populate_existing=True, synchronize_session=False)
         )).scalars().one_or_none()
         if updated is not None:
-            if updated.sources:
-                updated.text, updated.sources = align_citations(updated.text, updated.sources)
+            if updated.text or updated.sources:
+                cleaned, sources = align_citations(updated.text, updated.sources)
+                if cleaned != updated.text or sources != updated.sources:
+                    updated.text, updated.sources = cleaned, sources
             return updated
         await session.refresh(row)
         return row
@@ -516,8 +520,10 @@ class Executions:
                         .values(**self.orphan_values()).returning(Execution)
                     )).scalars().all()
                     for row in interrupted:
-                        if row.sources:
-                            row.text, row.sources = align_citations(row.text, row.sources)
+                        if row.text or row.sources:
+                            cleaned, sources = align_citations(row.text, row.sources)
+                            if cleaned != row.text or sources != row.sources:
+                                row.text, row.sources = cleaned, sources
                 if interrupted:
                     logger.info("execution_orphan_sweep interrupted=%s", len(interrupted))
             except (SQLAlchemyError, TimeoutError) as error:
@@ -627,11 +633,13 @@ class Executions:
             if status == ExecutionCode.INTERRUPTED:
                 # 停止先提交终态，再取消生成器。只按已刷库的正文对齐，排除尚未接收的片段。
                 sources, aligned = [], None
-                if body.committed and body.sources:
+                if body.committed:
                     text = await session.scalar(select(col(Execution.text)).where(col(Execution.id) == execution_id))
                     if text:
-                        aligned, sources = align_citations(text, body.sources)
-            if aligned:
+                        cleaned, sources = align_citations(text, body.sources)
+                        if cleaned != text:
+                            aligned = cleaned
+            if aligned is not None:
                 statement = statement.values(text=aligned)
             updated = await session.scalar(statement.values(sources=sources).returning(col(Execution.id)))
         if updated is None:
@@ -765,7 +773,7 @@ class Executions:
 
     async def stream_body(
         self, execution_id: int, request: SubmitExecution, graph: ConfiguredChat,
-        persona: str, body: BodyBatch,
+        prompts: PromptSnapshot, body: BodyBatch,
     ) -> None:
         stream_error: Exception | None = None
         loop = asyncio.get_running_loop()
@@ -781,7 +789,9 @@ class Executions:
                             "quote": request.quote,
                             "source": request.source,
                             "history": request.history,
-                            "persona": persona,
+                            "persona": prompts.persona,
+                            "scope_policy": prompts.scope_policy,
+                            "tool_routing": prompts.tool_routing,
                         },
                         on_progress=body.record_progress,
                         timing=body.timing,
@@ -820,7 +830,7 @@ class Executions:
         self,
         execution_id: int,
         request: SubmitExecution,
-        persona: str,
+        prompts: PromptSnapshot,
         body: BodyBatch,
     ) -> None:
         timing = body.timing
@@ -846,7 +856,7 @@ class Executions:
                 if timing is not None:
                     timing.running_committed_ms = timing.elapsed_ms()
                 # 2. 首块立即保存，后续合批；订阅者只读取已提交的正文。
-                await self.stream_body(execution_id, request, body.graph, persona, body)
+                await self.stream_body(execution_id, request, body.graph, prompts, body)
                 # 3. 全部正文保存后，原子提交完成状态与对齐后的引用。
                 async with body.changed:
                     if body.committed:
