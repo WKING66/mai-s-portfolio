@@ -104,6 +104,29 @@ def fit_tool_routing_context(candidate: Candidate, messages: list[BaseMessage], 
     return [system, HumanMessage(f"历史对话（仅供理解问题）：\n{previous}\n\n当前问题：{question.text}")]
 
 
+def extract_cached_tokens(usage: UsageMetadata | None) -> int | None:
+    """从 LangChain UsageMetadata 中读取提示词缓存命中 token 数。"""
+    if usage is None:
+        return None
+    details = usage.get("input_token_details")
+    if not isinstance(details, dict):
+        return None
+    for key in ("cache_read", "priority_cache_read", "flex_cache_read"):
+        value = details.get(key)
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
+def _merge_observed_cache(usage: UsageMetadata | None, observed_cached: int | None) -> UsageMetadata | None:
+    """流尾出现缺缓存字段的 usage 帧时，保留此前观测到的最后一次有效缓存命中值。"""
+    if usage is None or observed_cached is None or extract_cached_tokens(usage) is not None:
+        return usage
+    details = dict(usage.get("input_token_details") or {})
+    details["cache_read"] = observed_cached
+    return cast(UsageMetadata, {**usage, "input_token_details": details})
+
+
 class ChatOpenAIWithThinkingProgress(ChatOpenAI):
     _on_thinking: Callable[[], None] | None = PrivateAttr(default=None)
     _timing: ModelAttemptTiming | None = PrivateAttr(default=None)
@@ -137,7 +160,25 @@ class ChatOpenAIWithThinkingProgress(ChatOpenAI):
             if self._on_thinking is not None:
                 self._on_thinking()
                 self._on_thinking = None
-        return super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
+        generation = super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
+        if (
+            generation is not None
+            and isinstance(generation.message, AIMessageChunk)
+            and generation.message.usage_metadata is not None
+            and extract_cached_tokens(generation.message.usage_metadata) is None
+        ):
+            # 兼容 DeepSeek 等厂商顶层返回 prompt_cache_hit_tokens 而未填充 prompt_tokens_details 的情况。
+            raw_usage = chunk.get("usage")
+            if isinstance(raw_usage, dict):
+                raw_cached = raw_usage.get("prompt_cache_hit_tokens")
+                if type(raw_cached) is int and raw_cached >= 0:
+                    details = dict(generation.message.usage_metadata.get("input_token_details") or {})
+                    details["cache_read"] = raw_cached
+                    generation.message.usage_metadata = cast(
+                        UsageMetadata,
+                        {**generation.message.usage_metadata, "input_token_details": details},
+                    )
+        return generation
 
 
 def upstream_finish_reason(error: TimeoutError | APIError) -> FinishReason:
@@ -193,7 +234,11 @@ class ModelRouting:
         enable_think: bool | None = None,
         max_output_tokens: int | None = None,
         tool: dict[str, Any] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        fold_deepseek_history: bool = False,
     ) -> AsyncGenerator[AIMessageChunk]:
+        active_tools = list(tools) if tools else ([tool] if tool is not None else None)
+        use_tool_routing_context = active_tools is not None or fold_deepseek_history
         diagnostics = diagnostics if diagnostics is not None else ExecutionDiagnostics()
         available = self.available(candidates)
         if timing is not None:
@@ -210,8 +255,9 @@ class ModelRouting:
                 parameters = parameters.model_copy(update={"max_output_tokens": max_output_tokens})
             try:
                 context = (
-                    fit_chat_context(messages, parameters.max_output_tokens) if tool is None
-                    else fit_tool_routing_context(candidate, messages, parameters.max_output_tokens)
+                    fit_tool_routing_context(candidate, messages, parameters.max_output_tokens)
+                    if use_tool_routing_context
+                    else fit_chat_context(messages, parameters.max_output_tokens)
                 )
             except ExecutionRejected:
                 reason = FinishReason.CONTEXT_LIMIT
@@ -240,7 +286,8 @@ class ModelRouting:
                     if timing is not None else None
                 )
                 model.track_timing(probe)
-                usage = None
+                usage: UsageMetadata | None = None
+                observed_cached: int | None = None
                 emitted = False
                 finish_signal: FinishReason | None = None
                 prefix: list[str] = []
@@ -248,7 +295,7 @@ class ModelRouting:
                 saw_tool = False
                 next_candidate = 1 if index + 1 < len(eligible) else 0
                 try:
-                    tool_options = {"tools": [tool], "tool_choice": "auto"} if tool is not None else {}
+                    tool_options = {"tools": active_tools, "tool_choice": "auto"} if active_tools is not None else {}
                     stream = cast(AsyncGenerator[AIMessageChunk], model.astream(
                         context, max_completion_tokens=parameters.max_output_tokens, stream_usage=True,
                         **tool_options,
@@ -272,12 +319,15 @@ class ModelRouting:
                                 probe.mark_text(content)
                             if chunk.usage_metadata is not None:
                                 usage = chunk.usage_metadata
+                                chunk_cached = extract_cached_tokens(usage)
+                                if chunk_cached is not None:
+                                    observed_cached = chunk_cached
                             upstream_reason = chunk.response_metadata.get("finish_reason")
                             if upstream_reason == "length":
                                 finish_signal = FinishReason.OUTPUT_LIMIT
                             elif upstream_reason == "content_filter":
                                 finish_signal = FinishReason.UPSTREAM_REJECTED
-                            if tool is not None and (chunk.tool_call_chunks or upstream_reason == "tool_calls"):
+                            if active_tools is not None and (chunk.tool_call_chunks or upstream_reason == "tool_calls"):
                                 if emitted:
                                     if content:
                                         yield AIMessageChunk(content=content)
@@ -292,7 +342,9 @@ class ModelRouting:
                             elif not saw_tool and content:
                                 # 短正文留到分流决定。公开正文一旦发出，答案路径即固定。
                                 prefix.append(content)
-                                if visible and (tool is None or len("".join(prefix).strip()) >= DIRECT_ANSWER_PREFIX):
+                                if visible and (
+                                    active_tools is None or len("".join(prefix).strip()) >= DIRECT_ANSWER_PREFIX
+                                ):
                                     emitted = True
                                     yield chunk.model_copy(update={"content": "".join(prefix)})
                                     prefix.clear()
@@ -309,7 +361,7 @@ class ModelRouting:
                         or (isinstance(error, APIConnectionError) and not retriable)
                         or (isinstance(error, APIStatusError) and error.status_code >= 500)
                     ):
-                        report_usage(usage)
+                        report_usage(_merge_observed_cache(usage, observed_cached))
                     if model.refused:
                         finish_signal = FinishReason.UPSTREAM_REJECTED
                     reason = finish_signal or upstream_finish_reason(error)
@@ -320,7 +372,7 @@ class ModelRouting:
                         diagnostics.finish_reason = reason
                         self.cool_down(candidate, error)
                         raise ExecutionRejected(503, "MODEL_STREAM_INTERRUPTED", "模型输出已中断。") from error
-                    if tool is not None and rejects_chat_tools(error):
+                    if active_tools is not None and rejects_chat_tools(error):
                         tool_rejected = True
                         diagnostics.end(reason, next_candidate)
                         break
@@ -346,7 +398,7 @@ class ModelRouting:
                     raise
                 else:
                     if report_usage is not None:
-                        report_usage(usage)
+                        report_usage(_merge_observed_cache(usage, observed_cached))
                     if model.refused:
                         finish_signal = FinishReason.UPSTREAM_REJECTED
                     if saw_tool and finish_signal != FinishReason.UPSTREAM_REJECTED:

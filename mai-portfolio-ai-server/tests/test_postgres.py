@@ -605,3 +605,55 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
         check(),
         loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None,
     )
+
+
+def test_stripped_empty_answer_settles_as_failed_empty_body_and_updates_sse() -> None:
+    """模型仅输出无来源越界编号 [1] 剥离后为空正文时，不落库为 COMPLETED 空答复，而是按 EMPTY_BODY 失败并推送终态。"""
+    assert TEST_DATABASE
+    database_url = TEST_DATABASE
+
+    async def check() -> None:
+        engine = create_database(database_url, os.getenv("AI_TEST_DB_SCHEMA", "site_guide_test"))
+        sessions = Sessions(engine, class_=AsyncSession)
+        request_id = uuid4()
+        try:
+            provider = httpx.MockTransport(lambda _: chat_sse(({"content": "[1]"}, "stop")))
+            async with httpx.AsyncClient(transport=provider) as http:
+                candidate = Candidate(1, 0, 0, "fixture", "https://example.test/v1", SecretStr("fixture"), {})
+                chat = ConfiguredChat(ModelRouting(http), [candidate])
+
+                async def configure(_: AsyncSession) -> tuple[ConfiguredChat, str]:
+                    return chat, ""
+
+                service = Executions(sessions, configure, concurrency=1, queue_limit=0)
+                request = SubmitExecution(
+                    request_id=request_id, question="请代写冒泡排序", history=[],
+                    accept_before=datetime.now(UTC) + timedelta(minutes=1),
+                )
+                try:
+                    initial = await service.submit(request)
+                    execution_id = int(initial.execution_id)
+                    events = [event async for event in service.events(initial)]
+                    assert events[-1][0] == "terminal"
+                    terminal = events[-1][1]
+                    assert terminal.status == "failed"
+                    assert terminal.text == ""
+                    assert terminal.sources == []
+                    assert terminal.error is not None and terminal.error.code == "MODEL_UNAVAILABLE"
+
+                    async with sessions() as session:
+                        row = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
+                    assert row.status == ExecutionCode.FAILED
+                    assert row.finish_reason == FinishReason.EMPTY_BODY
+                    assert row.is_body_committed is False
+                    assert row.text == ""
+                    assert row.sources == []
+                    assert row.error == "MODEL_UNAVAILABLE"
+                finally:
+                    await service.close()
+        finally:
+            async with sessions.begin() as session:
+                await session.exec(delete(Execution).where(col(Execution.request_id) == request_id))
+            await engine.dispose()
+
+    asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None)

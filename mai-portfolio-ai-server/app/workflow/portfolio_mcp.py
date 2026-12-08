@@ -1,73 +1,84 @@
 import asyncio
 import json
 import logging
-import re
+from collections.abc import Collection
+from dataclasses import dataclass
+from typing import Literal
 
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextContent
 
-from app.contracts.quote import QuoteSource
-
 logger = logging.getLogger(__name__)
-PROJECTS = re.compile(r"作品集|项目|\b(?:portfolio|projects?)\b", re.IGNORECASE)
-PROFILE = re.compile(
-    r"站长(?:是谁|是做什么|的?资料|的?简介|的?经历)|(?:介绍|了解|关于|联系)站长|个人(?:资料|简介)|技术栈|联系(?:方式|邮箱)"
-    r"|\b(?:profile|tech stack|contact|about the (?:owner|author))\b", re.IGNORECASE,
-)
 MCP_TIMEOUT = 2.0
 PROMPT_BYTES = 8000
+PortfolioToolStatus = Literal["found", "empty", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioToolResult:
+    """单次站内 MCP 只读工具调用结果，已按字节预算序列化裁剪。"""
+
+    status: PortfolioToolStatus
+    records: tuple[str, ...] = ()
 
 
 class PortfolioMcp:
-    """在单次问答的有限预算内读取站内公开事实。工具选择由应用决定。"""
+    """在单次问答的有限预算内按需调用站内公开 MCP 只读工具。工具是否调用由模型自主决策。"""
 
     def __init__(self, http: httpx.AsyncClient, java_base_url: str) -> None:
         self.http = http
         self.url = java_base_url.rstrip("/") + "/internal/v1/mcp"
 
-    async def facts(self, question: str, quote: str | None, source: QuoteSource | None) -> list[str]:
-        page_quote = source is not None and source.type == "page"
-        profile = page_quote or PROFILE.search(question) is not None
-        projects = (
-            PROJECTS.search(question) is not None
-            or (source is not None and source.type == "project")
-            or (page_quote and PROJECTS.search(quote or "") is not None)
-        )
-        if not profile and not projects:
-            return []
-        keyword = source.title.strip() if source and source.type == "project" and source.title else ""
-        records: list[dict[str, object]] = []
+    async def get_site_profile(self) -> PortfolioToolResult:
+        """读取站长完整公开资料与公开联系方式。"""
+        return await self._call("get_site_profile")
+
+    async def list_public_projects(self, keyword: str | None = None) -> PortfolioToolResult:
+        """按可选关键词读取公开项目卡片详情，空关键词返回全部公开项目（剥离内部 slug）。"""
+        cleaned = keyword.strip() if keyword else ""
+        arguments = {"keyword": cleaned} if cleaned else None
+        return await self._call("list_public_projects", arguments, exclude_keys=("slug",))
+
+    async def _call(
+        self,
+        name: str,
+        arguments: dict[str, str] | None = None,
+        *,
+        exclude_keys: Collection[str] = (),
+    ) -> PortfolioToolResult:
         try:
-            # 握手、查询和空搜索回退共享同一预算，超时后继续正常问答。
+            # 握手、工具调用与序列化裁剪统一纳入 2 秒与异常边界，异常时降级返回 unavailable，不阻断同拍其余工具。
             async with (
                 asyncio.timeout(MCP_TIMEOUT),
                 streamable_http_client(self.url, http_client=self.http) as (incoming, outgoing, _),
                 ClientSession(incoming, outgoing) as session,
             ):
                 await session.initialize()
-                if profile:
-                    records.extend(await self._read(session, "get_site_profile"))
-                if projects:
-                    cards = await self._read(
-                        session, "list_public_projects", {"keyword": keyword} if keyword else None,
-                    )
-                    if not cards and keyword:
-                        cards = await self._read(session, "list_public_projects")
-                    records.extend(cards)
-        except Exception as error:  # noqa: BLE001 - SDK 传输或会话也可能包装为 ExceptionGroup
-            logger.info("portfolio_mcp_unavailable type=%s", type(error).__name__)
+                records = await self._read(session, name, arguments)
+            encoded = self._trim_records(records, exclude_keys=exclude_keys)
+        except Exception as error:  # noqa: BLE001 - SDK 传输、会话或序列化异常统一降级
+            logger.info("portfolio_mcp_unavailable tool=%s type=%s", name, type(error).__name__)
+            return PortfolioToolResult("unavailable")
 
+        return PortfolioToolResult("found", encoded) if encoded else PortfolioToolResult("empty")
+
+    @staticmethod
+    def _trim_records(
+        records: list[dict[str, object]], *, exclude_keys: Collection[str] = (),
+    ) -> tuple[str, ...]:
         facts: list[str] = []
         remaining = PROMPT_BYTES
+        excluded = set(exclude_keys)
         for record in records:
-            encoded = json.dumps(record, ensure_ascii=False)
-            size = len(encoded.encode()) + 1
+            payload = {key: value for key, value in record.items() if key not in excluded} if excluded else record
+            encoded = json.dumps(payload, ensure_ascii=False)
+            size = len(encoded.encode("utf-8")) + 1
             if size <= remaining:
                 facts.append(encoded)
                 remaining -= size
-        return facts
+        return tuple(facts)
 
     @staticmethod
     async def _read(

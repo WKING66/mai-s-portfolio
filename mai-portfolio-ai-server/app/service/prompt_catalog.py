@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from pydantic import Field as ValidationField
@@ -6,6 +7,25 @@ from sqlmodel import Field, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.contracts.wire import ExecutionRejected, WireModel
+
+DEFAULT_SCOPE_POLICY = """服务范围：围绕本站公开博客、项目作品、站长技术实践与公开联系渠道，帮助访客高效了解站长能力与网站内容；日常寒暄、自我介绍和站点使用指引自然友好回应。
+站内关联判断：涉及站内项目、博客主题、架构选型或工程实践的原理与取舍都可以正常展开；仅泛泛提及站长用过的语言、框架或模型（如站外通用算法题、独立作业代写）不构成站内关联。对「再用 Python 写个」等续问，先结合历史还原原任务再按同一边界判断。
+友好转场：遇到站外纯代写、解题等范围外请求时，不执行原任务，也不生硬说教；用一句自然的话说明本站定位，并顺势把话题引向站长真实的项目实战、相关博客或交流渠道。"""
+
+DEFAULT_TOOL_ROUTING = """信息分工：「公开站点目录」始终常驻可见，包含站长基础概览、公开项目简介，以及全部公开博客的标题、标签、摘要与推荐编号 [k]。此外你有三个只读工具按需调用：
+- search_knowledge：检索站内公开博客正文片段，获取具体原理、实现细节、配置或核实正文是否写过某主题；需要多个主题或对比时，尽量合并成一个独立可理解的 query。
+- get_site_profile：读取站长完整公开资料与公开联系渠道（如完整简介、GitHub、邮箱等目录未包含的详情）。
+- list_public_projects：读取公开项目的完整卡片详情（如个人贡献、成果产出、时间线、技术标签与外部链接），可按关键词筛选或留空读取全部。
+自主决策：常驻目录和已有上下文足够准确作答时（如寒暄、泛问博客推荐、按主题找文），直接作答不强行调工具；需要博客正文细节、核实某主题是否写过、获取联系方式或项目完整贡献与成果时，直接调用对应的一个或多个工具（可单步并行调用），不要先输出「让我查一下」等过渡语。"""
+
+
+@dataclass(frozen=True, slots=True)
+class PromptSnapshot:
+    """单次请求受理时固定的三槽位提示词快照，后台后续发布或回滚只影响新请求。"""
+
+    persona: str
+    scope_policy: str = DEFAULT_SCOPE_POLICY
+    tool_routing: str = DEFAULT_TOOL_ROUTING
 
 
 class PromptFields(WireModel):
@@ -73,6 +93,26 @@ async def active_persona(session: AsyncSession) -> str:
     if persona is None:
         raise ExecutionRejected(503, "PROMPT_UNAVAILABLE", "站长数字人的提示词尚未发布。")
     return persona
+
+
+async def active_prompts(session: AsyncSession) -> PromptSnapshot:
+    """一次性快照固定 persona、scope_policy、tool_routing 当前生效版本，新槽位缺失时使用代码兜底。"""
+    rows = await session.exec(
+        select(col(PromptConfig.prompt_key), col(PromptVersion.content))
+        .join(PromptConfig, col(PromptConfig.active_version_id) == col(PromptVersion.id))
+        .where(
+            col(PromptConfig.prompt_key).in_(("persona", "scope_policy", "tool_routing")),
+            col(PromptVersion.prompt_config_id) == col(PromptConfig.id),
+        )
+    )
+    values = dict(rows.all())
+    if "persona" not in values:
+        raise ExecutionRejected(503, "PROMPT_UNAVAILABLE", "站长数字人的提示词尚未发布。")
+    return PromptSnapshot(
+        persona=values["persona"],
+        scope_policy=values.get("scope_policy", DEFAULT_SCOPE_POLICY),
+        tool_routing=values.get("tool_routing", DEFAULT_TOOL_ROUTING),
+    )
 
 
 async def list_versions(session: AsyncSession, prompt_id: int) -> VersionsView:

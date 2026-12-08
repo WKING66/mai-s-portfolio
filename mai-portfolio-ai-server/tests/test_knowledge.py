@@ -909,7 +909,8 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
     async def scenario() -> None:
         batches: list[list[str]] = []
         events: list[str] = []
-        prompts: list[str] = []
+        system_prompts: list[str] = []
+        user_prompts: list[str] = []
         mode = "retry"
         answer = ""
         seen = 0
@@ -923,7 +924,8 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                 return embed_response(request, batches)
             payload = json.loads(request.content)
             messages = payload["messages"]
-            prompts.append(messages[0]["content"])
+            system_prompts.append(messages[0]["content"])
+            user_prompts.append(messages[-1]["content"])
             if "tools" in payload:
                 events.append("route")
                 assert messages[1]["content"] == "旧消息中的来源卡"
@@ -1016,34 +1018,35 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
 
             await run("站内项目的数据库设计", ["verified-slug"], "回答 [1]")
             assert events == ["catalog", "route", "embed", "validate", "validate", "generate"]
-            assert "目录条目" in prompts[-2] and "目录条目" not in prompts[-1]
-            assert "本轮站内检索结果：found" in prompts[-1]
-            assert all(value in prompts[-1] for value in ("verified-body", "确认标题", '"citation": "[1]"'))
-            assert "verified-slug" not in prompts[-1]
-            assert "wrong-space" not in prompts[-1]
-            assert "unrelated-body" not in prompts[-1]
+            assert "目录条目" in system_prompts[-2] and system_prompts[-2] == system_prompts[-1]
+            assert "博客正文检索（search_knowledge）：found" in user_prompts[-1]
+            assert all(value in user_prompts[-1] for value in ("verified-body", "确认标题", '"citation": "[1]"'))
+            assert "verified-body" not in system_prompts[-1]
+            assert "verified-slug" not in user_prompts[-1] and "verified-slug" not in system_prompts[-1]
+            assert "wrong-space" not in user_prompts[-1]
+            assert "unrelated-body" not in user_prompts[-1]
             for mode in ("timeout", "withdrawn", "stale", "invalid-envelope"):
                 events.clear()
                 await run("继续说一下数据库设计", [])
                 assert events == ["catalog", "route", "embed", "validate", "generate"]
                 status = "unavailable" if mode in ("timeout", "invalid-envelope") else "empty"
-                assert f"本轮站内检索结果：{status}" in prompts[-1]
-                assert "verified-body" not in prompts[-1]
+                assert f"博客正文检索（search_knowledge）：{status}" in user_prompts[-1]
+                assert "verified-body" not in user_prompts[-1]
             # 常规修订期间新版本尚未入库，旧生效版本继续可引用，改文不出现检索空窗。
             mode = "ready"
             events.clear()
             await run("数据库设计", ["verified-slug"], "回答 [1]")
-            assert events == ["catalog", "route", "embed", "validate", "generate"] and "verified-body" in prompts[-1]
+            assert events == ["catalog", "route", "embed", "validate", "generate"] and "verified-body" in user_prompts[-1]
             # 既不是当前序号也不是生效序号的僵尸代际仍被严格拒绝。
             mode = "zombie"
             events.clear()
             await run("数据库设计", [])
             assert events == ["catalog", "route", "embed", "validate", "generate"]
-            assert "verified-body" not in prompts[-1]
+            assert "verified-body" not in user_prompts[-1]
             mode = "authorized"
             events.clear()
             await run("介绍一下站长", ["verified-slug"], "回答 [1]")
-            assert events == ["catalog", "route", "embed", "validate", "generate"] and "verified-body" in prompts[-1]
+            assert events == ["catalog", "route", "embed", "validate", "generate"] and "verified-body" in user_prompts[-1]
             events.clear()
             await run("你是谁？", [])
             assert events == ["catalog", "route"]
@@ -1051,7 +1054,7 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             events.clear()
             await run("数据库设计", [])
             assert events == ["catalog", "route", "embed", "generate"]
-            assert "unrelated-body" not in prompts[-1]
+            assert "unrelated-body" not in user_prompts[-1]
             await apply_online(store, claim(2, action=3, source_id=52))
             assert await indexed_keys(store) == {other.space_key}
             events.clear()
@@ -1065,11 +1068,11 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                     "documentId": source_id, "title": "Doc", "markdown": markdown, "tags": [],
                 }, space, [1, 0])
             await run("数据库设计", ["z-first", "a-second"], "回答 [1] [2]")
-            records = [json.loads(line) for line in prompts[-1].splitlines() if line.startswith("{")]
+            records = [json.loads(line) for line in user_prompts[-1].splitlines() if line.startswith("{")]
             assert [record["citation"] for record in records[:3]] == ["[1]", "[1]", "[2]"]
             assert records[-1]["text"].endswith("短文-65")
             assert records[-1]["citation"] == "仅背景参考（不可输出编号或链接）"
-            assert "private-slug" not in prompts[-1]
+            assert "private-slug" not in user_prompts[-1] and "private-slug" not in system_prompts[-1]
             assert str(request_id) in caplog.text
             assert all(f"stage={stage}" in caplog.text for stage in ("retrieve", "validate", "generate"))
             assert "verified-body" not in caplog.text

@@ -124,7 +124,11 @@ def test_execution_lease_migration_from_empty_or_0013(prior_revision: str | None
                            (%s, 'fixture', 2, '终态', 5, 4, 1, 1, now(), true, '[]')
                 """, (uuid4(), uuid4()))
             upgrade("head")
-            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0016",)
+            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0017",)
+            prompt_keys = connection.execute(
+                "SELECT prompt_key FROM prompt_config WHERE active_version_id IS NOT NULL ORDER BY prompt_key"
+            ).fetchall()
+            assert prompt_keys == [("persona",), ("scope_policy",), ("tool_routing",)]
             rows = connection.execute("""
                 SELECT status, error, finish_reason, text, usage_status, input_tokens, output_tokens,
                        worker_id, lease_expires_at, attempts, sources

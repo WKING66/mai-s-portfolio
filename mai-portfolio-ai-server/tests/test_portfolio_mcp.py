@@ -2,31 +2,39 @@ import asyncio
 import json
 
 import httpx
+import pytest
 from mcp.server.fastmcp import FastMCP
 from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import Receive, Scope, Send
 
-from app.contracts.quote import QuoteSource
-from app.workflow.portfolio_mcp import PortfolioMcp
+from app.workflow import portfolio_mcp
+from app.workflow.portfolio_mcp import PortfolioMcp, PortfolioToolResult
 
 
-def test_read_only_tools_use_streamable_http_and_fall_back_to_the_public_list() -> None:
+def test_on_demand_mcp_tools_use_streamable_http_and_spring_ai_arguments() -> None:
     async def check() -> None:
         server = FastMCP(
             "portfolio-fixture", stateless_http=True, json_response=True,
             streamable_http_path="/internal/v1/mcp",
         )
-        calls: list[str | None] = []
+        project_calls: list[str | None] = []
 
         @server.tool()
         def get_site_profile() -> dict[str, str]:
-            return {"displayName": "公开昵称"}
+            return {"displayName": "公开昵称", "email": "owner@example.test"}
 
         @server.tool()
         def list_public_projects(keyword: str | None = None) -> list[dict[str, str]]:
-            calls.append(keyword)
-            return [] if keyword else [{"slug": "project-only", "title": "公开项目"}]
+            project_calls.append(keyword)
+            if keyword == "未命中":
+                return []
+            if keyword == "ai":
+                return [{"slug": "ai-guide", "title": "AI 数字人", "contribution": "独立架构与落地"}]
+            return [
+                {"slug": "project-only", "title": "公开项目"},
+                {"slug": "ai-guide", "title": "AI 数字人", "contribution": "独立架构与落地"},
+            ]
 
         app = server.streamable_http_app()
 
@@ -48,26 +56,91 @@ def test_read_only_tools_use_streamable_http_and_fall_back_to_the_public_list() 
             event_hooks={"request": [require_tool_arguments]},
         ) as http:
             portfolio = PortfolioMcp(http, "http://127.0.0.1:9333")
-            assert await portfolio.facts("你好", None, None) == []
-            source = QuoteSource(type="project", title="未命中", slug="not-a-blog")
-            project_facts = await portfolio.facts("这是什么？", "一段摘录", source)
-            assert calls == ["未命中", None]
-            assert [json.loads(item) for item in project_facts] == [{"slug": "project-only", "title": "公开项目"}]
-            page_facts = await portfolio.facts("有哪些项目？", "了解本站", QuoteSource(type="page"))
-            assert [json.loads(item) for item in page_facts] == [
-                {"displayName": "公开昵称"}, {"slug": "project-only", "title": "公开项目"},
+
+            profile = await portfolio.get_site_profile()
+            assert profile.status == "found"
+            assert [json.loads(item) for item in profile.records] == [
+                {"displayName": "公开昵称", "email": "owner@example.test"},
             ]
-            assert [json.loads(item) for item in await portfolio.facts("站长的联系方式", None, None)] == [
-                {"displayName": "公开昵称"},
+
+            filtered = await portfolio.list_public_projects(" ai ")
+            assert filtered.status == "found"
+            assert [json.loads(item) for item in filtered.records] == [
+                {"title": "AI 数字人", "contribution": "独立架构与落地"},
             ]
-            assistant = QuoteSource(type="assistant")
-            follow_up = await portfolio.facts("有哪些项目？", "对话里的摘录", assistant)
-            assert [json.loads(item) for item in follow_up] == [{"slug": "project-only", "title": "公开项目"}]
-            follow_up = await portfolio.facts("站长的联系方式", "项目摘录", source)
-            assert [json.loads(item) for item in follow_up] == [
-                {"displayName": "公开昵称"}, {"slug": "project-only", "title": "公开项目"},
-            ]
+            assert all("slug" not in json.loads(item) for item in filtered.records)
+
+            empty = await portfolio.list_public_projects("未命中")
+            assert empty == PortfolioToolResult("empty")
+
+            all_projects = await portfolio.list_public_projects("   ")
+            assert all_projects.status == "found"
+            assert len(all_projects.records) == 2
+            assert all("slug" not in json.loads(item) for item in all_projects.records)
+            assert project_calls == ["ai", "未命中", None]
+
             http.headers.pop("authorization")
-            assert await portfolio.facts("请介绍作品集", None, None) == []
+            assert await portfolio.get_site_profile() == PortfolioToolResult("unavailable")
+            assert await portfolio.list_public_projects() == PortfolioToolResult("unavailable")
+
+    asyncio.run(check())
+
+
+def test_mcp_tool_trims_to_prompt_bytes_and_degrades_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(portfolio_mcp, "MCP_TIMEOUT", 0.05)
+
+    async def check() -> None:
+        server = FastMCP(
+            "portfolio-budget", stateless_http=True, json_response=True,
+            streamable_http_path="/internal/v1/mcp",
+        )
+
+        @server.tool()
+        def list_public_projects(keyword: str | None = None) -> list[dict[str, str]]:
+            if keyword == "slow":
+                import time
+                time.sleep(0.2)
+            return [
+                {"slug": f"p-{index}", "title": f"项目 {index}", "outcome": "成" * 1000}
+                for index in range(10)
+            ]
+
+        app = server.streamable_http_app()
+        async with server.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+        ) as http:
+            portfolio = PortfolioMcp(http, "http://127.0.0.1:9333")
+            trimmed = await portfolio.list_public_projects()
+            assert trimmed.status == "found"
+            assert 0 < len(trimmed.records) < 10
+            assert sum(len(item.encode("utf-8")) + 1 for item in trimmed.records) <= portfolio_mcp.PROMPT_BYTES
+
+            timed_out = await portfolio.list_public_projects("slow")
+            assert timed_out == PortfolioToolResult("unavailable")
+
+    asyncio.run(check())
+
+
+def test_mcp_trim_serialization_failure_degrades_to_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check() -> None:
+        server = FastMCP(
+            "portfolio-serialize-error", stateless_http=True, json_response=True,
+            streamable_http_path="/internal/v1/mcp",
+        )
+
+        @server.tool()
+        def get_site_profile() -> dict[str, str]:
+            return {"displayName": "公开昵称"}
+
+        def broken_trim(*_args, **_kwargs):
+            raise TypeError("serialization boom")
+
+        monkeypatch.setattr(PortfolioMcp, "_trim_records", staticmethod(broken_trim))
+        app = server.streamable_http_app()
+        async with server.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+        ) as http:
+            portfolio = PortfolioMcp(http, "http://127.0.0.1:9333")
+            assert await portfolio.get_site_profile() == PortfolioToolResult("unavailable")
 
     asyncio.run(check())
