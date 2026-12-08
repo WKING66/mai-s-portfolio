@@ -74,7 +74,7 @@ class PublicSiteCatalogSnapshotTest {
         String blogTitle = "B".repeat(4000);
         String projectSummary = "P".repeat(3990);
         when(portfolio.profile()).thenReturn(profile());
-        when(mapper.blogEntries(1)).thenReturn(List.of(new KnowledgeCatalogRow(1L, blogTitle, "x", "budget", null)));
+        when(mapper.blogEntries(1)).thenReturn(List.of(new KnowledgeCatalogRow(1L, blogTitle, "x", "budget", "摘要".repeat(1000))));
         when(portfolio.projects(null)).thenReturn(List.of(project("P", projectSummary), project("Q", "")));
         PublicSiteCatalogSnapshot snapshot = new PublicSiteCatalogSnapshot(mapper, portfolio);
 
@@ -87,9 +87,9 @@ class PublicSiteCatalogSnapshotTest {
     }
 
     @Test
-    void reservesTitlesAndTagsBeforeIncludingWholeSummariesInOrder() {
-        String tooLongForRemainingBudget = "甲".repeat(105);
-        String fittingLegacySummary = " " + "乙".repeat(102) + " ";
+    void reservesTitlesTagsAndProjectsBeforeIncludingWholeSummariesInOrder() {
+        String tooLongForRemainingBudget = "甲".repeat(97);
+        String fittingLegacySummary = " " + "乙".repeat(94) + " ";
         List<KnowledgeCatalogRow> rows = new ArrayList<>();
         rows.add(new KnowledgeCatalogRow(1L, "Alpha", "redis", "alpha", tooLongForRemainingBudget));
         for (int index = 10; index < 49; index++) {
@@ -97,11 +97,11 @@ class PublicSiteCatalogSnapshotTest {
                     "article-" + index, index == 48 ? fittingLegacySummary : null));
         }
         when(mapper.blogEntries(1)).thenReturn(rows);
-        when(portfolio.projects(null)).thenReturn(List.of(project("无剩余预算", "")));
+        when(portfolio.projects(null)).thenReturn(List.of(project("Portal", "项目")));
         when(portfolio.profile()).thenReturn(profile());
         PublicSiteCatalogSnapshot snapshot = new PublicSiteCatalogSnapshot(mapper, portfolio);
 
-        // 资料 8 字、首篇标题和标签 10 字、其余 39 篇各 202 字，剩余 104 字。
+        // 资料 8 字、首篇标题和标签 10 字、其余 39 篇各 202 字、项目 8 字，剩余 96 字。
         PublicSiteCatalogSnapshot.Catalog catalog = snapshot.catalog();
         assertThat(catalog.blogs()).extracting(PublicSiteCatalogSnapshot.BlogEntry::title)
                 .containsExactlyElementsOf(rows.stream()
@@ -115,19 +115,19 @@ class PublicSiteCatalogSnapshotTest {
                 new PublicSiteCatalogSnapshot.BlogEntry("Alpha", List.of("redis"), "alpha", ""));
         assertThat(catalog.blogs().getLast().slug()).isEqualTo("article-48");
         assertThat(catalog.blogs().getLast().summary()).isEqualTo(fittingLegacySummary);
-        assertThat(catalog.projects()).isEmpty();
+        assertThat(catalog.projects()).containsExactly(new PublicSiteCatalogSnapshot.ProjectEntry("Portal", "项目"));
     }
 
     @Test
-    void missingTitlesUseEmptyTextWithoutInterruptingTheCatalog() {
-        when(mapper.blogEntries(1)).thenReturn(List.of(new KnowledgeCatalogRow(1L, null, "Java", "no-title", null)));
+    void missingTitlesAndSlugsUseEmptyTextWithoutInterruptingTheCatalog() {
+        when(mapper.blogEntries(1)).thenReturn(List.of(new KnowledgeCatalogRow(1L, null, "Java", null, null)));
         when(portfolio.projects(null)).thenReturn(List.of(project(null, "摘要")));
         when(portfolio.profile()).thenReturn(profile());
         PublicSiteCatalogSnapshot snapshot = new PublicSiteCatalogSnapshot(mapper, portfolio);
 
         PublicSiteCatalogSnapshot.Catalog catalog = snapshot.catalog();
         assertThat(catalog.blogs()).containsExactly(
-                new PublicSiteCatalogSnapshot.BlogEntry("", List.of("Java"), "no-title", ""));
+                new PublicSiteCatalogSnapshot.BlogEntry("", List.of("Java"), "", ""));
         assertThat(catalog.projects()).containsExactly(new PublicSiteCatalogSnapshot.ProjectEntry("", "摘要"));
     }
 

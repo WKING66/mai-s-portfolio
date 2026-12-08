@@ -10,7 +10,7 @@ from pydantic import SecretStr, ValidationError
 
 from app.contracts.execution_diagnostics import FinishReason
 from app.contracts.progress import Progress
-from app.knowledge.client import KnowledgeClient
+from app.knowledge.client import CatalogBlog, KnowledgeClient, SiteCatalog
 from app.knowledge.rag import KnowledgeRag, RetrievalResult
 from app.provider.model_routing import Candidate, ModelRouting
 from app.workflow.chat_graph import (
@@ -18,8 +18,28 @@ from app.workflow.chat_graph import (
     ConfiguredChat,
     HistoryEntry,
     bounded_history,
+    catalog_prompt,
     search_query,
 )
+
+
+def test_catalog_budget_reserves_chinese_blog_titles_and_tags_before_summaries() -> None:
+    blogs = [
+        CatalogBlog(title="索引验证方法" * 8 + str(index), tags=["数据库"])
+        for index in range(60)
+    ]
+    blogs[0].summary = "甲" * 2000
+    blogs[-1].summary = "乙" * 60
+
+    prompt = catalog_prompt(SiteCatalog(blogs=blogs, projects=[], profile=None))
+    lines = [line for line in prompt.splitlines() if line.startswith('{"type": "blog"')]
+    records = [json.loads(line) for line in lines]
+
+    assert [record["title"] for record in records] == [blog.title for blog in blogs]
+    assert [record["tags"] for record in records] == [blog.tags for blog in blogs]
+    assert "summary" not in records[0]
+    assert records[-1]["summary"] == blogs[-1].summary
+    assert len(("\n".join(lines) + "\n").encode("utf-8")) <= 16_000
 
 
 def state() -> ChatState:

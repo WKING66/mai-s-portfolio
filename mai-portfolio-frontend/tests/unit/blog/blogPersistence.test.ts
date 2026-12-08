@@ -146,6 +146,17 @@ describe('正文与文章属性独立保存（受控 API，不冒充真实联调
     expect(api.saveProperties.mock.calls[0]![1]).not.toHaveProperty('remoteRightsConfirmed')
     expect(api.saveContent).not.toHaveBeenCalled()
   })
+  it.each([
+    { field: 'summary', value: '摘'.repeat(61), message: '摘要最多 60 字。' },
+    { field: 'title', value: '题'.repeat(201), message: '标题最多 200 字。' },
+  ])('属性 $field 超限时拒绝保存且不发请求', async ({ field, value, message }) => {
+    const { api, session } = setup()
+    const metadata = { ...snapshot().metadata, slug: 'test', [field]: value }
+
+    await expect(session.saveProperties(metadata)).rejects.toThrow(message)
+    expect(api.saveProperties).not.toHaveBeenCalled()
+    expect(api.create).not.toHaveBeenCalled()
+  })
   it('Slug 占用只拒绝属性；正文仍能保存，错误不被泛化为全局修订冲突', async () => {
     const { api, session } = setup()
     api.saveProperties.mockRejectedValueOnce(

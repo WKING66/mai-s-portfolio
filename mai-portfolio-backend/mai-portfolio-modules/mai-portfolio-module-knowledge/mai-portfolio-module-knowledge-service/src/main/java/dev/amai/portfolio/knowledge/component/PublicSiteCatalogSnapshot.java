@@ -37,7 +37,7 @@ public class PublicSiteCatalogSnapshot {
             @Schema(description = "正式正文标签名称，按名称排序")
             List<String> tags,
 
-            @Schema(description = "文章路由标识，供 AI 服务内部使用")
+            @Schema(description = "文章路由标识，供 AI 服务内部使用，缺失时为空字符串")
             String slug,
 
             @Schema(description = "正式正文摘要，无有效摘要或预算不足时为空字符串")
@@ -105,16 +105,20 @@ public class PublicSiteCatalogSnapshot {
             return cachedCatalog.catalog();
         }
         TextBudget budget = new TextBudget();
+        // 1. 为公开资料和博客标题、标签分配预算。
         Profile profile = profile(budget);
-        Catalog catalog = new Catalog(blogs(budget), projects(budget), profile);
+        List<BlogEntry> blogEntries = collectBlogs(budget);
+        // 2. 为公开项目分配预算，避免被存量博客摘要挤掉。
+        List<ProjectEntry> projectEntries = projects(budget);
+        // 3. 用剩余预算补入完整博客摘要。
+        Catalog catalog = new Catalog(includeBlogSummaries(blogEntries, budget), projectEntries, profile);
         cachedCatalog = new CachedCatalog(catalog, now.plus(catalogCacheTtl));
         return catalog;
     }
 
-    /** 按文档聚合标签，先为所有入选博客分配标题和标签预算，再用剩余预算纳入完整摘要。 */
-    private List<BlogEntry> blogs(TextBudget budget) {
+    /** 按文档聚合标签，只为标题和标签扣减预算。 */
+    private List<BlogEntry> collectBlogs(TextBudget budget) {
         Map<Long, BlogEntry> entries = new LinkedHashMap<>();
-        // 1. 优先分配标题和标签预算，路由标识只用于内部定位。
         for (KnowledgeCatalogRow row : knowledgeCatalogMapper.blogEntries(ContentStage.PUBLISHED.code())) {
             BlogEntry existing = entries.get(row.documentId());
             if (existing == null) {
@@ -122,16 +126,21 @@ public class PublicSiteCatalogSnapshot {
                 if (entries.size() == BLOG_LIMIT || !budget.include(title)) {
                     break;
                 }
-                existing = new BlogEntry(title, new ArrayList<>(), row.slug(), row.summary());
+                String slug = row.slug() == null ? "" : row.slug();
+                existing = new BlogEntry(title, new ArrayList<>(), slug, row.summary());
                 entries.put(row.documentId(), existing);
             }
             if (row.tag() != null && existing.tags().size() < BLOG_TAG_LIMIT && budget.include(row.tag())) {
                 existing.tags().add(row.tag());
             }
         }
-        // 2. 依次尝试纳入完整摘要。跳过装不下的摘要后，后续条目仍可使用剩余预算。
+        return List.copyOf(entries.values());
+    }
+
+    /** 按目录顺序纳入完整摘要，装不下的摘要不扣减后续条目的预算。 */
+    private static List<BlogEntry> includeBlogSummaries(List<BlogEntry> entries, TextBudget budget) {
         List<BlogEntry> blogs = new ArrayList<>(entries.size());
-        for (BlogEntry entry : entries.values()) {
+        for (BlogEntry entry : entries) {
             String summary = entry.summary();
             if (summary == null || summary.trim().isEmpty() || !budget.include(summary)) {
                 summary = "";
@@ -141,7 +150,7 @@ public class PublicSiteCatalogSnapshot {
         return List.copyOf(blogs);
     }
 
-    /** 项目摘要复用公开列表投影，并使用资料和博客用剩的预算。 */
+    /** 项目摘要复用公开列表投影，使用资料和博客标题、标签用剩的预算。 */
     private List<ProjectEntry> projects(TextBudget budget) {
         List<ProjectEntry> entries = new ArrayList<>();
         for (PublicPortfolioQuery.Project project : publicPortfolioQuery.projects(null)) {

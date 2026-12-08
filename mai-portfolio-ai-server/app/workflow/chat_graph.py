@@ -17,7 +17,7 @@ from app.contracts.execution_diagnostics import ExecutionDiagnostics
 from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
 from app.contracts.wire import ExecutionRejected
-from app.knowledge.client import SiteCatalog
+from app.knowledge.client import CatalogBlog, SiteCatalog
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence, log_stage
 from app.provider.model_routing import Candidate, ModelRouting
 from app.workflow.portfolio_mcp import PortfolioMcp
@@ -156,8 +156,9 @@ def bounded_history(entries: list[HistoryEntry]) -> list[BaseMessage]:
 
 
 def catalog_prompt(catalog: SiteCatalog | None) -> str:
-    """按完整目录条目截取，给历史、本轮问题与 3072 输出令牌留出上下文。"""
+    """先为资料、项目和博客标题标签分配字节预算，再补充完整博客摘要。"""
     records: list[str] = []
+    pending_summaries: list[tuple[int, dict[str, object], str]] = []
     remaining = 16_000
     if catalog is not None:
         sections = (
@@ -167,15 +168,25 @@ def catalog_prompt(catalog: SiteCatalog | None) -> str:
         )
         for kind, entries in sections:
             for entry in entries:
-                if kind == "blog":
-                    fields = entry.model_dump(exclude={"slug"}, exclude_defaults=True)
+                if isinstance(entry, CatalogBlog):
+                    fields = entry.model_dump(exclude={"slug", "summary"})
                 else:
                     fields = entry.model_dump()
-                record = json.dumps({"type": kind, **fields}, ensure_ascii=False)
+                payload = {"type": kind, **fields}
+                record = json.dumps(payload, ensure_ascii=False)
                 cost = len(record.encode("utf-8")) + 1
                 if cost <= remaining:
+                    if isinstance(entry, CatalogBlog) and entry.summary:
+                        pending_summaries.append((len(records), payload, entry.summary))
                     records.append(record)
                     remaining -= cost
+
+    for index, payload, summary in pending_summaries:
+        record = json.dumps({**payload, "summary": summary}, ensure_ascii=False)
+        extra_cost = len(record.encode("utf-8")) - len(records[index].encode("utf-8"))
+        if extra_cost <= remaining:
+            records[index] = record
+            remaining -= extra_cost
     return ROUTING_RULES + "\n\n公开站点目录（每行一条 JSON）\n" + ("\n".join(records) or "空目录")
 
 

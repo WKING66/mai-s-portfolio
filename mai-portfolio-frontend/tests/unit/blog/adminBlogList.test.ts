@@ -134,10 +134,14 @@ describe('shared article property rules', () => {
     expect(validateBlogProperties({ ...properties, slug: 'BAD slug' }, properties.slug)).toEqual([
       expect.objectContaining({ name: 'slug' }),
     ])
+  })
+  it('接受 60 字摘要，并提示 61 字摘要超限', () => {
     expect(
-      validateBlogProperties({ ...properties, summary: 'a'.repeat(2001) }, properties.slug)[0]
-        ?.name,
-    ).toBe('summary')
+      validateBlogProperties({ ...properties, summary: '摘'.repeat(60) }, properties.slug),
+    ).toEqual([])
+    expect(
+      validateBlogProperties({ ...properties, summary: '摘'.repeat(61) }, properties.slug),
+    ).toEqual([{ name: 'summary', message: '摘要最多 60 字。' }])
   })
   it('detects knowledge policy diffs and aligns the purge payload with document status', () => {
     const baseline = {
