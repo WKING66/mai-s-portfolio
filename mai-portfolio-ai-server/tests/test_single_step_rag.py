@@ -257,9 +257,13 @@ def test_tool_route_preserves_static_prefix_catalog_and_role_alternation(host: s
     if host == "api.deepseek.com":
         assert [call["thinking"]["type"] for call in calls] == ["enabled", "disabled"]
         assert [message["role"] for message in first["messages"]] == ["system", "user"]
+        assert [message["role"] for message in second["messages"]] == ["system", "user"]
         assert "历史回答" in first["messages"][-1]["content"]
+        # 官方 DeepSeek 第二拍复用与第一拍完全一致的历史折叠格式，保证实际发往上游的两拍前缀字节级一致。
+        assert second["messages"][-1]["content"].startswith(first["messages"][-1]["content"] + "\n\n")
     else:
         assert [call["enable_thinking"] for call in calls] == [True, False]
+        assert [message["role"] for message in second["messages"]] == ["system", "user", "assistant", "user"]
         assert first["messages"][1:-1] == second["messages"][1:-1]
         assert second["messages"][-1]["content"].startswith(first["messages"][-1]["content"] + "\n\n")
 
@@ -274,8 +278,6 @@ def test_tool_route_preserves_static_prefix_catalog_and_role_alternation(host: s
         {"type": "blog", "title": "无摘要目录条目", "tags": [], "citation": "[2]"},
     ]
     assert "internal-only-slug" not in routing_prompt and "no-summary-slug" not in routing_prompt
-    assert [message["role"] for message in second["messages"]] == ["system", "user", "assistant", "user"]
-    assert second["messages"][-1]["content"].startswith(state()["question"] + "\n\n")
     serialized = json.dumps(second, ensure_ascii=False)
     assert "博客正文检索（search_knowledge）：empty" in serialized
     assert all(marker not in serialized for marker in ("私有推理", "call_search", "让我先查一下"))
@@ -384,6 +386,8 @@ def test_parallel_three_tools_concurrent_execution_partial_tolerance_and_citatio
 
 @pytest.mark.parametrize(("answer", "expected_final", "expected_sources"), [
     ("推荐先看《缓存架构》[2]，里面讲透了多级缓存。", "推荐先看《缓存架构》[1]，里面讲透了多级缓存。", ["redis-cache"]),
+    ("先看《缓存架构》[2]，无效编号 [99] 会被剥离，保留 arr[1]。", "先看《缓存架构》[1]，无效编号  会被剥离，保留 arr[1]。", ["redis-cache"]),
+    ("抱歉，本站暂不代写算法题。[99]", "抱歉，本站暂不代写算法题。", []),
     ("你好！想聊后端博客还是项目都可以。", None, []),
 ])
 def test_beat_one_direct_answer_lights_up_catalog_cards_or_clears_greeting_sources(
@@ -523,7 +527,231 @@ def test_kv_cache_metrics_collected_and_logged_for_both_provider_formats(
     assert len(kv_logs) == 3, provider_style
     assert "scope=beat" in kv_logs[0] and f"cached_tokens={expected_cached}" in kv_logs[0]
     assert "scope=beat" in kv_logs[1] and f"cached_tokens={expected_cached}" in kv_logs[1]
-    assert "scope=turn" in kv_logs[2] and f"input_tokens=4200 cached_tokens={expected_cached * 2}" in kv_logs[2]
+    assert (
+        "scope=turn" in kv_logs[2]
+        and f"input_tokens=4200 observed_input_tokens=4200 cached_tokens={expected_cached * 2}" in kv_logs[2]
+        and "observed_beats=2 total_beats=2" in kv_logs[2]
+    )
+
+
+def test_kv_cache_ratio_ignores_unreported_beats_and_preserves_last_non_null_frame(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """验证缺报拍次不拉低命中率，且流尾缺缓存字段的 usage 帧不会覆盖先前已观测的缓存命中值。"""
+    caplog.set_level(logging.INFO, logger="app.workflow.chat_graph")
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if "tools" in json.loads(request.content):
+            # 第一拍不返回缓存字段。
+            return chat_sse(*search_frames('{"query":"索引"}'), usage=(2000, 30))
+        # 第二拍连续返回两帧 usage：前一帧带 cached_tokens=1600，尾帧省略 prompt_tokens_details。
+        base = {"id": "fixture", "object": "chat.completion.chunk", "created": 0, "model": "fixture"}
+        frames = [
+            {**base, "choices": [{"index": 0, "delta": {"content": "回答完成。"}, "finish_reason": "stop"}]},
+            {**base, "choices": [], "usage": {
+                "prompt_tokens": 2000, "completion_tokens": 40, "total_tokens": 2040,
+                "prompt_tokens_details": {"cached_tokens": 1600},
+            }},
+            {**base, "choices": [], "usage": {
+                "prompt_tokens": 2000, "completion_tokens": 40, "total_tokens": 2040,
+            }},
+        ]
+        return httpx.Response(
+            200,
+            content="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n",
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+            knowledge = Mock(spec=KnowledgeRag)
+            knowledge.client = Mock(site_catalog=AsyncMock(return_value=SiteCatalog(blogs=[], projects=[], profile=None)))
+            knowledge.search = AsyncMock(return_value=RetrievalResult("empty"))
+            chat = ConfiguredChat(ModelRouting(http), [candidate("dashscope.aliyuncs.com")], knowledge=knowledge)
+            _ = [part async for part in chat.stream(state())]
+            assert chat.input_tokens == 4000
+            assert chat.observed_input_tokens == 2000
+            assert chat.cached_tokens == 1600
+            assert chat.observed_beats == 1
+            assert chat.total_beats == 2
+
+    asyncio.run(check())
+    turn_log = [
+        record.getMessage() for record in caplog.records
+        if record.getMessage().startswith("chat_kv_cache scope=turn")
+    ][-1]
+    assert "input_tokens=4000 observed_input_tokens=2000 cached_tokens=1600 cache_hit_ratio=0.8" in turn_log
+    assert "observed_beats=1 total_beats=2" in turn_log
+
+
+def test_max_three_slots_with_six_chinese_rag_chunks_marks_omissions_cleanly() -> None:
+    """3 槽位均满 2000 中文字 + 6 条 ~800 字中文切块时：不报 422，有省略时显式标注，不静默假装完整。"""
+    six_chunks = tuple(
+        VerifiedEvidence(
+            Evidence(SourceVersion(source_type=1, source_id=i, change_seq=1), 0, "切块正文" * 200),
+            f"核验文章 {i}", f"chunk-{i}",
+        )
+        for i in range(1, 7)
+    )
+    calls = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if "tools" in body:
+            return chat_sse(*search_frames('{"query":"并发架构"}'))
+        return chat_sse(({"content": "基于已呈现正文回答 [1]。"}, "stop"))
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+            catalog = SiteCatalog(
+                blogs=[
+                    CatalogBlog(title=f"目录博客 {i}", tags=["后端"], slug=f"cat-{i}", summary="摘" * 30)
+                    for i in range(20)
+                ],
+                projects=[],
+                profile=None,
+            )
+            knowledge = Mock(spec=KnowledgeRag)
+            knowledge.client = Mock(site_catalog=AsyncMock(return_value=catalog))
+            knowledge.search = AsyncMock(return_value=RetrievalResult("found", six_chunks))
+            chat = ConfiguredChat(ModelRouting(http), [candidate("api.deepseek.com")], knowledge=knowledge)
+            reply = "".join([part async for part in chat.stream({
+                "execution_id": 100,
+                "question": "请展开讲讲并发架构？",
+                "history": [],
+                "persona": "人" * 2000,
+                "scope_policy": "范" * 2000,
+                "tool_routing": "路" * 2000,
+            })])
+            assert reply == "基于已呈现正文回答 [1]。"
+
+    asyncio.run(check())
+    assert len(calls) == 2
+    beat2_user = calls[1]["messages"][-1]["content"]
+    assert "核验文章 1" in beat2_user
+    assert "因上下文上限省略" in beat2_user
+
+
+def test_catalog_still_works_when_rag_disabled_and_routing_matches_enabled_tools() -> None:
+    """关闭正文 RAG（knowledge=None）时仍可通过 catalog_client 注入目录并正常提供 MCP 工具。"""
+    calls = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        return chat_sse(({"content": "推荐看看《限流设计》[1]。"}, "stop"))
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+            catalog_client = Mock(spec=KnowledgeClient)
+            catalog_client.site_catalog = AsyncMock(return_value=SiteCatalog(
+                blogs=[CatalogBlog(title="限流设计", tags=["后端"], slug="rate-limiting", summary="高并发限流")],
+                projects=[],
+                profile=None,
+            ))
+            portfolio = Mock(spec=PortfolioMcp)
+            chat = ConfiguredChat(
+                ModelRouting(http), [candidate("dashscope.aliyuncs.com")],
+                knowledge=None, portfolio=portfolio, catalog_client=catalog_client,
+            )
+            reply = "".join([part async for part in chat.stream(state())])
+            assert reply == "推荐看看《限流设计》[1]。"
+            assert chat.sources == ["rate-limiting"]
+
+    asyncio.run(check())
+    assert len(calls) == 1
+    assert [tool["function"]["name"] for tool in calls[0]["tools"]] == [
+        "get_site_profile", "list_public_projects",
+    ]
+    system_text = calls[0]["messages"][0]["content"]
+    assert "限流设计" in system_text
+    assert "search_knowledge" not in system_text
+
+
+def test_tool_exception_is_isolated_without_breaking_sibling_tools() -> None:
+    """并发工具中单项抛出未捕获异常时仅该项降级为 unavailable，同拍其余工具结果正常送入第二拍。"""
+    calls = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if "tools" in body:
+            return chat_sse(*tool_frames(
+                ("get_site_profile", "{}"),
+                ("list_public_projects", "{}"),
+            ))
+        return chat_sse(({"content": "项目卡片已读取完成。"}, "stop"))
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+            portfolio = Mock(spec=PortfolioMcp)
+            portfolio.get_site_profile = AsyncMock(side_effect=RuntimeError("unexpected transport crash"))
+            portfolio.list_public_projects = AsyncMock(return_value=PortfolioToolResult(
+                "found", (json.dumps({"title": "数字人项目", "contribution": "独立实现"}, ensure_ascii=False),),
+            ))
+            chat = ConfiguredChat(
+                ModelRouting(http), [candidate("dashscope.aliyuncs.com")],
+                knowledge=None, portfolio=portfolio,
+            )
+            reply = "".join([part async for part in chat.stream(state())])
+            assert reply == "项目卡片已读取完成。"
+
+    asyncio.run(check())
+    beat2_user = calls[1]["messages"][-1]["content"]
+    assert "站长公开资料（get_site_profile）：unavailable" in beat2_user
+    assert "公开项目卡片（list_public_projects）：found" in beat2_user
+    assert "数字人项目" in beat2_user
+
+
+def test_project_mcp_slug_never_enters_beat_two_prompt() -> None:
+    """验证真实 PortfolioMcp 返回的项目卡片中原始 slug 被剥离，绝不进入第二拍 Prompt。"""
+    from mcp.server.fastmcp import FastMCP
+
+    calls = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if "tools" in body:
+            return chat_sse(*tool_frames(("list_public_projects", "{}")))
+        return chat_sse(({"content": "项目详情已整理。"}, "stop"))
+
+    async def check() -> None:
+        server = FastMCP(
+            "portfolio-slug-filter", stateless_http=True, json_response=True,
+            streamable_http_path="/internal/v1/mcp",
+        )
+
+        @server.tool()
+        def list_public_projects(keyword: str | None = None) -> list[dict[str, object]]:
+            _ = keyword
+            return [{
+                "slug": "internal-project-slug-hidden",
+                "title": "个人作品集",
+                "contribution": "全栈架构与落地",
+                "links": [{"label": "GitHub", "url": "https://github.com/example/repo"}],
+            }]
+
+        app = server.streamable_http_app()
+        async with (
+            server.session_manager.run(),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as mcp_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(provider)) as model_http,
+        ):
+            portfolio = PortfolioMcp(mcp_http, "http://127.0.0.1:9333")
+            chat = ConfiguredChat(
+                ModelRouting(model_http), [candidate("dashscope.aliyuncs.com")],
+                knowledge=None, portfolio=portfolio,
+            )
+            reply = "".join([part async for part in chat.stream(state())])
+            assert reply == "项目详情已整理。"
+
+    asyncio.run(check())
+    assert len(calls) == 2
+    beat2_payload = json.dumps(calls[1], ensure_ascii=False)
+    assert "个人作品集" in beat2_payload and "全栈架构与落地" in beat2_payload
+    assert "internal-project-slug-hidden" not in beat2_payload
 
 
 def test_extreme_overflow_shrinks_beat2_catalog_to_preserve_verified_evidence() -> None:

@@ -639,6 +639,11 @@ class Executions:
                         cleaned, sources = align_citations(text, body.sources)
                         if cleaned != text:
                             aligned = cleaned
+            if status == ExecutionCode.FAILED and reason == FinishReason.EMPTY_BODY:
+                # 越界编号剥离后若无剩余有效正文，按空正文失败收尾，避免推给前端空 COMPLETED 答复。
+                sources = []
+                aligned = ""
+                statement = statement.values(is_body_committed=False)
             if aligned is not None:
                 statement = statement.values(text=aligned)
             updated = await session.scalar(statement.values(sources=sources).returning(col(Execution.id)))
@@ -857,9 +862,10 @@ class Executions:
                     timing.running_committed_ms = timing.elapsed_ms()
                 # 2. 首块立即保存，后续合批；订阅者只读取已提交的正文。
                 await self.stream_body(execution_id, request, body.graph, prompts, body)
-                # 3. 全部正文保存后，原子提交完成状态与对齐后的引用。
+                # 3. 全部正文保存后，原子提交完成状态与对齐后的引用；清洗后为空正文则按 EMPTY_BODY 失败。
                 async with body.changed:
-                    if body.committed:
+                    effective_empty = body.graph.final_text is not None and not body.graph.final_text.strip()
+                    if body.committed and not effective_empty:
                         await self.finish_owned(execution_id, body, ExecutionCode.COMPLETED, FinishReason.COMPLETED)
                     else:
                         await self.finish_owned(

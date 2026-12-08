@@ -81,6 +81,7 @@ def create_app(settings: Settings) -> FastAPI:
         )
         routing = ModelRouting(provider_client)
         portfolio = PortfolioMcp(java_http, str(settings.java_base_url)) if settings.java_base_url else None
+        catalog_client: KnowledgeClient | None = None
         knowledge: KnowledgeRag | None = None
         try:
             await wait_for_database(sessions)
@@ -92,7 +93,9 @@ def create_app(settings: Settings) -> FastAPI:
                 if not routing.available(candidates):
                     raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
                 return (
-                    ConfiguredChat(routing, candidates, knowledge=knowledge, portfolio=portfolio),
+                    ConfiguredChat(
+                        routing, candidates, knowledge=knowledge, portfolio=portfolio, catalog_client=catalog_client,
+                    ),
                     await active_prompts(session),
                 )
 
@@ -121,6 +124,8 @@ def create_app(settings: Settings) -> FastAPI:
                 client = KnowledgeClient(
                     java_http, str(settings.java_base_url), settings.ai_server_token.get_secret_value(),
                 )
+                # 公开站点目录与正文 RAG 开关解耦：只要 Java 知识端点可达即提供目录直答视野。
+                catalog_client = client
                 if settings.knowledge_rag_enabled:
                     rag_client = client
                     knowledge = KnowledgeRag(store, client, embedding_candidates)

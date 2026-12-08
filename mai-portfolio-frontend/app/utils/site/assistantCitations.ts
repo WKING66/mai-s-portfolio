@@ -19,7 +19,7 @@ const INLINE_REF_DEF_PATTERN = /\[[1-9][0-9]*\]:/y
 const AUTOLINK_PATTERN = /<https?:\/\/[^>]+>/iy
 const BARE_URL_PATTERN = /https?:\/\/[^\s<>'"\u3000-\u303f\uff00-\uffef]+/iy
 const INLINE_LINK_OR_IMAGE_PATTERN =
-  /!?\[(?:[^[\]\r\n]|\[[^[\]\r\n]*\])*\]\([^)\s\r\n]+(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)/y
+  /!?\[(?:[^[\]\r\n]|\[[^[\]\r\n]*\])*\]\([^)\s\r\n]*(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\)/y
 const IMAGE_REF_LINK_PATTERN = /!\[[^[\]\r\n]*\]\[[^[\]\r\n]*\]/y
 const TEXT_REF_LINK_PATTERN = /\[(?![1-9][0-9]*\])[^[\]\r\n]+\]\[[1-9][0-9]*\]/y
 const DEFAULT_CITATION_TYPE_LABEL = '博客'
@@ -238,7 +238,9 @@ export function parseAnswerCitationSegments(
         pos += textRefLink[0].length
         continue
       }
-      const citationMatch = matchSticky(CITATION_AT_POS_PATTERN, text, pos)
+      // 与后端 CITATION_PATTERN 对齐：前面紧邻 ASCII 字母、数字或下划线时视为数组下标（如 arr[1]），不按脚注渲染。
+      const precededByWordChar = pos > 0 && /[A-Za-z0-9_]/.test(text[pos - 1]!)
+      const citationMatch = precededByWordChar ? null : matchSticky(CITATION_AT_POS_PATTERN, text, pos)
       if (citationMatch) {
         const index = Number(citationMatch[1])
         const slug = Number.isSafeInteger(index) && index >= 1 ? sources[index - 1] : undefined

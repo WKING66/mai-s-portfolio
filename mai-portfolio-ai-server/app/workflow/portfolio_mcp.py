@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Literal
 
@@ -35,14 +36,20 @@ class PortfolioMcp:
         return await self._call("get_site_profile")
 
     async def list_public_projects(self, keyword: str | None = None) -> PortfolioToolResult:
-        """按可选关键词读取公开项目卡片详情，空关键词返回全部公开项目。"""
+        """按可选关键词读取公开项目卡片详情，空关键词返回全部公开项目（剥离内部 slug）。"""
         cleaned = keyword.strip() if keyword else ""
         arguments = {"keyword": cleaned} if cleaned else None
-        return await self._call("list_public_projects", arguments)
+        return await self._call("list_public_projects", arguments, exclude_keys=("slug",))
 
-    async def _call(self, name: str, arguments: dict[str, str] | None = None) -> PortfolioToolResult:
+    async def _call(
+        self,
+        name: str,
+        arguments: dict[str, str] | None = None,
+        *,
+        exclude_keys: Collection[str] = (),
+    ) -> PortfolioToolResult:
         try:
-            # 握手与工具调用共享单次 2 秒预算，超时或异常时降级返回 unavailable，不阻断正常作答。
+            # 握手、工具调用与序列化裁剪统一纳入 2 秒与异常边界，异常时降级返回 unavailable，不阻断同拍其余工具。
             async with (
                 asyncio.timeout(MCP_TIMEOUT),
                 streamable_http_client(self.url, http_client=self.http) as (incoming, outgoing, _),
@@ -50,19 +57,23 @@ class PortfolioMcp:
             ):
                 await session.initialize()
                 records = await self._read(session, name, arguments)
-        except Exception as error:  # noqa: BLE001 - SDK 传输或会话也可能包装为 ExceptionGroup
+            encoded = self._trim_records(records, exclude_keys=exclude_keys)
+        except Exception as error:  # noqa: BLE001 - SDK 传输、会话或序列化异常统一降级
             logger.info("portfolio_mcp_unavailable tool=%s type=%s", name, type(error).__name__)
             return PortfolioToolResult("unavailable")
 
-        encoded = self._trim_records(records)
         return PortfolioToolResult("found", encoded) if encoded else PortfolioToolResult("empty")
 
     @staticmethod
-    def _trim_records(records: list[dict[str, object]]) -> tuple[str, ...]:
+    def _trim_records(
+        records: list[dict[str, object]], *, exclude_keys: Collection[str] = (),
+    ) -> tuple[str, ...]:
         facts: list[str] = []
         remaining = PROMPT_BYTES
+        excluded = set(exclude_keys)
         for record in records:
-            encoded = json.dumps(record, ensure_ascii=False)
+            payload = {key: value for key, value in record.items() if key not in excluded} if excluded else record
+            encoded = json.dumps(payload, ensure_ascii=False)
             size = len(encoded.encode("utf-8")) + 1
             if size <= remaining:
                 facts.append(encoded)

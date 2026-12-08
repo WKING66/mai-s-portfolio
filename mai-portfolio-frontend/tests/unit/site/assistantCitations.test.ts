@@ -210,10 +210,11 @@ describe('来源引用组装与脚注解析', () => {
     const citations = resolveCitationItems(sources, titles)
 
     const answer = [
-      'PostgreSQL[3] 与文章[1] 用于说明架构，连续脚注 [1][3] 也有效。',
+      'PostgreSQL [3] 与文章[1] 用于说明架构，连续脚注 [1][3] 也有效。',
       '行内代码 `items[2]` 与双反引号 ``use `arr[2]` here`` 不应识别。',
+      '未加反引号的数组下标 arr[1] 与 items_0[2] 不应识别，详见文章[1]。',
       '反斜杠转义 \\[2] 不应识别，但双反斜杠后 \\\\[1] 仍为有效脚注。',
-      '链接 [说明](https://example.com/a[2])、[2](https://example.com)、![图[2]](https://example.com/a.png) 不应识别。',
+      '链接 [说明](https://example.com/a[2])、[2](https://example.com)、[2]()、![2]()、![图[2]](https://example.com/a.png) 不应识别。',
       '引用链接 [混合检索文档][2] 与定义行不应识别：',
       '[2]: https://example.com/ref[2]',
       '裸链 https://example.com/api?items[2]=1&page[2]=3 和尖括号 <https://example.com/x?a[2]=1> 不应识别，句末见 https://example.com。[3]',
@@ -229,7 +230,7 @@ describe('来源引用组装与脚注解析', () => {
     const citedIndices = segments
       .filter((segment) => segment.kind === 'citation')
       .map((segment) => segment.index)
-    expect(citedIndices).toEqual([3, 1, 1, 3, 1, 3])
+    expect(citedIndices).toEqual([3, 1, 1, 3, 1, 1, 3])
     expect(filterReferencedCitations(segments, citations, false).map((item) => item.index)).toEqual(
       [1, 3],
     )
@@ -242,6 +243,16 @@ describe('来源引用组装与脚注解析', () => {
         .filter((segment) => segment.kind === 'citation')
         .map((segment) => segment.index),
     ).toEqual([1])
+  })
+
+  it('数组下标 arr[1] 与真实脚注 [2] 混排及空目标链接 [2]() 均保持前后端一致', () => {
+    const sources = ['arch-guide', 'rag-notes']
+    const mixed = parseAnswerCitationSegments('读取 arr[1] 和 items_0[2]，详见文章[2]，空链接 [2]()。', sources)
+    expect(mixed).toEqual([
+      { kind: 'text', text: '读取 arr[1] 和 items_0[2]，详见文章' },
+      { kind: 'citation', index: 2, slug: 'rag-notes', label: '[2]' },
+      { kind: 'text', text: '，空链接 [2]()。' },
+    ])
   })
 })
 

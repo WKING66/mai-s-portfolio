@@ -6,7 +6,6 @@ from alembic import op
 revision = "0017"
 down_revision = "0016"
 
-OLD_PERSONA_DESCRIPTION = "调整站长数字人的口吻、幽默程度和技术表达方式"
 NEW_PERSONA_DESCRIPTION = "定义站长数字人的数字花园向导定位、表达调性与理性引流风格"
 SCOPE_POLICY_DESCRIPTION = "定义数字人的站内服务范围、站外任务边界与自然转场方式"
 TOOL_ROUTING_DESCRIPTION = "指导数字人结合常驻站点目录与站内只读工具自主决策"
@@ -28,7 +27,7 @@ TOOL_ROUTING_SEED = """信息分工：「公开站点目录」始终常驻可见
 
 
 def _seed_new_slot(connection: sa.Connection, prompt_key: str, description: str, content: str) -> None:
-    # 幂等写入新增槽位：已存在配置且已激活版本时保留原配置，不覆盖维护者自定义内容。
+    # 幂等写入新增槽位：已存在配置与版本时原样保留，绝不覆盖维护者自定义内容与生效指针。
     config_row = connection.execute(
         sa.text("SELECT id, active_version_id FROM prompt_config WHERE prompt_key = :prompt_key"),
         {"prompt_key": prompt_key},
@@ -80,55 +79,46 @@ def _upgrade_persona(connection: sa.Connection) -> None:
             """),
             {"description": NEW_PERSONA_DESCRIPTION},
         ).one()
-    config_id, active_version_id = config_row
-    active_content = None
-    if active_version_id is not None:
-        active_content = connection.execute(
-            sa.text("SELECT content FROM prompt_version WHERE id = :version_id"),
-            {"version_id": active_version_id},
-        ).scalar_one_or_none()
+    config_id, _active_version_id = config_row
 
-    # 保留全部历史版本供后台一键回滚，仅在当前生效文案不是本次新版本时追加 max(version_no) + 1 并激活。
-    if active_content != NEW_PERSONA_SEED:
-        last_version = connection.execute(
-            sa.text("SELECT COALESCE(max(version_no), 0) FROM prompt_version WHERE prompt_config_id = :config_id"),
-            {"config_id": config_id},
-        ).scalar_one()
-        new_version_id = connection.execute(
-            sa.text("""
-                INSERT INTO prompt_version (prompt_config_id, version_no, content, created_at)
-                VALUES (:config_id, :version_no, :content, now())
-                RETURNING id
-            """),
-            {"config_id": config_id, "version_no": last_version + 1, "content": NEW_PERSONA_SEED},
-        ).scalar_one()
-        connection.execute(
-            sa.text("""
-                UPDATE prompt_config
-                SET active_version_id = :version_id,
-                    description = :description,
-                    updated_at = now()
-                WHERE id = :config_id
-            """),
-            {
-                "version_id": new_version_id,
-                "description": NEW_PERSONA_DESCRIPTION,
-                "config_id": config_id,
-            },
-        )
-    else:
-        connection.execute(
-            sa.text("""
-                UPDATE prompt_config
-                SET description = :description
-                WHERE id = :config_id AND description = :old_description
-            """),
-            {
-                "description": NEW_PERSONA_DESCRIPTION,
-                "old_description": OLD_PERSONA_DESCRIPTION,
-                "config_id": config_id,
-            },
-        )
+    # 严格幂等：一旦已存在本次 0017 种子版本（即便维护者后续回滚或发布了更新版本），不再重复插入也不改写生效指针。
+    already_seeded = connection.execute(
+        sa.text("""
+            SELECT 1 FROM prompt_version
+            WHERE prompt_config_id = :config_id AND content = :content
+            LIMIT 1
+        """),
+        {"config_id": config_id, "content": NEW_PERSONA_SEED},
+    ).scalar_one_or_none()
+    if already_seeded is not None:
+        return
+
+    last_version = connection.execute(
+        sa.text("SELECT COALESCE(max(version_no), 0) FROM prompt_version WHERE prompt_config_id = :config_id"),
+        {"config_id": config_id},
+    ).scalar_one()
+    new_version_id = connection.execute(
+        sa.text("""
+            INSERT INTO prompt_version (prompt_config_id, version_no, content, created_at)
+            VALUES (:config_id, :version_no, :content, now())
+            RETURNING id
+        """),
+        {"config_id": config_id, "version_no": last_version + 1, "content": NEW_PERSONA_SEED},
+    ).scalar_one()
+    connection.execute(
+        sa.text("""
+            UPDATE prompt_config
+            SET active_version_id = :version_id,
+                description = :description,
+                updated_at = now()
+            WHERE id = :config_id
+        """),
+        {
+            "version_id": new_version_id,
+            "description": NEW_PERSONA_DESCRIPTION,
+            "config_id": config_id,
+        },
+    )
 
 
 def upgrade() -> None:
@@ -139,67 +129,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    connection = op.get_bind()
-    persona_row = connection.execute(
-        sa.text("SELECT id, active_version_id FROM prompt_config WHERE prompt_key = 'persona'"),
-    ).one_or_none()
-    if persona_row is not None:
-        config_id, active_version_id = persona_row
-        latest = connection.execute(
-            sa.text("""
-                SELECT id, version_no, content
-                FROM prompt_version
-                WHERE prompt_config_id = :config_id
-                ORDER BY version_no DESC
-                LIMIT 1
-            """),
-            {"config_id": config_id},
-        ).one_or_none()
-        if latest is not None and latest.version_no > 1 and latest.content == NEW_PERSONA_SEED:
-            previous_id = connection.execute(
-                sa.text("""
-                    SELECT id
-                    FROM prompt_version
-                    WHERE prompt_config_id = :config_id AND version_no < :version_no
-                    ORDER BY version_no DESC
-                    LIMIT 1
-                """),
-                {"config_id": config_id, "version_no": latest.version_no},
-            ).scalar_one_or_none()
-            if active_version_id == latest.id:
-                connection.execute(
-                    sa.text("""
-                        UPDATE prompt_config
-                        SET active_version_id = :previous_id, updated_at = now()
-                        WHERE id = :config_id
-                    """),
-                    {"previous_id": previous_id, "config_id": config_id},
-                )
-            connection.execute(
-                sa.text("DELETE FROM prompt_version WHERE id = :version_id"),
-                {"version_id": latest.id},
-            )
-        connection.execute(
-            sa.text("""
-                UPDATE prompt_config
-                SET description = :old_description
-                WHERE id = :config_id AND description = :new_description
-            """),
-            {
-                "old_description": OLD_PERSONA_DESCRIPTION,
-                "new_description": NEW_PERSONA_DESCRIPTION,
-                "config_id": config_id,
-            },
-        )
-
-    connection.execute(
-        sa.text("""
-            DELETE FROM prompt_version
-            WHERE prompt_config_id IN (
-                SELECT id FROM prompt_config WHERE prompt_key IN ('scope_policy', 'tool_routing')
-            )
-        """)
-    )
-    connection.execute(
-        sa.text("DELETE FROM prompt_config WHERE prompt_key IN ('scope_policy', 'tool_routing')")
-    )
+    # 非破坏性数据迁移：0016 及更早代码仅读取 persona，天然忽略 scope_policy/tool_routing；
+    # 降级保留全部维护者发布的版本及激活指针，避免误删人工编辑内容或错改回退版本。
+    pass

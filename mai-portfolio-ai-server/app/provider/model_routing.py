@@ -118,6 +118,15 @@ def extract_cached_tokens(usage: UsageMetadata | None) -> int | None:
     return None
 
 
+def _merge_observed_cache(usage: UsageMetadata | None, observed_cached: int | None) -> UsageMetadata | None:
+    """流尾出现缺缓存字段的 usage 帧时，保留此前观测到的最后一次有效缓存命中值。"""
+    if usage is None or observed_cached is None or extract_cached_tokens(usage) is not None:
+        return usage
+    details = dict(usage.get("input_token_details") or {})
+    details["cache_read"] = observed_cached
+    return cast(UsageMetadata, {**usage, "input_token_details": details})
+
+
 class ChatOpenAIWithThinkingProgress(ChatOpenAI):
     _on_thinking: Callable[[], None] | None = PrivateAttr(default=None)
     _timing: ModelAttemptTiming | None = PrivateAttr(default=None)
@@ -226,8 +235,10 @@ class ModelRouting:
         max_output_tokens: int | None = None,
         tool: dict[str, Any] | None = None,
         tools: list[dict[str, Any]] | None = None,
+        fold_deepseek_history: bool = False,
     ) -> AsyncGenerator[AIMessageChunk]:
         active_tools = list(tools) if tools else ([tool] if tool is not None else None)
+        use_tool_routing_context = active_tools is not None or fold_deepseek_history
         diagnostics = diagnostics if diagnostics is not None else ExecutionDiagnostics()
         available = self.available(candidates)
         if timing is not None:
@@ -244,8 +255,9 @@ class ModelRouting:
                 parameters = parameters.model_copy(update={"max_output_tokens": max_output_tokens})
             try:
                 context = (
-                    fit_chat_context(messages, parameters.max_output_tokens) if active_tools is None
-                    else fit_tool_routing_context(candidate, messages, parameters.max_output_tokens)
+                    fit_tool_routing_context(candidate, messages, parameters.max_output_tokens)
+                    if use_tool_routing_context
+                    else fit_chat_context(messages, parameters.max_output_tokens)
                 )
             except ExecutionRejected:
                 reason = FinishReason.CONTEXT_LIMIT
@@ -274,7 +286,8 @@ class ModelRouting:
                     if timing is not None else None
                 )
                 model.track_timing(probe)
-                usage = None
+                usage: UsageMetadata | None = None
+                observed_cached: int | None = None
                 emitted = False
                 finish_signal: FinishReason | None = None
                 prefix: list[str] = []
@@ -306,6 +319,9 @@ class ModelRouting:
                                 probe.mark_text(content)
                             if chunk.usage_metadata is not None:
                                 usage = chunk.usage_metadata
+                                chunk_cached = extract_cached_tokens(usage)
+                                if chunk_cached is not None:
+                                    observed_cached = chunk_cached
                             upstream_reason = chunk.response_metadata.get("finish_reason")
                             if upstream_reason == "length":
                                 finish_signal = FinishReason.OUTPUT_LIMIT
@@ -345,7 +361,7 @@ class ModelRouting:
                         or (isinstance(error, APIConnectionError) and not retriable)
                         or (isinstance(error, APIStatusError) and error.status_code >= 500)
                     ):
-                        report_usage(usage)
+                        report_usage(_merge_observed_cache(usage, observed_cached))
                     if model.refused:
                         finish_signal = FinishReason.UPSTREAM_REJECTED
                     reason = finish_signal or upstream_finish_reason(error)
@@ -382,7 +398,7 @@ class ModelRouting:
                     raise
                 else:
                     if report_usage is not None:
-                        report_usage(usage)
+                        report_usage(_merge_observed_cache(usage, observed_cached))
                     if model.refused:
                         finish_signal = FinishReason.UPSTREAM_REJECTED
                     if saw_tool and finish_signal != FinishReason.UPSTREAM_REJECTED:

@@ -140,6 +140,9 @@ def test_align_citations_keeps_adjacent_and_multidigit_footnotes() -> None:
     "https://example.com?ids[2]=2",
     "<https://example.com?ids[2]=2>",
     "[2](https://example.com)",
+    "[2]()",
+    "![2]()",
+    "[items[2]]()",
     "![2](https://example.com/image.png)",
     "[items[2]](https://example.com)",
     '[2](https://example.com "文档 [1]")',
@@ -407,7 +410,7 @@ def test_three_prompt_slots_migration_hot_reload_and_fallback() -> None:
                 assert published_scope.status_code == 201
                 assert published_scope.json()["versionNo"] == 2
 
-                # 后台回滚 persona 到 v1，再切回 v2。
+                # 后台回滚 persona 到 v1，不切回 v2，验证降级与再次升级均保留维护者选择且不重复插版本。
                 v2_id = by_key["persona"]["activeVersionId"]
                 rolled = await client.put(f"/catalog/prompts/{prompt_id}/active-version", json={
                     "versionId": first_id, "expectedActiveVersionId": v2_id,
@@ -418,19 +421,23 @@ def test_three_prompt_slots_migration_hot_reload_and_fallback() -> None:
                 assert rolled_snapshot.persona == "旧版自定义人设。"
                 assert rolled_snapshot.scope_policy == "仅回答站内主题，礼貌转场。"
 
-                restored = await client.put(f"/catalog/prompts/{prompt_id}/active-version", json={
-                    "versionId": v2_id, "expectedActiveVersionId": first_id,
-                })
-                assert restored.status_code == 200
-
-            # downgrade 干净对称：恢复 persona v1 并移除 scope_policy / tool_routing。
+            # 非破坏性降级与再次升级：零数据丢失，自定义 scope_policy v2 与人工选中的 persona v1 完整保留，且不重复插版本。
             async with engine.begin() as connection:
                 await connection.run_sync(downgrade_0017)
+                await connection.run_sync(upgrade_0017)
             async with sessions() as session:
                 assert await active_persona(session) == "旧版自定义人设。"
-                after_down = await active_prompts(session)
-            assert after_down.scope_policy == DEFAULT_SCOPE_POLICY
-            assert after_down.tool_routing == DEFAULT_TOOL_ROUTING
+                after_roundtrip = await active_prompts(session)
+            assert after_roundtrip.persona == "旧版自定义人设。"
+            assert after_roundtrip.scope_policy == "仅回答站内主题，礼貌转场。"
+            assert "list_public_projects" in after_roundtrip.tool_routing
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test",
+            ) as client:
+                versions_after = (await client.get(f"/catalog/prompts/{prompt_id}/versions")).json()["versions"]
+                assert [item["versionNo"] for item in versions_after] == [2, 1]
+                scope_versions = (await client.get(f"/catalog/prompts/{scope_id}/versions")).json()["versions"]
+                assert [item["versionNo"] for item in scope_versions] == [2, 1]
         finally:
             await engine.dispose()
 

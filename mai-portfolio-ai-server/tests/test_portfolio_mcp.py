@@ -66,8 +66,9 @@ def test_on_demand_mcp_tools_use_streamable_http_and_spring_ai_arguments() -> No
             filtered = await portfolio.list_public_projects(" ai ")
             assert filtered.status == "found"
             assert [json.loads(item) for item in filtered.records] == [
-                {"slug": "ai-guide", "title": "AI 数字人", "contribution": "独立架构与落地"},
+                {"title": "AI 数字人", "contribution": "独立架构与落地"},
             ]
+            assert all("slug" not in json.loads(item) for item in filtered.records)
 
             empty = await portfolio.list_public_projects("未命中")
             assert empty == PortfolioToolResult("empty")
@@ -75,6 +76,7 @@ def test_on_demand_mcp_tools_use_streamable_http_and_spring_ai_arguments() -> No
             all_projects = await portfolio.list_public_projects("   ")
             assert all_projects.status == "found"
             assert len(all_projects.records) == 2
+            assert all("slug" not in json.loads(item) for item in all_projects.records)
             assert project_calls == ["ai", "未命中", None]
 
             http.headers.pop("authorization")
@@ -115,5 +117,30 @@ def test_mcp_tool_trims_to_prompt_bytes_and_degrades_on_timeout(monkeypatch: pyt
 
             timed_out = await portfolio.list_public_projects("slow")
             assert timed_out == PortfolioToolResult("unavailable")
+
+    asyncio.run(check())
+
+
+def test_mcp_trim_serialization_failure_degrades_to_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check() -> None:
+        server = FastMCP(
+            "portfolio-serialize-error", stateless_http=True, json_response=True,
+            streamable_http_path="/internal/v1/mcp",
+        )
+
+        @server.tool()
+        def get_site_profile() -> dict[str, str]:
+            return {"displayName": "公开昵称"}
+
+        def broken_trim(*_args, **_kwargs):
+            raise TypeError("serialization boom")
+
+        monkeypatch.setattr(PortfolioMcp, "_trim_records", staticmethod(broken_trim))
+        app = server.streamable_http_app()
+        async with server.session_manager.run(), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+        ) as http:
+            portfolio = PortfolioMcp(http, "http://127.0.0.1:9333")
+            assert await portfolio.get_site_profile() == PortfolioToolResult("unavailable")
 
     asyncio.run(check())
