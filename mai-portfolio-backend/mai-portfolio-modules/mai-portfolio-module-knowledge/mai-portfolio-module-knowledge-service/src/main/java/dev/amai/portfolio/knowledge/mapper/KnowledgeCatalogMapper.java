@@ -9,7 +9,7 @@ import org.apache.ibatis.annotations.Param;
 @Mapper
 public interface KnowledgeCatalogMapper {
     /**
-     * 读取公开且允许索引的博客条目标题与标签，一篇多标签时返回多行。
+     * 读取公开且允许索引的博客正式标题、标签、摘要和路由标识，一篇多标签时返回多行。
      * 结果按标题、文档 ID 和标签名稳定排序，便于上游缓存命中。
      *
      * @param publishedStage 正式正文阶段编码，仅取该槽位的内容

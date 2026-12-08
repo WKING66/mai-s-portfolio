@@ -367,6 +367,9 @@ class OpenApiContractTest extends AuthKeyTestSupport {
                 .isEqualTo("#/components/schemas/R");
         JsonNode catalogOperation = internalPaths.path(prefix + "/site-catalog").path("get");
         assertThat(responseRef(catalogOperation, "200")).isEqualTo("#/components/schemas/RCatalog");
+        JsonNode catalogBlogProperties = internalSpec.at("/components/schemas/BlogEntry/properties");
+        assertThat(catalogBlogProperties.at("/slug/type").asText()).isEqualTo("string");
+        assertThat(catalogBlogProperties.at("/summary/type").asText()).isEqualTo("string");
         // 公开目录拒绝浏览器直连，403 与 401 都必须出现在契约里。
         assertThat(responseRef(catalogOperation, "403")).isEqualTo("#/components/schemas/R");
         JsonNode rebuildProjection = internalPaths.path(prefix + "/rebuild/sources/{sourceId}").path("get");

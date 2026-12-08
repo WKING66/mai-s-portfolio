@@ -108,6 +108,26 @@ def java_response(
     return httpx.Response(status, json={"code": code, "message": message, "data": data, "details": []})
 
 
+def test_site_catalog_accepts_expanded_and_legacy_blog_entries() -> None:
+    async def scenario() -> None:
+        transport = httpx.MockTransport(lambda _: java_response({
+            "blogs": [
+                {"title": "目录条目", "tags": ["数据库"], "slug": "catalog-only-slug", "summary": "公开摘要"},
+                {"title": "旧版条目", "tags": []},
+            ],
+            "projects": [],
+            "profile": None,
+        }))
+        async with httpx.AsyncClient(transport=transport) as backend:
+            catalog = await KnowledgeClient(backend, "http://java", TOKEN).site_catalog()
+
+        expanded, legacy = catalog.blogs
+        assert (expanded.slug, expanded.summary) == ("catalog-only-slug", "公开摘要")
+        assert (legacy.slug, legacy.summary) == ("", "")
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(("envelope", "error_field"), [
     ({"code": "UNAVAILABLE", "message": "Unavailable", "data": {"claims": []}, "details": []}, "code"),
     ({"code": "OK", "message": "成功", "details": []}, "data"),
