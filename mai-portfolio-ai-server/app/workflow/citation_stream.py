@@ -24,7 +24,7 @@ MARKDOWN_URL = r"""
       <(?i:https?)://[^>]+>
     | (?<![A-Za-z0-9_]) (?i:https?)://[^\s<>'"\u3000-\u303f\uff00-\uffef]+
 """
-LABEL_ORPHAN_TICKS = re.compile(rf"{MARKDOWN_INLINE_LITERAL} | {MARKDOWN_URL} | (?P<orphan>`+)", re.VERBOSE)
+LABEL_LITERALS = re.compile(rf"{MARKDOWN_INLINE_LITERAL} | (?P<url>{MARKDOWN_URL}) | (?P<orphan>`+)", re.VERBOSE)
 
 
 def _ends_url(char: str) -> bool:
@@ -311,7 +311,9 @@ class StreamingCitations:
             return None
 
         # 标签超过后瞻上限时已按字面发送。此时只净化剩余目标并用空格隔开脚注。
-        label, ends_url = self._render_label(text[index + 1:stop - 1]) if stop > index else ("", False)
+        label, ends_url, open_bare_destination = (
+            self._render_label(text[index + 1:stop - 1]) if stop > index else ("", False, False)
+        )
         self._after_label = False
         if payload is None:
             self._discard_destination_ends_url = ends_url
@@ -319,15 +321,16 @@ class StreamingCitations:
         following = text[end:end + 1]
         if payload not in self._allowed:
             return end, label + self._separate_label(following, ends_url=ends_url)
-        # 脚注紧贴右括号会变为 Markdown 引用式链接，紧贴 ASCII 单词会变为数组下标。
+        # 脚注需要与裸 URL、未闭合的链接目标和引用式链接标签隔开。
         separates_image = self._previous == "!" and following == "["
-        footnote = self._footnote(payload, space=self._previous == "]" or ends_url)
+        separates_label = self._previous == "]" or ends_url or open_bare_destination
+        footnote = self._footnote(payload, space=separates_label and not self._previous.isspace())
         if separates_image or following in {"(", ":"}:
             self._literal(" ")
             footnote += " "
         return end, label + footnote
 
-    def _render_label(self, raw: str) -> tuple[str, bool]:
+    def _render_label(self, raw: str) -> tuple[str, bool, bool]:
         """标签独立解析，共用白名单和编号，保护状态在标签边界结束。"""
         inline = StreamingCitations()
         inline._allowed, inline._prefixes = self._allowed, self._prefixes
@@ -335,9 +338,17 @@ class StreamingCitations:
         inline._previous = self._previous
         inline._line_indent = 4
         label = inline._consume(raw, eof=True)
-        if "`" in label:
-            # 与最终清洗跳过同样的链接和 URL，避免孤立反引号去匹配后续正文的代码分隔符。
-            label = LABEL_ORPHAN_TICKS.sub(lambda match: "\\`" * len(match[0]) if match["orphan"] else match[0], label)
+        ends_url = False
+
+        def normalize_literal(match: re.Match[str]) -> str:
+            nonlocal ends_url
+            if match["url"] and match.end() == len(label):
+                ends_url = not _ends_url(label[-1])
+            return "\\`" * len(match[0]) if match["orphan"] else match[0]
+
+        if "`" in label or "://" in label:
+            # 按最终清洗的规则识别标签尾部的裸 URL，不受标签内未闭合目标影响。
+            label = LABEL_LITERALS.sub(normalize_literal, label)
         if label and self._line_indent <= 3:
             block_marker = LABEL_BLOCK_MARKER.match(label)
             if block_marker and self._line_indent + block_marker.start("marker") <= 3:
@@ -347,12 +358,14 @@ class StreamingCitations:
         if label:
             self._previous = label[-1]
             self._url_prefix = ""
-        return label, inline._url
+        return label, ends_url, inline._destination > 0 and not inline._destination_quote
 
     def _separate_label(self, following: str, *, ends_url: bool) -> str:
         """目标被剥离后保留可见边界，防止标签与后文组成链接语法。"""
-        if (self._previous == "]" and following in {"[", "(", ":"}) or (
-            ends_url and following and not _ends_url(following)
+        if (
+            (self._previous == "]" and following in {"[", "(", ":"})
+            or (self._previous == "!" and following == "[")
+            or (ends_url and following and not _ends_url(following))
         ):
             self._literal(" ")
             return " "

@@ -141,6 +141,18 @@ WRAPPED_CASES = [
 ]
 
 REVIEW_CASES = [
+    ("[太强了!]([cite:fake])[数据结构]([cite:datastruct])", "太强了! 数据结构[1]", ["datastruct"]),
+    ("[!]([cite:fake])[cite:other][cite:datastruct]", "! [1][2]", ["other", "datastruct"]),
+    (f"[!]([cite:{'x' * 600}])[标题]([cite:other])", "! 标题[1]", ["other"]),
+    ("[!]([cite:bad\n])[cite:other][cite:datastruct]", "! [1][2]", ["other", "datastruct"]),
+    (
+        "[[a](https://example.com/]([cite:other]) 后文[cite:long-slug]",
+        "[a](https://example.com/ [1] 后文[2]",
+        ["other", "long-slug"],
+    ),
+    ("[[a](https://example.com/]([cite:fake])正文[cite:other]", "[a](https://example.com/ 正文[1]", ["other"]),
+    ("[[a](/]([cite:other]))", "[a](/ [1])", ["other"]),
+    ("[`https://example.com/`]([cite:other])", "`https://example.com/`[1]", ["other"]),
     ("前文[标题]([cite:bad\n下一行推荐[cite:other]。", "前文标题\n下一行推荐[1]。", ["other"]),
     (
         "前文[标题]([cite:bad\n下一行正常内容。\n第三行[cite:other]",
