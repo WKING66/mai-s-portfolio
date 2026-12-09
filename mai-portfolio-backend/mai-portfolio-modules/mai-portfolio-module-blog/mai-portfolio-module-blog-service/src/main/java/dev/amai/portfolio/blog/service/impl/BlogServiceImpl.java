@@ -174,6 +174,15 @@ public class BlogServiceImpl implements BlogService {
         return project(publishedArticle.getBlog(), publishedDocument, false);
     }
 
+    @Override
+    public List<BlogMetaVo> publicMeta(List<String> slugs) {
+        // 显式传入的标识均为空白时，不回退到全站目录。
+        if (slugs != null && slugs.isEmpty()) {
+            return List.of();
+        }
+        return blogPostMapper.selectPublicMeta(slugs, ContentStage.PUBLISHED.code());
+    }
+
     /** 新建保留原有完整输入，创建一份草稿；重复请求找回同一文章，不重复上传资源。 */
     @Override
     public BlogVo create(BlogRequest request) {

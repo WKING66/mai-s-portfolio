@@ -21,6 +21,9 @@ import dev.amai.portfolio.system.api.AuthConstants;
 import dev.amai.portfolio.system.api.OwnerView;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -63,6 +66,19 @@ public class BlogController {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(R.success(blogService.list(input)));
+    }
+
+    @GetMapping(value = "/meta", produces = MediaType.APPLICATION_JSON_VALUE)
+    @Operation(summary = "读取公开博客元数据",
+            description = "按发布时间和 ID 倒序。省略 slugs 时返回最近 100 篇；传入时最多 50 个标识，未公开或不存在的文章自动省略。")
+    @ApiResponse(responseCode = "200", description = "公开博客元数据", useReturnTypeSchema = true)
+    @ApiResponse(responseCode = "422", description = "标识不合法或超出批量上限",
+            content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = R.class)))
+    public ResponseEntity<R<List<BlogMetaVo>>> meta(
+            @Valid @ParameterObject @ModelAttribute(binding = false) BlogMetaQuery query) {
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(R.success(blogService.publicMeta(query.selectedSlugs())));
     }
 
     @GetMapping("/by-slug/{slug}")

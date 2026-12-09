@@ -5,6 +5,7 @@ import static org.mockito.Mockito.*;
 
 import dev.amai.portfolio.blog.entity.domain.BlogPostDO;
 import dev.amai.portfolio.blog.entity.dto.PublishedBlogData;
+import dev.amai.portfolio.blog.entity.vo.BlogMetaVo;
 import dev.amai.portfolio.blog.mapper.BlogPostMapper;
 import dev.amai.portfolio.document.api.DocumentResourceViewService;
 import dev.amai.portfolio.document.api.DocumentService;
@@ -13,11 +14,32 @@ import dev.amai.portfolio.document.enums.ContentStage;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
 import jakarta.validation.Validator;
+import java.time.LocalDateTime;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.PlatformTransactionManager;
 
 class BlogPublicReadTest {
+    @Test
+    void metadataUsesOnlyTheFormalProjectionAndDoesNotFallbackForAnEmptyFilter() {
+        BlogPostMapper blogPostMapper = mock(BlogPostMapper.class);
+        DocumentService documentService = mock(DocumentService.class);
+        BlogServiceImpl blogService = new BlogServiceImpl(blogPostMapper, documentService, null, null, null,
+                null, null, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class));
+        List<String> slugs = List.of("public-post", "unavailable");
+        BlogMetaVo published = new BlogMetaVo(1, "public-post", "正式标题", LocalDateTime.now());
+        when(blogPostMapper.selectPublicMeta(null, ContentStage.PUBLISHED.code())).thenReturn(List.of(published));
+        when(blogPostMapper.selectPublicMeta(slugs, ContentStage.PUBLISHED.code())).thenReturn(List.of(published));
+
+        assertThat(blogService.publicMeta(null)).containsExactly(published);
+        assertThat(blogService.publicMeta(slugs)).containsExactly(published);
+        assertThat(blogService.publicMeta(List.of())).isEmpty();
+        verify(blogPostMapper).selectPublicMeta(null, ContentStage.PUBLISHED.code());
+        verify(blogPostMapper).selectPublicMeta(slugs, ContentStage.PUBLISHED.code());
+        verifyNoMoreInteractions(blogPostMapper);
+        verifyNoInteractions(documentService);
+    }
+
     @Test
     void publishedSubjectIsReusedWithoutReadingIdentityOrDraftAgain() {
         var blogPostMapper = mock(BlogPostMapper.class);

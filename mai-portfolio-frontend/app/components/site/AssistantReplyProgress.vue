@@ -82,8 +82,10 @@ const summarySteps = computed(() =>
 </script>
 
 <template>
-  <div v-if="isLive && liveStage" class="reply-progress-live">
-    <progress class="reply-progress-spinner" aria-hidden="true" />
+  <div v-if="isLive && liveStage" class="reply-progress-live reply-progress-row">
+    <span class="reply-progress-dot-slot" aria-hidden="true">
+      <span class="reply-progress-dot" />
+    </span>
     <span class="reply-progress-live-text" role="status" aria-live="polite" aria-atomic="true">
       <Transition name="reply-progress-swap" mode="out-in">
         <span :key="liveStage.kind" class="reply-progress-label">{{ liveStage.label }}</span>
@@ -91,7 +93,7 @@ const summarySteps = computed(() =>
     </span>
   </div>
   <details v-else-if="stages.length" class="reply-progress-summary">
-    <summary>
+    <summary class="reply-progress-row">
       <UIcon
         class="reply-progress-status-icon"
         :class="`is-${status}`"
@@ -110,80 +112,34 @@ const summarySteps = computed(() =>
 </template>
 
 <style scoped>
-.reply-progress-live {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
+.reply-progress-live,
+.reply-progress-summary {
+  width: fit-content;
   max-width: 100%;
-  min-height: 1.75rem;
-  margin: 0.5rem 0 0.25rem;
-  padding: 0.125rem 0.625rem 0.125rem 0.45rem;
-  border: 1px solid color-mix(in srgb, var(--site-line) 85%, transparent);
-  border-radius: 999px;
-  background: var(--site-bg-muted);
+  margin: 0 0 0.25rem;
   color: var(--site-muted);
   font-size: 0.78125rem;
   line-height: 1.4;
 }
 
-progress.reply-progress-spinner:indeterminate::-webkit-progress-bar,
-progress.reply-progress-spinner:indeterminate::-webkit-progress-value,
-progress.reply-progress-spinner:indeterminate::-moz-progress-bar,
-progress.reply-progress-spinner:indeterminate::slider-fill {
-  display: none;
-  background: none;
+.reply-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 1.75rem;
 }
 
-progress.reply-progress-spinner:indeterminate {
-  --size: 0.8125rem;
-  --thickness: 1.75px;
-  --spinner-color: var(--site-accent);
-  --track-color: color-mix(in srgb, var(--site-accent) 22%, transparent);
-  --spinner-duration: 1.05s;
-  --_used-spinner-duration: var(--spinner-duration);
+.reply-progress-dot-slot {
+  display: grid;
+  flex: 0 0 1em;
+  place-items: center;
+}
 
-  flex: none;
-  width: var(--size);
-  height: var(--size);
+.reply-progress-dot {
+  width: 0.375rem;
+  height: 0.375rem;
   border-radius: 50%;
-  appearance: none;
-  background: conic-gradient(from 90deg, var(--spinner-color) 120deg, transparent 0)
-    var(--track-color);
-  animation: reply-progress-spin var(--_used-spinner-duration) linear infinite;
-}
-
-@supports (background-clip: border-area) {
-  progress.reply-progress-spinner:indeterminate {
-    background-clip: border-area;
-    border: var(--thickness) solid transparent;
-    background-origin: border-box;
-  }
-}
-
-@supports not (background-clip: border-area) {
-  progress.reply-progress-spinner:indeterminate {
-    --clip-boundary: calc(100% - var(--thickness));
-    mask-image: radial-gradient(
-      farthest-side,
-      transparent var(--clip-boundary),
-      black var(--clip-boundary)
-    );
-    border: 0;
-  }
-}
-
-@media (forced-colors: active) {
-  progress.reply-progress-spinner:indeterminate {
-    forced-color-adjust: none;
-    --spinner-color: CanvasText;
-    --track-color: Canvas;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  progress.reply-progress-spinner:indeterminate {
-    --_used-spinner-duration: 6s;
-  }
+  background-color: var(--site-accent);
 }
 
 .reply-progress-live-text {
@@ -198,28 +154,10 @@ progress.reply-progress-spinner:indeterminate {
   white-space: nowrap;
 }
 
-.reply-progress-summary {
-  width: fit-content;
-  max-width: 100%;
-  margin: 0.45rem 0 0.25rem;
-  color: var(--site-muted);
-  font-size: 0.78125rem;
-  line-height: 1.45;
-}
-
 .reply-progress-summary summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  max-width: 100%;
-  min-height: 1.75rem;
-  padding: 0.125rem 0.45rem 0.125rem 0.35rem;
   border-radius: 0.375rem;
   list-style: none;
   cursor: pointer;
-  transition:
-    background-color 140ms ease,
-    color 140ms ease;
 }
 
 .reply-progress-summary summary::-webkit-details-marker {
@@ -243,6 +181,8 @@ progress.reply-progress-spinner:indeterminate {
 }
 
 .reply-progress-status-icon {
+  width: 1em;
+  height: 1em;
   color: var(--site-accent);
 }
 
@@ -298,6 +238,32 @@ progress.reply-progress-spinner:indeterminate {
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .reply-progress-dot {
+    animation: reply-progress-breathe 1.8s ease-in-out infinite;
+  }
+
+  .reply-progress-summary summary {
+    animation: reply-progress-summary-in 140ms ease-out;
+    transition:
+      background-color 140ms ease,
+      color 140ms ease;
+  }
+
+  @supports (background-clip: text) {
+    .reply-progress-label {
+      background-image: linear-gradient(
+        105deg,
+        var(--site-muted) 36%,
+        var(--site-text) 50%,
+        var(--site-muted) 64%
+      );
+      background-size: 240% 100%;
+      background-clip: text;
+      color: transparent;
+      animation: reply-progress-shimmer 2.8s linear infinite;
+    }
+  }
+
   .reply-progress-chevron {
     transition: rotate 160ms ease;
   }
@@ -327,9 +293,50 @@ progress.reply-progress-spinner:indeterminate {
   }
 }
 
-@keyframes reply-progress-spin {
+@media (prefers-reduced-motion: reduce) {
+  .reply-progress-dot,
+  .reply-progress-label {
+    animation: none;
+  }
+
+  .reply-progress-label {
+    color: var(--site-muted);
+  }
+}
+
+@media (forced-colors: active) {
+  .reply-progress-dot {
+    forced-color-adjust: none;
+    background-color: CanvasText;
+  }
+
+  .reply-progress-label {
+    background-image: none;
+    color: CanvasText;
+    animation: none;
+  }
+}
+
+@keyframes reply-progress-breathe {
+  50% {
+    opacity: 0.65;
+    scale: 1.18;
+  }
+}
+
+@keyframes reply-progress-shimmer {
+  from {
+    background-position: 100% 50%;
+  }
+
   to {
-    rotate: 1turn;
+    background-position: 0 50%;
+  }
+}
+
+@keyframes reply-progress-summary-in {
+  from {
+    opacity: 0.65;
   }
 }
 </style>

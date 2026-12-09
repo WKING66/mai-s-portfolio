@@ -3,6 +3,7 @@ package dev.amai.portfolio;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -153,6 +154,17 @@ class BootContextSmokeTest extends AuthKeyTestSupport {
                                 .contentType(MediaType.APPLICATION_JSON)
                                 .content("{}"))
                 .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void anonymousBlogMetadataReadUsesThePublicRouteAndValidation() throws Exception {
+        mvc.perform(get("/api/v1/blogs/meta").secure(true))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.code").value("OK"));
+        mvc.perform(get("/api/v1/blogs/meta").secure(true).param("slugs", "invalid/slug"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
     }
 
     @Test
