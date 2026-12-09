@@ -66,20 +66,44 @@ def test_cite_slug_migration_keeps_prompt_versions_and_activates_once(
             if custom_legacy:
                 assert migrated[-1][2].startswith("优先使用目录。推荐标记 [cite:slug]。\n")
             else:
-                assert migrated[-1][2] == DEFAULT_TOOL_ROUTING
+                assert "[cite:slug]" in migrated[-1][2]
+                assert "推荐编号 [k]" not in migrated[-1][2]
 
             command.downgrade(config, "0017")
             assert versions() == migrated
             command.upgrade(config, "0018")
             assert versions() == migrated
 
+            command.upgrade(config, "head")
+            inline = versions()
+            assert [row[:3] for row in inline[:-1]] == [row[:3] for row in migrated]
+            assert inline[-1][1] == migrated[-1][1] + 1
+            assert [row[-1] for row in inline] == [False] * len(migrated) + [True]
+            if custom_legacy:
+                assert inline[-1][2].startswith("优先使用目录。推荐标记 {{cite:slug}}。\n")
+                assert "不要用 Markdown 链接包裹" in inline[-1][2]
+            else:
+                assert inline[-1][2] == DEFAULT_TOOL_ROUTING
+            command.downgrade(config, "0018")
+            command.upgrade(config, "head")
+            assert versions() == inline
+
+            maintained_inline = "维护者新策略。每条推荐都带对应的 {{cite:slug}}。"
+            version_id = publish(maintained_inline)
+            after_publish = versions()
+            command.downgrade(config, "0018")
+            command.upgrade(config, "head")
+            assert versions() == after_publish
+            assert after_publish[-1] == (version_id, inline[-1][1] + 1, maintained_inline, True)
+
+            command.downgrade(config, "0018")
             maintained = "维护者新策略。使用相应的 [cite:slug] 标记。"
             new_version = publish(maintained)
             custom = versions()
             command.downgrade(config, "0017")
             command.upgrade(config, "0018")
             assert versions() == custom
-            assert custom[-1] == (new_version, migrated[-1][1] + 1, maintained, True)
+            assert custom[-1] == (new_version, after_publish[-1][1] + 1, maintained, True)
         finally:
             connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
 
@@ -197,7 +221,7 @@ def test_execution_lease_migration_from_empty_or_0013(prior_revision: str | None
                            (%s, 'fixture', 2, '终态', 5, 4, 1, 1, now(), true, '[]')
                 """, (uuid4(), uuid4()))
             upgrade("head")
-            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0018",)
+            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0019",)
             prompt_keys = connection.execute(
                 "SELECT prompt_key FROM prompt_config WHERE active_version_id IS NOT NULL ORDER BY prompt_key"
             ).fetchall()

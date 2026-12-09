@@ -39,6 +39,11 @@ from app.service.execution import (
 from app.storage.database import Sessions, create_database
 from app.workflow.chat_graph import ChatState, ConfiguredChat
 
+V2_HEADER = "\uE000v2\uE000"
+REF1 = "\uE000r1\uE000"
+REF2 = "\uE000r2\uE000"
+
+
 TEST_DATABASE = os.getenv("AI_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(
     not TEST_DATABASE, reason="Requires isolated migrated PostgreSQL."
@@ -116,9 +121,9 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
         )
         request_id = uuid4()
         no_citations = exit_path.endswith("no-citations")
-        first = "首 `items[2]`" if no_citations else "首😀 [1]。"
-        first_from_model = first if no_citations else "首😀 [cite:a-second]。"
-        threshold = "a" if no_citations else "a 后文[2]。"
+        first = V2_HEADER + ("首 `items[2]`" if no_citations else f"首😀 {REF1}。")
+        first_from_model = "首 `items[2]`" if no_citations else "首😀 {{cite:a-second}}。"
+        threshold = "a" if no_citations else f"a 后文{REF2}。"
         partial = "你" * 85  # 255 字节，追加一个 ASCII 字节时触发阈值。
 
         async def chunks() -> AsyncGenerator[str]:
@@ -129,10 +134,10 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
             yield partial
             reached_partial.set()
             await release_partial.wait()
-            yield "a" if no_citations else "a 后文[cite:z-first]。"
+            yield "a" if no_citations else "a 后文{{cite:z-first}}。"
             reached_threshold.set()
             await release_threshold.wait()
-            yield "尾[cite:truncated"
+            yield "尾{{cite:truncated"
             reached_tail.set()
             await release_tail.wait()
             if exit_path.startswith("failure"):
@@ -196,7 +201,7 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
                             async with aclosing(service.events(active_snapshot)) as subscriber:
                                 assert (await anext(subscriber))[0] == "snapshot"
                                 kind, delta = await anext(subscriber)
-                                assert kind == "delta" and delta.offset == 8 and delta.text == partial
+                                assert kind == "delta" and delta.offset == 13 and delta.text == partial
                             assert not reached_threshold.is_set()
                         else:
                             assert (await service.get(execution_id)).text == first
@@ -271,7 +276,13 @@ def test_execution_commits_first_chunk_batches_and_flushes_tail(
     asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None)
 
 
-def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
+@pytest.mark.parametrize(("persisted_text", "recovered_text"), [
+    ("partial answer [2]", "partial answer [1]"),
+    (V2_HEADER + f"partial answer [1]{REF2}\uE000r99\uE000", V2_HEADER + f"partial answer [1]{REF1}"),
+])
+def test_request_lookup_waits_for_acceptance_and_recovers_orphan(
+    persisted_text: str, recovered_text: str,
+) -> None:
     database_url = TEST_DATABASE
     assert database_url
 
@@ -294,7 +305,7 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
                 execution = Execution(
                     request_id=request_id,
                     status=ExecutionCode.RUNNING,
-                    text="partial answer [2]",
+                    text=persisted_text,
                     sources=["unused", "used"],
                     input_hash="fixture",
                     worker_id=uuid4(),
@@ -306,7 +317,7 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
             snapshot = await asyncio.wait_for(lookup, timeout=3)
             assert snapshot.execution_id == str(execution_id)
             assert snapshot.status == "interrupted"
-            assert snapshot.text == "partial answer [1]"
+            assert snapshot.text == recovered_text
             assert snapshot.sources == ["used"]
             async with sessions() as session:
                 orphan = (await session.exec(select(Execution).where(col(Execution.id) == execution_id))).one()
@@ -315,7 +326,7 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
             # 新受理暂时占有锁时，读取终态快照仍能立即返回。
             async with service.submissions:
                 visible = await asyncio.wait_for(service.get(execution_id), timeout=3)
-                assert visible.status == "interrupted" and visible.text == "partial answer [1]"
+                assert visible.status == "interrupted" and visible.text == recovered_text
             async with sessions.begin() as session:
                 await session.exec(
                     update_rows(Execution)
@@ -374,7 +385,13 @@ def test_request_lookup_waits_for_acceptance_and_recovers_orphan() -> None:
     )
 
 
-def test_orphan_sweep_drops_uncited_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("persisted_text", "recovered_text"), [
+    ("No footnotes", "No footnotes"),
+    (V2_HEADER + "No footnotes [1]\uE000r2\uE000", V2_HEADER + "No footnotes [1]"),
+])
+def test_orphan_sweep_drops_uncited_candidates(
+    persisted_text: str, recovered_text: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert TEST_DATABASE
     database_url = TEST_DATABASE
     monkeypatch.setattr("app.service.execution.SWEEP_INTERVAL", 0.01)
@@ -392,7 +409,7 @@ def test_orphan_sweep_drops_uncited_candidates(monkeypatch: pytest.MonkeyPatch) 
             async with sessions.begin() as session:
                 row = Execution(
                     request_id=request_id, status=ExecutionCode.RUNNING, input_hash="fixture",
-                    text="No footnotes", sources=["unused"], worker_id=uuid4(),
+                    text=persisted_text, sources=["unused"], worker_id=uuid4(),
                     lease_expires_at=datetime.now(UTC) - timedelta(seconds=1),
                 )
                 session.add(row)
@@ -402,10 +419,15 @@ def test_orphan_sweep_drops_uncited_candidates(monkeypatch: pytest.MonkeyPatch) 
             sweep = asyncio.create_task(service.sweep_expired())
             try:
                 async with asyncio.timeout(3):
-                    while (snapshot := await service.get(execution_id)).status != "interrupted":
+                    # 直接读取数据库，避免查询接口自行恢复而绕过扫描验证。
+                    while True:
+                        async with sessions() as session:
+                            recovered = await session.get_one(Execution, execution_id)
+                        if recovered.status == ExecutionCode.INTERRUPTED:
+                            break
                         await asyncio.sleep(0.01)
-                assert snapshot.text == "No footnotes"
-                assert snapshot.sources == []
+                assert recovered.text == recovered_text
+                assert recovered.sources == []
             finally:
                 sweep.cancel()
                 await asyncio.gather(sweep, return_exceptions=True)
@@ -429,7 +451,7 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             return chat_sse(*search_frames('{"query":"正文"}'), usage=(2, 3))
         generating.set()
         await release.wait()
-        return chat_sse(({"role": "assistant", "content": "回答 [cite:a-second]"}, "stop"), usage=(5, 2))
+        return chat_sse(({"role": "assistant", "content": "回答 {{cite:a-second}}"}, "stop"), usage=(5, 2))
 
     monkeypatch.setattr(
         "app.main.provider_http_client",
@@ -534,7 +556,7 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
             assert "snapshot" in frames
             assert frames["progress"] == {"kind": "tool", "label": "正在检索站内文章"}
             assert "publicProgress" not in frames["terminal"]
-            assert frames["terminal"]["text"] == "回答 [1]"
+            assert frames["terminal"]["text"] == V2_HEADER + f"回答 {REF1}"
             sources = ["a-second"]
             assert frames["terminal"]["sources"] == sources
             execution = await client.get(execution_path)
@@ -570,7 +592,7 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
                 row = (await session.exec(select(Execution).where(col(Execution.request_id) == UUID(request_id)))).one()
                 assert row.finish_reason == FinishReason.COMPLETED
                 assert row.is_body_committed is True
-                assert (row.text, row.sources) == ("回答 [1]", sources)
+                assert (row.text, row.sources) == (V2_HEADER + f"回答 {REF1}", sources)
                 assert row.attempts is not None and len(row.attempts) == 2
                 assert all(attempt["outcome"] == FinishReason.COMPLETED for attempt in row.attempts)
             assert set(stopped.json()) == {
@@ -612,9 +634,9 @@ def test_execution_routes_and_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-@pytest.mark.parametrize("discarded", ["[1]", " [cite:fake] [1]", "[cite:incomplete"])
+@pytest.mark.parametrize("discarded", ["{{cite:fake}}", " {{cite:fake}} ", "{{cite:incomplete"])
 def test_stripped_empty_answer_settles_as_failed_empty_body_and_updates_sse(discarded: str) -> None:
-    """模型仅输出无来源越界编号 [1] 剥离后为空正文时，不落库为 COMPLETED 空答复，而是按 EMPTY_BODY 失败并推送终态。"""
+    """模型仅输出未获授权或不完整的引用标记时，不落库为 COMPLETED 空答复，而是按 EMPTY_BODY 失败并推送终态。"""
     assert TEST_DATABASE
     database_url = TEST_DATABASE
 

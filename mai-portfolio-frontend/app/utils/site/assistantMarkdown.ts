@@ -1,6 +1,6 @@
 import DOMPurify from 'dompurify'
-import { parseDocument } from 'htmlparser2'
-import { Marked } from 'marked'
+import { ElementType, parseDocument } from 'htmlparser2'
+import { Marked, Renderer } from 'marked'
 import { parseAnswerCitationSegments, type AnswerSegment } from './assistantCitations'
 
 /** 回答正文安全渲染允许输出的 HTML 标签白名单。 */
@@ -165,21 +165,22 @@ const answerMarked = new Marked({
   breaks: true,
 })
 
-interface HtmlParserNodeLike {
-  type: string
-  name?: string
-  data?: string
-  attribs?: Record<string, string>
-  children?: HtmlParserNodeLike[]
+type ParsedHtmlNode = ReturnType<typeof parseDocument>['children'][number]
+type ParsedHtmlElement = Extract<ParsedHtmlNode, { attribs: Record<string, string> }>
+
+/** 当前解析的占位符和签发索引都只在本次渲染中有效。 */
+interface MarkdownCitations {
+  placeholderRegex: RegExp
+  signedIndices: ReadonlySet<number>
 }
 
+/** 每次解析生成独立的高熵标识，实体解码后的模型正文也无法预知该标识。 */
 function createCollisionFreeMarker(text: string): string {
-  let marker = 'AMAICITE0'
-  let attempt = 1
-  while (text.includes(marker)) {
-    marker = `AMAICITE${attempt}`
-    attempt++
-  }
+  let marker: string
+  do {
+    const random = globalThis.crypto.getRandomValues(new Uint32Array(4))
+    marker = 'AMAICITE' + Array.from(random, (part) => part.toString(16).padStart(8, '0')).join('')
+  } while (text.includes(marker))
   return marker
 }
 
@@ -193,6 +194,34 @@ function createPlaceholderRegex(marker: string): RegExp {
 
 function restorePlaceholdersToText(value: string, placeholderRegex: RegExp): string {
   return value.replace(placeholderRegex, (_match, rawIndex: string) => `[${rawIndex}]`)
+}
+
+/** 在链接 token 的原始目标上识别精确包装，随后照常解析标题的内联格式。 */
+function renderCitationMarkdown(
+  markdown: string,
+  placeholders: ReadonlySet<string>,
+  placeholderRegex: RegExp,
+): string {
+  const renderer = new Renderer()
+  renderer.link = function (token) {
+    const href = token.href.trim()
+    // marked 将空标题归一化为 null，核对行内链接目标的原文才能保留该区别。
+    const destinationStart = token.raw.lastIndexOf('](')
+    const destination = token.raw.slice(destinationStart + 2, -1).trim()
+    if (
+      token.title === null &&
+      placeholders.has(href) &&
+      destinationStart !== -1 &&
+      (destination === href || destination === `<${href}>`)
+    ) {
+      return this.parser.parseInline(token.tokens) + href
+    }
+    return Renderer.prototype.link.call(this, {
+      ...token,
+      href: restorePlaceholdersToText(token.href, placeholderRegex),
+    })
+  }
+  return answerMarked.parse(markdown, { async: false, renderer })
 }
 
 /**
@@ -309,11 +338,13 @@ function isAllowedTag(tag: string): tag is AnswerMarkdownTag {
   return ALLOWED_TAGS.has(tag as AnswerMarkdownTag)
 }
 
+/** 仅将本次签发的占位符还原为角标，代码容器内仍按普通文本显示。 */
 function splitTextWithCitations(
   text: string,
-  placeholderRegex: RegExp,
+  citations: MarkdownCitations,
   inCode: boolean,
 ): AnswerMarkdownNode[] {
+  const { placeholderRegex, signedIndices } = citations
   if (!text) {
     return []
   }
@@ -329,7 +360,7 @@ function splitTextWithCitations(
       nodes.push({ kind: 'text', text: text.slice(cursor, match.index) })
     }
     const index = Number(match[1])
-    if (Number.isSafeInteger(index) && index >= 1) {
+    if (signedIndices.has(index)) {
       nodes.push({ kind: 'citation', index, label: `[${index}]` })
     } else {
       nodes.push({ kind: 'text', text: match[0] })
@@ -403,57 +434,78 @@ function sanitizeElementAttrs(
   }
 }
 
-function convertDomNodes(
-  domNodes: readonly HtmlParserNodeLike[] | undefined,
-  placeholderRegex: RegExp,
+/** 将链接标签中的角标收集到链接外，保留其余标签节点和样式。 */
+function liftLinkCitations(
+  children: readonly AnswerMarkdownNode[],
+  lifted: AnswerMarkdownNode[],
+): AnswerMarkdownNode[] {
+  return children.flatMap<AnswerMarkdownNode>((node) => {
+    if (node.kind === 'citation') {
+      lifted.push(node)
+      return []
+    }
+    if (node.kind === 'element') {
+      return [{ ...node, children: liftLinkCitations(node.children, lifted) }]
+    }
+    return [node]
+  })
+}
+
+/** 转换一个已解析节点，链接中的角标始终作为链接的后继节点。 */
+function convertElement(
+  node: ParsedHtmlElement,
+  citations: MarkdownCitations,
   inCode: boolean,
   stripBlankText: boolean,
 ): AnswerMarkdownNode[] {
-  if (!domNodes?.length) {
+  const tag = node.name.toLowerCase()
+  if (DROP_CONTENT_TAGS.has(tag)) {
     return []
   }
+  if (!isAllowedTag(tag)) {
+    return convertDomNodes(node.children, citations, inCode, stripBlankText)
+  }
+  const nextInCode = inCode || CODE_CONTAINER_TAGS.has(tag)
+  const nextStripBlank = STRUCTURAL_CONTAINER_TAGS.has(tag)
+  const children = convertDomNodes(node.children, citations, nextInCode, nextStripBlank)
+  const { attrs, unwrap } = sanitizeElementAttrs(tag, node.attribs, citations.placeholderRegex)
+  if (unwrap) {
+    return children
+  }
+  const element = { kind: 'element' as const, tag, attrs, children }
+  if (tag !== 'a') {
+    return [element]
+  }
+  const lifted: AnswerMarkdownNode[] = []
+  element.children = liftLinkCitations(children, lifted)
+  return [element, ...lifted]
+}
+
+/** 转换消毒后的 DOM，删除结构容器中仅用于排版的空白节点。 */
+function convertDomNodes(
+  domNodes: readonly ParsedHtmlNode[],
+  citations: MarkdownCitations,
+  inCode: boolean,
+  stripBlankText: boolean,
+): AnswerMarkdownNode[] {
   const output: AnswerMarkdownNode[] = []
+  const omitBlank = stripBlankText && !inCode
   for (const node of domNodes) {
-    if (node.type === 'text') {
-      const data = node.data ?? ''
-      if (data && (!stripBlankText || data.trim())) {
-        output.push(...splitTextWithCitations(data, placeholderRegex, inCode))
+    if (node.type === ElementType.Text) {
+      if (!omitBlank || node.data.trim()) {
+        output.push(...splitTextWithCitations(node.data, citations, inCode))
       }
-      continue
+    } else if (node.type === ElementType.Tag) {
+      output.push(...convertElement(node, citations, inCode, stripBlankText))
     }
-    if (node.type !== 'tag' && node.type !== 'script' && node.type !== 'style') {
-      continue
-    }
-    const tag = (node.name ?? '').toLowerCase()
-    if (!tag || DROP_CONTENT_TAGS.has(tag)) {
-      continue
-    }
-    if (!isAllowedTag(tag)) {
-      output.push(...convertDomNodes(node.children, placeholderRegex, inCode, stripBlankText))
-      continue
-    }
-    const nextInCode = inCode || CODE_CONTAINER_TAGS.has(tag)
-    const nextStripBlank = !nextInCode && STRUCTURAL_CONTAINER_TAGS.has(tag)
-    const children = convertDomNodes(node.children, placeholderRegex, nextInCode, nextStripBlank)
-    const { attrs, unwrap } = sanitizeElementAttrs(tag, node.attribs, placeholderRegex)
-    if (unwrap) {
-      output.push(...children)
-      continue
-    }
-    output.push({
-      kind: 'element',
-      tag,
-      ...(attrs ? { attrs } : {}),
-      children,
-    })
   }
   return output
 }
 
 /**
  * 将 AI 回答正文解析为安全的 Markdown + 脚注渲染树：
- * 1. 先按已有引用规则以无碰撞占位符保护有效 `[N]` 脚注，避免同一段落被切段打断排版；
- * 2. 经 `marked` 转为 HTML 后执行 `DOMPurify` 消毒；
+ * 1. 用本次解析独有的占位符保护已签发的角标，避免分段打断 Markdown 排版；
+ * 2. 在 `marked` 链接 token 层解包精确目标，再生成 HTML 并执行 `DOMPurify` 消毒；
  * 3. 再由白名单 DOM 转换器生成纯数据渲染树并还原脚注节点，兼顾 SSR/CSR 安全与 Vue 交互。
  */
 export function parseAnswerMarkdownNodes(
@@ -469,21 +521,28 @@ export function parseAnswerMarkdownNodes(
     return []
   }
   const marker = createCollisionFreeMarker(text)
+  const signedIndices = new Set<number>()
+  const placeholders = new Set<string>()
+  const placeholderRegex = createPlaceholderRegex(marker)
   const markdownWithPlaceholders = segments
-    .map((segment) =>
-      segment.kind === 'citation' ? formatPlaceholder(marker, segment.index) : segment.text,
-    )
+    .map((segment) => {
+      if (segment.kind === 'text') {
+        return segment.text
+      }
+      const placeholder = formatPlaceholder(marker, segment.index)
+      signedIndices.add(segment.index)
+      placeholders.add(placeholder)
+      return placeholder
+    })
     .join('')
 
-  const rawHtml = answerMarked.parse(markdownWithPlaceholders, { async: false })
+  const rawHtml = renderCitationMarkdown(markdownWithPlaceholders, placeholders, placeholderRegex)
   const sanitizedHtml = sanitizeAnswerHtml(rawHtml, options.purifier)
   const document = parseDocument(sanitizedHtml)
-  const placeholderRegex = createPlaceholderRegex(marker)
-  const nodes = convertDomNodes(
-    document.children as unknown as HtmlParserNodeLike[],
-    placeholderRegex,
+  return convertDomNodes(
+    document.children,
+    { placeholderRegex, signedIndices },
     false,
     true,
   )
-  return nodes
 }

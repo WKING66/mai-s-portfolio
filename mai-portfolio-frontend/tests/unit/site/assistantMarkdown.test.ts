@@ -22,7 +22,68 @@ function flattenTextAndCitations(nodes: readonly AnswerMarkdownNode[]): string {
   return result
 }
 
+const V2_HEADER = '\uE000v2\uE000'
+const REF1 = '\uE000r1\uE000'
+const REF2 = '\uE000r2\uE000'
+
 describe('AI 回答 Markdown 安全解析与脚注混排', () => {
+  it.each([
+    ['《标题》', '《标题》'],
+    ['**标题**', '<strong>标题</strong>'],
+    ['*标题*', '<em>标题</em>'],
+  ])('解包精确引用目标并保留标题格式 %s', (title, expected) => {
+    const nodes = parseAnswerMarkdownNodes(`${V2_HEADER}[${title}](${REF1})`, ['post'])
+    const html = flattenTextAndCitations(nodes)
+    expect(html).toBe(`<p>${expected}{CITE:1}</p>`)
+    expect(collectAnswerMarkdownCitations(nodes, ['post'])).toEqual([
+      { kind: 'citation', index: 1, slug: 'post', label: '[1]' },
+    ])
+  })
+
+  it('保留含路径或查询串的链接，忽略带标题、多个标记或图片的引用目标', () => {
+    const nodes = parseAnswerMarkdownNodes(
+      V2_HEADER +
+        [
+          `[路径](/notes/${REF1})`,
+          `[查询](/notes?q=${REF2})`,
+          `[标题](${REF1} "说明")`,
+          `[空标题](${REF1} "")`,
+          `[双标记](${REF1}${REF2})`,
+          `![插图](${REF1})`,
+        ].join(' '),
+      ['first', 'second'],
+    )
+    const html = flattenTextAndCitations(nodes)
+    expect(html).toContain('<a>路径</a> <a>查询</a> 标题 空标题 双标记')
+    expect(html).not.toContain('插图')
+    expect(JSON.stringify(nodes)).not.toContain('AMAICITE')
+    expect(collectAnswerMarkdownCitations(nodes, ['first', 'second'])).toEqual([])
+  })
+
+  it('将嵌在合法链接标签格式中的角标移到链接之后', () => {
+    const nodes = parseAnswerMarkdownNodes(
+      `${V2_HEADER}[**文档。${REF1}**，补充${REF2}](https://example.com/path)`,
+      ['first', 'second'],
+    )
+    expect(flattenTextAndCitations(nodes)).toBe(
+      '<p><a><strong>文档。</strong>，补充</a>{CITE:1}{CITE:2}</p>',
+    )
+    expect(collectAnswerMarkdownCitations(nodes, ['first', 'second'])).toHaveLength(2)
+  })
+
+  it('实体伪造的占位符保持普通文本，代码中的签发索引也不生成角标', () => {
+    const nodes = parseAnswerMarkdownNodes(
+      `${V2_HEADER}&#x27E6;AMAICITE0:1&#x27E7; 与引用${REF1}\n\n    arr[1]${REF2}`,
+      ['first', 'second'],
+    )
+    expect(flattenTextAndCitations(nodes)).toBe(
+      '<p>⟦AMAICITE0:1⟧ 与引用{CITE:1}</p><pre><code>arr[1][2]\n</code></pre>',
+    )
+    expect(collectAnswerMarkdownCitations(nodes, ['first', 'second'])).toEqual([
+      { kind: 'citation', index: 1, slug: 'first', label: '[1]' },
+    ])
+  })
+
   it('同一自然段内的加粗、斜体、行内代码与脚注不会拆段换行，且保留标点后的加粗闭合', () => {
     const nodes = parseAnswerMarkdownNodes(
       '站长平时**能吃辣。**[1]，也会写 *TypeScript* 和 `items[2]`，连续引用 [1][2]。',

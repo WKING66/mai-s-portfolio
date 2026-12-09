@@ -34,6 +34,10 @@ from app.workflow.chat_graph import (
 )
 from app.workflow.portfolio_mcp import PortfolioMcp, PortfolioToolResult
 
+V2_HEADER = "\uE000v2\uE000"
+REF1 = "\uE000r1\uE000"
+REF2 = "\uE000r2\uE000"
+
 
 def test_catalog_budget_reserves_chinese_blog_titles_and_tags_before_summaries() -> None:
     blogs = [
@@ -49,7 +53,7 @@ def test_catalog_budget_reserves_chinese_blog_titles_and_tags_before_summaries()
 
     assert [record["title"] for record in records] == [blog.title for blog in blogs]
     assert [record["tags"] for record in records] == [blog.tags for blog in blogs]
-    assert [record["citation"] for record in records] == [f"[cite:slug-{index}]" for index in range(60)]
+    assert [record["citation"] for record in records] == [f"{{{{cite:slug-{index}}}}}" for index in range(60)]
     assert all("slug" not in record for record in records)
     assert "summary" not in records[0]
     assert records[-1]["summary"] == blogs[-1].summary
@@ -182,7 +186,7 @@ def test_two_provider_tool_calls_trigger_one_search(
             chat = ConfiguredChat(ModelRouting(http), [candidate(host)], knowledge=knowledge)
             progress = []
             question = {**state(), "question": "对照散列冲突和导入去重，两者何时合并？"}
-            assert [text async for text in chat.stream(question, on_progress=progress.append)] == ["已完成对比。"]
+            assert [text async for text in chat.stream(question, on_progress=progress.append)] == [V2_HEADER + "已完成对比。"]
             assert [event.kind for event in progress] == ["thinking", "tool"]
             knowledge.search.assert_awaited_once()
             assert knowledge.search.await_args.args[1] == expected_query
@@ -237,7 +241,9 @@ def test_tool_route_preserves_static_prefix_catalog_and_role_alternation(host: s
             model = candidate(host)
             chat = ConfiguredChat(routing, [model], knowledge=knowledge, portfolio=portfolio)
             progress = []
-            assert [text async for text in chat.stream(state(), on_progress=progress.append)] == ["站内暂无相关证据。"]
+            assert [text async for text in chat.stream(state(), on_progress=progress.append)] == [
+                V2_HEADER + "站内暂无相关证据。",
+            ]
             assert [item.kind for item in progress] == ["thinking", "tool"]
             knowledge.search.assert_awaited_once()
             assert knowledge.search.await_args.args[1] == "索引验证方式"
@@ -273,8 +279,8 @@ def test_tool_route_preserves_static_prefix_catalog_and_role_alternation(host: s
         json.loads(line) for line in routing_prompt.splitlines() if line.startswith('{"type": "blog"')
     ]
     assert catalog_lines == [
-        {"type": "blog", "title": "公开目录标题", "tags": ["数据库"], "citation": "[cite:internal-only-slug]", "summary": "公开目录摘要"},
-        {"type": "blog", "title": "无摘要目录条目", "tags": [], "citation": "[cite:no-summary-slug]"},
+        {"type": "blog", "title": "公开目录标题", "tags": ["数据库"], "citation": "{{cite:internal-only-slug}}", "summary": "公开目录摘要"},
+        {"type": "blog", "title": "无摘要目录条目", "tags": [], "citation": "{{cite:no-summary-slug}}"},
     ]
     serialized = json.dumps(second, ensure_ascii=False)
     assert "博客正文检索（search_knowledge）：empty" in serialized
@@ -333,7 +339,7 @@ def test_parallel_three_tools_concurrent_execution_partial_tolerance_and_citatio
                 ("get_site_profile", ""),
                 ("list_public_projects", '{"keyword": " 数字人 "}'),
             ))
-        return chat_sse(({"content": "限流实现看这篇 [cite:rate-limiting]，扩展参考 [cite:extra-post]，项目贡献清晰。"}, "stop"))
+        return chat_sse(({"content": "限流实现看这篇 {{cite:rate-limiting}}，扩展参考 {{cite:extra-post}}，项目贡献清晰。"}, "stop"))
 
     async def check() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
@@ -359,7 +365,7 @@ def test_parallel_three_tools_concurrent_execution_partial_tolerance_and_citatio
             progress: list[Progress] = []
             reply = "".join([part async for part in chat.stream(state(), on_progress=progress.append)])
 
-            assert reply == "限流实现看这篇 [1]，扩展参考 [2]，项目贡献清晰。"
+            assert reply == V2_HEADER + f"限流实现看这篇 {REF1}，扩展参考 {REF2}，项目贡献清晰。"
             assert [event.kind for event in progress] == ["tool"]
             # 同一工具重复调用已被去重。
             knowledge.search.assert_awaited_once()
@@ -377,19 +383,19 @@ def test_parallel_three_tools_concurrent_execution_partial_tolerance_and_citatio
     assert "公开项目卡片（list_public_projects）：found" in beat2_user
     # 目录与正文证据对同一篇文章提供同一个稳定标记。
     rag_rows = [json.loads(line) for line in beat2_user.splitlines() if line.startswith('{"sourceType"')]
-    assert "[cite:rate-limiting]" in first["messages"][0]["content"]
+    assert "{{cite:rate-limiting}}" in first["messages"][0]["content"]
     assert [(row["title"], row["citation"]) for row in rag_rows] == [
-        ("限流设计", "[cite:rate-limiting]"), ("额外文章", "[cite:extra-post]"),
+        ("限流设计", "{{cite:rate-limiting}}"), ("额外文章", "{{cite:extra-post}}"),
     ]
     assert all("slug" not in row for row in rag_rows)
 
 
 @pytest.mark.parametrize(("answer", "expected_text", "expected_sources"), [
-    ("推荐先看《缓存架构》[cite:redis-cache]，里面讲透了多级缓存。", "推荐先看《缓存架构》[1]，里面讲透了多级缓存。", ["redis-cache"]),
-    ("先看《缓存架构》[cite:redis-cache]，无效编号 [99] 会被剥离，保留 arr[1]。", "先看《缓存架构》[1]，无效编号  会被剥离，保留 arr[1]。", ["redis-cache"]),
-    ("抱歉，本站暂不代写算法题。[99]", "抱歉，本站暂不代写算法题。", []),
-    ("本站暂不代写算法题，可以看看《限流设计》[cite:rate-limiting]。", "本站暂不代写算法题，可以看看《限流设计》[1]。", ["rate-limiting"]),
-    ("站内没写该主题，可以看看《缓存架构》[cite:redis-cache]。", "站内没写该主题，可以看看《缓存架构》[1]。", ["redis-cache"]),
+    ("推荐先看《缓存架构》{{cite:redis-cache}}，里面讲透了多级缓存。", f"推荐先看《缓存架构》{REF1}，里面讲透了多级缓存。", ["redis-cache"]),
+    ("先看《缓存架构》{{cite:redis-cache}}，普通编号 [99] 和下标 arr[1]。", f"先看《缓存架构》{REF1}，普通编号 [99] 和下标 arr[1]。", ["redis-cache"]),
+    ("抱歉，本站暂不代写算法题。[99]", "抱歉，本站暂不代写算法题。[99]", []),
+    ("本站暂不代写算法题，可以看看《限流设计》{{cite:rate-limiting}}。", f"本站暂不代写算法题，可以看看《限流设计》{REF1}。", ["rate-limiting"]),
+    ("站内没写该主题，可以看看《缓存架构》{{cite:redis-cache}}。", f"站内没写该主题，可以看看《缓存架构》{REF1}。", ["redis-cache"]),
     ("你好！想聊后端博客还是项目都可以。", "你好！想聊后端博客还是项目都可以。", []),
 ])
 def test_beat_one_direct_answer_lights_up_catalog_cards_or_clears_greeting_sources(
@@ -412,7 +418,7 @@ def test_beat_one_direct_answer_lights_up_catalog_cards_or_clears_greeting_sourc
             knowledge.client = Mock(site_catalog=AsyncMock(return_value=catalog))
             chat = ConfiguredChat(ModelRouting(http), [candidate("dashscope.aliyuncs.com")], knowledge=knowledge)
             received = "".join([part async for part in chat.stream(state())])
-            assert received == expected_text
+            assert received == V2_HEADER + expected_text
             assert chat.final_text is None
             assert chat.sources == expected_sources
             knowledge.search.assert_not_awaited()
@@ -424,10 +430,10 @@ def test_multiturn_and_two_beat_static_prefix_is_byte_identical_without_tool_pol
     """连续四轮重排展示脚注，模型只看到去噪历史和稳定的当轮博客标记。"""
     recorded_requests: list[dict] = []
     turns = [
-        ("有什么推荐博客？", "推荐[cite:redis-cache][cite:rate-limiting]。", ["redis-cache", "rate-limiting"]),
-        ("展开讲讲限流设计？", "参考[cite:rate-limiting]。", ["rate-limiting"]),
-        ("还有别的文章吗？", "另见[cite:redis-cache]，旧标号[1]。", ["redis-cache"]),
-        ("站内写过限流审计吗？", "没写过该主题，参考[cite:rate-limiting][cite:redis-cache]。", ["rate-limiting", "redis-cache"]),
+        ("有什么推荐博客？", "推荐{{cite:redis-cache}}{{cite:rate-limiting}}。", ["redis-cache", "rate-limiting"]),
+        ("展开讲讲限流设计？", "参考{{cite:rate-limiting}}。", ["rate-limiting"]),
+        ("还有别的文章吗？", "另见{{cite:redis-cache}}，旧标号[1]。", ["redis-cache"]),
+        ("站内写过限流审计吗？", "没写过该主题，参考{{cite:rate-limiting}}{{cite:redis-cache}}。", ["rate-limiting", "redis-cache"]),
     ]
 
     def provider(request: httpx.Request) -> httpx.Response:
@@ -463,7 +469,7 @@ def test_multiturn_and_two_beat_static_prefix_is_byte_identical_without_tool_pol
             model = candidate("dashscope.aliyuncs.com")
 
             history: list[HistoryEntry] = []
-            rendered = ("推荐[1][2]。", "参考[1]。", "另见[1]，旧标号。", "没写过该主题，参考[1][2]。")
+            rendered = (f"推荐{REF1}{REF2}。", f"参考{REF1}。", f"另见{REF1}，旧标号[1]。", f"没写过该主题，参考{REF1}{REF2}。")
             for index, (question, _, expected_sources) in enumerate(turns, 1):
                 chat = ConfiguredChat(routing, [model], knowledge=knowledge, portfolio=portfolio)
                 reply = "".join([p async for p in chat.stream({
@@ -471,7 +477,7 @@ def test_multiturn_and_two_beat_static_prefix_is_byte_identical_without_tool_pol
                     "persona": "自然向导。", "scope_policy": "范围策略。", "tool_routing": "路由策略。",
                 })])
                 assert chat.sources == expected_sources
-                assert reply == rendered[index - 1]
+                assert reply == V2_HEADER + rendered[index - 1]
                 history += [HistoryEntry(role="user", text=question), HistoryEntry(role="assistant", text=reply)]
 
     asyncio.run(check())
@@ -489,7 +495,7 @@ def test_multiturn_and_two_beat_static_prefix_is_byte_identical_without_tool_pol
     assert t4_beat1["messages"][:5] == t3["messages"][:5]
     assert t3["messages"][:3] == t2_beat1["messages"][:3]
     assert [msg["content"] for msg in t4_beat1["messages"] if msg["role"] == "assistant"] == [
-        "推荐。", "参考。", "另见，旧标号。",
+        "推荐。", "参考。", "另见，旧标号[1]。",
     ]
     assert "UNIQUE_TOOL_EVIDENCE_PAYLOAD" not in json.dumps(t4_beat1, ensure_ascii=False)
 
@@ -657,7 +663,7 @@ def test_deepseek_two_beat_prefix_stays_identical_when_long_context_trims_histor
                 "scope_policy": "范" * 1200,
                 "tool_routing": "路" * 1200,
             })])
-            assert reply == "已完成回答。"
+            assert reply == V2_HEADER + "已完成回答。"
 
     asyncio.run(check())
     assert len(calls) == 2
@@ -687,7 +693,7 @@ def test_max_three_slots_with_six_chinese_rag_chunks_marks_omissions_cleanly() -
         calls.append(body)
         if "tools" in body:
             return chat_sse(*search_frames('{"query":"并发架构"}'))
-        return chat_sse(({"content": "基于已呈现正文回答 [cite:chunk-1]。"}, "stop"))
+        return chat_sse(({"content": "基于已呈现正文回答 {{cite:chunk-1}}。"}, "stop"))
 
     async def check() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
@@ -711,7 +717,7 @@ def test_max_three_slots_with_six_chinese_rag_chunks_marks_omissions_cleanly() -
                 "scope_policy": "范" * 2000,
                 "tool_routing": "路" * 2000,
             })])
-            assert reply == "基于已呈现正文回答 [1]。"
+            assert reply == V2_HEADER + f"基于已呈现正文回答 {REF1}。"
 
     asyncio.run(check())
     assert len(calls) == 2
@@ -727,7 +733,7 @@ def test_catalog_still_works_when_rag_disabled_and_routing_matches_enabled_tools
     def provider(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         calls.append(body)
-        return chat_sse(({"content": "推荐看看《限流设计》[cite:rate-limiting]。"}, "stop"))
+        return chat_sse(({"content": "推荐看看《限流设计》{{cite:rate-limiting}}。"}, "stop"))
 
     async def check() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
@@ -743,7 +749,7 @@ def test_catalog_still_works_when_rag_disabled_and_routing_matches_enabled_tools
                 knowledge=None, portfolio=portfolio, catalog_client=catalog_client,
             )
             reply = "".join([part async for part in chat.stream(state())])
-            assert reply == "推荐看看《限流设计》[1]。"
+            assert reply == V2_HEADER + f"推荐看看《限流设计》{REF1}。"
             assert chat.sources == ["rate-limiting"]
 
     asyncio.run(check())
@@ -811,7 +817,7 @@ def test_tool_exception_is_isolated_without_breaking_sibling_tools() -> None:
                 knowledge=None, portfolio=portfolio,
             )
             reply = "".join([part async for part in chat.stream(state())])
-            assert reply == "项目卡片已读取完成。"
+            assert reply == V2_HEADER + "项目卡片已读取完成。"
 
     asyncio.run(check())
     beat2_user = calls[1]["messages"][-1]["content"]
@@ -861,7 +867,7 @@ def test_project_mcp_slug_never_enters_beat_two_prompt() -> None:
                 knowledge=None, portfolio=portfolio,
             )
             reply = "".join([part async for part in chat.stream(state())])
-            assert reply == "项目详情已整理。"
+            assert reply == V2_HEADER + "项目详情已整理。"
 
     asyncio.run(check())
     assert len(calls) == 2
@@ -890,7 +896,7 @@ def test_extreme_overflow_shrinks_beat2_catalog_to_preserve_verified_evidence() 
         calls.append(body)
         if "tools" in body:
             return chat_sse(*search_frames('{"query":"架构"}'))
-        return chat_sse(({"content": "基于核验正文回答 [cite:verified-1]。"}, "stop"))
+        return chat_sse(({"content": "基于核验正文回答 {{cite:verified-1}}。"}, "stop"))
 
     async def check() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
@@ -903,7 +909,7 @@ def test_extreme_overflow_shrinks_beat2_catalog_to_preserve_verified_evidence() 
             reply = "".join([part async for part in chat.stream({
                 "execution_id": 99, "question": "请展开讲讲架构细节？", "history": [], "persona": "简洁。",
             })])
-            assert reply == "基于核验正文回答 [1]。"
+            assert reply == V2_HEADER + f"基于核验正文回答 {REF1}。"
 
     asyncio.run(check())
     assert len(calls) == 2
@@ -934,7 +940,7 @@ def test_direct_answer_flushes_visible_prefix_and_catalog_failure_does_not_block
             knowledge = Mock(spec=KnowledgeRag)
             knowledge.client = KnowledgeClient(java, "http://java", "fixture")
             chat = ConfiguredChat(ModelRouting(http), [candidate("api.siliconflow.cn")], knowledge=knowledge)
-            assert [part async for part in chat.stream(state())] == output
+            assert [part async for part in chat.stream(state())] == [V2_HEADER + output[0], *output[1:]]
             knowledge.search.assert_not_awaited()
 
     asyncio.run(check())
@@ -971,10 +977,10 @@ def test_tool_errors_degrade_without_cooling_a_compatible_answer_route(mode: str
             knowledge.search.assert_not_awaited()
             assert routing.available(candidates) == candidates
             if mode == "candidate-fallback":
-                assert parts == ["直接回答。"]
+                assert parts == [V2_HEADER + "直接回答。"]
                 assert calls == [("primary.test", True), ("backup.test", True)]
             else:
-                assert parts == ["检索暂不可用。"]
+                assert parts == [V2_HEADER + "检索暂不可用。"]
                 assert calls == [("primary.test", True), ("primary.test", False)]
 
     asyncio.run(check())

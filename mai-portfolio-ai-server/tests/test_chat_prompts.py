@@ -110,13 +110,15 @@ def test_citations_follow_kept_public_sources_and_reuse_slugs_for_chunks() -> No
     background = "仅背景参考（不可输出引用标记或链接）"
     assert sources == ["z-first", "a-second"]
     assert [(row["text"], row["citation"]) for row in rows] == [
-        ("公开资料一", "[cite:z-first]"),
+        ("公开资料一", "{{cite:z-first}}"),
         ("L2 背景", background),
-        ("公开资料二", "[cite:a-second]"),
-        ("公开资料一的后续片段", "[cite:z-first]"),
+        ("公开资料二", "{{cite:a-second}}"),
+        ("公开资料一的后续片段", "{{cite:z-first}}"),
         ("空 Slug 资料", background),
     ]
-    assert "严禁编造 slug、输出 [1]、[2] 等数字编号" in system_prompt
+    assert "句尾单独紧跟" in system_prompt
+    assert "禁止写成 Markdown 链接 [标题]({{cite:<slug>}})" in system_prompt
+    assert "禁止编造 slug 或输出 [1]、[2] 等引用编号" in system_prompt
     assert "cut-by-budget" not in system_prompt + human_prompt
     assert all("slug" not in row for row in rows)
     assert messages[1].text == "上一轮答案 "
@@ -187,12 +189,17 @@ def test_align_citations_skips_unclosed_fenced_code(fence: str) -> None:
     assert align_citations(text, ["first", "second"]) == (f"正文[1]\n{fence}\nitems[1]", ["second"])
 
 
+V2_HEADER = "\uE000v2\uE000"
+REF1 = "\uE000r1\uE000"
+REF2 = "\uE000r2\uE000"
+
+
 @pytest.mark.parametrize(("parts", "final_text", "sources"), [
-    (["只引用 [cite:first]"], "只引用 [1]", ["first"]),
-    (["只引用 [", "cite:", "sec", "ond", "]"], "只引用 [1]", ["second"]),
-    (["先 [cite:second]，后 [cite:first]，再 [cite:second]"], "先 [1]，后 [2]，再 [1]", ["second", "first"]),
-    (["普通 [text]、[9]、[01]、[0]"], "普通 [text]、、[01]、[0]", []),
-    (["混合 [text]、[second]、[99]、[１]"], "混合 [text]、[1]、、[１]", ["second"]),
+    (["只引用 {{cite:first}}"], "只引用 " + REF1, ["first"]),
+    (["只引用 {{", "cite:", "sec", "ond", "}}"], "只引用 " + REF1, ["second"]),
+    (["先 {{cite:second}}，后 {{cite:first}}，再 {{cite:second}}"], f"先 {REF1}，后 {REF2}，再 {REF1}", ["second", "first"]),
+    (["普通 [text]、[9]、[01]、[0]"], "普通 [text]、[9]、[01]、[0]", []),
+    (["混合 [text]、[second]、{{cite:unknown}}、[99]、[１]"], "混合 [text]、[second]、、[99]、[１]", []),
     (["`items[2]` ", "arr[1] ", "https://example.com?ids[1]=2"], "`items[2]` arr[1] https://example.com?ids[1]=2", []),
 ])
 def test_second_beat_streams_converted_footnotes_with_sources(
@@ -233,17 +240,17 @@ def test_second_beat_streams_converted_footnotes_with_sources(
                 async for part in output:
                     streamed.append(part)
                     prefix = "".join(streamed)
-                    assert chat.sources == [slug for number, slug in enumerate(sources, 1) if f"[{number}]" in prefix]
-            assert "".join(streamed) == final_text
+                    assert chat.sources == [slug for number, slug in enumerate(sources, 1) if f"\uE000r{number}\uE000" in prefix]
+            assert "".join(streamed) == V2_HEADER + final_text
             assert chat.final_text is None
             assert chat.sources == sources
 
     asyncio.run(check())
 
 
-def test_stream_strips_out_of_range_citation_when_sources_are_empty() -> None:
+def test_stream_drops_unknown_markers_but_preserves_literal_numbers_with_no_sources() -> None:
     def respond(_: httpx.Request) -> httpx.Response:
-        return chat_sse(({"content": "这里只聊本站内容，不代写冒泡排序。[1] [cite:fake]示例下标 arr[1]。"}, "stop"))
+        return chat_sse(({"content": "这里只聊本站内容，不代写冒泡排序。[1] {{cite:fake}}示例下标 arr[1]。"}, "stop"))
 
     async def check() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
@@ -252,7 +259,7 @@ def test_stream_strips_out_of_range_citation_when_sources_are_empty() -> None:
             streamed = [part async for part in chat.stream({
                 "execution_id": 1, "question": "用 Java 写冒泡排序", "history": [], "persona": "",
             })]
-            assert "".join(streamed) == "这里只聊本站内容，不代写冒泡排序。 示例下标 arr[1]。"
+            assert "".join(streamed) == V2_HEADER + "这里只聊本站内容，不代写冒泡排序。[1] 示例下标 arr[1]。"
             assert chat.final_text is None
             assert chat.sources == []
 
@@ -328,7 +335,7 @@ def test_public_model_question_reaches_model_unchanged() -> None:
             chunks = [chunk async for chunk in chat.stream({
                 "execution_id": 1, "question": question, "history": [], "persona": "简洁。",
             })]
-            assert "".join(chunks) == "可以按需求比较公开能力。"
+            assert "".join(chunks) == V2_HEADER + "可以按需求比较公开能力。"
 
     asyncio.run(check())
 
