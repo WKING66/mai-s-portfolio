@@ -1,13 +1,13 @@
 name: PR gate
 on:
   push:
-    branches: [dev]
+    branches: [dev, test]
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
 permissions:
   contents: read
 concurrency:
-  group: pr-gate-${{ github.event.pull_request.number || github.sha }}
+  group: pr-gate-${{ github.event.pull_request.number || format('{0}-{1}', github.ref_name, github.sha) }}
   cancel-in-progress: true
 jobs:
   changes:
@@ -41,6 +41,12 @@ jobs:
           git diff --check "$base_sha" HEAD
           python3 -m unittest discover -s .github/scripts
           python3 .github/scripts/classify_pr.py "$base_sha" HEAD >> "$GITHUB_OUTPUT"
+      - name: 检查测试完整性
+        env:
+          BASE_SHA: ${{ steps.diff.outputs.base_sha }}
+          EVENT: ${{ github.event_name }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 .github/scripts/check_test_integrity.py "$BASE_SHA" HEAD
   java:
     needs: changes
     if: needs.changes.outputs.java == 'true'
@@ -56,10 +62,8 @@ jobs:
           java-version: '21'
           cache: maven
           cache-dependency-path: mai-portfolio-backend/**/pom.xml
-      - run: mvn -B -q -pl mai-portfolio-launch -am test-compile
-      - run: |
-          mvn -B -q -pl :mai-portfolio-module-system-service -am -Dtest=AuthenticationInterceptorTest,RequestAuthorizationTest,AuthServiceSessionTest,AccountProfileServiceImplTest -Dsurefire.failIfNoSpecifiedTests=false test
-          mvn -B -q -pl :mai-portfolio-module-agent-service -am -Dtest=AgentConversationRecoveryTest -Dsurefire.failIfNoSpecifiedTests=false test
+      # 父 POM 排除 slow 标签，外部依赖集成测试由环境变量显式开启。
+      - run: mvn -B test
   python:
     needs: changes
     if: needs.changes.outputs.python == 'true'

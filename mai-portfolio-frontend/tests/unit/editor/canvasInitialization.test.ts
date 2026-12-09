@@ -10,6 +10,7 @@ import {
   canvasInitializationGuard,
   initializeCanvasDocument,
 } from '../../../app/utils/editor/session/canvasInitialization'
+import { scheduleCanvasTask } from '../../../app/utils/editor/session/canvasTasks'
 import { validateCanvasMarkdown } from '../../../app/utils/editor/markdown/validation'
 
 function fixture(loading: () => boolean = () => false) {
@@ -86,20 +87,27 @@ describe('单画布长文首次初始化', () => {
     const { document, editor, metadata } = fixture()
     const loaded: number[] = []
     let otherTaskRan = false
+    let batchesWhenOtherTaskRan = 0
     const done = initializeCanvasDocument(
       editor,
       document,
       new AbortController().signal,
       (count) => {
         loaded.push(count)
+        if (loaded.length === 1) {
+          // 第一批已提交，把其他任务排在下一批之前。
+          scheduleCanvasTask(() => {
+            otherTaskRan = true
+            batchesWhenOtherTaskRan = loaded.length
+          })
+        }
       },
     )
-    setTimeout(() => {
-      otherTaskRan = true
-    }, 0)
     expect(editor.state.doc.eq(document)).toBe(false)
     await done
     expect(otherTaskRan).toBe(true)
+    expect(batchesWhenOtherTaskRan).toBeGreaterThan(0)
+    expect(batchesWhenOtherTaskRan).toBeLessThan(loaded.length)
     expect(loaded.length).toBeGreaterThan(1)
     expect(loaded.at(-1)).toBe(document.childCount)
     expect(editor.state.doc.eq(document)).toBe(true)

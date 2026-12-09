@@ -8,12 +8,12 @@ import sys
 import tokenize
 from pathlib import PurePosixPath
 
-
 ROOTS = {
     "mai-portfolio-backend": "java",
     "mai-portfolio-ai-server": "python",
     "mai-portfolio-frontend": "frontend",
 }
+PR_GATE = ".github/workflows/pr-gate.yml"
 C_LIKE = re.compile(
     r'(?P<comment>//[^\r\n]*|/\*.*?\*/)'
     r'|(?P<literal>"""(?:\\.|(?!""").)*"""|"(?:\\.|[^"\\\r\n])*"|'
@@ -93,7 +93,7 @@ def git(*args: str) -> bytes:
 
 
 def content(ref: str, path: str) -> str | None:
-    result = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True)
+    result = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True, check=False)
     if result.returncode:
         return None
     try:
@@ -103,10 +103,13 @@ def content(ref: str, path: str) -> str | None:
 
 
 def classify(base: str, head: str) -> set[str]:
+    """按变更范围选择应用任务，门禁工作流本身变更时验证全部应用。"""
     changes = git("diff", "--name-status", "--no-renames", "-z", base, head).split(b"\0")
     active: set[str] = set()
     for status, raw_path in zip(changes[0::2], changes[1::2]):
         path = raw_path.decode("utf-8")
+        if path == PR_GATE:
+            return set(ROOTS.values())
         application = ROOTS.get(path.split("/", 1)[0])
         if application is None or application in active:
             continue
