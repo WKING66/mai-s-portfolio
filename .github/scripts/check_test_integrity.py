@@ -22,14 +22,16 @@ TEST_PATHS = {
 }
 JAVA_SKIP = re.compile(r"@\s*(?:[\w$]+\s*\.\s*)*(?P<rule>Disabled|Ignore)(?![\w$])")
 JAVA_TEST = re.compile(r"@\s*(?:[\w$]+\s*\.\s*)*(?:Test|ParameterizedTest|RepeatedTest)(?![\w$])")
+JS_TEST_MODIFIERS = r"(?:\s*\.\s*(?:each|concurrent))*"
+JS_INVOCATION = r"\s*[(\x60]"
 JS_SKIP = re.compile(
-    r"(?<![\w$.])(?P<rule>(?:it|test|describe)\s*\.\s*(?:skip|only)|xit|xdescribe)\s*\("
+    rf"(?<![\w$.])(?P<rule>(?:it|test|describe){JS_TEST_MODIFIERS}"
+    rf"\s*\.\s*(?:skip|only){JS_TEST_MODIFIERS}|xit|xdescribe){JS_INVOCATION}"
 )
-JS_TEST = re.compile(r"(?<![\w$.])(?:it|test)\s*\(")
+JS_TEST = re.compile(rf"(?<![\w$.])(?:it|test){JS_TEST_MODIFIERS}{JS_INVOCATION}")
 JS_TEMPLATE = r"(?P<template>\x60(?:\\.|[^\x60\\])*\x60)"
 SOURCE_TOKENS = re.compile(JS_TEMPLATE + "|" + C_LIKE.pattern, re.DOTALL)
 PYTHON_SKIP_CALLS = {"pytest.skip", "unittest.skip"}
-PYTHON_SKIP_DECORATORS = {"pytest.mark.skip", "unittest.skip"}
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 AUDIT_TITLE = "删测与验收变更审计"
 H2 = re.compile(r"^ {0,3}##[ \t]+(.*)$", re.MULTILINE)
@@ -89,11 +91,14 @@ def test_language(path: str) -> str:
 
 
 def mask_token(token: re.Match[str]) -> str:
-    """保留源码行号，把注释视作空白，并用占位符隔开字符串与相邻代码。"""
+    """遮蔽注释和字符串内容，保留行号与标签模板调用的起始反引号。"""
     if token.lastgroup == "ambiguous":
         return token.group()
     blank = re.sub(r"[^\n]", " ", token.group())
-    return blank if token.lastgroup == "comment" else "\0" + blank[1:]
+    if token.lastgroup == "comment":
+        return blank
+    delimiter = "\x60" if token.lastgroup == "template" else "\0"
+    return delimiter + blank[1:]
 
 
 def changed_matches(
@@ -138,15 +143,37 @@ def conditional_python_calls(nodes: list[ast.AST]) -> set[ast.Call]:
     return guarded
 
 
-def python_skip_decorators(nodes: list[ast.AST]) -> Iterator[tuple[ast.expr, str]]:
-    """识别会无条件禁用测试的 pytest 和 unittest 装饰器。"""
+def unittest_skip_decorators(nodes: list[ast.AST]) -> Iterator[tuple[ast.expr, str]]:
+    """识别 unittest 跳过装饰器，即使定义本身位于条件分支中。"""
     for node in nodes:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             for decorator in node.decorator_list:
                 target = decorator.func if isinstance(decorator, ast.Call) else decorator
-                name = ast.unparse(target)
-                if name in PYTHON_SKIP_DECORATORS:
-                    yield target, name
+                if ast.unparse(target) == "unittest.skip":
+                    yield target, "unittest.skip"
+
+
+def python_skip_expressions(nodes: list[ast.AST]) -> Iterator[tuple[ast.expr, str]]:
+    """识别 pytest 无条件标记的引用和调用，以及无条件执行的运行时跳过。"""
+    guarded = conditional_python_calls(nodes)
+    for node in nodes:
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "skip"
+            and isinstance(node.ctx, ast.Load)
+            and ast.unparse(node) == "pytest.mark.skip"
+        ):
+            # 标记调用的函数也是属性引用，统一在这里报告一次。
+            yield node, "pytest.mark.skip"
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "skip"
+            and node not in guarded
+        ):
+            name = ast.unparse(node.func)
+            if name in PYTHON_SKIP_CALLS:
+                yield node.func, name
 
 
 def python_markers(source: bytes, path: str, lines: set[int]) -> tuple[int, list[tuple[int, str]]]:
@@ -158,18 +185,8 @@ def python_markers(source: bytes, path: str, lines: set[int]) -> tuple[int, list
         and node.lineno in lines
         for node in nodes
     )
-    guarded = conditional_python_calls(nodes)
-    skips = list(python_skip_decorators(nodes))
-    for node in nodes:
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "skip"
-            and node not in guarded
-        ):
-            name = ast.unparse(node.func)
-            if name in PYTHON_SKIP_CALLS:
-                skips.append((node.func, name))
+    skips = list(python_skip_expressions(nodes))
+    skips.extend(unittest_skip_decorators(nodes))
     findings = set()
     source_lines = source.splitlines()
     for target, name in skips:

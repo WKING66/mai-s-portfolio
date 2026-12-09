@@ -109,6 +109,33 @@ class TestIntegrityCliTest(GitScriptTest):
         )
         self.assert_passes(self.check(base, self.commit()))
 
+    def test_python_module_and_parameter_skip_markers_are_rejected(self):
+        self.write(PYTHON, "pytestmark = pytest.mark.skipif(not DATABASE, reason='需要数据库')\n")
+        base = self.commit()
+        self.write(
+            PYTHON,
+            "pytestmark = pytest.mark.skip(reason='无条件')\n"
+            "pytestmark = [pytest.mark.skip]\n"
+            "plain = pytest.param(1, marks=pytest.mark.skip)\n"
+            "called = pytest.param(2, marks=pytest.mark.skip(reason='无条件'))\n",
+        )
+        result = self.check(base, self.commit(), event="push")
+        expected = [f"{PYTHON}:{line}：新增无条件跳跑标记 pytest.mark.skip" for line in range(1, 5)]
+        self.assert_rejects(result, *expected)
+        self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_python_module_and_parameter_skipif_markers_are_allowed(self):
+        base = self.commit()
+        self.write(
+            PYTHON,
+            "pytestmark = pytest.mark.skipif(not DATABASE, reason='需要数据库')\n"
+            "pytestmark = [pytest.mark.skipif(not DATABASE, reason='需要数据库')]\n"
+            "param = pytest.param(1, marks=pytest.mark.skipif(not DATABASE, reason='需要数据库'))\n"
+            "# pytestmark = [pytest.mark.skip]\n"
+            "sample = 'pytest.param(1, marks=pytest.mark.skip)'\n",
+        )
+        self.assert_passes(self.check(base, self.commit()))
+
     def test_ci_script_tests_are_covered_but_guard_and_its_fixture_are_exempt(self):
         base = self.commit()
         self.write(GUARD, "pytest.skip('守卫排除')\n")
@@ -147,6 +174,49 @@ class TestIntegrityCliTest(GitScriptTest):
             + 'exit("实例"); mytest.only("不同函数"); it("正常用例");\n',
         )
         self.assert_passes(self.check(base, self.commit()))
+
+    def test_frontend_parameterized_skip_and_only_forms_are_rejected(self):
+        base = self.commit()
+        self.write(
+            FRONTEND,
+            'it . skip . each ([1])("case", () => {});\n'
+            'it.only.each\x60value\n2\x60("case", () => {});\n'
+            'test.skip.each\x60value\n3\x60("case", () => {});\n'
+            'test.only.each([4])("case", () => {});\n'
+            'describe.skip.each([5])("group", () => {});\n'
+            'describe.only.each\x60value\n6\x60("group", () => {});\n'
+            'it.each.skip([7])("case", () => {});\n',
+        )
+        expected = (
+            (1, "it.skip.each"), (2, "it.only.each"), (4, "test.skip.each"),
+            (6, "test.only.each"), (7, "describe.skip.each"), (8, "describe.only.each"),
+            (10, "it.each.skip"),
+        )
+        self.assert_rejects(
+            self.check(base, self.commit()),
+            *(f"{FRONTEND}:{line}：新增无条件跳跑标记 {name}" for line, name in expected),
+        )
+
+    def test_frontend_parameterized_and_concurrent_tests_count_toward_net_loss(self):
+        tests = (
+            'it.each([1])("case", () => {});\n'
+            'test . each \x60value\n2\x60("case", () => {});\n'
+            'it.concurrent("case", () => {});\n'
+            'test.concurrent.each([3])("case", () => {});\n'
+        )
+        unchanged = 'it("keep", () => {});\n'
+        base = self.commit()
+        self.write(
+            FRONTEND,
+            '// it.skip.each([1])("comment", () => {});\n'
+            'const text = "it.only.each("; const template = \x60test.skip.each([1])\x60;\n'
+            + tests + unchanged,
+        )
+        initial = self.commit()
+        self.assert_passes(self.check(base, initial))
+        self.write(FRONTEND, unchanged)
+        result = self.check(initial, self.commit())
+        self.assert_rejects(result, f"{FRONTEND}：测试用例净减少 4 个")
 
     def test_skip_split_across_lines_reports_the_changed_line(self):
         self.write(FRONTEND, 'it\n  ("原用例", () => {});\n')
