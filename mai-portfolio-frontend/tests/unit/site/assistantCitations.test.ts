@@ -17,12 +17,46 @@ import {
   filterReferencedCitations,
   formatCitationFallbackTitle,
   formatCitationIndex,
+  hasVisibleBody,
   normalizeCitationSources,
   parseAnswerCitationSegments,
   resolveCitationItems,
 } from '../../../app/utils/site/assistantCitations'
 
+const V2_HEADER = '\uE000v2\uE000'
+const REF1 = '\uE000r1\uE000'
+const REF2 = '\uE000r2\uE000'
+
 describe('来源引用组装与脚注解析', () => {
+  it.each([
+    ['\uE000v2\uE000', false],
+    ['\uE000v2\uE000 \n', false],
+    ['\uE000v2\uE000正文', true],
+    [' \n', false],
+    ['正文', true],
+  ])('按正文字符判断首字是否可见 %j', (text, expected) => {
+    expect(hasVisibleBody(text)).toBe(expected)
+  })
+
+  it('v2 只绑定哨兵引用，按顺序还原字面字符并过滤非法或无来源的 token', () => {
+    const plain = '[1] arr[1] {{ref:1}} '
+    const escaped = '\uE000\uE000r1\uE000\uE000'
+    const wire = V2_HEADER + plain + escaped + REF1 + REF2 + '\uE000r01\uE000\uE000r999\uE000末尾\uE000r'
+    expect(parseAnswerCitationSegments(wire, ['first', 'second'])).toEqual([
+      { kind: 'text', text: plain + '\uE000r1\uE000' },
+      { kind: 'citation', index: 1, slug: 'first', label: '[1]' },
+      { kind: 'citation', index: 2, slug: 'second', label: '[2]' },
+      { kind: 'text', text: '末尾' },
+    ])
+    expect(parseAnswerCitationSegments(wire, [])).toEqual([
+      { kind: 'text', text: plain + '\uE000r1\uE000末尾' },
+    ])
+    expect(parseAnswerCitationSegments('', ['first'])).toEqual([])
+    expect(parseAnswerCitationSegments(V2_HEADER + '普通 [1]', [])).toEqual([
+      { kind: 'text', text: '普通 [1]' },
+    ])
+  })
+
   it('规范化 sources 时去重保序并兜底旧记录缺省值', () => {
     expect(normalizeCitationSources(undefined)).toEqual([])
     expect(normalizeCitationSources(null)).toEqual([])
@@ -341,6 +375,35 @@ describe('AssistantTurnAnswer 渲染与无障碍语义', () => {
     app.component('NuxtLink', NuxtLinkStub)
     return renderToString(app)
   }
+
+  it('v2 空白正文被中止后不生成空白回答气泡', async () => {
+    const html = await renderAnswer({
+      text: V2_HEADER + ' \n',
+      sources: [],
+      titles: {},
+      streaming: false,
+      showCaret: false,
+    })
+    expect(html).not.toContain('stream-content')
+  })
+
+  it('v2 回答在来源暂缺时隐藏线标记，终态解包链接并显示对应卡片', async () => {
+    const text = `${V2_HEADER}[**标题**](${REF1}) [外链${REF2}](https://example.com/docs) 普通 [1]`
+    const titles = { alpha: '第一篇', beta: '第二篇' }
+    const streaming = await renderAnswer({ text, sources: [], titles, streaming: true })
+    expect(streaming).not.toContain('\uE000')
+    expect(streaming).not.toContain('<button')
+    expect(streaming).not.toContain('source-section')
+    expect(streaming).toContain('普通 [1]')
+
+    const completed = await renderAnswer({ text, sources: ['alpha', 'beta'], titles })
+    expect(completed).not.toContain('\uE000')
+    expect(completed).toContain('<strong>标题</strong><button')
+    expect(completed).toContain('>外链</a><button')
+    expect(completed).toContain('href="/blog/alpha"')
+    expect(completed).toContain('href="/blog/beta"')
+    expect(completed).toContain('普通 [1]')
+  })
 
   it('流式输出与可恢复断流期间仅渲染不可聚焦文本脚注，并隐藏底部来源列表', async () => {
     const streamingHtml = await renderAnswer({

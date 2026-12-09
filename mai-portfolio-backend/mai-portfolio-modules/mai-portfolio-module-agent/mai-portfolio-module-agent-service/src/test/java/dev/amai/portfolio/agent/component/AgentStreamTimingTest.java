@@ -10,14 +10,17 @@ import ch.qos.logback.core.read.ListAppender;
 import dev.amai.portfolio.agent.entity.AgentTurn;
 import java.io.ByteArrayOutputStream;
 import java.util.Map;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.mock.web.MockHttpServletResponse;
 import tools.jackson.databind.json.JsonMapper;
 
 class AgentStreamTimingTest {
-    @Test
-    void firstBodyIgnoresUnicodeSpacesAndDoesNotLogContent() {
+    /** 覆盖普通空白快照与带协议头的空白快照，首字计时只在正文到达后写入。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"", "\uE000v2\uE000"})
+    void firstBodyIgnoresUnicodeSpacesAndDoesNotLogContent(String header) {
         var logger = (Logger) LoggerFactory.getLogger(AgentStreamTiming.class);
         var captured = new ListAppender<ILoggingEvent>();
         captured.start();
@@ -28,7 +31,7 @@ class AgentStreamTimingTest {
             var timing = new AgentStreamTiming(new AgentEventWriter(new ByteArrayOutputStream(), response),
                     json, mock(AgentTurn.class), true, AgentStreamTiming.RequestStart.now(), System.nanoTime());
 
-            timing.write("snapshot", json.writeValueAsString(Map.of("text", "\u00a0\u2007\u202f\u0085")));
+            timing.write("snapshot", json.writeValueAsString(Map.of("text", header + "\u00a0\u2007\u202f\u0085")));
             timing.logFinished(false);
             timing.write("delta", json.writeValueAsString(Map.of("text", "正文")));
             timing.logFinished(false);

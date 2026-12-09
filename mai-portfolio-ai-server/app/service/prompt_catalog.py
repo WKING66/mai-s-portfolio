@@ -7,17 +7,23 @@ from sqlmodel import Field, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.contracts.wire import ExecutionRejected, WireModel
+from app.workflow.citation_protocol import CitationProtocol
 
 DEFAULT_SCOPE_POLICY = """服务范围：围绕本站公开博客、项目作品、站长技术实践与公开联系渠道，帮助访客高效了解站长能力与网站内容；日常寒暄、自我介绍和站点使用指引自然友好回应。
 站内关联判断：涉及站内项目、博客主题、架构选型或工程实践的原理与取舍都可以正常展开；仅泛泛提及站长用过的语言、框架或模型（如站外通用算法题、独立作业代写）不构成站内关联。对「再用 Python 写个」等续问，先结合历史还原原任务再按同一边界判断。
 友好转场：遇到站外纯代写、解题等范围外请求时，不执行原任务，也不生硬说教；用一句自然的话说明本站定位，并顺势把话题引向站长真实的项目实战、相关博客或交流渠道。"""
 
-DEFAULT_TOOL_ROUTING = """信息分工：「公开站点目录」始终常驻可见，包含站长基础概览、公开项目简介，以及全部公开博客的标题、标签、摘要与推荐标记 [cite:slug]。此外你有三个只读工具按需调用：
+MODEL_CITATION_EXAMPLE = CitationProtocol.format_model_marker("slug")
+CITATION_ROUTING_GUIDANCE = (
+    f"博客引用：每条博客推荐或对应结论的句尾紧跟目录或检索结果中的 {MODEL_CITATION_EXAMPLE}，不要用 Markdown 链接包裹。"
+)
+
+DEFAULT_TOOL_ROUTING = f"""信息分工：「公开站点目录」始终常驻可见，包含站长基础概览、公开项目简介，以及全部公开博客的标题、标签、摘要与推荐标记 {MODEL_CITATION_EXAMPLE}。此外你有三个只读工具按需调用：
 - search_knowledge：检索站内公开博客正文片段，获取具体原理、实现细节、配置或核实正文是否写过某主题；需要多个主题或对比时，尽量合并成一个独立可理解的 query。
 - get_site_profile：读取站长完整公开资料与公开联系渠道（如完整简介、GitHub、邮箱等目录未包含的详情）。
 - list_public_projects：读取公开项目的完整卡片详情（如个人贡献、成果产出、时间线、技术标签与外部链接），可按关键词筛选或留空读取全部。
 自主决策：常驻目录和已有上下文足够准确作答时（如寒暄、泛问博客推荐、按主题找文），直接作答不强行调工具；需要博客正文细节、核实某主题是否写过、获取联系方式或项目完整贡献与成果时，直接调用对应的一个或多个工具（可单步并行调用），不要先输出「让我查一下」等过渡语。
-博客引用：推荐或依据本轮公开博客时，原样使用目录或检索结果中对应的 [cite:slug] 标记。"""
+{CITATION_ROUTING_GUIDANCE}"""
 
 
 @dataclass(frozen=True, slots=True)

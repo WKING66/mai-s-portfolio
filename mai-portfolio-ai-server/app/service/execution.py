@@ -42,6 +42,7 @@ from app.contracts.wire import ExecutionRejected, WireModel
 from app.service.prompt_catalog import PromptSnapshot
 from app.storage.database import CONTROL_TIMEOUT, Sessions, short_transaction
 from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, align_citations
+from app.workflow.citation_protocol import CitationProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -697,7 +698,7 @@ class Executions:
         if not body.parts:
             return True
         text = "".join(body.parts)
-        visible = bool(text.strip())
+        visible = CitationProtocol.has_visible_body(text)
         expected = body.persisted_length
         appended = expected + len(text)
         statement = (

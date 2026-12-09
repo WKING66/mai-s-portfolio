@@ -8,12 +8,15 @@ import dev.amai.portfolio.agent.entity.AgentTurn;
 import dev.amai.portfolio.agent.enums.AgentTurnState;
 import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
 import dev.amai.portfolio.agent.service.AgentConversationService;
+import dev.amai.portfolio.agent.service.AgentConversationService.TurnView;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -34,9 +37,11 @@ class SchemaContractTest extends AuthKeyTestSupport {
 
     @Autowired AgentAiClient agentAiClient;
 
-    @Test
+    /** 验证普通正文和携带 v2 标记的正文通过 PostgreSQL、历史详情与 SSE 回放原样往返。 */
+    @ParameterizedTest
+    @ValueSource(strings = {"回答", "\uE000v2\uE000回答😀 [1]\uE000r1\uE000\uE000r2\uE000"})
     @Transactional
-    void agentTurnSourcesRoundTripThroughHistoryAndExecutionReplay() {
+    void agentTurnSourcesRoundTripThroughHistoryAndExecutionReplay(String answer) {
         String requestId = UUID.randomUUID().toString();
         String owner = "visitor:" + requestId;
         Long conversationId = Long.valueOf(agentConversationService.create(owner, true));
@@ -48,16 +53,18 @@ class SchemaContractTest extends AuthKeyTestSupport {
         assertThat(agentTurnMapper.attach(requestId, executionId)).isOne();
 
         List<String> sources = List.of("z-first", "a-second");
-        assertThat(agentTurnMapper.saveTerminal(requestId, executionId, "回答", sources,
+        assertThat(agentTurnMapper.saveTerminal(requestId, executionId, answer, sources,
                 AgentTurnState.COMPLETED, null, 2L, 3L, 1)).isOne();
         assertThat(agentTurnMapper.saveTerminal(requestId, executionId, "迟到的回答", List.of(),
                 AgentTurnState.INTERRUPTED, null, null, null, 3)).isZero();
 
         AgentTurn saved = agentConversationService.ownedExecution(executionId, owner);
+        assertThat(saved.getAnswer()).isEqualTo(answer);
         assertThat(saved.getSources()).containsExactlyElementsOf(sources);
         assertThat(agentConversationService.snapshot(saved).sources()).containsExactlyElementsOf(sources);
-        assertThat(agentConversationService.details(conversationId, owner).turns().getFirst().sources())
-                .containsExactlyElementsOf(sources);
+        TurnView historyTurn = agentConversationService.details(conversationId, owner).turns().getFirst();
+        assertThat(historyTurn.text()).isEqualTo(answer);
+        assertThat(historyTurn.sources()).containsExactlyElementsOf(sources);
         List<String> events = new ArrayList<>();
         List<AgentExecutionSnapshot> snapshots = new ArrayList<>();
         agentConversationService.events(saved, (event, eventJson) -> {
@@ -66,7 +73,7 @@ class SchemaContractTest extends AuthKeyTestSupport {
         }, () -> {});
         assertThat(events).containsExactly("snapshot", "terminal");
         assertThat(snapshots).allSatisfy(snapshot -> {
-            assertThat(snapshot.text()).isEqualTo("回答");
+            assertThat(snapshot.text()).isEqualTo(answer);
             assertThat(snapshot.sources()).containsExactlyElementsOf(sources);
         });
     }

@@ -14,6 +14,7 @@ import tools.jackson.databind.json.JsonMapper;
 /** 诊断开启时记录单条 SSE 连接的首字耗时，不保存事件内容。 */
 public final class AgentStreamTiming {
     private static final Logger LOG = LoggerFactory.getLogger(AgentStreamTiming.class);
+    private static final String CITATION_V2_HEADER = "\uE000v2\uE000";
 
     private final AgentEventWriter writer;
     private final JsonMapper json;
@@ -62,10 +63,13 @@ public final class AgentStreamTiming {
                 acceptedFlushedMs, bodyReceivedMs, bodyFlushedMs, elapsedMs(), clientDisconnected);
     }
 
+    /** 从正文开始计时，跳过 v2 协议头与空白字符。 */
     private boolean containsBody(String data) {
         try {
             // Java 的 isBlank 忽略不可断空格和 U+0085。用与 Python strip 一致的口径。
-            return json.readTree(data).path("text").asText().codePoints()
+            String text = json.readTree(data).path("text").asText();
+            int bodyStart = text.startsWith(CITATION_V2_HEADER) ? CITATION_V2_HEADER.length() : 0;
+            return text.substring(bodyStart).codePoints()
                     .anyMatch(codePoint -> !Character.isWhitespace(codePoint)
                             && !Character.isSpaceChar(codePoint) && codePoint != 0x85);
         } catch (JacksonException ignored) {

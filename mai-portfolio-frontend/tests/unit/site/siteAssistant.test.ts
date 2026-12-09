@@ -26,6 +26,8 @@ import { ANONYMOUS_CONVERSATION_KEY } from '../../../app/utils/site/assistantSto
 type ChatApi = ReturnType<typeof createAgentChatApi>
 const nuxtStates = vi.hoisted(() => new Map<string, Ref<unknown>>())
 const currentNuxtApp = vi.hoisted(() => ({ value: {} as Record<string, unknown> }))
+const V2_BLANK_DELTA = '\uE000v2\uE000 \n'
+
 const api = vi.hoisted(() => ({
   status: vi.fn<ChatApi['status']>(),
   claim: vi.fn<ChatApi['claim']>(),
@@ -713,7 +715,7 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
     expect(chat.latest.value?.text).toBe('重试成功')
   })
 
-  it('ATDD #2：首字未出时点击取消立即解锁、静默调 cancel(requestId) 且 1 秒内可立刻重发成功', async () => {
+  it.each(['', V2_BLANK_DELTA])('ATDD #2：取消等待后立即重发 %j', async (firstDelta) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const chat = setup()
     await chat.bootstrap()
@@ -726,6 +728,9 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
         value: { requestId: body.requestId, executionId: '27', status: 'accepted' },
       })
       receive({ kind: 'progress', value: { kind: 'thinking', label: '正在思考问题' } })
+      if (firstDelta) {
+        receive({ kind: 'delta', value: { offset: 0, text: firstDelta } })
+      }
       await new Promise<void>((_, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true })
       })
@@ -749,7 +754,7 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
     ])
     expect(chat.canCancelWait.value).toBe(false)
     expect(chat.latest.value?.status).toBe('interrupted')
-    expect(chat.latest.value?.text).toBe('')
+    expect(chat.latest.value?.text).toBe(firstDelta)
     expect(chat.error.value).toBe('')
     expect(api.cancel).toHaveBeenCalledExactlyOnceWith('12', cancelledRequestId)
     expect(api.stop).not.toHaveBeenCalled()
@@ -1051,7 +1056,10 @@ describe('方案 A（10s/20s）首字超时与首字后断流（ATDD #4 & #5）'
       // 第 4s 收到 thinking / tool 公开进度 -> 放宽至 20s 总上限。
       await vi.advanceTimersByTimeAsync(4_000)
       receiveRef({ kind: 'progress', value: stage })
+      const firstDelta = V2_BLANK_DELTA
+      receiveRef({ kind: 'delta', value: { offset: 0, text: firstDelta } })
       expect(chat.progress.value?.current).toEqual(stage)
+      expect(chat.progress.value?.outputStarted).toBe(false)
 
       // 跨过 10s 门槛不误超时。
       await vi.advanceTimersByTimeAsync(7_000)
@@ -1060,9 +1068,11 @@ describe('方案 A（10s/20s）首字超时与首字后断流（ATDD #4 & #5）'
 
       // 第 15s 收到首字可见正文 -> 清除超时计时器并自动折叠摘要。
       await vi.advanceTimersByTimeAsync(4_000)
-      receiveRef({ kind: 'delta', value: { offset: 0, text: '首段回答' } })
+      receiveRef({ kind: 'delta', value: { offset: firstDelta.length, text: '首段回答' } })
       expect(chat.progress.value?.outputStarted).toBe(true)
       expect(chat.progress.value?.current).toBeNull()
+      expect(chat.canStop.value).toBe(true)
+      expect(chat.canCancelWait.value).toBe(false)
 
       // 首字已出后即使跨过 20s 也不会超时，正常完成终态。
       await vi.advanceTimersByTimeAsync(10_000)
@@ -1072,73 +1082,88 @@ describe('方案 A（10s/20s）首字超时与首字后断流（ATDD #4 & #5）'
           requestId,
           executionId: '52',
           status: 'completed',
-          text: '首段回答……完成',
+          text: firstDelta + '首段回答……完成',
           sources: [],
         },
       })
       finishStream()
       const outcome = await sending
       expect(outcome).toEqual({ status: 'completed' })
-      expect(chat.latest.value?.text).toBe('首段回答……完成')
+      expect(chat.latest.value?.text).toBe(firstDelta + '首段回答……完成')
       expect(chat.progress.value).toBeUndefined()
       expect(chat.finishedProgress.get(chat.latest.value!)).toEqual([stage])
       expect(chat.error.value).toBe('')
     }
   })
 
-  it('门禁 2：10s 内收到 thinking/tool 但卡死至 20s 仍无可见正文，不无限续期并在 20s 干净终止', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  it.each(['   \n', V2_BLANK_DELTA])(
+    '门禁 2：空白首块持续等待至 20s 并超时 %j',
+    async (firstDelta) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+      const chat = setup()
+      await chat.bootstrap()
+      let receiveRef!: Parameters<ChatApi['submit']>[2]
+      let submitSignal: AbortSignal | undefined
+      api.submit.mockImplementationOnce(async (_id, body, receive, signal) => {
+        receiveRef = receive
+        submitSignal = signal
+        receive({
+          kind: 'accepted',
+          value: { requestId: body.requestId, executionId: '53', status: 'accepted' },
+        })
+        await new Promise<void>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      })
+
+      const sending = chat.send('20s 硬上限测试')
+      const requestId = chat.turns.value[0]!.requestId
+
+      // 第 4s 收到 thinking -> 总上限放宽至第 20s。
+      await vi.advanceTimersByTimeAsync(4_000)
+      receiveRef({ kind: 'progress', value: { kind: 'thinking', label: '正在思考问题' } })
+
+      // 第 12s 又收到 tool（以及仅空白的 delta）-> 不得把总上限无限续期到 32s，也不视空白为可见正文。
+      await vi.advanceTimersByTimeAsync(8_000)
+      receiveRef({ kind: 'progress', value: { kind: 'tool', label: '正在检索站内文章' } })
+      receiveRef({ kind: 'delta', value: { offset: 0, text: firstDelta } })
+      expect(chat.generating.value).toBe(true)
+      expect(chat.progress.value?.current).toEqual({ kind: 'tool', label: '正在检索站内文章' })
+      expect(chat.progress.value?.outputStarted).toBe(false)
+      expect(chat.canCancelWait.value).toBe(true)
+      expect(chat.canStop.value).toBe(false)
+
+      // 第 19_999ms 仍在等待；第 20_000ms 严格触发硬上限终止。
+      await vi.advanceTimersByTimeAsync(FIRST_TOKEN_EXTENDED_TIMEOUT_MS - 12_000 - 1)
+      expect(chat.generating.value).toBe(true)
+      expect(submitSignal?.aborted).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(1)
+      const outcome = await sending
+
+      expect(outcome).toEqual({ status: 'rolled_back', reason: 'timeout' })
+      expect(submitSignal?.aborted).toBe(true)
+      expect(api.cancel).toHaveBeenCalledExactlyOnceWith('12', requestId)
+      expect(chat.turns.value).toEqual([])
+      expect(chat.progress.value).toBeUndefined()
+      expect(chat.error.value).toBe(ASSISTANT_TIMEOUT_ERROR_MESSAGE)
+      expect(chat.generating.value).toBe(false)
+    },
+  )
+
+  it.each(['', V2_BLANK_DELTA])('ATDD #4：等待时断流撤回气泡并取消 %j', async (firstDelta) => {
     const chat = setup()
     await chat.bootstrap()
-    let receiveRef!: Parameters<ChatApi['submit']>[2]
-    let submitSignal: AbortSignal | undefined
-    api.submit.mockImplementationOnce(async (_id, body, receive, signal) => {
-      receiveRef = receive
-      submitSignal = signal
-      receive({
-        kind: 'accepted',
-        value: { requestId: body.requestId, executionId: '53', status: 'accepted' },
-      })
-      await new Promise<void>((_, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-      })
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      if (firstDelta) {
+        receive({
+          kind: 'accepted',
+          value: { requestId: body.requestId, executionId: '54', status: 'accepted' },
+        })
+        receive({ kind: 'delta', value: { offset: 0, text: firstDelta } })
+      }
+      throw new TypeError('Failed to fetch')
     })
-
-    const sending = chat.send('20s 硬上限测试')
-    const requestId = chat.turns.value[0]!.requestId
-
-    // 第 4s 收到 thinking -> 总上限放宽至第 20s。
-    await vi.advanceTimersByTimeAsync(4_000)
-    receiveRef({ kind: 'progress', value: { kind: 'thinking', label: '正在思考问题' } })
-
-    // 第 12s 又收到 tool（以及仅空白的 delta）-> 不得把总上限无限续期到 32s，也不视空白为可见正文。
-    await vi.advanceTimersByTimeAsync(8_000)
-    receiveRef({ kind: 'progress', value: { kind: 'tool', label: '正在检索站内文章' } })
-    receiveRef({ kind: 'delta', value: { offset: 0, text: '   \n' } })
-    expect(chat.generating.value).toBe(true)
-    expect(chat.progress.value?.current).toEqual({ kind: 'tool', label: '正在检索站内文章' })
-
-    // 第 19_999ms 仍在等待；第 20_000ms 严格触发硬上限终止。
-    await vi.advanceTimersByTimeAsync(FIRST_TOKEN_EXTENDED_TIMEOUT_MS - 12_000 - 1)
-    expect(chat.generating.value).toBe(true)
-    expect(submitSignal?.aborted).toBe(false)
-
-    await vi.advanceTimersByTimeAsync(1)
-    const outcome = await sending
-
-    expect(outcome).toEqual({ status: 'rolled_back', reason: 'timeout' })
-    expect(submitSignal?.aborted).toBe(true)
-    expect(api.cancel).toHaveBeenCalledExactlyOnceWith('12', requestId)
-    expect(chat.turns.value).toEqual([])
-    expect(chat.progress.value).toBeUndefined()
-    expect(chat.error.value).toBe(ASSISTANT_TIMEOUT_ERROR_MESSAGE)
-    expect(chat.generating.value).toBe(false)
-  })
-
-  it('ATDD #4：首字未出前遇网络异常撤回临时气泡、静默 cancel 并解锁提交', async () => {
-    const chat = setup()
-    await chat.bootstrap()
-    api.submit.mockRejectedValueOnce(new TypeError('Failed to fetch'))
 
     const outcome = await chat.send('断网问题')
     expect(outcome).toEqual({ status: 'rolled_back', reason: 'network' })
