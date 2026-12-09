@@ -2,7 +2,7 @@ name: test-4c4g release candidate
 
 on:
   push:
-    branches: [dev]
+    branches: [test]
     paths:
       # These inputs affect the Spring JAR, Nuxt output, or AI bundle.
       - 'mai-portfolio-backend/**/src/main/**'
@@ -27,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: 'Full dev candidate SHA with a successful integration gate'
+        description: 'Full test candidate SHA with a successful integration gate'
         required: true
       note:
         description: 'Candidate notes'
@@ -43,7 +43,7 @@ concurrency:
 
 jobs:
   resolve:
-    name: Verify exact dev candidate
+    name: Verify exact test candidate
     runs-on: ubuntu-latest
     timeout-minutes: 18
     permissions:
@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dev
+          ref: test
           fetch-depth: 0
           persist-credentials: false
       - id: pick
@@ -66,30 +66,30 @@ jobs:
           RUN_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          if [[ "$RUN_REF" != refs/heads/dev ]]; then
-            echo "::error::Dispatch this workflow from dev."
+          if [[ "$RUN_REF" != refs/heads/test ]]; then
+            echo "::error::Dispatch this workflow from test."
             exit 1
           fi
           if [[ ! "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Pass the complete dev commit SHA."
+            echo "::error::Pass the complete test commit SHA."
             exit 1
           fi
           if ! git rev-list --first-parent HEAD | grep -Fx "$INPUT_SHA" >/dev/null; then
-            echo "::error::Candidate is outside the first-parent dev history."
+            echo "::error::Candidate is outside the first-parent test history."
             exit 1
           fi
           deadline=$((SECONDS + 900))
           while true; do
             runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/pr-gate.yml/runs" \
-              -f branch=dev -f event=push -f head_sha="$INPUT_SHA" -F per_page=1)
+              -f branch=test -f event=push -f head_sha="$INPUT_SHA" -F per_page=1)
             result=$(jq -r --arg sha "$INPUT_SHA" '
               .workflow_runs[0]
-              | select(.head_sha == $sha and .event == "push" and .head_branch == "dev")
+              | select(.head_sha == $sha and .event == "push" and .head_branch == "test")
               | if .status == "completed" then .conclusion else "waiting" end
             ' <<< "$runs")
             if [[ "$result" == success ]]; then break; fi
             if [[ -n "$result" && "$result" != waiting ]] || (( SECONDS >= deadline )); then
-              echo "::error::The latest official dev integration gate for $INPUT_SHA must have succeeded."
+              echo "::error::The latest official test integration gate for $INPUT_SHA must have succeeded."
               exit 1
             fi
             sleep 15
