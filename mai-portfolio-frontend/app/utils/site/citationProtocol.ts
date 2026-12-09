@@ -151,6 +151,12 @@ function skipLegacySyntax(text: string, pos: number): number | null {
 
 /** 按回答在偏移零声明的版本解码正文，并绑定同一快照中的来源。 */
 export class AnswerCitationProtocol {
+  /** 版本头属于传输协议，首字到达只看正文是否含非空白字符。 */
+  static hasVisibleBody(text: string): boolean {
+    const body = text.startsWith(V2_HEADER) ? text.slice(V2_HEADER.length) : text
+    return body.trim().length > 0
+  }
+
   /** 来源按持久化快照的顺序与正文编号对应。 */
   constructor(private readonly sources: readonly string[]) {}
 

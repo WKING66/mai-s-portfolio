@@ -17,6 +17,7 @@ import {
   filterReferencedCitations,
   formatCitationFallbackTitle,
   formatCitationIndex,
+  hasVisibleBody,
   normalizeCitationSources,
   parseAnswerCitationSegments,
   resolveCitationItems,
@@ -27,6 +28,16 @@ const REF1 = '\uE000r1\uE000'
 const REF2 = '\uE000r2\uE000'
 
 describe('来源引用组装与脚注解析', () => {
+  it.each([
+    ['\uE000v2\uE000', false],
+    ['\uE000v2\uE000 \n', false],
+    ['\uE000v2\uE000正文', true],
+    [' \n', false],
+    ['正文', true],
+  ])('按正文字符判断首字是否可见 %j', (text, expected) => {
+    expect(hasVisibleBody(text)).toBe(expected)
+  })
+
   it('v2 只绑定哨兵引用，按顺序还原字面字符并过滤非法或无来源的 token', () => {
     const plain = '[1] arr[1] {{ref:1}} '
     const escaped = '\uE000\uE000r1\uE000\uE000'
@@ -364,6 +375,17 @@ describe('AssistantTurnAnswer 渲染与无障碍语义', () => {
     app.component('NuxtLink', NuxtLinkStub)
     return renderToString(app)
   }
+
+  it('v2 空白正文被中止后不生成空白回答气泡', async () => {
+    const html = await renderAnswer({
+      text: V2_HEADER + ' \n',
+      sources: [],
+      titles: {},
+      streaming: false,
+      showCaret: false,
+    })
+    expect(html).not.toContain('stream-content')
+  })
 
   it('v2 回答在来源暂缺时隐藏线标记，终态解包链接并显示对应卡片', async () => {
     const text = `${V2_HEADER}[**标题**](${REF1}) [外链${REF2}](https://example.com/docs) 普通 [1]`

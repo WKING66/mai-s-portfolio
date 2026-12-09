@@ -2,6 +2,11 @@ import { AnswerCitationProtocol, type AnswerSegment } from './citationProtocol'
 
 export type { AnswerSegment } from './citationProtocol'
 
+/** 判断原始回答是否已包含首段可见正文。 */
+export function hasVisibleBody(text: string): boolean {
+  return AnswerCitationProtocol.hasVisibleBody(text)
+}
+
 /** 底部来源列表中的单条展示项，顺序与正文 [1]、[2] 脚注一一对应。 */
 export interface ResolvedCitation {
   index: number

@@ -18,6 +18,7 @@ class _CodeProtection:
         self._fence_length = 0
         self._opening_line = False
         self._closing_line = False
+        self._escaped = False
 
     def consume(self, char: str) -> bool:
         """更新原文位置并返回当前字符是否在代码内。"""
@@ -28,11 +29,14 @@ class _CodeProtection:
             return True
 
         at_line_start = self._indent <= 3
-        if char == "`" or (char == "~" and at_line_start):
+        protected = bool(self._fence_length or self._inline_ticks)
+        escaped = self._escaped
+        # 反斜杠仅在代码外转义下一字符，代码内的定界符仍按长度闭合。
+        self._escaped = not protected and not escaped and char == "\\"
+        if not escaped and (char == "`" or (char == "~" and at_line_start)):
             self._run_char = char
             self._run_length = 1
             self._run_at_line_start = at_line_start
-        protected = bool(self._fence_length or self._inline_ticks)
         if char in "\r\n":
             self._end_line()
         elif at_line_start:

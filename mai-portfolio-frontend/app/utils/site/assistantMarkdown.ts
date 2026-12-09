@@ -451,6 +451,16 @@ function liftLinkCitations(
   })
 }
 
+/** 判断角标移出后是否还留有能为链接提供名称的正文。 */
+function hasLinkLabel(nodes: readonly AnswerMarkdownNode[]): boolean {
+  return nodes.some((node) => {
+    if (node.kind === 'text') {
+      return node.text.trim().length > 0
+    }
+    return node.kind === 'element' && hasLinkLabel(node.children)
+  })
+}
+
 /** 转换一个已解析节点，链接中的角标始终作为链接的后继节点。 */
 function convertElement(
   node: ParsedHtmlElement,
@@ -478,7 +488,7 @@ function convertElement(
   }
   const lifted: AnswerMarkdownNode[] = []
   element.children = liftLinkCitations(children, lifted)
-  return [element, ...lifted]
+  return lifted.length && !hasLinkLabel(element.children) ? lifted : [element, ...lifted]
 }
 
 /** 转换消毒后的 DOM，删除结构容器中仅用于排版的空白节点。 */

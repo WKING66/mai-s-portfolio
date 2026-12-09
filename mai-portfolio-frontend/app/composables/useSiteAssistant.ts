@@ -9,6 +9,7 @@ import type {
   SavedTurn,
   SubmitTurnRequest,
 } from '../api/agentChat'
+import { hasVisibleBody } from '../utils/site/assistantCitations'
 import {
   ASSISTANT_QUESTION_LIMIT,
   ASSISTANT_QUOTE_LIMIT,
@@ -45,10 +46,6 @@ export const ASSISTANT_TIMEOUT_ERROR_MESSAGE = '等待回答超时，请稍后�
 export const ASSISTANT_NETWORK_ERROR_MESSAGE = '网络异常，请稍后再试'
 /** 首字已出后断流的统一中断提示文案。 */
 export const ASSISTANT_STREAM_INTERRUPTED_MESSAGE = '回答连接已中断，已输出内容保留。'
-
-function hasVisibleText(text: string): boolean {
-  return text.trim().length > 0
-}
 
 function extendsFirstTokenTimeout(kind: ChatProgressKind): boolean {
   return kind === 'thinking' || kind === 'tool'
@@ -144,9 +141,9 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const activeTurn = computed(() =>
     generating.value ? turns.value.find((turn) => isActiveTurnStatus(turn.status)) : undefined,
   )
-  const canStop = computed(() => Boolean(activeTurn.value && hasVisibleText(activeTurn.value.text)))
+  const canStop = computed(() => Boolean(activeTurn.value && hasVisibleBody(activeTurn.value.text)))
   const canCancelWait = computed(() =>
-    Boolean(activeTurn.value && !hasVisibleText(activeTurn.value.text)),
+    Boolean(activeTurn.value && !hasVisibleBody(activeTurn.value.text)),
   )
   const canClearContent = computed(
     () =>
@@ -222,7 +219,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       if (
         activeRun !== runState ||
         runState.cancelledByUser ||
-        hasVisibleText(runState.turn.text)
+        hasVisibleBody(runState.turn.text)
       ) {
         return
       }
@@ -251,7 +248,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       runState.timeoutExtended ||
       runState.timedOut ||
       runState.cancelledByUser ||
-      hasVisibleText(runState.turn.text)
+      hasVisibleBody(runState.turn.text)
     ) {
       return
     }
@@ -300,7 +297,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
 
   async function runTurn(runState: ActiveRun, owner: number): Promise<SendTurnOutcome> {
     const { turn, controller: runController } = runState
-    const alreadyHasVisibleText = hasVisibleText(turn.text)
+    const alreadyHasVisibleText = hasVisibleBody(turn.text)
     progress.value = {
       requestId: turn.requestId,
       current: alreadyHasVisibleText ? null : (turn.publicProgress ?? null),
@@ -371,7 +368,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
             if (event.value.publicProgress) {
               recordStage(event.value.publicProgress, { fromSnapshot: true })
             }
-            if (hasVisibleText(turn.text)) {
+            if (hasVisibleBody(turn.text)) {
               markOutputStarted()
             }
           }
@@ -384,7 +381,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
             throw new AgentChatError('回答连接已中断。', 0)
           }
           turn.text += event.value.text
-          if (hasVisibleText(turn.text)) {
+          if (hasVisibleBody(turn.text)) {
             markOutputStarted()
           }
           break
@@ -466,7 +463,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       if (
         runState.fromSend &&
         !turn.executionId &&
-        !hasVisibleText(turn.text) &&
+        !hasVisibleBody(turn.text) &&
         failureCause.code === 'CAPACITY_EXHAUSTED'
       ) {
         silentCancelTurn(runState.conversation, turn.requestId)
@@ -476,7 +473,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
 
     // 3. 首字已出后断流：保留已生成正文并提示中断，不撤回气泡、不覆盖输入框、不进入恢复轮询。
-    if (hasVisibleText(turn.text)) {
+    if (hasVisibleBody(turn.text)) {
       turn.status = 'interrupted'
       turn.errorMes = ASSISTANT_STREAM_INTERRUPTED_MESSAGE
       error.value = ASSISTANT_STREAM_INTERRUPTED_MESSAGE
@@ -636,7 +633,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     if (!turn) {
       return
     }
-    const hasText = hasVisibleText(turn.text)
+    const hasText = hasVisibleBody(turn.text)
     const conversation = runState?.conversation ?? conversationId.value
     if (runState) {
       runState.cancelledByUser = true

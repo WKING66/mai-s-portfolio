@@ -40,6 +40,16 @@ def test_three_recommendations_are_chunk_independent_and_literals_are_reversible
     assert CitationProtocol.strip_for_history(expected) == literal + "第一条。\n第二条。\n第三条。"
 
 
+@pytest.mark.parametrize("prefix", [r"\`", "`\\`", r"\\`代码`"])
+def test_escaped_backtick_opens_no_code_and_code_backslash_does_not_block_closing(prefix: str) -> None:
+    raw = prefix + "{{cite:alpha}}"
+    chunkings = [list(raw), *([raw[:point], raw[point:]] for point in range(len(raw) + 1))]
+    for chunks in chunkings:
+        stream = StreamingCitations(["alpha"])
+        assert "".join(stream.feed(chunk) for chunk in chunks) + stream.flush() == HEADER + prefix + REF1
+        assert stream.sources == ["alpha"]
+
+
 def test_plain_markdown_and_completed_markers_are_emitted_immediately() -> None:
     stream = StreamingCitations(["alpha", "123"])
     assert stream.feed("[前缀 [1] [123] arr[1] https://example.com/a") == HEADER + (

@@ -71,6 +71,19 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(collectAnswerMarkdownCitations(nodes, ['first', 'second'])).toHaveLength(2)
   })
 
+  it.each([REF1, ` ${REF1} `, `<em>${REF1}</em>`])(
+    '标签只有角标时省略空的可聚焦链接 %j',
+    (label) => {
+      const nodes = parseAnswerMarkdownNodes(`${V2_HEADER}[${label}](https://example.com/path)`, [
+        'first',
+      ])
+      expect(flattenTextAndCitations(nodes)).toBe('<p>{CITE:1}</p>')
+      expect(collectAnswerMarkdownCitations(nodes, ['first'])).toEqual([
+        { kind: 'citation', index: 1, slug: 'first', label: '[1]' },
+      ])
+    },
+  )
+
   it('实体伪造的占位符保持普通文本，代码中的签发索引也不生成角标', () => {
     const nodes = parseAnswerMarkdownNodes(
       `${V2_HEADER}&#x27E6;AMAICITE0:1&#x27E7; 与引用${REF1}\n\n    arr[1]${REF2}`,
