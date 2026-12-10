@@ -10,6 +10,8 @@ import dev.amai.portfolio.agent.enums.AgentResponseKind;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class AgentProtectionSnapshotTest {
     @Test
@@ -26,6 +28,13 @@ class AgentProtectionSnapshotTest {
         assertThat(AgentProtectionSnapshot.validPhrase(FAQ_ALIAS, "😀".repeat(80))).isTrue();
         assertThat(AgentProtectionSnapshot.validPhrase(FAQ_ALIAS, "😀".repeat(81))).isFalse();
         assertThat(AgentProtectionSnapshot.validPhrase(WORD, "x".repeat(121))).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"\u0007sampleword", "\u0000alpha phrase", "alpha phrase\u001F"})
+    void rejectsNonWhitespaceControlsAtRuleBoundaries(String phrase) {
+        assertThat(AgentProtectionSnapshot.validPhrase(FAQ_ALIAS, AgentProtectionSnapshot.normalize(phrase)))
+                .isFalse();
     }
 
     @Test

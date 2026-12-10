@@ -1106,7 +1106,7 @@ onBeforeUnmount(() => {
 .assistant-offline {
   margin: 0.5rem 0;
   padding: 0.75rem 0.875rem;
-  border: 1px solid var(--site-border);
+  border: 1px solid var(--site-line);
   border-radius: 0.625rem;
   background: var(--site-bg-muted);
   font-size: 0.875rem;

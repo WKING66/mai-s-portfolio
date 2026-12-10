@@ -203,7 +203,8 @@ public class AgentAiClient implements AutoCloseable {
             }
             throw error;
         } catch (HttpServerErrorException error) {
-            if (MODEL_UNAVAILABLE.equals(rejectionCode(error, submission.requestId()))) {
+            if (error.getStatusCode().value() == 503
+                    && MODEL_UNAVAILABLE.equals(rejectionCode(error, submission.requestId()))) {
                 throw new ModelUnavailable(error);
             }
             throw error;

@@ -30,6 +30,7 @@ public record AgentProtectionSnapshot(
 
     private static final Pattern ZERO_WIDTH = Pattern.compile("[\u200B\u200C\u200D\u2060\uFEFF]");
     private static final Pattern WHITESPACE = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS);
+    private static final Pattern EDGE_SPACE = Pattern.compile("\\A | \\z");
     private static final Pattern ASCII_WORD = Pattern.compile("[a-z0-9_]+");
     private static final Pattern CONTROL = Pattern.compile("\\p{Cc}");
     private static final Comparator<AgentMatchRule> BLOCK_ORDER = Comparator
@@ -45,7 +46,9 @@ public record AgentProtectionSnapshot(
     /** 写入匹配规则和访客匹配共用的 Unicode 归一化。 */
     public static String normalize(String value) {
         String folded = Normalizer.normalize(value, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-        return WHITESPACE.matcher(ZERO_WIDTH.matcher(folded).replaceAll("")).replaceAll(" ").trim();
+        String collapsed = WHITESPACE.matcher(ZERO_WIDTH.matcher(folded).replaceAll("")).replaceAll(" ");
+        // 只移除折叠后的空格，保留 strip() 也会裁掉的 U+001C–U+001F 供入口校验。
+        return EDGE_SPACE.matcher(collapsed).replaceAll("");
     }
 
     /** 校验归一化后的规则。Unicode 空白已折叠，此处只拒绝剩余的控制字符。 */

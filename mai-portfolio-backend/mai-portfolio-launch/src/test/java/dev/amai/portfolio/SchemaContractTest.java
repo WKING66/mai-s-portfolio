@@ -87,30 +87,34 @@ class SchemaContractTest extends AuthKeyTestSupport {
     @Test
     void upgradesExistingV23TurnsAndSeedsOnlySystemTemplates() {
         String schema = "agent_upgrade_" + UUID.randomUUID().toString().replace("-", "");
-        var migration = Flyway.configure().dataSource(dataSource).defaultSchema(schema)
-                .locations("classpath:db/postgresql");
-        migration.target("23").load().migrate();
-        Long conversation = jdbc.queryForObject("""
-                INSERT INTO %s.agent_conversation (owner_key, anonymous, title)
-                VALUES ('visitor:migration', true, '保留标题') RETURNING id
-                """.formatted(schema), Long.class);
-        String requestId = UUID.randomUUID().toString();
-        jdbc.update("""
-                INSERT INTO %s.agent_turn (request_id, conversation_id, question, answer, status, accept_before)
-                VALUES (?, ?, '旧问题', '旧回答', 3, now())
-                """.formatted(schema), requestId, conversation);
-        assertThat(migration.target("24").load().migrate().migrationsExecuted).isOne();
-        assertThat(jdbc.queryForMap("""
-                SELECT answer, response_kind, error_code FROM %s.agent_turn WHERE request_id = ?
-                """.formatted(schema), requestId)).containsEntry("answer", "旧回答")
-                .containsEntry("response_kind", 0).containsEntry("error_code", null);
-        assertThat(jdbc.queryForList("SELECT template_key FROM " + schema + ".site_static_template", String.class))
-                .containsExactlyInAnyOrder("system_refusal", "system_offline");
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM " + schema + ".agent_match_rule", Long.class)).isZero();
-        assertThatThrownBy(() -> jdbc.update("""
-                UPDATE %s.agent_turn SET error_code = 'MODEL_UNAVAILABLE' WHERE request_id = ?
-                """.formatted(schema), requestId)).isInstanceOf(DataIntegrityViolationException.class)
-                .hasMessageContaining("agent_turn_public_failure_ck");
+        try {
+            var migration = Flyway.configure().dataSource(dataSource).defaultSchema(schema)
+                    .locations("classpath:db/postgresql");
+            migration.target("23").load().migrate();
+            Long conversation = jdbc.queryForObject("""
+                    INSERT INTO %s.agent_conversation (owner_key, anonymous, title)
+                    VALUES ('visitor:migration', true, '保留标题') RETURNING id
+                    """.formatted(schema), Long.class);
+            String requestId = UUID.randomUUID().toString();
+            jdbc.update("""
+                    INSERT INTO %s.agent_turn (request_id, conversation_id, question, answer, status, accept_before)
+                    VALUES (?, ?, '旧问题', '旧回答', 3, now())
+                    """.formatted(schema), requestId, conversation);
+            assertThat(migration.target("24").load().migrate().migrationsExecuted).isOne();
+            assertThat(jdbc.queryForMap("""
+                    SELECT answer, response_kind, error_code FROM %s.agent_turn WHERE request_id = ?
+                    """.formatted(schema), requestId)).containsEntry("answer", "旧回答")
+                    .containsEntry("response_kind", 0).containsEntry("error_code", null);
+            assertThat(jdbc.queryForList("SELECT template_key FROM " + schema + ".site_static_template", String.class))
+                    .containsExactlyInAnyOrder("system_refusal", "system_offline");
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + schema + ".agent_match_rule", Long.class)).isZero();
+            assertThatThrownBy(() -> jdbc.update("""
+                    UPDATE %s.agent_turn SET error_code = 'MODEL_UNAVAILABLE' WHERE request_id = ?
+                    """.formatted(schema), requestId)).isInstanceOf(DataIntegrityViolationException.class)
+                    .hasMessageContaining("agent_turn_public_failure_ck");
+        } finally {
+            jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+        }
     }
 
     @Test

@@ -28,7 +28,7 @@ class AgentAiClientProtectionTransportTest {
         "{\"code\":\"MODEL_UNAVAILABLE\",\"requestId\":\"46abe276-08b6-4d59-8d3d-7822920dcfac\"}"
     })
     void acceptsAuthorityWithMatchingOrAbsentRequestId(String body) throws Exception {
-        HttpServer server = serveError(body);
+        HttpServer server = serveError(503, body);
         try (AgentAiClient client = client(server.getAddress().getPort())) {
             assertThatThrownBy(() -> client.submit(submission(), BUDGET))
                     .isInstanceOf(AgentAiClient.ModelUnavailable.class);
@@ -44,10 +44,21 @@ class AgentAiClientProtectionTransportTest {
         "{\"code\":\"DEPENDENCY_UNAVAILABLE\"}"
     })
     void leavesOther5xxResponsesUncertain(String body) throws Exception {
-        HttpServer server = serveError(body);
+        HttpServer server = serveError(503, body);
         try (AgentAiClient client = client(server.getAddress().getPort())) {
             assertThatThrownBy(() -> client.submit(submission(), BUDGET))
                     .isInstanceOf(HttpServerErrorException.ServiceUnavailable.class);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void leavesModelUnavailableErrorCodeUncertainOnNon503Response() throws Exception {
+        HttpServer server = serveError(502, "{\"code\":\"MODEL_UNAVAILABLE\"}");
+        try (AgentAiClient client = client(server.getAddress().getPort())) {
+            assertThatThrownBy(() -> client.submit(submission(), BUDGET))
+                    .isInstanceOf(HttpServerErrorException.BadGateway.class);
         } finally {
             server.stop(0);
         }
@@ -90,13 +101,13 @@ class AgentAiClientProtectionTransportTest {
         }
     }
 
-    private static HttpServer serveError(String body) throws Exception {
+    private static HttpServer serveError(int status, String body) throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/internal/v1/executions", exchange -> {
             try (exchange) {
                 exchange.getRequestBody().readAllBytes();
                 byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(503, bytes.length);
+                exchange.sendResponseHeaders(status, bytes.length);
                 exchange.getResponseBody().write(bytes);
             }
         });

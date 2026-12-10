@@ -56,6 +56,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -63,6 +65,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -70,6 +73,8 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -90,15 +95,19 @@ import tools.jackson.databind.json.JsonMapper;
 })
 @AutoConfigureMockMvc
 @ActiveProfiles("dev")
+@DirtiesContext
 @EnabledIfEnvironmentVariable(named = "AGENT_TEST_DB_URL", matches = "jdbc:postgresql:.+")
 @EnabledIfEnvironmentVariable(named = "AGENT_TEST_REDIS_PORT", matches = "\\d+")
 class AgentConversationPostgresTest extends AuthKeyTestSupport {
     private static final String CONVERSATIONS = API_PATH + "/conversations";
     private static final String PROTECTION = "/api/v1/admin/agent/settings/protection";
     private static final String VISITOR_COOKIE = "portfolio_agent_visitor";
+    private static final String SCHEMA = "agent_it_" + UUID.randomUUID().toString().replace("-", "");
     private static final String REDIS_PREFIX = "mai-portfolio:agent-it:" + UUID.randomUUID();
     private static final String MCP_PATH = "/internal/v1/mcp";
     private static final String MCP_TOKEN = "Bearer local-mcp-integration-test-only";
+
+    private static SaTokenTestState previousSaTokenState;
 
     @Autowired
     private MockMvc mvc;
@@ -129,12 +138,40 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
 
     @DynamicPropertySource
     static void isolatedDependencies(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.druid.url", () -> System.getenv("AGENT_TEST_DB_URL"));
+        // 独立迁移，确保应用启动恢复额度时不会读到复用库里的历史轮次。
+        registry.add("spring.datasource.druid.url", () -> {
+            String url = System.getenv("AGENT_TEST_DB_URL");
+            return url + (url.contains("?") ? "&" : "?") + "currentSchema=" + SCHEMA;
+        });
+        registry.add("spring.flyway.default-schema", () -> SCHEMA);
         registry.add("spring.datasource.druid.password", () -> System.getenv("AGENT_TEST_DB_PASSWORD"));
         registry.add("spring.data.redis.host", () -> "127.0.0.1");
         registry.add("spring.data.redis.port", () -> System.getenv("AGENT_TEST_REDIS_PORT"));
         registry.add("spring.data.redis.password", () -> System.getenv("AGENT_TEST_REDIS_PASSWORD"));
         registry.add("portfolio.redis.key-prefix", () -> REDIS_PREFIX);
+    }
+
+    @BeforeAll
+    static void rememberSaTokenState() {
+        previousSaTokenState = SaTokenTestState.capture();
+    }
+
+    @AfterAll
+    static void removeFixtures(@Autowired JdbcTemplate jdbc, @Autowired RedissonClient redisson,
+            @Autowired ScheduledAnnotationBeanPostProcessor scheduledTasks) {
+        // 先停止本测试上下文的定时任务，避免清理后继续查询已删除的表。
+        scheduledTasks.getScheduledTasks().forEach(task -> task.cancel(false));
+        // 仅清理本次生成的 Schema 和 Redis 命名空间，含异步提交及全站额度测试写入。
+        try {
+            jdbc.execute("DROP SCHEMA IF EXISTS " + SCHEMA + " CASCADE");
+        } finally {
+            try {
+                redisson.getKeys().deleteByPattern(REDIS_PREFIX + ":*");
+            } finally {
+                // 当前上下文关闭前恢复进程级认证组件，避免后续测试继续使用本次 Redis 前缀。
+                previousSaTokenState.close();
+            }
+        }
     }
 
     @BeforeEach
