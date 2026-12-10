@@ -6,6 +6,12 @@ const base = '/api/agent/v1'
 
 export type TurnStatus = 'pending' | 'accepted' | 'running' | 'completed' | 'failed' | 'interrupted'
 
+export type ResponseKind = 'MODEL' | 'BLOCKLIST' | 'FAQ'
+
+export function isOfflineFallbackCode(code: string | null | undefined): boolean {
+  return code === 'AGENT_OFFLINE' || code === 'MODEL_UNAVAILABLE'
+}
+
 export type ChatProgressKind = 'queued' | 'thinking' | 'tool'
 
 /** 首段正文前的公开进度，仅允许后端冻结的阶段枚举与固定公开文案。 */
@@ -41,6 +47,8 @@ export interface ChatSnapshot {
   text: string
   sources?: string[]
   errorMes?: string | null
+  errorCode?: string | null
+  responseKind?: ResponseKind
   publicProgress?: ChatPublicProgress
 }
 
@@ -138,10 +146,11 @@ function readSnapshotErrorMessage(raw: {
 }
 
 function normalizeSnapshot<T extends ChatSnapshot>(
-  snapshot: T & { error?: { message?: unknown } | null; publicProgress?: unknown },
+  snapshot: T & { error?: { code?: unknown; message?: unknown } | null; publicProgress?: unknown },
 ): T {
-  const { publicProgress: rawPublicProgress, ...rest } = snapshot
+  const { error, errorCode: rawErrorCode, publicProgress: rawPublicProgress, ...rest } = snapshot
   const errorMes = readSnapshotErrorMessage(snapshot)
+  const errorCode = typeof error?.code === 'string' ? error.code : rawErrorCode
   const publicProgress = isActiveTurnStatus(snapshot.status)
     ? normalizePublicProgress(rawPublicProgress)
     : undefined
@@ -149,6 +158,7 @@ function normalizeSnapshot<T extends ChatSnapshot>(
     ...rest,
     sources: normalizeCitationSources(snapshot.sources),
     ...(errorMes !== undefined ? { errorMes } : {}),
+    ...(typeof errorCode === 'string' || errorCode === null ? { errorCode } : {}),
     ...(publicProgress ? { publicProgress } : {}),
   } as T
 }
@@ -161,6 +171,10 @@ export class AgentChatError extends Error {
     readonly retryAfterMs?: number,
   ) {
     super(message)
+  }
+
+  get errorCode() {
+    return this.code
   }
 
   get retryableBusy() {
@@ -273,7 +287,7 @@ export function createAgentChatApi(csrfToken: () => string) {
   }
 
   return {
-    status: () => json<{ enabled: boolean }>('/status'),
+    status: () => json<{ enabled: boolean; offlineText?: string }>('/status'),
     claim: () => json<{ conversationId: string | null }>('/conversations/claim', 'POST', {}),
     create: (signal?: AbortSignal) =>
       json<{ conversationId: string }>('/conversations', 'POST', {}, signal),

@@ -18,6 +18,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.junit.jupiter.api.Test;
 import dev.amai.portfolio.agent.mapper.AgentSiteSettingsMapper;
 import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
+import dev.amai.portfolio.agent.service.AgentProtectionService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -43,7 +44,7 @@ import javax.sql.DataSource;
             "portfolio.media.storage=local"
         })
 @AutoConfigureMockMvc
-@MockitoBean(types = {AgentSiteSettingsMapper.class, AgentTurnMapper.class})
+@MockitoBean(types = {AgentSiteSettingsMapper.class, AgentTurnMapper.class, AgentProtectionService.class})
 @Import(BootContextSmokeTest.RoleAnnotationProbeController.class)
 class BootContextSmokeTest extends AuthKeyTestSupport {
     @org.springframework.test.context.bean.override.mockito.MockitoBean

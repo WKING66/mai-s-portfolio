@@ -12,6 +12,7 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 import dev.amai.portfolio.agent.mapper.AgentSiteSettingsMapper;
 import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
+import dev.amai.portfolio.agent.service.AgentProtectionService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -36,7 +37,7 @@ import tools.jackson.databind.json.JsonMapper;
             "portfolio.media.storage=local"
         })
 @AutoConfigureMockMvc
-@MockitoBean(types = {AgentSiteSettingsMapper.class, AgentTurnMapper.class})
+@MockitoBean(types = {AgentSiteSettingsMapper.class, AgentTurnMapper.class, AgentProtectionService.class})
 @ActiveProfiles("dev")
 class OpenApiContractTest extends AuthKeyTestSupport {
     @org.springframework.test.context.bean.override.mockito.MockitoBean
@@ -45,6 +46,39 @@ class OpenApiContractTest extends AuthKeyTestSupport {
     @Autowired MockMvc mvc;
     @Autowired JsonMapper json;
     @Autowired Environment environment;
+
+    @Test
+    void documentsDeterministicProtectionContracts() throws Exception {
+        JsonNode spec = readSpec("/v3/api-docs");
+        JsonNode schemas = spec.at("/components/schemas");
+        assertThat(schemas.at("/AgentStatus/properties/offlineText/type").asText()).isEqualTo("string");
+        for (String schema : List.of("AgentExecutionSnapshot", "TurnView")) {
+            assertThat(schemas.path(schema).at("/properties/responseKind/enum").values())
+                    .extracting(JsonNode::stringValue)
+                    .containsExactly("MODEL", "BLOCKLIST", "FAQ");
+            assertThat(schemas.path(schema).path("required").values())
+                    .extracting(JsonNode::stringValue)
+                    .doesNotContain("responseKind");
+        }
+        assertThat(schemas.at("/TurnView/properties/errorCode/type").values())
+                .extracting(JsonNode::stringValue).containsExactlyInAnyOrder("string", "null");
+        JsonNode paths = spec.path("paths");
+        String base = "/api/v1/admin/agent/settings/protection";
+        for (String collection : List.of("/blocks", "/templates")) {
+            JsonNode index = paths.path(base + collection);
+            JsonNode item = paths.path(base + collection + "/{id}");
+            assertThat(index.propertyNames()).contains("get", "post");
+            assertThat(item.propertyNames()).contains("get", "put", "delete");
+            assertThat(index.at("/get/security/0").has("userSession")).isTrue();
+            assertThat(item.at("/put/security/0").has("userSession")).isTrue();
+            assertThat(item.at("/put/parameters").values())
+                    .anySatisfy(parameter -> assertThat(resolveParameter(spec, parameter).path("name").asText())
+                            .isEqualTo(AuthConstants.CSRF_HEADER_NAME));
+        }
+        assertThat(paths.propertyNames()).doesNotContain(base + "/import", base + "/export");
+        JsonNode submit = paths.path("/api/agent/v1/conversations/{id}/turns").at("/post/responses/503");
+        assertThat(submit.path("description").asText()).contains("AGENT_OFFLINE", "MODEL_UNAVAILABLE", "AGENT_UNAVAILABLE");
+    }
 
     @Test
     void documentsOptionalPublicProgressInAgentExecutionSnapshot() throws Exception {

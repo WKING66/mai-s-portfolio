@@ -24,6 +24,58 @@ function stream(...chunks: string[]) {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('网站聊天流', () => {
+  it.each(['AGENT_OFFLINE', 'MODEL_UNAVAILABLE'])('透传 HTTP、SSE 和历史中的 %s', async (code) => {
+    const failed = { ...receipt, status: 'failed', text: '', responseKind: 'MODEL' }
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ code, message: '上游不可用' }, { status: 503 }))
+        .mockResolvedValueOnce(
+          stream(
+            `event: terminal\ndata: ${JSON.stringify({
+              ...failed,
+              error: { code, message: '上游不可用' },
+            })}\n\n`,
+          ),
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            code: 'OK',
+            data: {
+              turns: [
+                {
+                  ...failed,
+                  question: '普通问题',
+                  errorCode: code,
+                },
+              ],
+            },
+          }),
+        )
+        .mockResolvedValueOnce(
+          Response.json({ code: 'OK', data: { enabled: true, offlineText: '自定义导览' } }),
+        ),
+    )
+    const api = createAgentChatApi(() => 'csrf')
+    const signal = new AbortController().signal
+    const receive = vi.fn()
+    const input = { requestId, question: '普通问题' }
+    await expect(api.submit('12', input, receive, signal)).rejects.toMatchObject({
+      errorCode: code,
+      status: 503,
+    })
+    await api.submit('12', input, receive, signal)
+    expect(receive).toHaveBeenCalledWith({
+      kind: 'terminal',
+      value: { ...failed, errorCode: code, errorMes: '上游不可用', sources: [] },
+    })
+    await expect(api.read('12')).resolves.toMatchObject({
+      turns: [{ errorCode: code, responseKind: 'MODEL' }],
+    })
+    await expect(api.status()).resolves.toEqual({ enabled: true, offlineText: '自定义导览' })
+  })
+
   it('一次发送同时读取受理、快照、分块增量和终态', async () => {
     const fetcher = vi
       .fn()

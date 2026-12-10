@@ -3,12 +3,16 @@ package dev.amai.portfolio.agent.service;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
 import dev.amai.portfolio.agent.entity.AgentTurn;
 import dev.amai.portfolio.agent.entity.request.SubmitRequest;
+import dev.amai.portfolio.agent.enums.AgentResponseKind;
+import io.swagger.v3.oas.annotations.media.Schema;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.function.BiConsumer;
 
 public interface AgentConversationService {
     boolean enabled();
+
+    String offlineText();
 
     String create(String owner, boolean anonymous);
 
@@ -106,5 +110,10 @@ public interface AgentConversationService {
 
             Long outputTokens,
 
-            Integer usageStatus) {}
+            Integer usageStatus,
+
+            AgentResponseKind responseKind,
+
+            @Schema(nullable = true, description = "失败轮次的公开错误码，旧记录可能为空")
+            String errorCode) {}
 }

@@ -2,32 +2,58 @@ package dev.amai.portfolio;
 
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.API_PATH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import dev.amai.portfolio.agent.client.AgentAiClient;
+import dev.amai.portfolio.agent.component.AgentGlobalQuota;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
+import dev.amai.portfolio.agent.entity.AgentTurn;
+import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
+import dev.amai.portfolio.agent.service.AgentProtectionService;
+import dev.amai.portfolio.agent.service.AgentProtectionService.AliasInput;
+import dev.amai.portfolio.agent.service.AgentProtectionService.BlockInput;
+import dev.amai.portfolio.agent.service.AgentProtectionService.TemplateInput;
+import dev.amai.portfolio.agent.service.AgentProtectionService.TemplateKind;
+import dev.amai.portfolio.agent.service.AgentSiteSettingsService;
+import dev.amai.portfolio.security.password.PasswordHasher;
+import dev.amai.portfolio.system.api.AuthConstants;
+import dev.amai.portfolio.system.enums.AccountStatus;
+import dev.amai.portfolio.system.enums.AccountType;
+import dev.amai.portfolio.web.exception.ApiErrorCode;
+import dev.amai.portfolio.web.exception.ApiException;
 import jakarta.servlet.http.Cookie;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import org.junit.jupiter.api.BeforeEach;
@@ -40,6 +66,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -67,6 +94,7 @@ import tools.jackson.databind.json.JsonMapper;
 @EnabledIfEnvironmentVariable(named = "AGENT_TEST_REDIS_PORT", matches = "\\d+")
 class AgentConversationPostgresTest extends AuthKeyTestSupport {
     private static final String CONVERSATIONS = API_PATH + "/conversations";
+    private static final String PROTECTION = "/api/v1/admin/agent/settings/protection";
     private static final String VISITOR_COOKIE = "portfolio_agent_visitor";
     private static final String REDIS_PREFIX = "mai-portfolio:agent-it:" + UUID.randomUUID();
     private static final String MCP_PATH = "/internal/v1/mcp";
@@ -83,6 +111,21 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
 
     @MockitoBean
     private AgentAiClient agentAiClient;
+
+    @Autowired
+    private AgentProtectionService agentProtectionService;
+
+    @Autowired
+    private AgentTurnMapper agentTurnMapper;
+
+    @Autowired
+    private AgentGlobalQuota agentGlobalQuota;
+
+    @Autowired
+    private AgentSiteSettingsService agentSiteSettingsService;
+
+    @Autowired
+    private PasswordHasher passwordHasher;
 
     @DynamicPropertySource
     static void isolatedDependencies(DynamicPropertyRegistry registry) {
@@ -392,6 +435,341 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
         assertThat(card.path("links").size()).isEqualTo(1);
         assertThat(card.path("links").get(0).path("url").asText()).isEqualTo("https://public.example/demo");
         assertThat(card.has("version")).isFalse();
+    }
+
+    @Test
+    void staticFaqAndRefusalBypassExhaustedRedisButConsumePersonalQuota() throws Exception {
+        var faq = agentProtectionService.saveTemplate(null,
+                faq("sample-faq", "静态范例", "alpha phrase"));
+        var block = agentProtectionService.saveBlock(null, new BlockInput(2, "ＳＡＭＰＬＥＷＯＲＤ", 10, true));
+        int requestLimit = agentSiteSettingsService.read().globalRequestLimit();
+        int visitorLimit = agentSiteSettingsService.read().visitorDailyTurnLimit();
+        try {
+            agentGlobalQuota.requirePermit(UUID.randomUUID().toString(), agentSiteSettingsService.read());
+            jdbc.update("UPDATE site_config SET global_request_limit = 1, visitor_daily_turn_limit = 3");
+            Conversation conversation = createConversation();
+            String model = UUID.randomUUID().toString();
+            long conversationId = Long.parseLong(conversation.id());
+            String owner = jdbc.queryForObject("SELECT owner_key FROM agent_conversation WHERE id = ?",
+                    String.class, conversationId);
+            jdbc.update("""
+                    INSERT INTO agent_turn (request_id, conversation_id, question, answer, status, accept_before, quota_at)
+                    VALUES (?, ?, '模型问题', '模型回答', 3, clock_timestamp(), clock_timestamp())
+                    """, model, conversationId);
+            String requestId = UUID.randomUUID().toString();
+            String staticStream = successfulStream(conversation, requestId, " ＡＬＰＨＡ　ＰＨＲＡＳＥ ");
+            assertThat(staticStream).containsSubsequence("event: accepted", "event: snapshot", "event: terminal")
+                    .contains("\"executionId\":null", "\"responseKind\":\"FAQ\"", "静态范例")
+                    .doesNotContain("event: progress", "event: delta");
+            assertThat(successfulStream(conversation, requestId, " ＡＬＰＨＡ　ＰＨＲＡＳＥ "))
+                    .isEqualTo(staticStream);
+            assertThat(jdbc.queryForMap("""
+                    SELECT response_kind, status, error_code, execution_id, usage_status, input_tokens, output_tokens,
+                           quota_at = accept_before AS same_time
+                    FROM agent_turn WHERE request_id = ?
+                    """, requestId)).containsEntry("response_kind", 2)
+                    .containsEntry("status", 3)
+                    .containsEntry("error_code", null)
+                    .containsEntry("execution_id", null)
+                    .containsEntry("usage_status", 1)
+                    .containsEntry("input_tokens", 0L)
+                    .containsEntry("output_tokens", 0L)
+                    .containsEntry("same_time", true);
+            assertThatThrownBy(() -> jdbc.update("UPDATE agent_turn SET input_tokens = 1 WHERE request_id = ?", requestId))
+                    .isInstanceOf(DataIntegrityViolationException.class)
+                    .hasMessageContaining("agent_turn_static_ck");
+
+            OffsetDateTime cutoff = OffsetDateTime.now().minusMinutes(5);
+            assertThat(agentTurnMapper.recentCompleted(conversationId, 1))
+                    .extracting(AgentTurn::getRequestId).containsExactly(model);
+            assertThat(agentTurnMapper.quotaHistorySince(cutoff))
+                    .extracting(AgentTurn::getRequestId).contains(model).doesNotContain(requestId);
+            assertThat(agentTurnMapper.countOwnerQuotaSince(owner, cutoff)).isEqualTo(2);
+            mvc.perform(asyncDispatch(submit(conversation, UUID.randomUUID().toString())))
+                    .andExpect(status().isTooManyRequests())
+                    .andExpect(jsonPath("$.message").value("站点对话额度暂已用完，请稍后再试。"));
+
+            successfulStream(conversation, UUID.randomUUID().toString(), "alpha phrase");
+            MvcResult atQuota = startTurn(conversation, UUID.randomUUID().toString(), "alpha phrase");
+            mvc.perform(asyncDispatch(atQuota)).andExpect(status().isTooManyRequests())
+                    .andExpect(jsonPath("$.message").value("你的对话额度暂已用完，请稍后再试。"));
+
+            Conversation blocked = createConversation();
+            String blockedId = UUID.randomUUID().toString();
+            assertThat(successfulStream(blocked, blockedId, "中文 sampleword"))
+                    .contains("\"responseKind\":\"BLOCKLIST\"").doesNotContain("sampleword");
+            mvc.perform(get(CONVERSATIONS + "/{id}", blocked.id()).cookie(blocked.cookie()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.title").value("站内问答"))
+                    .andExpect(jsonPath("$.data.turns[0].responseKind").value("BLOCKLIST"));
+            verify(agentAiClient, never()).submit(any(), any());
+        } finally {
+            jdbc.update("UPDATE site_config SET global_request_limit = ?, visitor_daily_turn_limit = ?",
+                    requestLimit, visitorLimit);
+            agentProtectionService.deleteBlock(block.id());
+            agentProtectionService.deleteTemplate(faq.id());
+        }
+    }
+
+    @Test
+    void confirmedOfflineAndUnavailableModelsPersistAndReplayWithPublicCodes() throws Exception {
+        assertFailureReplay(new AgentAiClient.ConnectionNotEstablished(null), "AGENT_OFFLINE");
+        assertFailureReplay(new AgentAiClient.ModelUnavailable(null), "MODEL_UNAVAILABLE");
+        verify(agentAiClient, times(2)).submit(any(), any());
+    }
+
+    @Test
+    void connectionFailureDuringRetryCannotReplacePreviouslyUncertainResult() throws Exception {
+        Conversation conversation = createConversation();
+        String requestId = UUID.randomUUID().toString();
+        doReturn(null).when(agentAiClient).byRequest(eq(requestId), any(), any());
+        when(agentAiClient.submit(any(), any())).thenThrow(new RestClientException("Response lost"))
+                .thenThrow(new AgentAiClient.ConnectionNotEstablished(null));
+        for (int attempt = 0; attempt < 2; attempt++) {
+            mvc.perform(asyncDispatch(submit(conversation, requestId)))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.code").value("AGENT_UNAVAILABLE"));
+        }
+        assertThat(jdbc.queryForMap("SELECT status, error_code FROM agent_turn WHERE request_id = ?", requestId))
+                .containsEntry("status", 0).containsEntry("error_code", null);
+        verify(agentAiClient, times(2)).submit(any(), any());
+    }
+
+    @Test
+    void boundModelFailureReconcilesToPublicCodeInHistory() throws Exception {
+        Conversation conversation = createConversation();
+        String requestId = UUID.randomUUID().toString();
+        String executionId = conversation.id();
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted(executionId, "accepted"));
+        assertAccepted(conversation, requestId);
+        when(agentAiClient.get(executionId)).thenReturn(new AgentExecutionSnapshot(requestId, executionId,
+                "failed", "", List.of(), new AgentExecutionSnapshot.ExecutionError(
+                        "MODEL_UNAVAILABLE", "internal failure detail", requestId)));
+        mvc.perform(get(API_PATH + "/executions/{id}", executionId).cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.error.code").value("MODEL_UNAVAILABLE"));
+        mvc.perform(get(CONVERSATIONS + "/{id}", conversation.id()).cookie(conversation.cookie()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.turns[0].errorCode").value("MODEL_UNAVAILABLE"));
+    }
+
+    @Test
+    void simultaneousRetriesSendOnlyOneUpstreamPost() throws Exception {
+        Conversation conversation = createConversation();
+        String requestId = UUID.randomUUID().toString();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(agentAiClient.submit(any(), any())).thenAnswer(invocation -> {
+            entered.countDown();
+            if (!release.await(4, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Timed out waiting for the duplicate submission");
+            }
+            throw new AgentAiClient.ConnectionNotEstablished(null);
+        });
+        try {
+            MvcResult first = submit(conversation, requestId);
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            mvc.perform(asyncDispatch(submit(conversation, requestId)))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.code").value("AGENT_UNAVAILABLE"));
+            release.countDown();
+            mvc.perform(asyncDispatch(first)).andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.code").value("AGENT_OFFLINE"));
+            verify(agentAiClient).submit(any(), any());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void managementRequiresOwnerAndCsrfAndProtectsSystemTemplates() throws Exception {
+        String password = "local-integration-test-only";
+        Login owner = login("owner", password);
+        String username = "user_" + UUID.randomUUID().toString().replace("-", "");
+        jdbc.update("""
+                INSERT INTO user_account (username, password_hash, type, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, now(), now())
+                """, username, passwordHasher.encode(password), AccountType.NORMAL.code(), AccountStatus.ENABLED.code());
+        Login normal = login(username, password);
+        mvc.perform(get(PROTECTION + "/templates"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
+        mvc.perform(get(PROTECTION + "/templates").cookie(normal.cookie()))
+                .andExpect(status().isForbidden());
+        MvcResult list = mvc.perform(get(PROTECTION + "/templates").cookie(owner.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"))
+                .andExpect(jsonPath("$.data[0].kind").value("SYSTEM_TEMPLATE"))
+                .andReturn();
+        JsonNode system = jsonMapper.readTree(list.getResponse().getContentAsByteArray()).path("data").get(1);
+        assertThat(system.path("templateKey").asText()).isEqualTo("system_offline");
+        long id = system.path("id").asLong();
+        String path = PROTECTION + "/templates/" + id;
+        mvc.perform(delete(path).cookie(owner.cookie()))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("CSRF_INVALID"));
+        mvc.perform(owner.request(delete(path)))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("DATA_CONFLICT"));
+        for (String badBody : List.of(
+                "{\"answer\":\"文案\",\"enabled\":false}",
+                "{\"answer\":\"文案\",\"templateKey\":\"other\"}",
+                "{\"answer\":\"文案\",\"aliases\":[{\"phrase\":\"sampleword\",\"enabled\":true}]}")) {
+            mvc.perform(owner.request(put(path)).contentType(MediaType.APPLICATION_JSON).content(badBody))
+                    .andExpect(status().isUnprocessableEntity())
+                    .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+        }
+        assertThatThrownBy(() -> jdbc.update("UPDATE site_static_template SET enabled = false WHERE id = ?", id))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update("UPDATE site_static_template SET is_deleted = true WHERE id = ?", id))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        String previous = system.path("answer").asText();
+        try {
+            mvc.perform(owner.request(put(path)).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"answer\":\"新的离线导览\"}"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.answer").value("新的离线导览"));
+            mvc.perform(get(API_PATH + "/status")).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.enabled").value(true))
+                    .andExpect(jsonPath("$.data.offlineText").value("新的离线导览"));
+        } finally {
+            agentProtectionService.saveTemplate(id, new TemplateInput(null, null, previous, null, null));
+        }
+    }
+
+    @Test
+    void ownerCrudSynchronizesAliasesAndReturnsRedactedConflicts() throws Exception {
+        Login owner = login("owner", "local-integration-test-only");
+        String templates = PROTECTION + "/templates";
+        String blocks = PROTECTION + "/blocks";
+        long faqId = createdId(owner.request(post(templates)), """
+                {"kind":"FAQ","templateKey":"sample-guide","answer":"样例答复","enabled":true,
+                 "aliases":[{"phrase":"ＡＬＰＨＡ　ＰＨＲＡＳＥ","enabled":true}]}
+                """);
+        long blockId = createdId(owner.request(post(blocks)), """
+                {"mode":2,"phrase":"ＳＡＭＰＬＥＷＯＲＤ","priority":10,"enabled":true}
+                """);
+        try {
+            mvc.perform(get(templates + "/" + faqId).cookie(owner.cookie())).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.aliases[0].phrase").value("alpha phrase"));
+            mvc.perform(get(blocks + "/" + blockId).cookie(owner.cookie())).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.phrase").value("sampleword"));
+            mvc.perform(owner.request(put(templates + "/" + faqId)).contentType(MediaType.APPLICATION_JSON)
+                            .content(jsonMapper.writeValueAsString(faq("sample-guide", "更新答复", "beta phrase"))))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.aliases[0].phrase").value("beta phrase"));
+            assertThat(agentProtectionService.match("alpha phrase", null)).isNull();
+            assertThat(agentProtectionService.match("beta phrase", null).answer()).isEqualTo("更新答复");
+            MvcResult conflict = mvc.perform(owner.request(post(blocks)).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"mode\":2,\"phrase\":\"sampleword\",\"priority\":20,\"enabled\":true}"))
+                    .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("DATA_CONFLICT")).andReturn();
+            assertThat(conflict.getResponse().getContentAsString()).doesNotContain("sampleword");
+            mvc.perform(owner.request(put(blocks + "/" + blockId)).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"mode\":2,\"phrase\":\"sampleword\",\"priority\":20,\"enabled\":false}"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.enabled").value(false));
+            assertThat(agentProtectionService.match("sampleword", null)).isNull();
+        } finally {
+            for (String item : List.of(templates + "/" + faqId, blocks + "/" + blockId)) {
+                mvc.perform(owner.request(delete(item))).andExpect(status().isOk());
+                mvc.perform(owner.request(delete(item))).andExpect(status().isOk());
+                mvc.perform(get(item).cookie(owner.cookie())).andExpect(status().isNotFound());
+            }
+        }
+        assertThat(agentProtectionService.match("beta phrase", null)).isNull();
+    }
+
+    private long createdId(MockHttpServletRequestBuilder request, String payload) throws Exception {
+        MvcResult result = mvc.perform(request.contentType(MediaType.APPLICATION_JSON).content(payload))
+                .andExpect(status().isOk()).andReturn();
+        return jsonMapper.readTree(result.getResponse().getContentAsByteArray()).at("/data/id").asLong();
+    }
+
+    @Test
+    void conflictingAdminWritesRollbackAndOnlyPublishCommittedAliases() throws Exception {
+        var start = new CountDownLatch(1);
+        String firstKey = "match-first";
+        String secondKey = "match-second";
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<String> first = workers.submit(() -> writeCompetingFaq(start, firstKey, "第一条回复"));
+            Future<String> second = workers.submit(() -> writeCompetingFaq(start, secondKey, "第二条回复"));
+            start.countDown();
+            String firstResult = first.get(6, TimeUnit.SECONDS);
+            String secondResult = second.get(6, TimeUnit.SECONDS);
+            assertThat(Set.of(firstResult, secondResult)).contains("DATA_CONFLICT");
+            String winningAnswer = "DATA_CONFLICT".equals(firstResult) ? secondResult : firstResult;
+            assertThat(agentProtectionService.match(" ALPHA PHRASE ", null).answer()).isEqualTo(winningAnswer);
+            assertThat(jdbc.queryForObject("""
+                    SELECT count(*) FROM site_static_template
+                    WHERE NOT is_deleted AND template_key IN (?, ?)
+                    """, Integer.class, firstKey, secondKey)).isOne();
+        } finally {
+            for (var row : agentProtectionService.templates()) {
+                if (Set.of(firstKey, secondKey).contains(row.templateKey())) {
+                    agentProtectionService.deleteTemplate(row.id());
+                }
+            }
+        }
+        assertThat(agentProtectionService.match("alpha phrase", null)).isNull();
+    }
+
+    private String writeCompetingFaq(CountDownLatch start, String key, String answer) throws InterruptedException {
+        if (!start.await(4, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Concurrent write did not start");
+        }
+        try {
+            return agentProtectionService.saveTemplate(null, faq(key, answer, "alpha phrase")).answer();
+        } catch (ApiException exception) {
+            assertThat(exception.code()).isEqualTo(ApiErrorCode.DATA_CONFLICT);
+            assertThat(exception.getMessage()).doesNotContain("alpha phrase");
+            return exception.code().name();
+        }
+    }
+
+    private Login login(String username, String password) throws Exception {
+        MvcResult result = mvc.perform(post("/api/v1/auth/session")
+                        .with(LoginTestClient.newClientAddress())
+                        .header("Origin", "http://127.0.0.1:3000")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(LoginTestClient.encryptedLoginBody(jsonMapper, username, password)))
+                .andExpect(status().isOk()).andReturn();
+        String csrf = jsonMapper.readTree(result.getResponse().getContentAsByteArray()).at("/data/csrfToken").asText();
+        Cookie cookie = result.getResponse().getCookie("portfolio_session");
+        assertThat(cookie).isNotNull();
+        assertThat(csrf).isNotBlank();
+        return new Login(cookie, csrf);
+    }
+
+    private record Login(Cookie cookie, String csrf) {
+        MockHttpServletRequestBuilder request(MockHttpServletRequestBuilder builder) {
+            return builder.cookie(cookie).header(AuthConstants.CSRF_HEADER_NAME, csrf);
+        }
+    }
+
+    private void assertFailureReplay(RestClientException upstream, String code) throws Exception {
+        Conversation conversation = createConversation();
+        String requestId = UUID.randomUUID().toString();
+        doReturn(null).when(agentAiClient).byRequest(eq(requestId), any(), any());
+        doThrow(upstream).when(agentAiClient).submit(any(), any());
+        mvc.perform(asyncDispatch(submit(conversation, requestId)))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value(code));
+        assertThat(jdbc.queryForMap("SELECT status, error_code, usage_status FROM agent_turn WHERE request_id = ?", requestId))
+                .containsEntry("status", 4).containsEntry("error_code", code).containsEntry("usage_status", 3);
+        assertThat(successfulStream(conversation, requestId, "问题"))
+                .containsSubsequence("event: accepted", "event: snapshot", "event: terminal")
+                .contains("\"status\":\"failed\"", "\"code\":\"" + code + "\"");
+        mvc.perform(get(CONVERSATIONS + "/{id}", conversation.id()).cookie(conversation.cookie()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.turns[0].errorCode").value(code));
+    }
+
+    private MvcResult startTurn(Conversation conversation, String requestId, String question) throws Exception {
+        return mvc.perform(submission(conversation, Map.of("requestId", requestId, "question", question)))
+                .andExpect(request().asyncStarted()).andReturn();
+    }
+
+    private String successfulStream(Conversation conversation, String requestId, String question) throws Exception {
+        return mvc.perform(asyncDispatch(startTurn(conversation, requestId, question)))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+    }
+
+    private static TemplateInput faq(String key, String answer, String alias) {
+        return new TemplateInput(TemplateKind.FAQ, key, answer, true, List.of(new AliasInput(alias, true)));
     }
 
     private Long insertProject(String slug, int state) {

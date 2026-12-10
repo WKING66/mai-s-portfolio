@@ -18,6 +18,9 @@ import dev.amai.portfolio.common.R;
 import dev.amai.portfolio.system.api.AnonymousConversation;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -25,7 +28,6 @@ import jakarta.validation.constraints.Pattern;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
-import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import org.springframework.beans.factory.annotation.Value;
@@ -68,9 +70,15 @@ public class AgentConversationController {
     }
 
     @GetMapping("/status")
-    public R<Map<String, Boolean>> status() {
-        return R.success(Map.of("enabled", agentConversationService.enabled()));
+    public R<AgentStatus> status() {
+        return R.success(new AgentStatus(agentConversationService.enabled(), agentConversationService.offlineText()));
     }
+
+    /** 访客入口开关和已发布的离线导览文案。 */
+    public record AgentStatus(
+            boolean enabled,
+
+            String offlineText) {}
 
     @PostMapping("/conversations")
     @AnonymousConversation
@@ -109,6 +117,9 @@ public class AgentConversationController {
         return R.success(agentConversationService.clear(positiveId(id), owner.key()));
     }
 
+    @ApiResponse(responseCode = "503",
+            description = "MODEL_UNAVAILABLE 或 AGENT_OFFLINE 表示本轮已失败，可展示离线导览。AGENT_UNAVAILABLE 表示服务暂不可用或受理结果待确认。",
+            content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = R.class)))
     @PostMapping(value = "/conversations/{id}/turns", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     @AnonymousConversation
     public StreamingResponseBody submit(@PathVariable String id,

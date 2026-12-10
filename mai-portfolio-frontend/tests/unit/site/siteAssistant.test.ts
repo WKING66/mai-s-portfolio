@@ -3,11 +3,16 @@ import { runInNewContext } from 'node:vm'
 import { transpileModule } from 'typescript'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed, effectScope, nextTick, ref, shallowRef, watch, type Ref } from 'vue'
-import { AgentChatError, type createAgentChatApi } from '../../../app/api/agentChat'
+import {
+  AgentChatError,
+  isOfflineFallbackCode,
+  type createAgentChatApi,
+} from '../../../app/api/agentChat'
 import {
   ASSISTANT_NETWORK_ERROR_MESSAGE,
   ASSISTANT_STREAM_INTERRUPTED_MESSAGE,
   ASSISTANT_TIMEOUT_ERROR_MESSAGE,
+  DEFAULT_ASSISTANT_OFFLINE_TEXT,
   FIRST_TOKEN_EXTENDED_TIMEOUT_MS,
   FIRST_TOKEN_TIMEOUT_MS,
   isActiveTurnStatus,
@@ -123,6 +128,155 @@ const cleared = {
   createdAt: '2026-11-18T00:00:00Z',
   turns: [],
 }
+
+describe('离线导览与断流查证', () => {
+  const offlineCodes = ['AGENT_OFFLINE', 'MODEL_UNAVAILABLE']
+
+  it.each(offlineCodes)('提交 %s 后保留用户气泡和离线码', async (code) => {
+    api.status.mockResolvedValue({ enabled: true, offlineText: '自定义离线导览' })
+    api.submit.mockRejectedValueOnce(new AgentChatError('上游暂不可用', 503, code))
+    const chat = setup()
+    await chat.bootstrap()
+    expect(await chat.send('普通问题')).toEqual({ status: 'failed' })
+    expect(chat.offlineText.value).toBe('自定义离线导览')
+    expect(chat.latest.value).toMatchObject({
+      question: '普通问题',
+      status: 'failed',
+      errorCode: code,
+      text: '',
+      sources: [],
+    })
+    expect(isOfflineFallbackCode(chat.latest.value?.errorCode)).toBe(true)
+    expect(api.cancel).not.toHaveBeenCalled()
+    expect(chat.error.value).toBe('')
+  })
+
+  it.each(offlineCodes)('终态和历史回填 %s 都保留离线码', async (code) => {
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: body.requestId,
+          executionId: '27',
+          status: 'failed',
+          text: '',
+          errorCode: code,
+          errorMes: '上游暂不可用',
+        },
+      })
+    })
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.offlineText.value).toBe(DEFAULT_ASSISTANT_OFFLINE_TEXT)
+    expect(await chat.send('普通问题')).toEqual({ status: 'failed' })
+    const saved = chat.latest.value!
+    expect(saved).toMatchObject({ question: '普通问题', status: 'failed', errorCode: code })
+    expect(chat.error.value).toBe('')
+    api.read.mockResolvedValueOnce({ turns: [saved] })
+    await chat.open('12')
+    expect(chat.latest.value).toMatchObject({
+      question: '普通问题',
+      status: 'failed',
+      errorCode: code,
+    })
+    expect(isOfflineFallbackCode(chat.latest.value?.errorCode)).toBe(true)
+    expect(api.cancel).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [503, 'AGENT_UNAVAILABLE'],
+    [429, 'RATE_LIMITED'],
+  ])('HTTP %i %s 使用服务端提示', async (status, code) => {
+    api.submit.mockRejectedValueOnce(new AgentChatError('请稍后重试', status, code))
+    const chat = setup()
+    await chat.bootstrap()
+    expect(await chat.send('普通问题')).toEqual({ status: 'failed' })
+    expect(chat.error.value).toBe('请稍后重试')
+    expect(chat.latest.value).toMatchObject({ status: 'failed', errorCode: code })
+    expect(isOfflineFallbackCode(chat.latest.value?.errorCode)).toBe(false)
+    expect(api.cancel).not.toHaveBeenCalled()
+  })
+
+  it('旧失败记录与普通执行失败不会触发离线导览', async () => {
+    const chat = setup()
+    api.read.mockResolvedValueOnce({
+      turns: [
+        { ...oldTurn, status: 'failed', text: '', errorCode: null },
+        {
+          ...oldTurn,
+          requestId: 'another',
+          status: 'failed',
+          text: '',
+          errorCode: 'EXECUTION_FAILED',
+        },
+      ],
+    })
+    await chat.open('12')
+    expect(chat.turns.value.map((turn) => isOfflineFallbackCode(turn.errorCode))).toEqual([
+      false,
+      false,
+    ])
+  })
+
+  it('仅收到静态完成收据时按原请求号查一次已保存正文', async () => {
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'accepted',
+        value: { requestId: body.requestId, executionId: null, status: 'completed' },
+      })
+      api.read.mockResolvedValueOnce({
+        turns: [
+          { ...oldTurn, requestId: 'different', text: '不相关' },
+          {
+            ...oldTurn,
+            requestId: body.requestId,
+            text: '静态答复',
+            executionId: null,
+            responseKind: 'FAQ',
+          },
+        ],
+      })
+      throw new AgentChatError('回答连接已中断。', 0)
+    })
+    const chat = setup()
+    await chat.bootstrap()
+    expect(await chat.send('普通问题')).toEqual({ status: 'completed' })
+    expect(chat.latest.value).toMatchObject({ text: '静态答复', responseKind: 'FAQ' })
+    expect(api.read).toHaveBeenCalledExactlyOnceWith('12', expect.any(AbortSignal))
+    expect(api.cancel).not.toHaveBeenCalled()
+  })
+
+  it('查不到同请求号的终态时，完成收据不会产生空回复', async () => {
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'accepted',
+        value: { requestId: body.requestId, executionId: null, status: 'completed' },
+      })
+      throw new AgentChatError('回答连接已中断。', 0)
+    })
+    const chat = setup()
+    await chat.bootstrap()
+    expect(await chat.send('普通问题')).toEqual({ status: 'rolled_back', reason: 'network' })
+    expect(chat.latest.value).toBeUndefined()
+    expect(api.read).toHaveBeenCalledTimes(1)
+  })
+
+  it('抽屉在失败状态区展示导览，收到受理后继续展示等待提示', () => {
+    const source = readFileSync(
+      new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url),
+      'utf8',
+    )
+    expect(source).toContain("turn.status === 'failed' && isOfflineFallbackCode(turn.errorCode)")
+    expect(source).toContain('<p role="status">{{ offlineText }}</p>')
+    expect(source).toContain('to="/blog"')
+    expect(source).toContain('to="/#projects"')
+    expect(source).toContain('to="/#contact"')
+    expect(source).toMatch(
+      /isActiveTurnStatus\(turn.status\) &&\s+progress\?\.requestId === turn.requestId/,
+    )
+    expect(isActiveTurnStatus('accepted')).toBe(true)
+  })
+})
 
 describe('清空聊天内容', () => {
   it('更新当前历史标题并保留原会话供下一问使用', async () => {
@@ -1168,7 +1322,7 @@ describe('方案 A（10s/20s）首字超时与首字后断流（ATDD #4 & #5）'
     const outcome = await chat.send('断网问题')
     expect(outcome).toEqual({ status: 'rolled_back', reason: 'network' })
     expect(api.cancel).toHaveBeenCalledTimes(1)
-    expect(api.read).not.toHaveBeenCalled()
+    expect(api.read).toHaveBeenCalledTimes(firstDelta ? 1 : 0)
     expect(chat.turns.value).toEqual([])
     expect(chat.error.value).toBe(ASSISTANT_NETWORK_ERROR_MESSAGE)
     expect(chat.generating.value).toBe(false)
@@ -1700,6 +1854,20 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
       const pageSource = readFileSync(new URL(pagePath, import.meta.url), 'utf8')
       expect(pageSource).not.toContain('<SiteHomeAssistant')
     }
+  })
+
+  it('进度文案在同一网格单元内交叉淡入淡出', () => {
+    const source = readFileSync(
+      new URL('../../../app/components/site/AssistantReplyProgress.vue', import.meta.url),
+      'utf8',
+    )
+    expect(source).toContain('<Transition name="reply-progress-swap" type="transition">')
+    expect(source).not.toContain('mode="out-in"')
+    expect(source).toMatch(/\.reply-progress-live-text\s*\{\s*display: inline-grid/)
+    expect(source).toMatch(/\.reply-progress-label\s*\{\s*grid-area: 1 \/ 1/)
+    expect(source).toContain('transition: opacity 120ms ease;')
+    expect(source).toContain('@media (prefers-reduced-motion: reduce)')
+    expect(source).toContain('@media (forced-colors: active)')
   })
 
   it('AssistantReplyProgress 单行状态条、自动折叠摘要与终态无死转圈行为校验', () => {

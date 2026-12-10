@@ -2,6 +2,7 @@
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
 import AssistantTurnAnswer from './AssistantTurnAnswer.vue'
 import AssistantTurnQuestion from './AssistantTurnQuestion.vue'
+import { isOfflineFallbackCode } from '../../api/agentChat'
 import { useAssistantCitations } from '../../composables/useAssistantCitations'
 import {
   ASSISTANT_NETWORK_ERROR_MESSAGE,
@@ -35,9 +36,13 @@ import {
 const props = withDefaults(
   defineProps<{
     name?: string
+    githubUrl?: string | null
+    email?: string | null
   }>(),
   {
     name: '站长',
+    githubUrl: null,
+    email: null,
   },
 )
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
@@ -102,6 +107,7 @@ const { titles: citationTitles, ensureTitles: ensureCitationTitles } = useAssist
 const feedback = useFeedback()
 const {
   enabled,
+  offlineText,
   welcomePlayed,
   turns,
   generating,
@@ -687,7 +693,7 @@ onBeforeUnmount(() => {
               </p>
               <p
                 v-if="
-                  turn.status === 'pending' &&
+                  isActiveTurnStatus(turn.status) &&
                   progress?.requestId === turn.requestId &&
                   !progress.current &&
                   !progress.outputStarted &&
@@ -697,7 +703,26 @@ onBeforeUnmount(() => {
               >
                 正在发送或确认受理。
               </p>
-              <p v-if="turn.status === 'failed'" class="assistant-status">
+              <div
+                v-if="turn.status === 'failed' && isOfflineFallbackCode(turn.errorCode)"
+                class="assistant-offline"
+              >
+                <p role="status">{{ offlineText }}</p>
+                <nav aria-label="站内导览">
+                  <NuxtLink to="/blog" @click="close">文章</NuxtLink>
+                  <NuxtLink to="/#projects" @click="close">项目</NuxtLink>
+                  <NuxtLink to="/#contact" @click="close">联系</NuxtLink>
+                  <a
+                    v-if="props.githubUrl"
+                    :href="props.githubUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    >GitHub</a
+                  >
+                  <a v-if="props.email" :href="'mailto:' + props.email">邮件</a>
+                </nav>
+              </div>
+              <p v-else-if="turn.status === 'failed'" class="assistant-status">
                 {{ turn.errorMes || '模型服务暂不可用。' }}
               </p>
             </div>
@@ -1077,6 +1102,25 @@ onBeforeUnmount(() => {
 .assistant-history-item[aria-current='true'] {
   border-color: var(--site-accent);
   background: var(--site-bg-elevated);
+}
+.assistant-offline {
+  margin: 0.5rem 0;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--site-border);
+  border-radius: 0.625rem;
+  background: var(--site-bg-muted);
+  font-size: 0.875rem;
+}
+.assistant-offline nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.875rem;
+  margin-top: 0.5rem;
+}
+.assistant-offline a {
+  color: var(--site-accent);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
 }
 .assistant-status {
   font-size: 11px;

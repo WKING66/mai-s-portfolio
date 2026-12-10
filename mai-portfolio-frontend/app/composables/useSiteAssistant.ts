@@ -1,6 +1,11 @@
 import { useNuxtApp, useState, type NuxtApp } from '#app'
 import { computed, effectScope, reactive, ref, watch, type EffectScope } from 'vue'
-import { AgentChatError, createAgentChatApi, isActiveTurnStatus } from '../api/agentChat'
+import {
+  AgentChatError,
+  createAgentChatApi,
+  isActiveTurnStatus,
+  isOfflineFallbackCode,
+} from '../api/agentChat'
 import type {
   ChatProgressKind,
   ChatPublicProgress,
@@ -46,6 +51,8 @@ export const ASSISTANT_TIMEOUT_ERROR_MESSAGE = '等待回答超时，请稍后�
 export const ASSISTANT_NETWORK_ERROR_MESSAGE = '网络异常，请稍后再试'
 /** 首字已出后断流的统一中断提示文案。 */
 export const ASSISTANT_STREAM_INTERRUPTED_MESSAGE = '回答连接已中断，已输出内容保留。'
+export const DEFAULT_ASSISTANT_OFFLINE_TEXT = 'AI 向导暂时离线，你可以先看看这些站内入口。'
+const RECEIPT_LOOKUP_TIMEOUT_MS = 3_000
 
 function extendsFirstTokenTimeout(kind: ChatProgressKind): boolean {
   return kind === 'thinking' || kind === 'tool'
@@ -93,7 +100,8 @@ const WELCOME_PLAYED_STATE_KEY = 'site-assistant:welcome-played'
 
 function definiteRejection(failure: unknown): failure is AgentChatError {
   return (
-    failure instanceof AgentChatError && [400, 403, 404, 409, 422, 429].includes(failure.status)
+    failure instanceof AgentChatError &&
+    [400, 403, 404, 409, 422, 429, 503].includes(failure.status)
   )
 }
 
@@ -117,6 +125,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const api = createAgentChatApi(() => auth.state.value.csrfToken || '')
   const enabled = ref(false)
   const statusLoaded = ref(false)
+  const offlineText = ref(DEFAULT_ASSISTANT_OFFLINE_TEXT)
   const turns = ref<SavedTurn[]>([])
   const generating = ref(false)
   const progress = ref<ActiveTurnProgress>()
@@ -187,6 +196,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     turn.text = snapshot.text
     turn.sources = snapshot.sources ?? []
     turn.publicProgress = snapshot.publicProgress
+    turn.errorCode = snapshot.errorCode
+    turn.responseKind = snapshot.responseKind
     if (snapshot.errorMes !== undefined) {
       turn.errorMes = snapshot.errorMes
     }
@@ -281,9 +292,10 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   }
 
   function failTurn(turn: SavedTurn, failure: AgentChatError) {
-    error.value = failure.message
+    error.value = isOfflineFallbackCode(failure.errorCode) ? '' : failure.message
     turn.status = 'failed'
     turn.errorMes = failure.message
+    turn.errorCode = failure.errorCode
     finishProgress(turn)
     if (failure.status === 404) {
       if (!loggedIn.value) {
@@ -338,14 +350,18 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       }
     }
 
+    let receivedReceipt = false
+    let receivedTerminal = false
     const receive: Parameters<typeof api.resume>[1] = (event) => {
-      if (owner !== generation || activeRun !== runState || runController.signal.aborted) {
+      if (receivedTerminal || owner !== generation || activeRun !== runState || runController.signal.aborted) {
         return
       }
       switch (event.kind) {
         case 'accepted':
+          receivedReceipt = true
           turn.executionId = event.value.executionId
-          turn.status = event.value.status
+          // 收据可以带终态名称，但正文和失败原因由后续快照与 terminal 提供。
+          turn.status = isActiveTurnStatus(event.value.status) ? event.value.status : 'accepted'
           remember()
           break
         case 'progress':
@@ -360,6 +376,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
           break
         case 'snapshot':
         case 'terminal':
+          receivedTerminal = event.kind === 'terminal'
           apply(turn, event.value)
           if (event.kind === 'terminal' || !isActiveTurnStatus(turn.status)) {
             clearFirstTokenTimer(runState)
@@ -441,13 +458,19 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return { status: 'interrupted' }
     }
 
+    if (receivedReceipt && !receivedTerminal && !runState.timedOut) {
+      await restoreAfterReceipt(runState, owner)
+    }
+    if (owner !== generation || activeRun !== runState || runState.cancelledByUser) {
+      return { status: 'interrupted' }
+    }
     activeRun = undefined
     generating.value = false
 
     // 1. 服务端已返回明确终态（completed / interrupted / failed）。
     if (!isActiveTurnStatus(turn.status)) {
       finishProgress(turn)
-      if (turn.status === 'failed' && turn.errorMes) {
+      if (turn.status === 'failed' && turn.errorMes && !isOfflineFallbackCode(turn.errorCode)) {
         error.value = turn.errorMes
       }
       if (turn.status === 'completed') {
@@ -456,7 +479,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return { status: turn.status === 'interrupted' ? 'interrupted' : 'failed' }
     }
 
-    // 2. 明确业务拒绝（400/403/404/409/422/429）：气泡与提示统一展示真实原因，不回填输入框。
+    // 2. 明确业务拒绝或服务不可用：保留气泡和服务端提示，无须回填输入框。
     // 仅在提交阶段未绑定执行编号且容量耗尽（CAPACITY_EXHAUSTED）落败时静默取消原请求号，
     // 避免误停 CHAT_STREAM_BUSY 对应的仍在运行执行。
     if (failed && !runState.timedOut && definiteRejection(failureCause)) {
@@ -503,6 +526,31 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     error.value = failureMessage
     finishProgress(turn)
     return { status: 'interrupted' }
+  }
+
+  /** 收据后断流时按原请求号查一次已保存终态，避免将收据视为空回答。 */
+  async function restoreAfterReceipt(runState: ActiveRun, owner: number) {
+    if (!runState.conversation) {
+      return
+    }
+    const signal = AbortSignal.any([
+      runState.controller.signal,
+      AbortSignal.timeout(RECEIPT_LOOKUP_TIMEOUT_MS),
+    ])
+    try {
+      const details = await api.read(runState.conversation, signal)
+      const saved = details.turns.find(({ requestId }) => requestId === runState.turn.requestId)
+      if (
+        saved &&
+        !isActiveTurnStatus(saved.status) &&
+        owner === generation &&
+        activeRun === runState
+      ) {
+        apply(runState.turn, saved)
+      }
+    } catch {
+      // 单次查证失败后仍由原有断流路径释放界面。
+    }
   }
 
   async function open(id?: string) {
@@ -834,6 +882,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
           return
         }
         enabled.value = status.enabled
+        offlineText.value = status.offlineText?.trim() || DEFAULT_ASSISTANT_OFFLINE_TEXT
         statusLoaded.value = true
         loaded = true
         await initialize()
@@ -911,6 +960,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
 
   return {
     enabled,
+    offlineText,
     statusLoaded,
     welcomePlayed,
     restoring: computed(() => restoring.value || opening.value),
