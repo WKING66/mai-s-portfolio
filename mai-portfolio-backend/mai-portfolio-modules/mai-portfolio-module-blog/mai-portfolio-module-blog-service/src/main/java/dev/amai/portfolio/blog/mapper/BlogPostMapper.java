@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import dev.amai.portfolio.blog.entity.domain.BlogPostDO;
 import dev.amai.portfolio.blog.entity.dto.PublishedBlogData;
+import dev.amai.portfolio.blog.entity.vo.BlogMetaVo;
+import java.util.List;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 
@@ -27,5 +29,10 @@ public interface BlogPostMapper extends BaseMapper<BlogPostDO> {
     PublishedBlogData selectPublishedArticle(
             @Param("slug") String slug,
             @Param("publishedStatus") int publishedStatus,
+            @Param("publishedStage") int publishedStage);
+
+    /** 批量读取公开正式文章标题；slugs 为 null 时读取有界目录，否则须传入非空批次。 */
+    List<BlogMetaVo> selectPublicMeta(
+            @Param("slugs") List<String> slugs,
             @Param("publishedStage") int publishedStage);
 }

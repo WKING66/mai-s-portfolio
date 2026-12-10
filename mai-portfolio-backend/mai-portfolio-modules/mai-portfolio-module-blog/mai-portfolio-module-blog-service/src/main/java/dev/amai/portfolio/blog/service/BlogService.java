@@ -17,6 +17,13 @@ public interface BlogService {
 
     BlogVo publicArticle(String slug);
 
+    /**
+     * 读取公开正式文章的元数据。例如传入 ["site-guide"] 只读取该标识对应的公开文章。
+     * @param slugs 已校验的文章标识，null 读取最近文章，空列表返回空结果
+     * @return 公开文章元数据，缺失或不可公开访问的标识自动省略
+     */
+    List<BlogMetaVo> publicMeta(List<String> slugs);
+
     BlogVo create(BlogRequest request);
 
     BlogVo saveContent(long id, BlogContentRequest request);

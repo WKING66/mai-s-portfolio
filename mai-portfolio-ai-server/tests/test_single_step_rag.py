@@ -760,6 +760,7 @@ def test_catalog_still_works_when_rag_disabled_and_routing_matches_enabled_tools
     system_text = calls[0]["messages"][0]["content"]
     assert "限流设计" in system_text
     assert "search_knowledge" not in system_text
+    assert "优先精选 3–5 篇代表文章（最多不超过 6 篇）" in system_text
 
 
 def test_custom_tool_routing_gets_explicit_priority_override_when_rag_disabled() -> None:

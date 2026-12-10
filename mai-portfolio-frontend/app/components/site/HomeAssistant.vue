@@ -966,7 +966,9 @@ onBeforeUnmount(() => {
 .assistant-answer {
   padding-top: 22px;
 }
-.assistant-answer small {
+.assistant-answer > small {
+  display: block;
+  margin-bottom: 0.25rem;
   font-size: 10px;
   color: var(--site-accent);
 }

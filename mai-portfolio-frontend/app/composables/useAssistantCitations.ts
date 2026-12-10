@@ -6,28 +6,22 @@ import {
   watch,
   type MaybeRefOrGetter,
 } from 'vue'
-import type { Blog, BlogCard, BlogPage } from '../api/blogs'
-import type { ApiResponse } from '../api/types'
-import { BLOG_VIEW } from '../constants/blogs'
+import { BLOG_META_BATCH_SIZE, fetchPublicBlogMeta, type BlogMeta } from '../api/blogMeta'
+import { blogSlugIssue } from '../utils/blog/slug'
 import { createCitationTitleMap, readCitationTitle } from '../utils/site/assistantCitations'
 
-const PUBLIC_BLOG_API_PATH = '/api/v1/blogs'
-const PUBLIC_BLOG_CATALOG_SIZE = 50
-const DEFAULT_ARTICLE_LOOKUP_CONCURRENCY = 3
+const DEFAULT_LOOKUP_CONCURRENCY = 3
+type CitationMeta = Pick<BlogMeta, 'slug' | 'title'>
 
-/** 单篇公开文章标题查询结果；404/403 视作已撤回或不可访问，避免重复请求。 */
-export type CitationArticleLookupResult =
-  { status: 'ok'; title: string } | { status: 'unavailable' } | { status: 'error' }
-
-/** 来源标题解析的外部数据源接口，便于生产请求与单元测试共用同一缓存状态机。 */
 export interface AssistantCitationResolverDeps {
-  fetchPublicPage: (
+  fetchPublicMeta: (
     signal: AbortSignal,
-  ) => Promise<{ items: readonly Pick<BlogCard, 'slug' | 'title'>[]; total: number } | null>
-  fetchPublicArticle: (slug: string, signal: AbortSignal) => Promise<CitationArticleLookupResult>
+    slugs?: readonly string[],
+  ) => Promise<readonly CitationMeta[] | null>
 }
 
-/** 来源标题解析配置，支持按抽屉打开状态懒加载及单篇补查并发上限。 */
+const defaultDeps: AssistantCitationResolverDeps = { fetchPublicMeta: fetchPublicBlogMeta }
+
 export interface UseAssistantCitationsOptions {
   initialTitles?: Readonly<Record<string, string>>
   active?: MaybeRefOrGetter<boolean>
@@ -35,114 +29,52 @@ export interface UseAssistantCitationsOptions {
   deps?: AssistantCitationResolverDeps
 }
 
-function defaultDeps(): AssistantCitationResolverDeps {
-  return {
-    async fetchPublicPage(signal) {
-      try {
-        const query = new URLSearchParams({
-          view: BLOG_VIEW.PUBLIC,
-          page: '1',
-          size: String(PUBLIC_BLOG_CATALOG_SIZE),
-        })
-        const response = await fetch(`${PUBLIC_BLOG_API_PATH}?${query.toString()}`, {
-          credentials: 'same-origin',
-          signal,
-        })
-        if (!response.ok) {
-          return null
-        }
-        const envelope = (await response.json()) as ApiResponse<BlogPage>
-        if (envelope.code !== 'OK' || !envelope.data || !Array.isArray(envelope.data.items)) {
-          return null
-        }
-        return {
-          items: envelope.data.items,
-          total: envelope.data.total,
-        }
-      } catch {
-        return null
-      }
-    },
-
-    async fetchPublicArticle(slug, signal) {
-      try {
-        const response = await fetch(
-          `${PUBLIC_BLOG_API_PATH}/by-slug/${encodeURIComponent(slug)}`,
-          {
-            credentials: 'same-origin',
-            signal,
-          },
-        )
-        if (response.status === 404 || response.status === 403) {
-          return { status: 'unavailable' }
-        }
-        if (!response.ok) {
-          return { status: 'error' }
-        }
-        const envelope = (await response.json()) as ApiResponse<Blog>
-        const title = envelope.code === 'OK' ? envelope.data?.title?.trim() : ''
-        if (!title) {
-          return { status: 'error' }
-        }
-        return { status: 'ok', title }
-      } catch {
-        return { status: 'error' }
-      }
-    },
-  }
-}
-
-/**
- * 聊天来源标题缓存与按需补全。
- * 抽屉未打开时仅使用已有初始缓存、不发起详情拉取；
- * 打开后再用单次公开列表预热，并对列表外缺失标题按有界并发补查；
- * 404/403 仅记录为不可访问并保留历史来源，不清理 sources 也不向界面抛错。
- */
+/** 抽屉打开时预热公开标题，并按有界并发补查目录之外的来源。 */
 export function useAssistantCitations(options: UseAssistantCitationsOptions = {}) {
-  const deps = options.deps ?? defaultDeps()
+  const deps = options.deps ?? defaultDeps
   const maxConcurrency = Math.max(
     1,
-    Math.floor(options.maxConcurrency ?? DEFAULT_ARTICLE_LOOKUP_CONCURRENCY),
+    Math.floor(options.maxConcurrency ?? DEFAULT_LOOKUP_CONCURRENCY),
   )
   const titles = shallowRef<Record<string, string>>(createCitationTitleMap(options.initialTitles))
   const unavailable = new Set<string>()
-  const inFlightArticles = new Map<string, Promise<void>>()
-  const articleQueue: string[] = []
-  const queuedArticles = new Map<string, { promise: Promise<void>; settle: () => void }>()
+  // 排队和查询中的同一 slug 共用一个 Promise，避免重叠批次重复查询。
+  const pending = new Map<string, { promise: Promise<void>; settle: () => void }>()
+  const queue: string[] = []
   const controller = new AbortController()
   let trackedSlugs: string[] = []
   let catalogLoaded = false
   let catalogRequest: Promise<void> | null = null
   let activeWorkers = 0
-  let disposed = false
 
   function isActive(): boolean {
-    return options.active === undefined ? true : Boolean(toValue(options.active))
+    return options.active === undefined || Boolean(toValue(options.active))
   }
 
-  function clearArticleQueue() {
-    articleQueue.length = 0
-    for (const entry of queuedArticles.values()) {
-      entry.settle()
+  function isMissing(slug: string): boolean {
+    return !readCitationTitle(titles.value, slug) && !unavailable.has(slug)
+  }
+
+  function settleSlugs(slugs: readonly string[]) {
+    for (const slug of slugs) {
+      pending.get(slug)?.settle()
+      pending.delete(slug)
     }
-    queuedArticles.clear()
   }
 
-  function recordCards(items: readonly Pick<BlogCard, 'slug' | 'title'>[]) {
-    let next: Record<string, string> | null = null
+  function recordTitles(items: readonly CitationMeta[]) {
+    const next = createCitationTitleMap(titles.value)
+    let changed = false
     for (const item of items) {
       const slug = item.slug?.trim()
       const title = item.title?.trim()
-      if (!slug || !title || readCitationTitle(titles.value, slug) === title) {
-        continue
+      if (slug && title && next[slug] !== title) {
+        next[slug] = title
+        unavailable.delete(slug)
+        changed = true
       }
-      if (!next) {
-        next = createCitationTitleMap(titles.value)
-      }
-      next[slug] = title
-      unavailable.delete(slug)
     }
-    if (next) {
+    if (changed) {
       titles.value = next
     }
   }
@@ -155,12 +87,9 @@ export function useAssistantCitations(options: UseAssistantCitationsOptions = {}
       return catalogRequest
     }
     catalogRequest = (async () => {
-      const page = await deps.fetchPublicPage(controller.signal)
-      if (disposed) {
-        return
-      }
-      if (page) {
-        recordCards(page.items)
+      const items = await deps.fetchPublicMeta(controller.signal)
+      if (items && !controller.signal.aborted) {
+        recordTitles(items)
         catalogLoaded = true
       }
     })().finally(() => {
@@ -169,136 +98,93 @@ export function useAssistantCitations(options: UseAssistantCitationsOptions = {}
     return catalogRequest
   }
 
-  function loadArticle(slug: string): Promise<void> {
-    const existing = inFlightArticles.get(slug)
-    if (existing) {
-      return existing
+  async function loadBatch(slugs: readonly string[]) {
+    const items = await deps.fetchPublicMeta(controller.signal, slugs)
+    if (!items || controller.signal.aborted) {
+      return
     }
-    const task = (async () => {
-      const result = await deps.fetchPublicArticle(slug, controller.signal)
-      if (disposed) {
-        return
-      }
-      if (result.status === 'ok') {
-        const next = createCitationTitleMap(titles.value)
-        next[slug] = result.title
-        titles.value = next
-        unavailable.delete(slug)
-      } else if (result.status === 'unavailable') {
+    recordTitles(items)
+    const returnedSlugs = new Set(items.map((item) => item.slug))
+    for (const slug of slugs) {
+      if (!returnedSlugs.has(slug) && isMissing(slug)) {
         unavailable.add(slug)
       }
-    })().finally(() => {
-      inFlightArticles.delete(slug)
-    })
-    inFlightArticles.set(slug, task)
-    return task
+    }
   }
 
-  function drainArticleQueue() {
-    while (!disposed && isActive() && activeWorkers < maxConcurrency && articleQueue.length > 0) {
+  function drainQueue() {
+    while (
+      queue.length &&
+      activeWorkers < maxConcurrency &&
+      isActive() &&
+      !controller.signal.aborted
+    ) {
+      const batch = queue.splice(0, BLOG_META_BATCH_SIZE)
       activeWorkers++
-      void (async () => {
-        try {
-          while (!disposed && isActive() && articleQueue.length > 0) {
-            const slug = articleQueue.shift()
-            if (!slug) {
-              continue
-            }
-            const queued = queuedArticles.get(slug)
-            queuedArticles.delete(slug)
-            try {
-              if (!readCitationTitle(titles.value, slug) && !unavailable.has(slug)) {
-                await loadArticle(slug)
-              }
-            } finally {
-              queued?.settle()
-            }
-          }
-        } finally {
-          activeWorkers--
-          if (!disposed && isActive() && articleQueue.length > 0) {
-            drainArticleQueue()
-          }
-        }
-      })()
+      void loadBatch(batch).finally(() => {
+        activeWorkers--
+        settleSlugs(batch)
+        drainQueue()
+      })
     }
   }
 
-  function enqueueArticle(slug: string): Promise<void> {
-    const running = inFlightArticles.get(slug)
-    if (running) {
-      return running
-    }
-    const queued = queuedArticles.get(slug)
-    if (queued) {
-      return queued.promise
+  function enqueueSlug(slug: string): Promise<void> {
+    const existing = pending.get(slug)
+    if (existing) {
+      return existing.promise
     }
     let settle!: () => void
     const promise = new Promise<void>((resolve) => {
       settle = resolve
     })
-    queuedArticles.set(slug, { promise, settle })
-    articleQueue.push(slug)
-    drainArticleQueue()
+    pending.set(slug, { promise, settle })
+    queue.push(slug)
     return promise
   }
 
   async function ensureTitles(slugs: readonly string[]) {
-    if (disposed) {
+    if (controller.signal.aborted) {
       return
     }
-    const unique = [...new Set(slugs.map((slug) => slug.trim()).filter(Boolean))]
-    trackedSlugs = unique
-    if (!unique.length || !isActive()) {
-      return
-    }
-    const pending = unique.filter(
-      (slug) => !readCitationTitle(titles.value, slug) && !unavailable.has(slug),
+    // 失效的历史标识仍可降级展示，且不会让服务端拒绝同批的有效标识。
+    const unique = [...new Set(slugs.map((slug) => slug.trim()))].filter(
+      (slug) => slug && !blogSlugIssue(slug),
     )
-    if (!pending.length) {
+    trackedSlugs = unique
+    if (!isActive() || !unique.some(isMissing)) {
       return
     }
     await loadCatalog()
-    if (disposed || !isActive()) {
+    if (controller.signal.aborted || !isActive()) {
       return
     }
-    const stillMissing = pending.filter(
-      (slug) => !readCitationTitle(titles.value, slug) && !unavailable.has(slug),
-    )
-    if (!stillMissing.length) {
-      return
-    }
-    await Promise.all(stillMissing.map((slug) => enqueueArticle(slug)))
+    const tasks = unique.filter(isMissing).map(enqueueSlug)
+    drainQueue()
+    await Promise.all(tasks)
   }
 
   if (options.active !== undefined) {
     watch(
-      () => Boolean(toValue(options.active)),
+      isActive,
       (activeNow) => {
-        if (disposed) {
-          return
-        }
         if (activeNow) {
-          if (trackedSlugs.length) {
-            void ensureTitles(trackedSlugs)
-          }
+          void loadCatalog()
+          void ensureTitles(trackedSlugs)
         } else {
-          clearArticleQueue()
+          settleSlugs(queue.splice(0))
         }
       },
+      { immediate: true },
     )
   }
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
-      disposed = true
-      clearArticleQueue()
       controller.abort()
+      settleSlugs(queue.splice(0))
     })
   }
 
-  return {
-    titles,
-    ensureTitles,
-  }
+  return { titles, ensureTitles }
 }

@@ -41,7 +41,8 @@ describe('来源引用组装与脚注解析', () => {
   it('v2 只绑定哨兵引用，按顺序还原字面字符并过滤非法或无来源的 token', () => {
     const plain = '[1] arr[1] {{ref:1}} '
     const escaped = '\uE000\uE000r1\uE000\uE000'
-    const wire = V2_HEADER + plain + escaped + REF1 + REF2 + '\uE000r01\uE000\uE000r999\uE000末尾\uE000r'
+    const wire =
+      V2_HEADER + plain + escaped + REF1 + REF2 + '\uE000r01\uE000\uE000r999\uE000末尾\uE000r'
     expect(parseAnswerCitationSegments(wire, ['first', 'second'])).toEqual([
       { kind: 'text', text: plain + '\uE000r1\uE000' },
       { kind: 'citation', index: 1, slug: 'first', label: '[1]' },
@@ -281,7 +282,10 @@ describe('来源引用组装与脚注解析', () => {
 
   it('数组下标 arr[1] 与真实脚注 [2] 混排及空目标链接 [2]() 均保持前后端一致', () => {
     const sources = ['arch-guide', 'rag-notes']
-    const mixed = parseAnswerCitationSegments('读取 arr[1] 和 items_0[2]，详见文章[2]，空链接 [2]()。', sources)
+    const mixed = parseAnswerCitationSegments(
+      '读取 arr[1] 和 items_0[2]，详见文章[2]，空链接 [2]()。',
+      sources,
+    )
     expect(mixed).toEqual([
       { kind: 'text', text: '读取 arr[1] 和 items_0[2]，详见文章' },
       { kind: 'citation', index: 2, slug: 'rag-notes', label: '[2]' },
@@ -476,8 +480,7 @@ describe('来源标题缓存、懒加载与撤回降级', () => {
     overrides: Partial<AssistantCitationResolverDeps> = {},
   ): AssistantCitationResolverDeps {
     return {
-      fetchPublicPage: vi.fn().mockResolvedValue({ items: [], total: 0 }),
-      fetchPublicArticle: vi.fn().mockResolvedValue({ status: 'unavailable' }),
+      fetchPublicMeta: vi.fn().mockResolvedValue([]),
       ...overrides,
     }
   }
@@ -493,46 +496,40 @@ describe('来源标题缓存、懒加载与撤回降级', () => {
     )!
 
     await resolver.ensureTitles(['arch-guide'])
-    expect(deps.fetchPublicPage).not.toHaveBeenCalled()
-    expect(deps.fetchPublicArticle).not.toHaveBeenCalled()
+    expect(deps.fetchPublicMeta).not.toHaveBeenCalled()
     expect(resolver.titles.value['arch-guide']).toBe('全栈架构笔记')
     scope.stop()
   })
 
-  it('首次未命中时用公开列表批量预热，仅对列表外 slug 补查并缓存 404/403', async () => {
-    const fetchPublicPage = vi.fn().mockResolvedValue({
-      items: [
+  it('预热后只批查目录外的 slug，并缓存成功响应中缺失的来源', async () => {
+    const fetchPublicMeta = vi
+      .fn<AssistantCitationResolverDeps['fetchPublicMeta']>()
+      .mockResolvedValueOnce([
         { slug: 'arch-guide', title: '从零构建个人作品集全栈架构' },
         { slug: 'rag-notes', title: '混合检索与召回调优笔记' },
-      ],
-      total: 2,
-    })
-    const fetchPublicArticle = vi
-      .fn<AssistantCitationResolverDeps['fetchPublicArticle']>()
-      .mockImplementation(async (slug) => {
-        if (slug === 'older-published') {
-          return { status: 'ok', title: '早期公开文章' }
-        }
-        if (slug === 'constructor') {
-          return { status: 'ok', title: '构造器实践' }
-        }
-        return { status: 'unavailable' }
-      })
+      ])
+      .mockResolvedValueOnce([
+        { slug: 'older-published', title: '早期公开文章' },
+        { slug: 'constructor', title: '构造器实践' },
+      ])
     const scope = effectScope()
-    const resolver = scope.run(() =>
-      useAssistantCitations({ deps: { fetchPublicPage, fetchPublicArticle } }),
-    )!
+    const resolver = scope.run(() => useAssistantCitations({ deps: { fetchPublicMeta } }))!
 
     const historySources = ['arch-guide', 'older-published', 'constructor', 'revoked-article']
     await resolver.ensureTitles(historySources)
 
-    expect(fetchPublicPage).toHaveBeenCalledTimes(1)
-    expect(fetchPublicArticle).toHaveBeenCalledTimes(3)
+    expect(fetchPublicMeta).toHaveBeenCalledTimes(2)
+    expect(fetchPublicMeta).toHaveBeenNthCalledWith(1, expect.any(AbortSignal))
+    expect(fetchPublicMeta).toHaveBeenNthCalledWith(2, expect.any(AbortSignal), [
+      'older-published',
+      'constructor',
+      'revoked-article',
+    ])
     expect(resolver.titles.value['arch-guide']).toBe('从零构建个人作品集全栈架构')
     expect(resolver.titles.value['rag-notes']).toBe('混合检索与召回调优笔记')
     expect(resolver.titles.value['older-published']).toBe('早期公开文章')
     expect(resolver.titles.value['constructor']).toBe('构造器实践')
-    // 历史 sources 数组保持原样不被清理；已判定 404/403 的 slug 不重复请求。
+    // 历史来源保留 slug，已确认缺失的元数据不重复请求。
     expect(historySources).toEqual([
       'arch-guide',
       'older-published',
@@ -540,7 +537,8 @@ describe('来源标题缓存、懒加载与撤回降级', () => {
       'revoked-article',
     ])
     await resolver.ensureTitles(['revoked-article'])
-    expect(fetchPublicArticle).toHaveBeenCalledTimes(3)
+    expect(fetchPublicMeta).toHaveBeenCalledTimes(2)
+    expect(resolver.titles.value['revoked-article']).toBeUndefined()
     scope.stop()
   })
 
@@ -550,20 +548,17 @@ describe('来源标题缓存、懒加载与撤回降级', () => {
     let peakInFlight = 0
     const deferred = new Map<string, () => void>()
 
-    const fetchPublicPage = vi.fn().mockResolvedValue({
-      items: [{ slug: 'cached-in-catalog', title: '公开列表文章' }],
-      total: 100,
-    })
-    const fetchPublicArticle = vi
-      .fn<AssistantCitationResolverDeps['fetchPublicArticle']>()
-      .mockImplementation(async (slug) => {
+    const fetchPublicMeta = vi
+      .fn<AssistantCitationResolverDeps['fetchPublicMeta']>()
+      .mockResolvedValueOnce([{ slug: 'cached-in-catalog', title: '公开列表文章' }])
+      .mockImplementation(async (_signal, slugs = []) => {
         inFlight++
         peakInFlight = Math.max(peakInFlight, inFlight)
         await new Promise<void>((resolve) => {
-          deferred.set(slug, resolve)
+          deferred.set(slugs[0]!, resolve)
         })
         inFlight--
-        return { status: 'ok', title: `标题:${slug}` }
+        return slugs.map((slug) => ({ slug, title: `标题:${slug}` }))
       })
 
     const scope = effectScope()
@@ -572,68 +567,67 @@ describe('来源标题缓存、懒加载与撤回降级', () => {
         initialTitles: { 'home-post': '首页已缓存文章' },
         active: drawerOpen,
         maxConcurrency: 2,
-        deps: { fetchPublicPage, fetchPublicArticle },
+        deps: { fetchPublicMeta },
       }),
     )!
 
-    // 恢复历史会话时抽屉未打开：完全不发起网络请求。
-    const slugs = ['home-post', 'cached-in-catalog', 's1', 's2', 's3', 's4', 's5']
-    await resolver.ensureTitles(slugs)
-    expect(fetchPublicPage).not.toHaveBeenCalled()
-    expect(fetchPublicArticle).not.toHaveBeenCalled()
+    const missing = Array.from({ length: 201 }, (_, index) => `s${index + 1}`)
+    await resolver.ensureTitles(['home-post', 'cached-in-catalog', ...missing])
+    expect(fetchPublicMeta).not.toHaveBeenCalled()
     expect(resolver.titles.value['home-post']).toBe('首页已缓存文章')
 
-    // 打开抽屉后，先 1 次列表预热，再以并发上限 2 拉取列表外详情。
+    // 预热完成后最多并发两个批次，每批最多 50 个。
     drawerOpen.value = true
     await nextTick()
-    await vi.waitFor(() => expect(fetchPublicArticle).toHaveBeenCalledTimes(2))
-    expect(fetchPublicPage).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => expect(fetchPublicMeta).toHaveBeenCalledTimes(3))
+    expect(fetchPublicMeta).toHaveBeenNthCalledWith(
+      2,
+      expect.any(AbortSignal),
+      missing.slice(0, 50),
+    )
+    expect(fetchPublicMeta).toHaveBeenNthCalledWith(
+      3,
+      expect.any(AbortSignal),
+      missing.slice(50, 100),
+    )
     expect(peakInFlight).toBe(2)
 
-    // 放行前 2 篇后继续拉取下一批，峰值并发始终不超过 2。
     deferred.get('s1')?.()
-    deferred.get('s2')?.()
-    await vi.waitFor(() => expect(fetchPublicArticle).toHaveBeenCalledTimes(4))
+    deferred.get('s51')?.()
+    await vi.waitFor(() => expect(fetchPublicMeta).toHaveBeenCalledTimes(5))
     expect(peakInFlight).toBe(2)
 
-    // 中途关闭抽屉：停止继续启动剩余未开始的 s5。
+    // 中途关闭抽屉，最后一批留到重开后再发。
     drawerOpen.value = false
     await nextTick()
-    deferred.get('s3')?.()
-    deferred.get('s4')?.()
-    await vi.waitFor(() => expect(resolver.titles.value['s4']).toBe('标题:s4'))
-    expect(fetchPublicArticle).toHaveBeenCalledTimes(4)
-    expect(resolver.titles.value['s5']).toBeUndefined()
+    deferred.get('s101')?.()
+    deferred.get('s151')?.()
+    await vi.waitFor(() => expect(resolver.titles.value['s200']).toBe('标题:s200'))
+    expect(fetchPublicMeta).toHaveBeenCalledTimes(5)
+    expect(resolver.titles.value['s201']).toBeUndefined()
 
-    // 再次打开抽屉后补查剩余的 s5。
     drawerOpen.value = true
     await nextTick()
-    await vi.waitFor(() => expect(fetchPublicArticle).toHaveBeenCalledTimes(5))
-    deferred.get('s5')?.()
-    await vi.waitFor(() => expect(resolver.titles.value['s5']).toBe('标题:s5'))
+    await vi.waitFor(() => expect(fetchPublicMeta).toHaveBeenCalledTimes(6))
+    expect(fetchPublicMeta).toHaveBeenLastCalledWith(expect.any(AbortSignal), ['s201'])
+    deferred.get('s201')?.()
+    await vi.waitFor(() => expect(resolver.titles.value['s201']).toBe('标题:s201'))
     expect(peakInFlight).toBe(2)
     scope.stop()
   })
 
   it('临时网络错误不会永久屏蔽后续重试，且卸载后中止在途请求', async () => {
     let observedSignal: AbortSignal | undefined
-    const fetchPublicPage = vi
-      .fn<AssistantCitationResolverDeps['fetchPublicPage']>()
+    const fetchPublicMeta = vi
+      .fn<AssistantCitationResolverDeps['fetchPublicMeta']>()
+      .mockResolvedValueOnce(null)
       .mockResolvedValueOnce(null)
       .mockImplementationOnce(async (signal) => {
         observedSignal = signal
-        return {
-          items: [{ slug: 'recovered-post', title: '恢复后的标题' }],
-          total: 1,
-        }
+        return [{ slug: 'recovered-post', title: '恢复后的标题' }]
       })
-    const fetchPublicArticle = vi
-      .fn<AssistantCitationResolverDeps['fetchPublicArticle']>()
-      .mockResolvedValueOnce({ status: 'error' })
     const scope = effectScope()
-    const resolver = scope.run(() =>
-      useAssistantCitations({ deps: { fetchPublicPage, fetchPublicArticle } }),
-    )!
+    const resolver = scope.run(() => useAssistantCitations({ deps: { fetchPublicMeta } }))!
 
     await resolver.ensureTitles(['recovered-post'])
     expect(resolver.titles.value['recovered-post']).toBeUndefined()
@@ -644,5 +638,42 @@ describe('来源标题缓存、懒加载与撤回降级', () => {
 
     scope.stop()
     expect(observedSignal?.aborted).toBe(true)
+  })
+
+  it('默认请求打开时预热，批查使用同一个轻量端点并重试暂时失败', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({ code: 'OK', data: [{ slug: 'latest', title: '最新博客' }] }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockRejectedValueOnce(new TypeError('network failure'))
+      .mockResolvedValueOnce(
+        Response.json({ code: 'OK', data: [{ slug: 'old', title: '旧博客' }] }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+    const scope = effectScope()
+    const active = ref(false)
+    try {
+      const resolver = scope.run(() => useAssistantCitations({ active }))!
+      expect(fetchMock).not.toHaveBeenCalled()
+      active.value = true
+      await vi.waitFor(() => expect(resolver.titles.value.latest).toBe('最新博客'))
+      await resolver.ensureTitles(['old', 'hidden', ' old ', ' ', 'invalid/legacy'])
+      expect(resolver.titles.value.old).toBeUndefined()
+      await resolver.ensureTitles(['old', 'hidden'])
+      await resolver.ensureTitles(['old', 'hidden'])
+      expect(resolver.titles.value.old).toBe('旧博客')
+      await resolver.ensureTitles(['hidden'])
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        '/api/v1/blogs/meta',
+        '/api/v1/blogs/meta?slugs=old&slugs=hidden',
+        '/api/v1/blogs/meta?slugs=old&slugs=hidden',
+        '/api/v1/blogs/meta?slugs=old&slugs=hidden',
+      ])
+    } finally {
+      scope.stop()
+      vi.unstubAllGlobals()
+    }
   })
 })

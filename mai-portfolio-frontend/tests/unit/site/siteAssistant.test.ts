@@ -1805,4 +1805,20 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     expect(source).toContain('prefers-reduced-motion: reduce')
     expect(source).toContain('prefers-reduced-motion: no-preference')
   })
+
+  it('保留可读的无框进度状态及系统动效和配色降级', () => {
+    const source = readFileSync(
+      new URL('../../../app/components/site/AssistantReplyProgress.vue', import.meta.url),
+      'utf8',
+    )
+    expect(source).not.toMatch(/<progress\b/)
+    expect(source).toContain('role="status" aria-live="polite" aria-atomic="true"')
+    expect(source).toContain('class="reply-progress-live reply-progress-row"')
+    expect(source).toContain('<summary class="reply-progress-row">')
+    expect(source).toContain('background-color: var(--site-accent)')
+    expect(source).toContain('reply-progress-shimmer')
+    expect(source).toMatch(/prefers-reduced-motion: reduce[\s\S]*?animation: none/)
+    expect(source).toMatch(/forced-colors: active[\s\S]*?background-color: CanvasText/)
+    expect(source).toMatch(/forced-colors: active[\s\S]*?color: CanvasText/)
+  })
 })

@@ -238,6 +238,43 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
 
     @Test
+    void publicMetadataReadsFormalTitlesAndOmitsDocumentsOutsideL1Publication() throws Exception {
+        BlogVo publicBlog = transition(create("public-meta", "Formal title", "# Formal", false), BlogAction.PUBLISH);
+        BlogVo second = transition(create("second-meta", "Second title", "# Formal", false), BlogAction.PUBLISH);
+        edit(publicBlog, "public-meta", "Working draft title", "# Draft", false);
+        jdbc.update("UPDATE document SET ai_index_enabled = false WHERE id = ?", publicBlog.documentId());
+        jdbc.update("UPDATE blog_post SET published_at = '2026-01-01 10:00:00' WHERE id IN (?, ?)",
+                publicBlog.id(), second.id());
+        create("draft-meta", "Draft only", "# Draft", false);
+        BlogVo offline = transition(create("offline-meta", "Offline", "# Formal", false), BlogAction.PUBLISH);
+        transition(offline, BlogAction.UNPUBLISH);
+        publishRestrictedMetadataFixture("restricted-meta", DocumentVisibilityLevel.L2);
+        publishRestrictedMetadataFixture("private-meta", DocumentVisibilityLevel.L3);
+        identity.close();
+        identity = null;
+
+        mvc.perform(get("/api/v1/blogs/meta"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(2))
+                .andExpect(jsonPath("$.data[0].slug").value("second-meta"))
+                .andExpect(jsonPath("$.data[1].slug").value("public-meta"))
+                .andExpect(jsonPath("$.data[1].title").value("Formal title"))
+                .andExpect(jsonPath("$.data[1].publishedAt").isString())
+                .andExpect(jsonPath("$.data[1].length()").value(4));
+        mvc.perform(get("/api/v1/blogs/meta").param("slugs",
+                        "public-meta", "draft-meta", "offline-meta", "restricted-meta", "private-meta", "no-match"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].slug").value("public-meta"));
+    }
+
+    private void publishRestrictedMetadataFixture(String slug, DocumentVisibilityLevel visibility) {
+        BlogVo draft = create(slug, "Restricted", "# Formal", false);
+        blogs.transition(draft.id(), new BlogRevisionRequest(
+                draft.revision(), requestId(), visibility.code(), false, null), BlogAction.PUBLISH);
+    }
+
+    @Test
     void ownerKnowledgeApiFiltersAndMutatesTheActualQueue() throws Exception {
         BlogVo published = transition(create("vector-100-percent", "Embedding status", "# Formal", false),
                 BlogAction.PUBLISH);

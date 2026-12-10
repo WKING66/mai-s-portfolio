@@ -71,6 +71,27 @@ class OpenApiContractTest extends AuthKeyTestSupport {
     }
 
     @Test
+    void documentsPublicBlogMetadataListAndItsOptionalSlugFilter() throws Exception {
+        JsonNode spec = readSpec("/v3/api-docs");
+        JsonNode operation = spec.path("paths").path("/api/v1/blogs/meta").path("get");
+        assertThat(operation.has("security")).isFalse();
+        assertThat(operation.path("parameters").values()).singleElement().satisfies(parameter -> {
+            assertThat(parameter.path("name").asText()).isEqualTo("slugs");
+            assertThat(parameter.path("in").asText()).isEqualTo("query");
+            assertThat(parameter.path("required").asBoolean()).isFalse();
+            assertThat(parameter.at("/schema/type").asText()).isEqualTo("array");
+            assertThat(parameter.at("/schema/maxItems").asInt()).isEqualTo(50);
+        });
+        String responseSchema = responseRef(operation, "200");
+        assertThat(responseSchema).startsWith("#/components/schemas/");
+        assertThat(responseRef(operation, "422")).isEqualTo("#/components/schemas/R");
+        assertThat(spec.at(responseSchema.substring(1) + "/properties/data/items/$ref").asText())
+                .isEqualTo("#/components/schemas/BlogMetaVo");
+        assertThat(spec.at("/components/schemas/BlogMetaVo/properties").propertyNames())
+                .containsExactlyInAnyOrder("id", "slug", "title", "publishedAt");
+    }
+
+    @Test
     void documentsOwnerKnowledgeOperationsAndBlogIndexOptions() throws Exception {
         byte[] body = mvc.perform(get("/v3/api-docs"))
                 .andExpect(status().isOk())

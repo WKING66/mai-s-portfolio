@@ -28,6 +28,7 @@ from app.provider.model_routing import (
     extract_cached_tokens,
 )
 from app.service.prompt_catalog import (
+    BLOG_RECOMMENDATION_GUIDANCE,
     CITATION_ROUTING_GUIDANCE,
     DEFAULT_SCOPE_POLICY,
     DEFAULT_TOOL_ROUTING,
@@ -375,7 +376,10 @@ def _resolve_tool_routing(raw_policy: str, available_tools: Collection[str] | No
     disabled = [name for name in ALL_TOOL_NAMES if name not in available_tools]
     if not enabled:
         if not raw_policy or raw_policy == DEFAULT_TOOL_ROUTING:
-            return "当前未开放站内工具调用，请直接基于常驻公开站点目录与已知公开信息作答。"
+            return (
+                "当前未开放站内工具调用，请直接基于常驻公开站点目录与已知公开信息作答。"
+                f"{BLOG_RECOMMENDATION_GUIDANCE}。"
+            )
         return (
             f"{raw_policy}\n\n【运行时工具可用性覆盖（高优先级）】当前环境未开放任何站内工具调用，"
             "请忽略上方任何调用工具的指示，直接基于常驻公开站点目录与已知公开信息作答。"
@@ -390,7 +394,11 @@ def _resolve_tool_routing(raw_policy: str, available_tools: Collection[str] | No
                 "此外你当前可按需调用以下只读工具："
             ),
             *(TOOL_ROUTING_LINES[name] for name in enabled),
-            "自主决策：常驻目录和已有上下文足够准确作答时直接作答；确需上述工具补充详情时直接调用，不要先输出「让我查一下」等过渡语。",
+            (
+                "自主决策：常驻目录和已有上下文足够准确作答时直接作答；"
+                f"{BLOG_RECOMMENDATION_GUIDANCE}；"
+                "确需上述工具补充详情时直接调用，不要先输出「让我查一下」等过渡语。"
+            ),
             CITATION_ROUTING_GUIDANCE,
         ]
         return "\n".join(lines)

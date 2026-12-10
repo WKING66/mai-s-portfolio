@@ -75,4 +75,29 @@
         JOIN document_content c ON c.document_id = d.id AND c.stage = #{publishedStage}
         WHERE b.slug = #{slug} AND d.publish_status = #{publishedStatus} AND d.visibility_level = 1
     </select>
+    <resultMap id="publicMeta" type="dev.amai.portfolio.blog.entity.vo.BlogMetaVo">
+        <constructor>
+            <idArg column="id" javaType="_long"/>
+            <arg column="slug" javaType="String"/>
+            <arg column="title" javaType="String"/>
+            <arg column="published_at" javaType="java.time.LocalDateTime"/>
+        </constructor>
+    </resultMap>
+
+    <!-- 引用标题与博客正文本身的公开范围一致，包括未开启 AI 索引的文章。 -->
+    <select id="selectPublicMeta" resultMap="publicMeta">
+        SELECT b.id, b.slug, c.title, b.published_at
+        FROM blog_post b
+        JOIN document d ON d.id = b.document_id
+        JOIN document_content c ON c.document_id = d.id AND c.stage = #{publishedStage}
+        WHERE d.publish_status = 1 AND d.visibility_level = 1
+        <if test="slugs != null">
+            AND b.slug IN
+            <foreach collection="slugs" item="slug" open="(" separator="," close=")">
+                #{slug}
+            </foreach>
+        </if>
+        ORDER BY b.published_at DESC, b.id DESC
+        <if test="slugs == null">LIMIT 100</if>
+    </select>
 </mapper>
