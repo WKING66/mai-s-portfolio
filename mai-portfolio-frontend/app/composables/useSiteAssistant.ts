@@ -1,9 +1,13 @@
 import { useNuxtApp, useState, type NuxtApp } from '#app'
 import { computed, effectScope, reactive, ref, watch, type EffectScope } from 'vue'
 import {
+  AGENT_ERROR_CODE,
+  AGENT_HTTP_STATUS,
   AgentChatError,
   createAgentChatApi,
   isActiveTurnStatus,
+  isAgentConversationUnavailable,
+  isDefiniteAgentRejection,
   isOfflineFallbackCode,
 } from '../api/agentChat'
 import type {
@@ -97,14 +101,6 @@ interface ActiveRun {
 
 const ACCOUNT_CONVERSATION_STATE_KEY = 'site-assistant:account-conversation'
 const WELCOME_PLAYED_STATE_KEY = 'site-assistant:welcome-played'
-
-function definiteRejection(failure: unknown): failure is AgentChatError {
-  return (
-    failure instanceof AgentChatError &&
-    ([400, 403, 404, 409, 422, 429].includes(failure.status) ||
-      (failure.status === 503 && isOfflineFallbackCode(failure.code)))
-  )
-}
 
 function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted()
@@ -298,7 +294,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     turn.errorMes = failure.message
     turn.errorCode = failure.errorCode
     finishProgress(turn)
-    if (failure.status === 404) {
+    if (failure.status === AGENT_HTTP_STATUS.NOT_FOUND) {
       if (!loggedIn.value) {
         conversationId.value = undefined
         rememberAnonymousConversation()
@@ -483,12 +479,12 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     // 2. 明确业务拒绝或确认离线：保留气泡和服务端提示，无须回填输入框。
     // 仅在提交阶段未绑定执行编号且容量耗尽（CAPACITY_EXHAUSTED）落败时静默取消原请求号，
     // 避免误停 CHAT_STREAM_BUSY 对应的仍在运行执行。
-    if (failed && !runState.timedOut && definiteRejection(failureCause)) {
+    if (failed && !runState.timedOut && isDefiniteAgentRejection(failureCause)) {
       if (
         runState.fromSend &&
         !turn.executionId &&
         !hasVisibleBody(turn.text) &&
-        failureCause.code === 'CAPACITY_EXHAUSTED'
+        failureCause.code === AGENT_ERROR_CODE.CAPACITY_EXHAUSTED
       ) {
         silentCancelTurn(runState.conversation, turn.requestId)
       }
@@ -739,8 +735,11 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       if (owner !== generation || id !== conversationId.value) {
         return false
       }
-      if (failure instanceof AgentChatError && failure.status === 409) {
-        throw new AgentChatError('当前会话正在生成回复，请先停止生成，再清空聊天内容。', 409)
+      if (failure instanceof AgentChatError && failure.status === AGENT_HTTP_STATUS.CONFLICT) {
+        throw new AgentChatError(
+          '当前会话正在生成回复，请先停止生成，再清空聊天内容。',
+          AGENT_HTTP_STATUS.CONFLICT,
+        )
       }
       throw failure
     } finally {
@@ -805,14 +804,14 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
             await open(anonymousId)
             return
           } catch (failure) {
-            if (!(failure instanceof AgentChatError) || ![403, 404].includes(failure.status)) {
+            if (!isAgentConversationUnavailable(failure)) {
               throw failure
             }
             if (owner !== generation) {
               return
             }
             if (
-              failure.status === 404 &&
+              failure.status === AGENT_HTTP_STATUS.NOT_FOUND &&
               /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(anonymousId)
             ) {
               // 历史迁移会话通过既有访客 Cookie 找回。
@@ -838,7 +837,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
             await open(rememberedId)
             return
           } catch (failure) {
-            if (!(failure instanceof AgentChatError) || ![403, 404].includes(failure.status)) {
+            if (!isAgentConversationUnavailable(failure)) {
               throw failure
             }
             if (owner !== generation) {

@@ -38,8 +38,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /**
  * 管理 AI 向导的系统文案、静态 FAQ 和黑名单。
  *
- * <p>初始化依赖数据库中预置的系统模板。管理写入在单实例内串行执行，在独立事务中
- * 校验候选配置，提交成功后才发布不可变的内存快照。访客匹配只读取已发布的快照。
+ * 写入在单实例内串行执行，候选配置在独立事务中通过校验并提交后才发布不可变的访客匹配快照。
  */
 @Service
 @DependsOnDatabaseInitialization
@@ -61,13 +60,6 @@ public class AgentProtectionService {
 
     private final AtomicReference<AgentProtectionSnapshot> snapshot = new AtomicReference<>();
 
-    /**
-     * 装配保护配置的持久层和独立写事务。
-     *
-     * @param siteStaticTemplateMapper 系统模板与 FAQ 的持久层
-     * @param agentMatchRuleMapper 黑名单与 FAQ 别名的持久层
-     * @param transactionTemplate 提供事务管理器的事务模板
-     */
     public AgentProtectionService(SiteStaticTemplateMapper siteStaticTemplateMapper,
             AgentMatchRuleMapper agentMatchRuleMapper, TransactionTemplate transactionTemplate) {
         this.siteStaticTemplateMapper = siteStaticTemplateMapper;
@@ -82,12 +74,8 @@ public class AgentProtectionService {
     }
 
     /**
-     * 匹配访客提问，先检查黑名单，再检查无摘录的 FAQ。
-     *
-     * @param question 非空引用的访客提问，由快照归一化
-     * @param quote 引用摘录，为 {@code null} 时允许匹配 FAQ
-     * @return 命中的回复类型及正文，未命中时返回 {@code null}
-     * @throws ApiException 快照尚未就绪时返回 {@code AGENT_UNAVAILABLE}（503）
+     * 先以提问匹配黑名单，再对无摘录的提问匹配 FAQ。
+     * 未命中返回 null，快照尚未就绪时报 AGENT_UNAVAILABLE（503）。
      */
     public AgentProtectionSnapshot.Match match(String question, String quote) {
         AgentProtectionSnapshot current = snapshot.get();
@@ -97,21 +85,11 @@ public class AgentProtectionService {
         return current.match(question, quote);
     }
 
-    /**
-     * 读取访客离线导览文案。
-     *
-     * @return 已发布的 {@code system_offline} 正文，快照尚未就绪时使用内置文案
-     */
     public String offlineText() {
         AgentProtectionSnapshot current = snapshot.get();
         return current == null ? DEFAULT_OFFLINE_TEXT : current.offlineText();
     }
 
-    /**
-     * 查询可供站长编辑的系统模板与 FAQ。
-     *
-     * @return 未软删除的模板及其别名，包含停用的 FAQ 和别名
-     */
     public List<TemplateView> templates() {
         Map<Long, List<AgentMatchRule>> aliases = aliasesByTemplate(rules());
         return templateRows().stream()
@@ -119,36 +97,17 @@ public class AgentProtectionService {
                 .toList();
     }
 
-    /**
-     * 查询单个系统模板或 FAQ 的配置。
-     *
-     * @param id 模板 ID
-     * @return 模板及其未软删除的别名，包含停用项
-     * @throws ApiException 模板不存在或已软删除时返回 {@code NOT_FOUND}（404）
-     */
     public TemplateView template(long id) {
         return templateView(requireTemplate(id), rulesFor(id));
     }
 
     /**
-     * 保存 FAQ，或更新内置系统模板的正文。
+     * id 为空时仅可创建 FAQ。更新 FAQ 时全量替换别名，软删除请求中省略的已有别名。
+     * system_refusal 和 system_offline 仅可修改 answer。
      *
-     * <p>{@code id} 为 {@code null} 时仅可创建 FAQ。FAQ 更新会全量替换别名集合，
-     * 请求中省略的已有别名会被软删除，归一化后重复的别名会被拒绝。启用的 FAQ 至少
-     * 需要一条启用别名。容量包括停用项，未软删除的 FAQ 最多 {@value #MAX_FAQ} 条，
-     * 匹配规则（黑名单和 FAQ 别名合计）最多 {@value #MAX_RULES} 条，
-     * 每个 FAQ 最多 {@value #MAX_ALIASES} 条别名。
-     *
-     * <p>{@code system_refusal} 和 {@code system_offline} 只允许修改 {@code answer}。
-     * 类型和模板键若提供须与原值相同，不能停用，也不能附加别名。
-     *
-     * @param id 待更新的模板 ID，传 {@code null} 创建 FAQ
-     * @param input 模板字段与完整别名集合，详见 {@link TemplateInput}
-     * @return 保存后的模板配置及归一化后的别名
-     * @throws ApiException 字段或别名校验失败时返回 {@code VALIDATION_FAILED}（422），
-     *         目标不存在或已删除时返回 {@code NOT_FOUND}（404），模板键或别名重复、超出
-     *         总容量时返回 {@code DATA_CONFLICT}（409），存储不可用或系统模板缺失时返回
-     *         {@code AGENT_UNAVAILABLE}（503）
+     * <p>容量包含停用项，每个 FAQ 最多 16 条别名，全站最多 128 条 FAQ 和 512 条匹配规则。
+     * 字段非法报 422，目标模板缺失报 404，重复键、归一化后重复别名或超出全站容量报 409，
+     * 数据访问失败或缺少系统模板报 503。
      */
     public TemplateView saveTemplate(Long id, TemplateInput input) {
         return write(() -> {
@@ -231,13 +190,7 @@ public class AgentProtectionService {
         }
     }
 
-    /**
-     * 在同一事务中软删除 FAQ 及其关联别名，目标不存在或已软删除时幂等返回。
-     *
-     * @param id 待删除的模板 ID
-     * @throws ApiException 删除系统模板时返回 {@code DATA_CONFLICT}（409），
-     *         存储不可用或系统模板缺失时返回 {@code AGENT_UNAVAILABLE}（503）
-     */
+    /** 幂等软删除 FAQ 及其别名。删除系统模板报 DATA_CONFLICT（409）。 */
     public void deleteTemplate(long id) {
         write(() -> {
             SiteStaticTemplate row = siteStaticTemplateMapper.selectById(id);
@@ -257,11 +210,6 @@ public class AgentProtectionService {
         });
     }
 
-    /**
-     * 查询可供站长编辑的黑名单。
-     *
-     * @return 未软删除的黑名单规则，包含停用项
-     */
     public List<BlockView> blocks() {
         return rules().stream()
                 .filter(rule -> rule.getMode() != FAQ_ALIAS)
@@ -269,31 +217,15 @@ public class AgentProtectionService {
                 .toList();
     }
 
-    /**
-     * 查询单条黑名单规则。
-     *
-     * @param id 黑名单规则 ID
-     * @return 规则的匹配方式、归一化短语、优先级和启用状态
-     * @throws ApiException ID 不对应未软删除的黑名单规则时返回 {@code NOT_FOUND}（404）
-     */
     public BlockView block(long id) {
         return blockView(requireBlock(id));
     }
 
     /**
-     * 创建或更新黑名单规则，校验失败时不回显原始短语。
-     *
-     * <p>短语依次经过 NFKC、按 {@code Locale.ROOT} 转小写、移除零宽字符、
-     * 折叠 Unicode 空白为单个空格、仅移除首尾空格。归一化后剩余的控制字符
-     * 由 {@link AgentProtectionSnapshot#validPhrase(int, String)} 拒绝。
-     *
-     * @param id 待更新的黑名单规则 ID，传 {@code null} 创建规则
-     * @param input 匹配模式、原始短语、优先级和启用状态，详见 {@link BlockInput}
-     * @return 保存后的黑名单规则及归一化短语
-     * @throws ApiException 字段非法时返回 {@code VALIDATION_FAILED}（422），
-     *         待更新的黑名单不存在时返回 {@code NOT_FOUND}（404），重复或规则总数超限时
-     *         返回 {@code DATA_CONFLICT}（409），存储不可用或系统模板缺失时返回
-     *         {@code AGENT_UNAVAILABLE}（503）
+     * 保存子串（1）或 ASCII 单词（2）黑名单。短语依次经 NFKC、转小写、去零宽字符、
+     * 折叠空白、仅去首尾空格，剩余控制字符由 {@link AgentProtectionSnapshot#validPhrase(int, String)} 拒绝。
+     * 字段非法报 422，目标规则缺失报 404，规则冲突或超出总容量报 409，
+     * 数据访问失败或缺少系统模板报 503。
      */
     public BlockView saveBlock(Long id, BlockInput input) {
         if (input.mode() == null || (input.mode() != CONTAINS && input.mode() != WORD)
@@ -317,12 +249,7 @@ public class AgentProtectionService {
         });
     }
 
-    /**
-     * 仅软删除黑名单规则。ID 不存在、已软删除或属于 FAQ 别名时幂等返回。
-     *
-     * @param id 待删除的黑名单规则 ID
-     * @throws ApiException 存储不可用或系统模板缺失时返回 {@code AGENT_UNAVAILABLE}（503）
-     */
+    /** 幂等软删除黑名单规则，指向 FAQ 别名的 ID 不执行写入。 */
     public void deleteBlock(long id) {
         write(() -> {
             AgentMatchRule row = agentMatchRuleMapper.selectById(id);
@@ -484,123 +411,85 @@ public class AgentProtectionService {
         return new ApiException(ApiErrorCode.AGENT_UNAVAILABLE, "AI 向导缺少系统模板。");
     }
 
-    /** 管理端 JSON 使用的模板类型。 */
     public enum TemplateKind {
-        /** 依靠启用别名匹配访客提问的静态问答。 */
         FAQ,
-
-        /** 数据库预置的拒绝或离线文案，仅允许编辑正文。 */
         SYSTEM_TEMPLATE
     }
 
-    /**
-     * FAQ 的匹配别名，也用于返回已保存的别名。
-     *
-     * @param phrase 写入时提交原始短语，读取时返回归一化短语。归一化后须有 1 至 80 个
-     *         Unicode 码点，且无剩余控制字符
-     * @param enabled 必填，启用后仍须所属 FAQ 已启用才参与匹配
-     */
+    /** FAQ 的别名配置，也用于返回已保存的别名。 */
     public record AliasInput(
+            // 写入时传原始短语，读取时返回归一化值。归一化后为 1 至 80 个码点且无剩余控制字符。
             String phrase,
 
+            // 必填。别名及所属 FAQ 同时启用才参与匹配。
             Boolean enabled) {}
 
-    /**
-     * 创建 FAQ 或编辑模板的请求。
-     *
-     * <p>创建启用的 FAQ 示例：
-     * <pre>{@code
-     * {"kind":"FAQ","templateKey":"about","answer":"请查看关于页。",
-     *  "enabled":true,"aliases":[{"phrase":"关于本站","enabled":true}]}
-     * }</pre>
-     * <p>更新系统模板可只提交 {@code {"answer":"向导暂时离线。"}}。
-     *
-     * @param kind FAQ 可省略或传 {@code FAQ}，更新系统模板时可省略或传 {@code SYSTEM_TEMPLATE}
-     * @param templateKey FAQ 必填，匹配 {@code [a-z][a-z0-9_-]{0,63}}，禁止使用 {@code system_} 前缀。
-     *         更新系统模板时可省略或原样传入
-     * @param answer 必须含非空白字符且不含 NUL。FAQ 最多 2000 个 Unicode 码点，
-     *         系统模板最多 400 个
-     * @param enabled FAQ 必填，启用后可参与匹配。更新系统模板时可省略或传 {@code true}
-     * @param aliases FAQ 必填，提交保存后的完整别名集合，可在停用时传空列表。
-     *         更新系统模板时可省略或传空列表
-     */
+    /** 创建 FAQ 或更新模板的请求。 */
     public record TemplateInput(
+            // FAQ 可省略或传 FAQ，更新系统模板时可省略或传 SYSTEM_TEMPLATE。
             TemplateKind kind,
 
+            // FAQ 必填，匹配 [a-z][a-z0-9_-]{0,63}，且不能以 system_ 开头。系统模板可省略或传原键。
             String templateKey,
 
+            // 须含非空白字符且不得含 NUL，FAQ 最多 2000 个 Unicode 码点，系统模板最多 400 个。
             String answer,
 
+            // FAQ 必填，启用时至少需要一条启用别名。系统模板可省略或传 true。
             Boolean enabled,
 
+            // FAQ 必填，最多 16 条，提交完整集合，停用时可传空列表。系统模板可省略或传空列表。
             List<AliasInput> aliases) {}
 
-    /**
-     * 站长读取或保存模板后取得的配置。
-     *
-     * @param id 模板 ID
-     * @param kind 模板类型
-     * @param templateKey 模板键
-     * @param answer 保存的回复正文
-     * @param enabled 模板是否启用，系统模板始终启用
-     * @param aliases 未软删除的归一化别名，包含停用项，系统模板返回空列表
-     */
+    /** 读取或保存模板后返回的配置。 */
     public record TemplateView(
+            // 模板 ID。
             long id,
 
+            // FAQ 或 SYSTEM_TEMPLATE。
             TemplateKind kind,
 
+            // 模板键。
             String templateKey,
 
+            // 保存的回复正文。
             String answer,
 
+            // 是否启用，系统模板始终启用。
             boolean enabled,
 
+            // 包含停用项的未软删除别名，系统模板返回空列表。
             List<AliasInput> aliases) {}
 
-    /**
-     * 创建或更新黑名单的请求。
-     *
-     * <pre>{@code
-     * {"mode":2,"phrase":"example","priority":100,"enabled":true}
-     * }</pre>
-     *
-     * @param mode 必填，{@code 1} 为子串匹配（CONTAINS），{@code 2} 为 ASCII 单词匹配（WORD）。
-     *         {@code 3}（FAQ_ALIAS）仅用于 FAQ 别名，不能在此提交
-     * @param phrase 原始短语。归一化后最多 120 个 Unicode 码点且不得含剩余控制字符。
-     *         WORD 必须匹配 {@code [a-z0-9_]+}，命中时两端须为字符串边缘或非 ASCII 词字符。
-     *         CONTAINS 至少 2 个码点，且短语整体不得匹配 {@code [a-z0-9_]+}
-     * @param priority 必填，范围 0 至 999，数值越小越先匹配。存储默认值为 100，
-     *         管理接口仍要求显式传值
-     * @param enabled 必填，只有启用的黑名单规则参与访客匹配
-     */
+    /** 创建或更新黑名单规则的请求。 */
     public record BlockInput(
+            // 必填。1 为 CONTAINS，2 为 WORD，3 专用于 FAQ 别名。
             Integer mode,
 
+            // 归一化后最多 120 个码点，WORD 须匹配 [a-z0-9_]+，CONTAINS 至少 2 个码点且整体不得匹配该正则。
             String phrase,
 
+            // 必填，范围 0 至 999，数值越小越优先。存储默认值为 100，接口仍要求显式传值。
             Integer priority,
 
+            // 必填，仅启用的规则参与访客匹配。
             Boolean enabled) {}
 
-    /**
-     * 站长读取或保存黑名单规则后取得的配置。
-     *
-     * @param id 黑名单规则 ID
-     * @param mode 数值型匹配模式，取值同 {@link BlockInput}
-     * @param phrase 已保存的归一化短语
-     * @param priority 保存的匹配优先级，较小值优先
-     * @param enabled 是否参与访客匹配
-     */
+    /** 读取或保存黑名单规则后返回的配置。 */
     public record BlockView(
+            // 黑名单规则 ID。
             long id,
 
+            // 数值型匹配模式，1 为 CONTAINS，2 为 WORD。
             int mode,
 
+            // 保存的归一化短语。
             String phrase,
 
+            // 保存的匹配优先级，数值越小越优先。
             int priority,
 
+            // 是否参与访客匹配。
             boolean enabled) {}
 
     private record Change<T>(

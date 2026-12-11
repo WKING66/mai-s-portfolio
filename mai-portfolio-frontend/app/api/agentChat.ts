@@ -4,12 +4,39 @@ import type { AssistantQuoteSource } from '../utils/site/assistantQuestion'
 
 const base = '/api/agent/v1'
 
+export const AGENT_HTTP_STATUS = {
+  BAD_REQUEST: 400,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  UNPROCESSABLE_ENTITY: 422,
+  TOO_MANY_REQUESTS: 429,
+  SERVICE_UNAVAILABLE: 503,
+} as const
+
+export const AGENT_ERROR_CODE = {
+  AGENT_OFFLINE: 'AGENT_OFFLINE',
+  MODEL_UNAVAILABLE: 'MODEL_UNAVAILABLE',
+  AGENT_UNAVAILABLE: 'AGENT_UNAVAILABLE',
+  CAPACITY_EXHAUSTED: 'CAPACITY_EXHAUSTED',
+  CHAT_STREAM_BUSY: 'CHAT_STREAM_BUSY',
+} as const
+
+const DEFINITE_REJECTION_HTTP_STATUSES: readonly number[] = [
+  AGENT_HTTP_STATUS.BAD_REQUEST,
+  AGENT_HTTP_STATUS.FORBIDDEN,
+  AGENT_HTTP_STATUS.NOT_FOUND,
+  AGENT_HTTP_STATUS.CONFLICT,
+  AGENT_HTTP_STATUS.UNPROCESSABLE_ENTITY,
+  AGENT_HTTP_STATUS.TOO_MANY_REQUESTS,
+]
+
 export type TurnStatus = 'pending' | 'accepted' | 'running' | 'completed' | 'failed' | 'interrupted'
 
 export type ResponseKind = 'MODEL' | 'BLOCKLIST' | 'FAQ'
 
 export function isOfflineFallbackCode(code: string | null | undefined): boolean {
-  return code === 'AGENT_OFFLINE' || code === 'MODEL_UNAVAILABLE'
+  return code === AGENT_ERROR_CODE.AGENT_OFFLINE || code === AGENT_ERROR_CODE.MODEL_UNAVAILABLE
 }
 
 export type ChatProgressKind = 'queued' | 'thinking' | 'tool'
@@ -179,10 +206,27 @@ export class AgentChatError extends Error {
 
   get retryableBusy() {
     return (
-      this.status === 429 &&
-      (this.code === 'CHAT_STREAM_BUSY' || this.code === 'CAPACITY_EXHAUSTED')
+      this.status === AGENT_HTTP_STATUS.TOO_MANY_REQUESTS &&
+      (this.code === AGENT_ERROR_CODE.CHAT_STREAM_BUSY ||
+        this.code === AGENT_ERROR_CODE.CAPACITY_EXHAUSTED)
     )
   }
+}
+
+export function isDefiniteAgentRejection(failure: unknown): failure is AgentChatError {
+  return (
+    failure instanceof AgentChatError &&
+    (DEFINITE_REJECTION_HTTP_STATUSES.includes(failure.status) ||
+      (failure.status === AGENT_HTTP_STATUS.SERVICE_UNAVAILABLE &&
+        isOfflineFallbackCode(failure.code)))
+  )
+}
+
+export function isAgentConversationUnavailable(failure: unknown): failure is AgentChatError {
+  return (
+    failure instanceof AgentChatError &&
+    (failure.status === AGENT_HTTP_STATUS.FORBIDDEN || failure.status === AGENT_HTTP_STATUS.NOT_FOUND)
+  )
 }
 
 export function createAgentChatApi(csrfToken: () => string) {
