@@ -25,7 +25,16 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-/** 站长管理内置文案、静态 FAQ 与黑名单的入口。 */
+/**
+ * 提供内置文案、静态 FAQ 与黑名单的站长管理接口。
+ *
+ * <p>所有端点要求已登录的 {@code OWNER} 角色，写请求还须携带有效的 {@code X-CSRF-Token}。
+ * 未登录返回 401，缺少站长权限或 CSRF 校验失败返回 403。
+ * 请求格式或业务字段不合法返回 {@code VALIDATION_FAILED}（422），
+ * 查询或更新的目标不存在返回 {@code NOT_FOUND}（404）。
+ * 配置冲突或超出总容量返回 {@code DATA_CONFLICT}（409），
+ * 保存时存储不可用或缺失系统模板返回 {@code AGENT_UNAVAILABLE}（503）。
+ */
 @RestController
 @RequestMapping(AgentProtectionController.PATH)
 @SaCheckRole(AuthConstants.OWNER_ROLE)
@@ -40,32 +49,68 @@ public class AgentProtectionController {
 
     private final AgentProtectionService agentProtectionService;
 
+    /**
+     * 装配保护配置管理接口。
+     *
+     * @param agentProtectionService 查询、校验和发布保护配置的服务
+     */
     public AgentProtectionController(AgentProtectionService agentProtectionService) {
         this.agentProtectionService = agentProtectionService;
     }
 
+    /**
+     * 列出可编辑的系统模板和 FAQ。
+     *
+     * @return 包含未软删除模板及其别名的成功响应，包含停用项
+     */
     @GetMapping("/templates")
     public R<List<TemplateView>> templates() {
         return R.success(agentProtectionService.templates());
     }
 
+    /**
+     * 读取单个模板供编辑。
+     *
+     * @param id 路径中的模板 ID
+     * @return 包含模板正文、启用状态和未软删除别名的成功响应
+     */
     @GetMapping("/templates/{id}")
     public R<TemplateView> template(@PathVariable long id) {
         return R.success(agentProtectionService.template(id));
     }
 
+    /**
+     * 创建静态 FAQ，启用时至少提供一条启用别名。
+     *
+     * @param input FAQ 的 JSON 请求体，字段及完整载荷示例见 {@link TemplateInput}
+     * @return 包含新模板 ID 和保存后配置的成功响应
+     */
     @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF)
     @PostMapping("/templates")
     public R<TemplateView> createTemplate(@RequestBody TemplateInput input) {
         return R.success(agentProtectionService.saveTemplate(null, input));
     }
 
+    /**
+     * 更新 FAQ 的完整配置，或更新系统模板正文。
+     * FAQ 更新会软删除未提交的旧别名。系统模板可只提交 {@code {"answer":"请稍后重试。"}}。
+     *
+     * @param id 路径中的模板 ID
+     * @param input 模板 JSON 请求体，字段约束见 {@link TemplateInput}
+     * @return 包含保存后的模板和别名的成功响应
+     */
     @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF)
     @PutMapping("/templates/{id}")
     public R<TemplateView> updateTemplate(@PathVariable long id, @RequestBody TemplateInput input) {
         return R.success(agentProtectionService.saveTemplate(id, input));
     }
 
+    /**
+     * 幂等软删除 FAQ 及其别名。删除系统模板返回 {@code DATA_CONFLICT}（409）。
+     *
+     * @param id 路径中的模板 ID
+     * @return 无业务载荷的成功响应，目标已删除或不存在时同样返回成功
+     */
     @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF)
     @DeleteMapping("/templates/{id}")
     public R<Void> deleteTemplate(@PathVariable long id) {
@@ -73,28 +118,58 @@ public class AgentProtectionController {
         return R.success(null);
     }
 
+    /**
+     * 列出可编辑的黑名单规则。
+     *
+     * @return 包含未软删除黑名单规则的成功响应，包含停用项
+     */
     @GetMapping("/blocks")
     public R<List<BlockView>> blocks() {
         return R.success(agentProtectionService.blocks());
     }
 
+    /**
+     * 读取单条黑名单规则供编辑。
+     *
+     * @param id 路径中的黑名单规则 ID
+     * @return 包含规则模式、归一化短语、优先级和启用状态的成功响应
+     */
     @GetMapping("/blocks/{id}")
     public R<BlockView> block(@PathVariable long id) {
         return R.success(agentProtectionService.block(id));
     }
 
+    /**
+     * 创建黑名单规则，后端归一化短语后保存。
+     *
+     * @param input 黑名单 JSON 请求体，字段及载荷示例见 {@link BlockInput}
+     * @return 包含新规则 ID 和保存后配置的成功响应
+     */
     @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF)
     @PostMapping("/blocks")
     public R<BlockView> createBlock(@RequestBody BlockInput input) {
         return R.success(agentProtectionService.saveBlock(null, input));
     }
 
+    /**
+     * 更新黑名单规则的完整配置。
+     *
+     * @param id 路径中的黑名单规则 ID
+     * @param input 黑名单 JSON 请求体，字段约束见 {@link BlockInput}
+     * @return 包含保存后规则和归一化短语的成功响应
+     */
     @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF)
     @PutMapping("/blocks/{id}")
     public R<BlockView> updateBlock(@PathVariable long id, @RequestBody BlockInput input) {
         return R.success(agentProtectionService.saveBlock(id, input));
     }
 
+    /**
+     * 幂等软删除黑名单规则。
+     *
+     * @param id 路径中的黑名单规则 ID
+     * @return 无业务载荷的成功响应，目标不存在、已删除或属于 FAQ 别名时同样返回成功
+     */
     @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF)
     @DeleteMapping("/blocks/{id}")
     public R<Void> deleteBlock(@PathVariable long id) {
@@ -102,7 +177,11 @@ public class AgentProtectionController {
         return R.success(null);
     }
 
-    /** 不把 JSON 反序列化异常或原始输入写入配置接口的错误响应。 */
+    /**
+     * 将请求体反序列化失败转换为管理端校验错误。
+     *
+     * @return {@code VALIDATION_FAILED}（422）及固定提示，不回显异常或原始输入
+     */
     @ExceptionHandler(HttpMessageNotReadableException.class)
     ResponseEntity<R<Void>> invalidBody() {
         return ResponseEntity.unprocessableEntity()

@@ -183,11 +183,9 @@ describe('离线导览与断流查证', () => {
     expect(api.cancel).not.toHaveBeenCalled()
   })
 
-  it.each([
-    [503, 'AGENT_UNAVAILABLE'],
-    [429, 'RATE_LIMITED'],
-  ])('HTTP %i %s 使用服务端提示', async (status, code) => {
-    api.submit.mockRejectedValueOnce(new AgentChatError('请稍后重试', status, code))
+  it('HTTP 429 RATE_LIMITED 使用服务端提示', async () => {
+    const code = 'RATE_LIMITED'
+    api.submit.mockRejectedValueOnce(new AgentChatError('请稍后重试', 429, code))
     const chat = setup()
     await chat.bootstrap()
     expect(await chat.send('普通问题')).toEqual({ status: 'failed' })
@@ -196,6 +194,20 @@ describe('离线导览与断流查证', () => {
     expect(isOfflineFallbackCode(chat.latest.value?.errorCode)).toBe(false)
     expect(api.cancel).not.toHaveBeenCalled()
   })
+
+  it.each(['AGENT_UNAVAILABLE', 'UNKNOWN_503', undefined])(
+    '提交返回 HTTP 503（%s）且受理不明时取消原请求并回填提问',
+    async (code) => {
+      api.submit.mockRejectedValueOnce(new AgentChatError('请稍后重试', 503, code))
+      const chat = setup()
+      await chat.bootstrap()
+      expect(await chat.send('普通问题')).toEqual({ status: 'rolled_back', reason: 'network' })
+      expect(chat.error.value).toBe(ASSISTANT_NETWORK_ERROR_MESSAGE)
+      expect(chat.turns.value).toEqual([])
+      const requestId = api.submit.mock.calls[0]![1].requestId
+      expect(api.cancel).toHaveBeenCalledExactlyOnceWith('12', requestId)
+    },
+  )
 
   it('旧失败记录与普通执行失败不会触发离线导览', async () => {
     const chat = setup()

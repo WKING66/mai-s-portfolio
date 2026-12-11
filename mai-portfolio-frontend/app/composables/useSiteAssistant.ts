@@ -101,7 +101,8 @@ const WELCOME_PLAYED_STATE_KEY = 'site-assistant:welcome-played'
 function definiteRejection(failure: unknown): failure is AgentChatError {
   return (
     failure instanceof AgentChatError &&
-    [400, 403, 404, 409, 422, 429, 503].includes(failure.status)
+    ([400, 403, 404, 409, 422, 429].includes(failure.status) ||
+      (failure.status === 503 && isOfflineFallbackCode(failure.code)))
   )
 }
 
@@ -479,7 +480,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return { status: turn.status === 'interrupted' ? 'interrupted' : 'failed' }
     }
 
-    // 2. 明确业务拒绝或服务不可用：保留气泡和服务端提示，无须回填输入框。
+    // 2. 明确业务拒绝或确认离线：保留气泡和服务端提示，无须回填输入框。
     // 仅在提交阶段未绑定执行编号且容量耗尽（CAPACITY_EXHAUSTED）落败时静默取消原请求号，
     // 避免误停 CHAT_STREAM_BUSY 对应的仍在运行执行。
     if (failed && !runState.timedOut && definiteRejection(failureCause)) {
