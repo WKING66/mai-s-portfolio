@@ -30,6 +30,8 @@ public class AuthenticationInterceptor implements HandlerInterceptor, WebMvcConf
     /** 先于接口注解角色鉴权，统一完成请求与会话有效性检查。 */
     private static final int AUTHENTICATION_INTERCEPTOR_ORDER = -100;
 
+    private static final String BLOG_VIEW_PATH = "/api/v1/blogs/by-slug/*/views";
+
     private static final Set<String> SAFE_METHODS = Set.of("GET", "HEAD", "OPTIONS");
     private final SecurityProperties securityProperties;
 
@@ -41,6 +43,20 @@ public class AuthenticationInterceptor implements HandlerInterceptor, WebMvcConf
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(this)
                 .addPathPatterns(AuthConstants.API_PATH_PATTERN, "/api/agent/v1/**")
+                .excludePathPatterns(BLOG_VIEW_PATH)
+                .order(AUTHENTICATION_INTERCEPTOR_ORDER);
+        registry.addInterceptor(new HandlerInterceptor() {
+            @Override
+            public boolean preHandle(
+                    HttpServletRequest request, HttpServletResponse response, Object handler) {
+                if ("POST".equals(request.getMethod()) && handler instanceof HandlerMethod) {
+                    enforceHttpsIfRequired(request);
+                    return true;
+                }
+                return AuthenticationInterceptor.this.preHandle(request, response, handler);
+            }
+        })
+                .addPathPatterns(BLOG_VIEW_PATH)
                 .order(AUTHENTICATION_INTERCEPTOR_ORDER);
     }
 
@@ -65,11 +81,8 @@ public class AuthenticationInterceptor implements HandlerInterceptor, WebMvcConf
         if (!credentialsEndpoint && !protectedEndpoint) {
             return true;
         }
-        // 2. 先校验传输安全；仅会话查询/登录和注册豁免已有会话及 CSRF。
-        // 只信任容器重建的连接状态，不自行信任客户端转发头。
-        if (securityProperties.requireHttps() && !request.isSecure()) {
-            throw new ApiException(ApiErrorCode.HTTPS_REQUIRED, SystemMessageConstants.LOGIN_HTTPS_REQUIRED);
-        }
+        // 2. 先校验传输安全。
+        enforceHttpsIfRequired(request);
         // 会话查询、登录和注册在传输校验后交给对应入口处理。
         if (credentialsEndpoint) {
             return true;
@@ -107,6 +120,13 @@ public class AuthenticationInterceptor implements HandlerInterceptor, WebMvcConf
             }
         }
         return true;
+    }
+
+    private void enforceHttpsIfRequired(HttpServletRequest request) {
+        // 只信任容器重建的连接状态，不自行信任客户端转发头。
+        if (securityProperties.requireHttps() && !request.isSecure()) {
+            throw new ApiException(ApiErrorCode.HTTPS_REQUIRED, SystemMessageConstants.LOGIN_HTTPS_REQUIRED);
+        }
     }
 
     private boolean isOwnerView(HttpServletRequest request, HandlerMethod method) {

@@ -12,6 +12,7 @@ function post(revision = 1): Blog {
     stage: 'DRAFT',
     hasDraft: true,
     hasPublished: false,
+    viewCount: 0,
     resourcesReady: true,
     title: '标题',
     slug: 'test',

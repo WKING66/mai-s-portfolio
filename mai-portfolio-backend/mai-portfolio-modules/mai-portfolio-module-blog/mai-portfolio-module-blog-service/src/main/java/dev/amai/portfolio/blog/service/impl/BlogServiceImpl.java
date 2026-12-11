@@ -7,6 +7,7 @@ import dev.amai.portfolio.document.enums.DocumentVisibilityLevel;
 import static dev.amai.portfolio.blog.constant.BlogPolicy.*;
 import static dev.amai.portfolio.document.constant.DocumentPolicy.MAX_SOURCE_FILENAME_LENGTH;
 
+import cn.dev33.satoken.stp.StpUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -35,6 +36,7 @@ import dev.amai.portfolio.document.entity.vo.DocumentResourceVo;
 import dev.amai.portfolio.document.enums.ContentStage;
 import dev.amai.portfolio.document.enums.DocumentOrigin;
 import dev.amai.portfolio.document.enums.ResourceStatus;
+import dev.amai.portfolio.redis.define.cache.RedisKeys;
 import dev.amai.portfolio.security.context.AccountContext;
 import dev.amai.portfolio.system.api.*;
 import dev.amai.portfolio.validation.ValidationGroups;
@@ -49,6 +51,8 @@ import java.time.*;
 import java.util.*;
 import java.util.HexFormat;
 import java.util.stream.Collectors;
+import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 import org.slf4j.*;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -62,6 +66,7 @@ import org.springframework.web.multipart.MultipartFile;
 @Service
 public class BlogServiceImpl implements BlogService {
     private static final Logger LOG = LoggerFactory.getLogger(BlogServiceImpl.class);
+    private static final Duration VIEW_WINDOW = Duration.ofHours(8);
 
     private final BlogPostMapper blogPostMapper;
 
@@ -87,6 +92,10 @@ public class BlogServiceImpl implements BlogService {
 
     private final Validator validator;
 
+    private final RedissonClient redissonClient;
+
+    private final RedisKeys redisKeys;
+
     private record SavedDraft(
             BlogPostDO blog,
 
@@ -98,7 +107,8 @@ public class BlogServiceImpl implements BlogService {
             DocumentResourceViewService documentResourceViewService, AssetFileService assetFileService,
             AssetQueryService assetQueryService, TaxonomyQueryService taxonomyQueryService,
             DocumentImportLimits documentImportLimits,
-            PlatformTransactionManager transactionManager, Validator validator) {
+            PlatformTransactionManager transactionManager, Validator validator,
+            RedissonClient redissonClient, RedisKeys redisKeys) {
         this.blogPostMapper = blogPostMapper;
         this.documentService = documentService;
         this.documentImportTaskService = documentImportTaskService;
@@ -111,6 +121,8 @@ public class BlogServiceImpl implements BlogService {
         this.documentImportLimits = documentImportLimits;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.validator = validator;
+        this.redissonClient = redissonClient;
+        this.redisKeys = redisKeys;
     }
 
     /** 公开列表只展示已上架正文；管理列表优先展示草稿，方便站长继续编辑。 */
@@ -172,6 +184,36 @@ public class BlogServiceImpl implements BlogService {
         }
         Document publishedDocument = documentService.readPublished(publishedArticle.getDocument());
         return project(publishedArticle.getBlog(), publishedDocument, false);
+    }
+
+    @Override
+    public Long recordPublicView(String slug, boolean sameOrigin, String remoteAddr) {
+        if (!sameOrigin) {
+            return null;
+        }
+        Long blogPostId = null;
+        try {
+            blogPostId = blogPostMapper.selectPublicViewTargetId(
+                    slug, DocumentPublishStatus.PUBLISHED.code(), ContentStage.PUBLISHED.code());
+            if (blogPostId == null) {
+                return null;
+            }
+            Object loginId = StpUtil.getLoginIdDefaultNull();
+            if (loginId == null && StrUtil.isBlank(remoteAddr)) {
+                return null;
+            }
+            String subject = loginId != null ? "u:" + loginId : "ip:" + remoteAddr;
+            String key = redisKeys.blogView(blogPostId, subject);
+            if (!redissonClient.getBucket(key, StringCodec.INSTANCE).setIfAbsent("1", VIEW_WINDOW)) {
+                return null;
+            }
+            long id = blogPostId;
+            return transactionTemplate.execute(status -> blogPostMapper.incrementViewCount(id));
+        } catch (Exception ex) {
+            // Redis 已占位时保留去重窗口，避免数据库提交结果不明时重复计数。
+            LOG.warn("记录公开文章浏览失败 blogPostId={} errorType={}", blogPostId, ex.getClass().getSimpleName());
+            return null;
+        }
     }
 
     @Override
@@ -239,7 +281,7 @@ public class BlogServiceImpl implements BlogService {
                 }
                 documentService.saveContent(latest, prepared, account);
                 documentService.recordWrite(blog.getDocumentId(), request.requestId(), hash);
-                updateBlogTime(blog);
+                blog.setUpdatedAt(updateBlogTime(blog.getId()));
                 return new SavedDraft(blog, documentService.read(blog.getDocumentId(), true));
             });
         } catch (DuplicateKeyException failure) {
@@ -350,11 +392,12 @@ public class BlogServiceImpl implements BlogService {
         return get(existing.getId());
     }
 
-    private void updateBlogTime(BlogPostDO blog) {
-        blog.setUpdatedAt(now());
+    private LocalDateTime updateBlogTime(long id) {
+        LocalDateTime updatedAt = now();
         blogPostMapper.update(null, Wrappers.<BlogPostDO>lambdaUpdate()
-                .eq(BlogPostDO::getId, blog.getId())
-                .set(BlogPostDO::getUpdatedAt, blog.getUpdatedAt()));
+                .eq(BlogPostDO::getId, id)
+                .set(BlogPostDO::getUpdatedAt, updatedAt));
+        return updatedAt;
     }
 
     private void discardCreated(PreparedDocument prepared, long account) {
@@ -446,6 +489,7 @@ public class BlogServiceImpl implements BlogService {
                 var blog = new BlogPostDO();
                 blog.setSlug(cleanSlug(request.slug()));
                 blog.setDocumentId(document.id());
+                blog.setViewCount(0L);
                 blog.setAllowVisitorDownload(request.allowDownload()
                         ? VISITOR_DOWNLOAD_ENABLED : VISITOR_DOWNLOAD_DISABLED);
                 blog.setUpdatedAt(now());
@@ -500,9 +544,11 @@ public class BlogServiceImpl implements BlogService {
                         throw invalid("没有已保存的草稿；重新上架请使用恢复操作");
                     }
                     validatePublish(blog, current);
-                    blog.setPublishedAt(now());
-                    blog.setUpdatedAt(now());
-                    blogPostMapper.updateById(blog);
+                    LocalDateTime publishedAt = now();
+                    blogPostMapper.update(null, Wrappers.<BlogPostDO>lambdaUpdate()
+                            .eq(BlogPostDO::getId, blog.getId())
+                            .set(BlogPostDO::getPublishedAt, publishedAt)
+                            .set(BlogPostDO::getUpdatedAt, publishedAt));
                     documentService.publish(blog.getDocumentId(), publicationOptions);
                 }
                 case UNPUBLISH -> {
@@ -526,8 +572,7 @@ public class BlogServiceImpl implements BlogService {
                 }
             }
             if (action != BlogAction.PUBLISH) {
-                blog.setUpdatedAt(now());
-                blogPostMapper.updateById(blog);
+                updateBlogTime(blog.getId());
             }
             documentService.recordWrite(blog.getDocumentId(), request.requestId(),
                     actionHash);

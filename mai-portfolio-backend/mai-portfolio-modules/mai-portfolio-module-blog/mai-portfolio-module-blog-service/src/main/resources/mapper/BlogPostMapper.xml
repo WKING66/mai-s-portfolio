@@ -5,6 +5,7 @@
         <association property="blog" javaType="dev.amai.portfolio.blog.entity.domain.BlogPostDO"
                 columnPrefix="b_" autoMapping="true">
             <id property="id" column="id"/>
+            <result property="viewCount" column="view_count"/>
         </association>
         <association property="document" javaType="dev.amai.portfolio.document.entity.domain.PublishedDocumentData"
                 autoMapping="false">
@@ -68,13 +69,28 @@
         SELECT b.id AS b_id, b.document_id AS b_document_id, b.slug AS b_slug,
                d.publish_status AS b_publish_status, b.allow_visitor_download AS b_allow_visitor_download,
                b.published_at AS b_published_at, b.created_at AS b_created_at, b.updated_at AS b_updated_at,
+               b.view_count AS b_view_count,
                d.id AS d_id, d.revision AS d_revision, c.id AS c_id, c.stage AS c_stage,
                c.title AS c_title, c.summary AS c_summary, c.content AS c_content
+        <include refid="publicArticleBySlug"/>
+    </select>
+
+    <sql id="publicArticleBySlug">
         FROM blog_post b
         JOIN document d ON d.id = b.document_id
         JOIN document_content c ON c.document_id = d.id AND c.stage = #{publishedStage}
         WHERE b.slug = #{slug} AND d.publish_status = #{publishedStatus} AND d.visibility_level = 1
+    </sql>
+
+    <select id="selectPublicViewTargetId" resultType="java.lang.Long">
+        SELECT b.id
+        <include refid="publicArticleBySlug"/>
     </select>
+
+    <select id="incrementViewCount" affectData="true" flushCache="true" useCache="false" resultType="java.lang.Long">
+        UPDATE blog_post SET view_count = view_count + 1 WHERE id = #{id} RETURNING view_count
+    </select>
+
     <resultMap id="publicMeta" type="dev.amai.portfolio.blog.entity.vo.BlogMetaVo">
         <constructor>
             <idArg column="id" javaType="_long"/>

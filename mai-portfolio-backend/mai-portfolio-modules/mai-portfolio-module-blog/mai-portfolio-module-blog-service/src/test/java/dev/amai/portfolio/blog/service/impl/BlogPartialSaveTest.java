@@ -45,7 +45,7 @@ class BlogPartialSaveTest {
     private final TaxonomyQueryService tags = mock(TaxonomyQueryService.class);
     private final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
     private final BlogServiceImpl service = new BlogServiceImpl(blogPostMapper, documentService,
-            null, resolver, null, renderer, files, null, tags, null, transactions, VALIDATION.getValidator());
+            null, resolver, null, renderer, files, null, tags, null, transactions, VALIDATION.getValidator(), null, null);
     private final BlogPostDO blog = new BlogPostDO();
     private Document current;
 

@@ -26,6 +26,7 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -87,6 +88,20 @@ public class BlogController {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(R.success(blogService.publicArticle(slug)));
+    }
+
+    @PostMapping("/by-slug/{slug}/views")
+    @Operation(summary = "记录公开文章浏览",
+            description = "仅记录浏览器同源请求，开启 HTTPS 要求时必须使用 HTTPS。"
+                    + "每篇文章按登录账号或匿名连接 IP 滚动去重 8 小时。"
+                    + "成功返回新计数，重复、未公开、来源不符或统计异常时返回空。")
+    public ResponseEntity<R<Long>> recordView(
+            @Parameter(description = "公开文章标识") @PathVariable String slug,
+            @Parameter(hidden = true) HttpServletRequest request) {
+        boolean sameOrigin = "same-origin".equals(request.getHeader("Sec-Fetch-Site"));
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(R.ok(blogService.recordPublicView(slug, sameOrigin, request.getRemoteAddr())));
     }
 
     @SaCheckRole(AuthConstants.OWNER_ROLE)

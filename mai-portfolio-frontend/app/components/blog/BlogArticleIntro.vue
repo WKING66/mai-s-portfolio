@@ -4,12 +4,14 @@ withDefaults(
     title: string
     summary?: string | null
     publishedAt?: string | null
+    viewCount?: number | null
     updatedAt?: string | null
     shareable?: boolean
   }>(),
   {
     summary: undefined,
     publishedAt: undefined,
+    viewCount: undefined,
     updatedAt: undefined,
     shareable: true,
   },
@@ -25,13 +27,17 @@ const displayDate = useBlogDate()
       <h1 :id="titleId">{{ title }}</h1>
       <p v-if="summary" class="article-summary">{{ summary }}</p>
     </div>
-    <div v-if="publishedAt || updatedAt || shareable" class="article-intro-footer">
+    <div v-if="publishedAt || viewCount != null || updatedAt || shareable" class="article-intro-footer">
       <dl class="article-metadata">
         <div v-if="publishedAt">
           <dt>发布</dt>
           <dd>
             <time :datetime="publishedAt">{{ displayDate(publishedAt) }}</time>
           </dd>
+        </div>
+        <div v-if="viewCount != null">
+          <dt>浏览</dt>
+          <dd>{{ viewCount }} 次浏览</dd>
         </div>
         <div v-if="updatedAt && updatedAt.slice(0, 10) !== publishedAt?.slice(0, 10)">
           <dt>更新</dt>

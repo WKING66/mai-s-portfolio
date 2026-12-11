@@ -31,6 +31,13 @@ public interface BlogPostMapper extends BaseMapper<BlogPostDO> {
             @Param("publishedStatus") int publishedStatus,
             @Param("publishedStage") int publishedStage);
 
+    Long selectPublicViewTargetId(
+            @Param("slug") String slug,
+            @Param("publishedStatus") int publishedStatus,
+            @Param("publishedStage") int publishedStage);
+
+    Long incrementViewCount(@Param("id") long id);
+
     /** 批量读取公开正式文章标题；slugs 为 null 时读取有界目录，否则须传入非空批次。 */
     List<BlogMetaVo> selectPublicMeta(
             @Param("slugs") List<String> slugs,

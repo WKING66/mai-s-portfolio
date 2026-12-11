@@ -186,8 +186,8 @@ class SchemaContractTest extends AuthKeyTestSupport {
             SELECT COUNT(*) FROM pg_constraint
             WHERE connamespace = current_schema()::regnamespace AND contype = 'c'
             """, Integer.class);
-        // V24 为静态轮次、模板和匹配规则添加 14 条检查约束。
-        assertThat(businessChecks).isEqualTo(41);
+        // V25 为博客浏览量添加一条非负约束。
+        assertThat(businessChecks).isEqualTo(42);
     }
 
     @Test

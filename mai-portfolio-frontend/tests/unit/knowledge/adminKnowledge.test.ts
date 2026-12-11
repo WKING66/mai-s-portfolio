@@ -67,6 +67,7 @@ function sampleDoc(overrides: Partial<KnowledgeDocumentIndex> = {}): KnowledgeDo
 function sampleBlog(overrides: Partial<Blog> = {}): Blog {
   return {
     id: 12,
+    viewCount: 0,
     documentId: 101,
     contentId: 21,
     revision: 4,

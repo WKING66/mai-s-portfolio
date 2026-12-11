@@ -32,6 +32,9 @@ public class BlogPostDO {
     //是否允许访客下载
     private Integer allowVisitorDownload;
 
+    //累计公开浏览量
+    private Long viewCount;
+
     //博客发布时间
     private LocalDateTime publishedAt;
 

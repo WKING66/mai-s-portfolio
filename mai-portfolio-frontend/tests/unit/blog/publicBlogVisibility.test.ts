@@ -41,6 +41,7 @@ function sampleBlogResponse(resources: Blog['resources'] = []): ApiResponse<Blog
       stage: 'PUBLISHED',
       hasDraft: false,
       hasPublished: true,
+      viewCount: 0,
       publishedAt: '2026-12-01T10:00:00Z',
       updatedAt: '2026-12-01T10:00:00Z',
       resourcesReady: true,

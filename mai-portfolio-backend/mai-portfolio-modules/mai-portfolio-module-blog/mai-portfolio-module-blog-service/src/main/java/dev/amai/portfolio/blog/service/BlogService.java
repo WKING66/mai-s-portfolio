@@ -17,6 +17,8 @@ public interface BlogService {
 
     BlogVo publicArticle(String slug);
 
+    Long recordPublicView(String slug, boolean sameOrigin, String remoteAddr);
+
     /**
      * 读取公开正式文章的元数据。例如传入 ["site-guide"] 只读取该标识对应的公开文章。
      * @param slugs 已校验的文章标识，null 读取最近文章，空列表返回空结果
