@@ -177,11 +177,32 @@ export function useAgentProtectionAdmin() {
     }
   }
 
-  function handleMutationError(failure: unknown, fallback: string): ProtectionActionResult<never> {
+  function evictTemplate(id: number) {
+    templates.value = templates.value.filter((item) => item.id !== id)
+  }
+
+  function evictBlock(id: number) {
+    blocks.value = blocks.value.filter((item) => item.id !== id)
+  }
+
+  function handleNotFoundTarget(target?: { kind: 'block' | 'template'; id: number }) {
+    if (target?.kind === 'block') {
+      evictBlock(target.id)
+    } else if (target?.kind === 'template') {
+      evictTemplate(target.id)
+    }
+    void loadAll()
+  }
+
+  function handleMutationError(
+    failure: unknown,
+    fallback: string,
+    notFoundTarget?: { kind: 'block' | 'template'; id: number },
+  ): { ok: false; message: string; errorKind: ProtectionErrorKind } {
     const errorKind = classifyProtectionError(failure)
     const message = resolveProtectionErrorMessage(failure, fallback)
     if (isProtectionNotFoundError(failure)) {
-      void loadAll()
+      handleNotFoundTarget(notFoundTarget)
     }
     return { ok: false, message, errorKind }
   }
@@ -244,7 +265,10 @@ export function useAgentProtectionAdmin() {
         feedback.success('已更新系统文案。')
         return { ok: true, data: updated }
       } catch (failure) {
-        return handleMutationError(failure, '保存系统文案失败。')
+        return handleMutationError(failure, '保存系统文案失败。', {
+          kind: 'template',
+          id: template.id,
+        })
       }
     })
   }
@@ -282,7 +306,11 @@ export function useAgentProtectionAdmin() {
         feedback.success(editingId === undefined ? '已新增拦截词。' : '已更新拦截词。')
         return { ok: true, data: saved }
       } catch (failure) {
-        return handleMutationError(failure, '保存拦截词失败。')
+        return handleMutationError(
+          failure,
+          '保存拦截词失败。',
+          editingId === undefined ? undefined : { kind: 'block', id: editingId },
+        )
       }
     })
   }
@@ -307,11 +335,12 @@ export function useAgentProtectionAdmin() {
       feedback.success(nextEnabled ? '已启用拦截词。' : '已停用拦截词。')
       return true
     } catch (failure) {
-      // 写失败时立即回滚行内开关状态，保持列表与服务端一致。
-      replaceBlock({ ...block, enabled: previous })
       feedback.error(resolveProtectionErrorMessage(failure, '切换拦截词状态失败。'))
       if (isProtectionNotFoundError(failure)) {
-        void loadAll()
+        handleNotFoundTarget({ kind: 'block', id: block.id })
+      } else {
+        // 写失败时立即回滚行内开关状态，保持列表与服务端一致。
+        replaceBlock({ ...block, enabled: previous })
       }
       return false
     } finally {
@@ -333,13 +362,12 @@ export function useAgentProtectionAdmin() {
       feedback.success('已删除拦截词。')
       return { ok: true, data: undefined }
     } catch (failure) {
-      const errorKind = classifyProtectionError(failure)
-      const message = resolveProtectionErrorMessage(failure, '删除拦截词失败。')
-      feedback.error(message)
-      if (isProtectionNotFoundError(failure)) {
-        void loadAll()
-      }
-      return { ok: false, message, errorKind }
+      const result = handleMutationError(failure, '删除拦截词失败。', {
+        kind: 'block',
+        id: block.id,
+      })
+      feedback.error(result.message)
+      return result
     } finally {
       deletingKeys.value = removeId(deletingKeys.value, deleteKey)
     }
@@ -379,7 +407,11 @@ export function useAgentProtectionAdmin() {
         feedback.success(editingId === undefined ? '已新增 FAQ。' : '已更新 FAQ。')
         return { ok: true, data: saved }
       } catch (failure) {
-        return handleMutationError(failure, '保存 FAQ 失败。')
+        return handleMutationError(
+          failure,
+          '保存 FAQ 失败。',
+          editingId === undefined ? undefined : { kind: 'template', id: editingId },
+        )
       }
     })
   }
@@ -409,11 +441,12 @@ export function useAgentProtectionAdmin() {
       feedback.success(nextEnabled ? '已启用 FAQ。' : '已停用 FAQ。')
       return true
     } catch (failure) {
-      // 写失败时立即回滚行内开关状态，保持列表与服务端一致。
-      replaceTemplate({ ...faq, enabled: previous })
       feedback.error(resolveProtectionErrorMessage(failure, '切换 FAQ 状态失败。'))
       if (isProtectionNotFoundError(failure)) {
-        void loadAll()
+        handleNotFoundTarget({ kind: 'template', id: faq.id })
+      } else {
+        // 写失败时立即回滚行内开关状态，保持列表与服务端一致。
+        replaceTemplate({ ...faq, enabled: previous })
       }
       return false
     } finally {
@@ -440,13 +473,12 @@ export function useAgentProtectionAdmin() {
       feedback.success('已删除 FAQ。')
       return { ok: true, data: undefined }
     } catch (failure) {
-      const errorKind = classifyProtectionError(failure)
-      const message = resolveProtectionErrorMessage(failure, '删除 FAQ 失败。')
-      feedback.error(message)
-      if (isProtectionNotFoundError(failure)) {
-        void loadAll()
-      }
-      return { ok: false, message, errorKind }
+      const result = handleMutationError(failure, '删除 FAQ 失败。', {
+        kind: 'template',
+        id: faq.id,
+      })
+      feedback.error(result.message)
+      return result
     } finally {
       deletingKeys.value = removeId(deletingKeys.value, deleteKey)
     }

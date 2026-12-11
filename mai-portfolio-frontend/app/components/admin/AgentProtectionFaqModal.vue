@@ -46,12 +46,22 @@ const aliases = ref<ProtectionAlias[]>([])
 const aliasDraft = ref('')
 const aliasDraftError = ref('')
 const initialSnapshot = ref('')
+const initialPayloadSnapshot = ref('')
 
 const keyTouched = ref(false)
 const answerTouched = ref(false)
 const submitted = ref(false)
 const submitError = ref('')
 const targetMissing = ref(false)
+
+function serializePayloadDraft(): string {
+  return JSON.stringify({
+    templateKey: templateKey.value,
+    answer: answer.value,
+    enabled: enabled.value,
+    aliases: aliases.value,
+  })
+}
 
 function serializeDraft(): string {
   return JSON.stringify({
@@ -92,6 +102,10 @@ const aliasFieldError = computed(() => {
 })
 
 const dirty = computed(() => props.open && serializeDraft() !== initialSnapshot.value)
+const hasSubmittableChanges = computed(
+  () =>
+    serializePayloadDraft() !== initialPayloadSnapshot.value || aliasDraft.value.trim().length > 0,
+)
 
 watch(
   () => [props.open, props.faq] as const,
@@ -106,6 +120,7 @@ watch(
     aliasDraft.value = ''
     aliasDraftError.value = ''
     initialSnapshot.value = serializeDraft()
+    initialPayloadSnapshot.value = serializePayloadDraft()
     keyTouched.value = false
     answerTouched.value = false
     submitted.value = false
@@ -168,7 +183,7 @@ function removeAlias(index: number) {
 }
 
 const canSave = computed(
-  () => !props.saving && !targetMissing.value && (!isEditing.value || dirty.value),
+  () => !props.saving && !targetMissing.value && (!isEditing.value || hasSubmittableChanges.value),
 )
 
 function applySubmitResult(result: ProtectionActionResult<ProtectionTemplateView>) {

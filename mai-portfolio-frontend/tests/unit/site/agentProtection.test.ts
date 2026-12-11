@@ -537,6 +537,13 @@ describe('数字人保护规则后台状态协调', () => {
     expect(feedback.error).toHaveBeenCalledWith('暂时无法保存配置')
 
     const listCallsBefore = api.listBlocks.mock.calls.length
+    // 404 时即便后续回源尚未完成，也必须先从本地移除已删项，避免旧行残留
+    let resolveReloadBlocks!: (value: ProtectionBlockView[]) => void
+    api.listBlocks.mockReturnValueOnce(
+      new Promise<ProtectionBlockView[]>((resolve) => {
+        resolveReloadBlocks = resolve
+      }),
+    )
     api.updateBlock.mockRejectedValueOnce(
       new ApiRequestError(
         '黑名单规则不存在。',
@@ -545,7 +552,17 @@ describe('数字人保护规则后台状态协调', () => {
       ),
     )
     expect(await admin.toggleBlock(target, false)).toBe(false)
+    expect(admin.blocks.value.some((item) => item.id === 101)).toBe(false)
     expect(api.listBlocks.mock.calls.length).toBeGreaterThan(listCallsBefore)
+    resolveReloadBlocks([
+      sampleBlock({ id: 201, phrase: '第二示例', priority: 200 }),
+      sampleBlock({
+        id: 102,
+        phrase: 'alpha_word',
+        mode: PROTECTION_BLOCK_MODE.WORD,
+        priority: 50,
+      }),
+    ])
   })
 
   it('FAQ 保存处理 409/422 错误，行内启用校验至少 1 条启用触发词且失败回滚，禁止删除系统模板', async () => {

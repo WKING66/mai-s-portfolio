@@ -85,6 +85,9 @@ const priorityError = computed(() => {
 })
 
 const dirty = computed(() => props.open && serializeDraft() !== initialSnapshot.value)
+const canSave = computed(
+  () => !props.saving && !targetMissing.value && (!isEditing.value || dirty.value),
+)
 
 watch(
   () => [props.open, props.block] as const,
@@ -110,8 +113,21 @@ function selectMode(nextMode: ProtectionBlockMode) {
   submitError.value = ''
 }
 
+function applySubmitResult(result: ProtectionActionResult<ProtectionBlockView>) {
+  if (result.ok) {
+    emit('update:open', false)
+    return
+  }
+  if (result.errorKind === 'not_found') {
+    targetMissing.value = true
+    submitError.value = `${result.message} 列表已刷新，请关闭弹窗后确认最新规则。`
+    return
+  }
+  submitError.value = result.message
+}
+
 async function handleSave() {
-  if (props.saving || targetMissing.value || (isEditing.value && !dirty.value)) {
+  if (!canSave.value) {
     return
   }
   phraseTouched.value = true
@@ -135,16 +151,7 @@ async function handleSave() {
     },
     props.block?.id,
   )
-  if (result.ok) {
-    emit('update:open', false)
-    return
-  }
-  if (result.errorKind === 'not_found') {
-    targetMissing.value = true
-    submitError.value = `${result.message} 列表已刷新，请关闭弹窗后确认最新规则。`
-    return
-  }
-  submitError.value = result.message
+  applySubmitResult(result)
 }
 
 function handleOpenChange(nextOpen: boolean) {
@@ -260,12 +267,7 @@ defineExpose({ dirty })
         >
           取消
         </UButton>
-        <UButton
-          type="submit"
-          form="protection-block-form"
-          :loading="saving"
-          :disabled="saving || targetMissing || (isEditing && !dirty)"
-        >
+        <UButton type="submit" form="protection-block-form" :loading="saving" :disabled="!canSave">
           保存
         </UButton>
       </div>
