@@ -20,15 +20,18 @@ import static org.mockito.Mockito.when;
 import cn.hutool.core.util.IdUtil;
 import dev.amai.portfolio.agent.client.AgentAiClient;
 import dev.amai.portfolio.agent.component.AgentGlobalQuota;
+import dev.amai.portfolio.agent.component.AgentProtectionSnapshot;
 import dev.amai.portfolio.agent.entity.AgentConversation;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
 import dev.amai.portfolio.agent.entity.AgentSiteSettings;
 import dev.amai.portfolio.agent.entity.AgentTurn;
 import dev.amai.portfolio.agent.entity.request.SubmitRequest;
+import dev.amai.portfolio.agent.enums.AgentResponseKind;
 import dev.amai.portfolio.agent.enums.AgentTurnState;
 import dev.amai.portfolio.agent.mapper.AgentConversationMapper;
 import dev.amai.portfolio.agent.mapper.AgentSiteSettingsMapper;
 import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
+import dev.amai.portfolio.agent.service.AgentProtectionService;
 import dev.amai.portfolio.agent.service.AgentSiteSettingsService;
 import dev.amai.portfolio.redis.rate.RedisRateLimiter;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
@@ -60,11 +63,13 @@ class AgentConversationRecoveryTest {
     private final TransactionTemplate transactionTemplate = mock(TransactionTemplate.class);
     private final AgentSiteSettingsService agentSiteSettingsService = mock(AgentSiteSettingsService.class);
     private final RedisRateLimiter redisRateLimiter = mock(RedisRateLimiter.class);
+    private final AgentProtectionService agentProtectionService = mock(AgentProtectionService.class);
     private final AtomicLong nanoTime = new AtomicLong();
 
     private final AgentConversationServiceImpl agentConversationService = new AgentConversationServiceImpl(
             agentConversationMapper, agentTurnMapper, agentAiClient, transactionTemplate, agentSiteSettingsService,
-            new AgentGlobalQuota(agentTurnMapper, mock(AgentSiteSettingsMapper.class), redisRateLimiter), nanoTime::get);
+            new AgentGlobalQuota(agentTurnMapper, mock(AgentSiteSettingsMapper.class), redisRateLimiter),
+            agentProtectionService, nanoTime::get);
 
     @BeforeEach
     void executeTransactions() {
@@ -95,13 +100,13 @@ class AgentConversationRecoveryTest {
 
         verify(agentTurnMapper).saveTerminal(
                 missing.getRequestId(), missing.getExecutionId(), "", List.of(), AgentTurnState.FAILED,
-                "模型服务暂不可用。", null, null, 3);
+                "模型服务暂不可用。", null, null, 3, "EXECUTION_NOT_FOUND");
         verify(agentTurnMapper).saveTerminal(
                 completed.getRequestId(), completed.getExecutionId(), "回答", sources, AgentTurnState.COMPLETED,
-                null, null, null, 3);
+                null, null, null, 3, null);
         verify(agentTurnMapper).saveTerminal(
                 expired.getRequestId(), expired.getExecutionId(), "", List.of(), AgentTurnState.FAILED,
-                "原回答已无法恢复。", null, null, 3);
+                "原回答已无法恢复。", null, null, 3, "EXECUTION_TEXT_EXPIRED");
     }
 
     @Test
@@ -139,6 +144,29 @@ class AgentConversationRecoveryTest {
         verify(agentTurnMapper, never()).countOwnerQuotaSince(anyString(), any());
         verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt());
         verify(agentTurnMapper, never()).insertPending(any());
+    }
+
+    @Test
+    void staticMatchWritesCompletedWithoutInvokingRedisOrPython() {
+        String owner = "visitor:7";
+        givenOwnedConversation(1L, owner);
+        when(agentProtectionService.match("sampleword", null))
+                .thenReturn(new AgentProtectionSnapshot.Match(AgentResponseKind.BLOCKLIST, "静态拒答"));
+        when(agentTurnMapper.insertStatic(any())).thenReturn(1);
+
+        AgentTurn saved = agentConversationService.submit(1L, owner, true,
+                new SubmitRequest("request", "sampleword", null, null));
+
+        assertEquals(AgentTurnState.COMPLETED, saved.getStatus());
+        assertEquals(AgentResponseKind.BLOCKLIST, saved.getResponseKind());
+        assertEquals("静态拒答", saved.getAnswer());
+        assertEquals(ADMISSION_TIME, saved.getQuotaAt());
+        assertEquals(ADMISSION_TIME, saved.getAcceptBefore());
+        assertNull(saved.getExecutionId());
+        verify(agentConversationMapper).applyFirstTitle(1L, "站内问答");
+        verify(agentTurnMapper).countOwnerQuotaSince(owner, ADMISSION_TIME.minusHours(24));
+        verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt());
+        verify(agentAiClient, never()).submit(any(), any());
     }
 
     @Test
@@ -399,7 +427,7 @@ class AgentConversationRecoveryTest {
 
         verify(agentAiClient, times(2)).findExecution("2", Duration.ofSeconds(8));
         verify(agentTurnMapper).saveTerminal(last.getRequestId(), 13L, "", List.of(), AgentTurnState.COMPLETED,
-                null, null, null, 3);
+                null, null, null, 3, null);
         var scans = inOrder(agentTurnMapper);
         scans.verify(agentTurnMapper).unfinished(0L, 12);
         scans.verify(agentTurnMapper).unfinished(12L, 12);

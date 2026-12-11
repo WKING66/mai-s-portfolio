@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import dev.amai.portfolio.agent.entity.AgentTurn;
+import dev.amai.portfolio.agent.enums.AgentResponseKind;
 import dev.amai.portfolio.agent.enums.AgentTurnState;
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -29,6 +30,9 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
 
     int insertPending(@Param("turn") AgentTurn turn);
 
+    /** 直接保存已完成的静态轮次，同号请求仍由统一的唯一键判定。 */
+    int insertStatic(@Param("turn") AgentTurn turn);
+
     // 访客与账号使用不同锁命名空间，认领固定按访客、账号顺序取得两把锁。
     @Select("SELECT clock_timestamp() FROM pg_advisory_xact_lock("
             + "CASE WHEN starts_with(#{owner}, 'visitor:') THEN 713742601 ELSE 713742602 END, hashtext(#{owner}))")
@@ -37,7 +41,8 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
     default List<AgentTurn> quotaHistorySince(OffsetDateTime cutoff) {
         return selectList(Wrappers.lambdaQuery(AgentTurn.class)
                 .select(AgentTurn::getRequestId, AgentTurn::getQuotaAt)
-                .gt(AgentTurn::getQuotaAt, cutoff));
+                .gt(AgentTurn::getQuotaAt, cutoff)
+                .eq(AgentTurn::getResponseKind, AgentResponseKind.MODEL.getCode()));
     }
 
     long countOwnerQuotaSince(@Param("owner") String owner, @Param("cutoff") OffsetDateTime cutoff);
@@ -54,6 +59,7 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
                 .eq(AgentTurn::getConversationId, conversationId)
                 .eq(AgentTurn::isDeleted, false)
                 .eq(AgentTurn::getStatus, AgentTurnState.COMPLETED.getCode())
+                .eq(AgentTurn::getResponseKind, AgentResponseKind.MODEL.getCode())
                 .orderByDesc(AgentTurn::getId));
     }
 
@@ -82,9 +88,15 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
 
     /** 将已校验归属且仍未绑定的轮次结束为失败或中断，同时关闭待汇总用量。 */
     default int finishUnbound(String requestId, AgentTurnState state, String error) {
+        return finishUnbound(requestId, state, error, null);
+    }
+
+    /** 保存已确认未受理的轮次及其可公开失败原因。 */
+    default int finishUnbound(String requestId, AgentTurnState state, String error, String errorCode) {
         return update(Wrappers.lambdaUpdate(AgentTurn.class)
                 .set(AgentTurn::getStatus, state.getCode())
                 .set(AgentTurn::getErrorMes, error)
+                .set(AgentTurn::getErrorCode, errorCode)
                 .set(AgentTurn::getUsageStatus, 3)
                 .eq(AgentTurn::getRequestId, requestId)
                 .isNull(AgentTurn::getExecutionId)
@@ -110,7 +122,7 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
             @Param("answer") String answer, @Param("sources") List<String> sources,
             @Param("state") AgentTurnState state, @Param("errorMes") String errorMes,
             @Param("inputTokens") Long inputTokens, @Param("outputTokens") Long outputTokens,
-            @Param("usageStatus") int usageStatus);
+            @Param("usageStatus") int usageStatus, @Param("errorCode") String errorCode);
 
     /**
      * 按轮次主键从上次补偿位置继续读活动轮次。例如从 0 开始读取第一批。

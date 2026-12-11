@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import dev.amai.portfolio.agent.enums.AgentResponseKind;
 import dev.amai.portfolio.agent.enums.AgentTurnState;
 import dev.amai.portfolio.agent.mapper.AgentSourcesTypeHandler;
 import java.time.OffsetDateTime;
@@ -37,6 +38,10 @@ public class AgentTurn {
     private AgentTurnState status;
 
     private String errorMes;
+
+    private AgentResponseKind responseKind = AgentResponseKind.MODEL;
+
+    private String errorCode;
 
     private Long inputTokens;
 

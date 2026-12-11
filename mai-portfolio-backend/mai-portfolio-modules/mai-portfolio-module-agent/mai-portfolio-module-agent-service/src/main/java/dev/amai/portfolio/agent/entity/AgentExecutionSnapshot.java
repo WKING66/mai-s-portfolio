@@ -1,6 +1,7 @@
 package dev.amai.portfolio.agent.entity;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import dev.amai.portfolio.agent.enums.AgentResponseKind;
 import io.swagger.v3.oas.annotations.media.Schema;
 import java.util.List;
 
@@ -26,7 +27,11 @@ public record AgentExecutionSnapshot(
 
         @JsonInclude(JsonInclude.Include.NON_NULL)
         @Schema(description = "活动执行最近一次公开进度，执行终止后省略")
-        AgentPublicProgress publicProgress) {
+        AgentPublicProgress publicProgress,
+
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        @Schema(description = "网站保存的回复类型")
+        AgentResponseKind responseKind) {
 
     public AgentExecutionSnapshot {
         // 兼容滚动部署期间省略 sources 的执行快照。
@@ -38,7 +43,7 @@ public record AgentExecutionSnapshot(
 
     public AgentExecutionSnapshot(String requestId, String executionId, String status,
             String text, List<String> sources, ExecutionError error) {
-        this(requestId, executionId, status, text, sources, error, null, null, 3, null);
+        this(requestId, executionId, status, text, sources, error, null, null, 3, null, null);
     }
 
     public record ExecutionError(

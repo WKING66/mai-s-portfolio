@@ -87,7 +87,7 @@ const summarySteps = computed(() =>
       <span class="reply-progress-dot" />
     </span>
     <span class="reply-progress-live-text" role="status" aria-live="polite" aria-atomic="true">
-      <Transition name="reply-progress-swap" mode="out-in">
+      <Transition name="reply-progress-swap" type="transition">
         <span :key="liveStage.kind" class="reply-progress-label">{{ liveStage.label }}</span>
       </Transition>
     </span>
@@ -143,12 +143,13 @@ const summarySteps = computed(() =>
 }
 
 .reply-progress-live-text {
-  display: inline-flex;
+  display: inline-grid;
   min-width: 0;
   overflow: hidden;
 }
 
 .reply-progress-label {
+  grid-area: 1 / 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -277,19 +278,12 @@ const summarySteps = computed(() =>
 
   .reply-progress-swap-enter-active,
   .reply-progress-swap-leave-active {
-    transition:
-      opacity 140ms ease,
-      translate 140ms ease;
+    transition: opacity 120ms ease;
   }
 
-  .reply-progress-swap-enter-from {
-    opacity: 0;
-    translate: 0 3px;
-  }
-
+  .reply-progress-swap-enter-from,
   .reply-progress-swap-leave-to {
     opacity: 0;
-    translate: 0 -3px;
   }
 }
 

@@ -23,16 +23,19 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.SUBMI
 
 import dev.amai.portfolio.agent.client.AgentAiClient;
 import dev.amai.portfolio.agent.component.AgentGlobalQuota;
+import dev.amai.portfolio.agent.component.AgentProtectionSnapshot;
 import dev.amai.portfolio.agent.component.AgentQuoteText;
 import dev.amai.portfolio.agent.entity.AgentConversation;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
 import dev.amai.portfolio.agent.entity.AgentSiteSettings;
 import dev.amai.portfolio.agent.entity.AgentTurn;
 import dev.amai.portfolio.agent.entity.request.SubmitRequest;
+import dev.amai.portfolio.agent.enums.AgentResponseKind;
 import dev.amai.portfolio.agent.enums.AgentTurnState;
 import dev.amai.portfolio.agent.mapper.AgentConversationMapper;
 import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
 import dev.amai.portfolio.agent.service.AgentConversationService;
+import dev.amai.portfolio.agent.service.AgentProtectionService;
 import dev.amai.portfolio.agent.service.AgentSiteSettingsService;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
@@ -43,6 +46,8 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
@@ -65,6 +70,8 @@ public class AgentConversationServiceImpl implements AgentConversationService {
     private static final Logger LOG = LoggerFactory.getLogger(AgentConversationServiceImpl.class);
     private static final int PERSONAL_QUOTA_WINDOW_HOURS = 24;
     private static final String UNAVAILABLE = "模型服务暂不可用。";
+    private static final String EXECUTION_FAILED = "EXECUTION_FAILED";
+    private static final String MODEL_UNAVAILABLE = ApiErrorCode.MODEL_UNAVAILABLE.name();
     private static final int TITLE_LIMIT = 25;
     private static final DateTimeFormatter DEFAULT_TITLE_TIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Shanghai"));
@@ -81,6 +88,10 @@ public class AgentConversationServiceImpl implements AgentConversationService {
 
     private final AgentGlobalQuota agentGlobalQuota;
 
+    private final AgentProtectionService agentProtectionService;
+
+    private final Set<String> submissionsInFlight = ConcurrentHashMap.newKeySet();
+
     private final LongSupplier nanoTime;
 
     // 仅由 fixedDelay 调度线程更新，跨轮记住扫描位置及依赖退避。
@@ -93,26 +104,33 @@ public class AgentConversationServiceImpl implements AgentConversationService {
     @Autowired
     public AgentConversationServiceImpl(AgentConversationMapper agentConversationMapper,
             AgentTurnMapper agentTurnMapper, AgentAiClient agentAiClient, TransactionTemplate transactionTemplate,
-            AgentSiteSettingsService agentSiteSettingsService, AgentGlobalQuota agentGlobalQuota) {
+            AgentSiteSettingsService agentSiteSettingsService, AgentGlobalQuota agentGlobalQuota,
+            AgentProtectionService agentProtectionService) {
         this(agentConversationMapper, agentTurnMapper, agentAiClient, transactionTemplate, agentSiteSettingsService,
-                agentGlobalQuota, System::nanoTime);
+                agentGlobalQuota, agentProtectionService, System::nanoTime);
     }
 
     AgentConversationServiceImpl(AgentConversationMapper agentConversationMapper,
             AgentTurnMapper agentTurnMapper, AgentAiClient agentAiClient, TransactionTemplate transactionTemplate,
             AgentSiteSettingsService agentSiteSettingsService, AgentGlobalQuota agentGlobalQuota,
-            LongSupplier nanoTime) {
+            AgentProtectionService agentProtectionService, LongSupplier nanoTime) {
         this.agentConversationMapper = agentConversationMapper;
         this.agentTurnMapper = agentTurnMapper;
         this.agentAiClient = agentAiClient;
         this.transactionTemplate = transactionTemplate;
         this.agentSiteSettingsService = agentSiteSettingsService;
         this.agentGlobalQuota = agentGlobalQuota;
+        this.agentProtectionService = agentProtectionService;
         this.nanoTime = nanoTime;
     }
 
     public boolean enabled() {
         return agentSiteSettingsService.read().agentEnabled();
+    }
+
+    @Override
+    public String offlineText() {
+        return agentProtectionService.offlineText();
     }
 
     public String create(String owner, boolean anonymous) {
@@ -177,7 +195,8 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         List<TurnView> turns = recentTurns.reversed().stream()
                 .map(turn -> new TurnView(turn.getRequestId(), executionIdText(turn), turn.getQuestion(),
                         turn.getAnswer(), turn.getSources(), turn.getStatus().getApiValue(), turn.getErrorMes(),
-                        turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus()))
+                        turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus(),
+                        turn.getResponseKind(), turn.getErrorCode()))
                 .toList();
         return new ConversationDetails(id.toString(), conversation.getTitle(), conversation.getCreatedAt(), turns);
     }
@@ -201,58 +220,106 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         });
     }
 
+    @Override
     public AgentTurn submit(Long conversation, String owner, boolean anonymous, SubmitRequest input) {
         long deadline = nanoTime.getAsLong() + TimeUnit.SECONDS.toNanos(SUBMISSION_BUDGET_SECONDS);
-        String requestId = input.requestId();
-        String question = input.question();
-        String quote = input.quote() == null || input.quote().isBlank() ? null
-                : input.quote().replace("\r\n", "\n").replace('\r', '\n');
-        String storedQuestion = AgentQuoteText.forHistory(question, quote, input.source());
         AgentSiteSettings settings = agentSiteSettingsService.read();
         if (!settings.agentEnabled()) {
             throw new ApiException(ApiErrorCode.FORBIDDEN, "网站 AI 功能未开启。");
         }
-        // 1. 在个人锁下验证归属、识别重试，并检查新轮次的个人额度。
-        StoredSubmission submission = transactionTemplate.execute(transaction -> {
-            OffsetDateTime quotaAt = agentTurnMapper.lockOwner(owner);
-            requireFound(agentConversationMapper.findOwned(conversation, owner));
-            agentTurnMapper.failExpiredUnbound(conversation);
-            AgentTurn existing = agentTurnMapper.byRequestId(requestId);
-            // 回包丢失时用原请求号、原会话和原问题恢复。换问题必须用新编号，否则会串到旧答复。
-            if (existing != null) {
-                return new StoredSubmission(matching(existing, conversation, storedQuestion), false);
+        String quote = input.quote() == null || input.quote().isBlank() ? null
+                : input.quote().replace("\r\n", "\n").replace('\r', '\n');
+        var ownsSubmission = new AtomicBoolean(false);
+        try {
+            StoredSubmission submission = transactionTemplate.execute(transaction ->
+                    storeSubmission(conversation, owner, anonymous, input, quote, settings, ownsSubmission));
+            return sendStoredSubmission(submission, input, quote, deadline);
+        } finally {
+            if (ownsSubmission.get()) {
+                submissionsInFlight.remove(input.requestId());
             }
-            // 每个会话同时只生成一轮。新问题等当前轮结束再发送，避免两轮使用同一份历史。
-            if (agentTurnMapper.active(conversation)) {
-                throw new ApiException(ApiErrorCode.DATA_CONFLICT, "当前会话已有一轮正在生成。");
+        }
+    }
+
+    private StoredSubmission storeSubmission(Long conversation, String owner, boolean anonymous, SubmitRequest input,
+            String quote, AgentSiteSettings settings, AtomicBoolean ownsSubmission) {
+        OffsetDateTime quotaAt = agentTurnMapper.lockOwner(owner);
+        requireFound(agentConversationMapper.findOwned(conversation, owner));
+        agentTurnMapper.failExpiredUnbound(conversation);
+        String requestId = input.requestId();
+        String storedQuestion = AgentQuoteText.forHistory(input.question(), quote, input.source());
+        AgentTurn existing = agentTurnMapper.byRequestId(requestId);
+        if (existing != null) {
+            AgentTurn turn = matching(existing, conversation, storedQuestion);
+            if (turn.getStatus() == AgentTurnState.PENDING) {
+                reserveSubmission(requestId, ownsSubmission);
             }
-            checkPersonalQuota(owner, anonymous, settings, quotaAt);
-            // 2. 全站放行后才写正式轮次。写库失败留下的登记随 Redis 窗口自然过期。
+            return new StoredSubmission(turn, false);
+        }
+        if (agentTurnMapper.active(conversation)) {
+            throw new ApiException(ApiErrorCode.DATA_CONFLICT, "当前会话已有一轮正在生成。");
+        }
+        checkPersonalQuota(owner, anonymous, settings, quotaAt);
+        AgentProtectionSnapshot.Match match = agentProtectionService.match(input.question(), quote);
+        AgentTurn turn = newTurn(requestId, conversation, storedQuestion, quotaAt, match);
+        int inserted;
+        if (match == null) {
+            reserveSubmission(requestId, ownsSubmission);
             agentGlobalQuota.requirePermit(requestId, settings);
-            var pending = new AgentTurn(requestId, conversation, null, storedQuestion, "",
-                    AgentTurnState.PENDING, null, quotaAt.plusSeconds(ACCEPTANCE_WINDOW_SECONDS));
-            pending.setQuotaAt(quotaAt);
-            // 不同会话仍可能并发提交同一编号。发生冲突时读取胜出的行，按同一输入规则处理。
-            int inserted = agentTurnMapper.insertPending(pending);
-            if (inserted == 1) {
-                String cleaned = question.strip();
-                int characters = Math.min(cleaned.codePointCount(0, cleaned.length()), TITLE_LIMIT);
-                agentConversationMapper.applyFirstTitle(
-                        conversation, cleaned.substring(0, cleaned.offsetByCodePoints(0, characters)));
-                agentConversationMapper.touch(conversation);
-                return new StoredSubmission(pending, true);
-            }
-            AgentTurn stored = agentTurnMapper.byRequestId(requestId);
-            return new StoredSubmission(matching(stored, conversation, storedQuestion), false);
-        });
+            inserted = agentTurnMapper.insertPending(turn);
+        } else {
+            inserted = agentTurnMapper.insertStatic(turn);
+        }
+        if (inserted == 0) {
+            return new StoredSubmission(matching(
+                    agentTurnMapper.byRequestId(requestId), conversation, storedQuestion), false);
+        }
+        String title = turn.getResponseKind() == AgentResponseKind.BLOCKLIST
+                ? "站内问答" : firstTitle(input.question());
+        agentConversationMapper.applyFirstTitle(conversation, title);
+        agentConversationMapper.touch(conversation);
+        return new StoredSubmission(turn, true);
+    }
+
+    private void reserveSubmission(String requestId, AtomicBoolean ownsSubmission) {
+        // 同号首次 POST 和重试串行，以免后一次连接拒绝掩盖先前可能已送达的请求。
+        if (!submissionsInFlight.add(requestId)) {
+            throw pendingSubmission();
+        }
+        ownsSubmission.set(true);
+    }
+
+    private static AgentTurn newTurn(String requestId, Long conversation, String question, OffsetDateTime quotaAt,
+            AgentProtectionSnapshot.Match match) {
+        AgentTurn turn;
+        if (match == null) {
+            turn = new AgentTurn(requestId, conversation, null, question, "", AgentTurnState.PENDING, null,
+                    quotaAt.plusSeconds(ACCEPTANCE_WINDOW_SECONDS));
+        } else {
+            turn = new AgentTurn(requestId, conversation, null, question, match.answer(), AgentTurnState.COMPLETED,
+                    null, quotaAt);
+            turn.setResponseKind(match.kind());
+            turn.setUsageStatus(1);
+            turn.setInputTokens(0L);
+            turn.setOutputTokens(0L);
+        }
+        turn.setQuotaAt(quotaAt);
+        return turn;
+    }
+
+    private static String firstTitle(String question) {
+        String cleaned = question.strip();
+        int characters = Math.min(cleaned.codePointCount(0, cleaned.length()), TITLE_LIMIT);
+        return cleaned.substring(0, cleaned.offsetByCodePoints(0, characters));
+    }
+
+    private AgentTurn sendStoredSubmission(StoredSubmission submission, SubmitRequest input, String quote,
+            long deadline) {
         AgentTurn turn = submission.turn();
-        if (turn.getExecutionId() != null) {
+        if (turn.getExecutionId() != null || turn.getStatus().isTerminal()) {
             return turn;
         }
-        if (turn.getStatus().isTerminal()) {
-            throw new ApiException(ApiErrorCode.DATA_CONFLICT, "这次发送未受理，请重新发送。");
-        }
-        // 3. 查回原执行，或在本次发送的剩余预算和原受理窗口内尝试受理。
+        // 查回原执行，或在本次发送的剩余预算和原受理窗口内尝试受理。
         try {
             if (!submission.firstAttempt() || acceptanceExpired(turn)) {
                 PendingLookup prior = lookupPending(turn, deadline);
@@ -263,7 +330,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                     return rejectExpiredSubmission(turn);
                 }
             }
-            return attemptSubmission(turn, input, quote, deadline);
+            return attemptSubmission(turn, input, quote, deadline, submission.firstAttempt());
         } catch (AgentAiClient.AcceptanceExpired expired) {
             return rejectExpiredSubmission(turn);
         } catch (AgentAiClient.RequestConflict conflict) {
@@ -273,7 +340,8 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         }
     }
 
-    private AgentTurn attemptSubmission(AgentTurn turn, SubmitRequest input, String quote, long deadline) {
+    private AgentTurn attemptSubmission(AgentTurn turn, SubmitRequest input, String quote, long deadline,
+            boolean firstAttempt) {
         // 查证和历史读取也消耗总预算。截止后不再尝试创建执行，交由补偿继续查证。
         remainingBudget(deadline);
         List<AgentAiClient.History> history = new ArrayList<>();
@@ -294,8 +362,15 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                             history, turn.getAcceptBefore()),
                     remainingBudget(deadline));
             return attach(turn, accepted.executionId(), deadline);
+        } catch (AgentAiClient.ModelUnavailable error) {
+            return failSubmission(turn, ApiErrorCode.MODEL_UNAVAILABLE);
+        } catch (AgentAiClient.ConnectionNotEstablished error) {
+            if (firstAttempt) {
+                return failSubmission(turn, ApiErrorCode.AGENT_OFFLINE);
+            }
+            throw error;
         } catch (AgentAiClient.CapacityRejected busy) {
-            // 这次 POST 未受理，但并发的同编号请求可能已受理。先用剩余预算查回执行。
+            // 这次 POST 未受理。若旧尝试已受理，仍用剩余预算查回原执行。
             PendingLookup prior = lookupPending(turn, deadline);
             if (prior.snapshot() != null) {
                 return attach(turn, prior.snapshot().executionId(), deadline);
@@ -306,6 +381,22 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             throw new ApiException(ApiErrorCode.CAPACITY_EXHAUSTED, "模型执行队列繁忙，请稍后重试本轮。",
                     BUSY_RETRY_AFTER_SECONDS);
         }
+    }
+
+    private AgentTurn failSubmission(AgentTurn turn, ApiErrorCode code) {
+        String message = code == ApiErrorCode.AGENT_OFFLINE ? "AI 向导暂时离线。" : UNAVAILABLE;
+        boolean saved = transactionTemplate.execute(transaction -> {
+            if (agentTurnMapper.finishUnbound(turn.getRequestId(), AgentTurnState.FAILED, message, code.name()) == 0) {
+                return false;
+            }
+            agentConversationMapper.touch(turn.getConversationId());
+            return true;
+        });
+        if (saved) {
+            throw new ApiException(code, message);
+        }
+        // 取消或恢复先完成时，返回已经保存的结果。
+        return agentTurnMapper.byRequestId(turn.getRequestId());
     }
 
     private AgentTurn rejectExpiredSubmission(AgentTurn turn) {
@@ -416,7 +507,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 AgentExecutionSnapshot saved = reconcile(turn, agentAiClient.snapshot(eventJson));
                 output.accept(event, agentAiClient.json(saved));
             } else if (EVENT_SNAPSHOT.equals(event)) {
-                AgentExecutionSnapshot snapshot = agentAiClient.snapshot(eventJson);
+                AgentExecutionSnapshot snapshot = reconcile(turn, agentAiClient.snapshot(eventJson));
                 if (snapshot.text() != null && !snapshot.text().isEmpty()) {
                     bodyStarted.set(true);
                 }
@@ -511,11 +602,12 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         AgentExecutionSnapshot found = agentAiClient.findExecution(executionIdText(turn), remainingBudget(deadline));
         if (found == null) {
             // 上游明确确认执行不存在，只结束当前一轮，后续记录仍可恢复。
-            found = new AgentExecutionSnapshot(turn.getRequestId(), executionIdText(turn),
-                    AgentTurnState.FAILED.getApiValue(), "", List.of(), new AgentExecutionSnapshot.ExecutionError(
-                            EXECUTION_NOT_FOUND, UNAVAILABLE, turn.getRequestId()));
+            AgentExecutionSnapshot missing = new AgentExecutionSnapshot(turn.getRequestId(), executionIdText(turn),
+                    AgentTurnState.FAILED.getApiValue(), "", List.of(), null);
+            saveTerminal(turn, missing, AgentTurnState.FAILED, EXECUTION_NOT_FOUND);
+        } else {
+            reconcile(turn, found);
         }
-        reconcile(turn, found);
     }
 
     private PendingLookup lookupPending(AgentTurn turn, long deadline) {
@@ -568,26 +660,30 @@ public class AgentConversationServiceImpl implements AgentConversationService {
 
     private AgentExecutionSnapshot reconcile(AgentTurn turn, AgentExecutionSnapshot snapshot) {
         String code = snapshot.error() == null ? null : snapshot.error().code();
-        boolean textExpired = EXECUTION_TEXT_EXPIRED.equals(code);
         // 上游已经清理正文时，网站不能保存一条成功的空答复。
-        AgentTurnState terminal = switch (snapshot.status()) {
-            case "completed" -> textExpired ? AgentTurnState.FAILED : AgentTurnState.COMPLETED;
-            case "failed" -> AgentTurnState.FAILED;
-            case "interrupted" -> AgentTurnState.INTERRUPTED;
-            default -> null;
+        return switch (snapshot.status()) {
+            case "completed" -> EXECUTION_TEXT_EXPIRED.equals(code)
+                    ? saveTerminal(turn, snapshot, AgentTurnState.FAILED, EXECUTION_TEXT_EXPIRED)
+                    : saveTerminal(turn, snapshot, AgentTurnState.COMPLETED, null);
+            case "failed" -> saveTerminal(turn, snapshot, AgentTurnState.FAILED,
+                    MODEL_UNAVAILABLE.equals(code) ? MODEL_UNAVAILABLE : EXECUTION_FAILED);
+            case "interrupted" -> saveTerminal(turn, snapshot, AgentTurnState.INTERRUPTED, null);
+            default -> snapshot;
         };
-        if (terminal == null) {
-            return snapshot;
-        }
+    }
+
+    private AgentExecutionSnapshot saveTerminal(AgentTurn turn, AgentExecutionSnapshot snapshot,
+            AgentTurnState terminal, String errorCode) {
         return transactionTemplate.execute(transaction -> {
             // 终态与来源一起提交。若并发订阅已提交，直接读取网站保存的结果。
             int usageStatus = snapshot.usageStatus() == null || snapshot.usageStatus() == 0
                     ? 3 : snapshot.usageStatus();
-            String errorMes = code == null ? null : textExpired ? "原回答已无法恢复。" : UNAVAILABLE;
+            boolean textExpired = EXECUTION_TEXT_EXPIRED.equals(errorCode);
+            String errorMes = textExpired ? "原回答已无法恢复。" : errorCode != null ? UNAVAILABLE : null;
             List<String> sources = textExpired ? List.of() : snapshot.sources();
             if (agentTurnMapper.saveTerminal(
                     turn.getRequestId(), Long.valueOf(snapshot.executionId()), snapshot.text(), sources, terminal,
-                    errorMes, snapshot.inputTokens(), snapshot.outputTokens(), usageStatus) == 1) {
+                    errorMes, snapshot.inputTokens(), snapshot.outputTokens(), usageStatus, errorCode) == 1) {
                 agentConversationMapper.touch(turn.getConversationId());
             }
             return persisted(agentTurnMapper.byRequestId(turn.getRequestId()));
@@ -595,19 +691,18 @@ public class AgentConversationServiceImpl implements AgentConversationService {
     }
 
     private AgentExecutionSnapshot persisted(AgentTurn turn) {
-        AgentExecutionSnapshot.ExecutionError error = turn.getErrorMes() == null ? null
-                : new AgentExecutionSnapshot.ExecutionError("EXECUTION_FAILED", turn.getErrorMes(), turn.getRequestId());
+        String code = turn.getErrorCode() == null ? EXECUTION_FAILED : turn.getErrorCode();
+        AgentExecutionSnapshot.ExecutionError error = turn.getStatus() == AgentTurnState.FAILED
+                ? new AgentExecutionSnapshot.ExecutionError(code, turn.getErrorMes(), turn.getRequestId()) : null;
         return new AgentExecutionSnapshot(turn.getRequestId(), executionIdText(turn),
                 turn.getStatus().getApiValue(), turn.getAnswer(), turn.getSources(), error,
-                turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus(), null);
+                turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus(), null, turn.getResponseKind());
     }
 
     private static AgentTurn matching(AgentTurn turn, Long conversation, String question) {
-        if (turn == null || !turn.getConversationId().equals(conversation) || !turn.getQuestion().equals(question)) {
+        if (turn == null || !turn.getConversationId().equals(conversation) || !turn.getQuestion().equals(question)
+                || turn.isDeleted()) {
             throw new ApiException(ApiErrorCode.REQUEST_ID_CONFLICT, "请求编号已被使用。");
-        }
-        if (turn.isDeleted()) {
-            throw new ApiException(ApiErrorCode.NOT_FOUND, "聊天内容已清空，请重新发送。");
         }
         return turn;
     }

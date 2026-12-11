@@ -48,7 +48,12 @@ onMounted(initialize)
         <NuxtPage />
         <SiteFooter v-if="!route.meta.immersiveWorkbench && !route.path.startsWith('/admin/')" />
         <!-- AI 向导提升为全局单实例，跨公开页跳转不中断流式回复、历史与引用标题缓存。 -->
-        <SiteHomeAssistant v-if="showAssistant" :name="assistantDisplayName" />
+        <SiteHomeAssistant
+          v-if="showAssistant"
+          :name="assistantDisplayName"
+          :github-url="portfolioStore.profile?.data?.githubUrl"
+          :email="portfolioStore.profile?.data?.email"
+        />
       </div>
     </UTheme>
   </UApp>

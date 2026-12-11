@@ -15,6 +15,7 @@ import jakarta.annotation.PreDestroy;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.ConnectException;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -26,6 +27,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
@@ -51,6 +53,7 @@ import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.util.DefaultUriBuilderFactory;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
@@ -61,6 +64,7 @@ import tools.jackson.databind.json.JsonMapper;
  */
 @Component
 public class AgentAiClient implements AutoCloseable {
+    private static final String MODEL_UNAVAILABLE = "MODEL_UNAVAILABLE";
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(2);
     private static final Duration EXECUTION_READ_TIMEOUT = Duration.ofSeconds(8);
     private static final Duration SSE_IDLE_TIMEOUT = Duration.ofSeconds(30);
@@ -198,8 +202,28 @@ public class AgentAiClient implements AutoCloseable {
                 throw new CapacityRejected(error);
             }
             throw error;
+        } catch (HttpServerErrorException error) {
+            if (error.getStatusCode().value() == 503
+                    && MODEL_UNAVAILABLE.equals(rejectionCode(error, submission.requestId()))) {
+                throw new ModelUnavailable(error);
+            }
+            throw error;
         } catch (JacksonException error) {
             throw new RestClientException("Cannot encode AI execution submission", error);
+        }
+    }
+
+    /** 上游在同一次 HTTP 请求中确认没有可用模型。 */
+    public static final class ModelUnavailable extends RestClientException {
+        public ModelUnavailable(Throwable cause) {
+            super("AI models unavailable", cause);
+        }
+    }
+
+    /** 本次请求尚未建立到上游的连接，未能交付请求。 */
+    public static final class ConnectionNotEstablished extends RestClientException {
+        public ConnectionNotEstablished(Throwable cause) {
+            super("AI connection was not established", cause);
         }
     }
 
@@ -265,7 +289,7 @@ public class AgentAiClient implements AutoCloseable {
         }
     }
 
-    private String rejectionCode(HttpClientErrorException error, String requestId) {
+    private String rejectionCode(RestClientResponseException error, String requestId) {
         try {
             AgentExecutionSnapshot.ExecutionError rejection = jsonMapper.readValue(
                     error.getResponseBodyAsByteArray(), AgentExecutionSnapshot.ExecutionError.class);
@@ -331,6 +355,8 @@ public class AgentAiClient implements AutoCloseable {
                 }
                 return value;
             });
+        } catch (ConnectException | ConnectTimeoutException error) {
+            throw new ConnectionNotEstablished(error);
         } catch (IOException | JacksonException error) {
             throw new RestClientException("AI execution control request failed", error);
         } finally {

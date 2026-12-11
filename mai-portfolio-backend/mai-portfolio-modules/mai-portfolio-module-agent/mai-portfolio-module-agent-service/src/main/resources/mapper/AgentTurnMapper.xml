@@ -8,7 +8,7 @@
     <select id="byExecution" resultMap="turnWithSources">
         SELECT turn.id, turn.request_id, turn.conversation_id, turn.execution_id, turn.question,
                turn.answer, turn.sources, turn.status, turn.error_mes, turn.accept_before,
-               turn.input_tokens, turn.output_tokens, turn.usage_status
+               turn.input_tokens, turn.output_tokens, turn.usage_status, turn.response_kind, turn.error_code
         FROM agent_turn turn
         JOIN agent_conversation conversation ON conversation.id = turn.conversation_id
         WHERE turn.execution_id = #{id} AND conversation.owner_key = #{owner}
@@ -26,6 +26,13 @@
                 #{turn.answer}, #{turn.status.code}, #{turn.acceptBefore}, #{turn.quotaAt})
         ON CONFLICT (request_id) DO NOTHING
     </insert>
+    <insert id="insertStatic">
+        INSERT INTO agent_turn (request_id, conversation_id, question, answer, status, response_kind,
+                                quota_at, accept_before, usage_status, input_tokens, output_tokens)
+        VALUES (#{turn.requestId}, #{turn.conversationId}, #{turn.question}, #{turn.answer},
+                #{turn.status.code}, #{turn.responseKind.code}, #{turn.quotaAt}, #{turn.acceptBefore}, 1, 0, 0)
+        ON CONFLICT (request_id) DO NOTHING
+    </insert>
     <update id="failExpiredUnbound">
         UPDATE agent_turn
         SET status = 4, error_mes = '这次发送未受理，请重新发送。', usage_status = 3
@@ -38,6 +45,7 @@
             sources = #{sources,jdbcType=ARRAY,typeHandler=dev.amai.portfolio.agent.mapper.AgentSourcesTypeHandler},
             status = #{state.code},
             error_mes = #{errorMes},
+            error_code = #{errorCode},
             input_tokens = #{inputTokens},
             output_tokens = #{outputTokens},
             usage_status = #{usageStatus}

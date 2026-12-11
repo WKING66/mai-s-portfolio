@@ -4,7 +4,40 @@ import type { AssistantQuoteSource } from '../utils/site/assistantQuestion'
 
 const base = '/api/agent/v1'
 
+export const AGENT_HTTP_STATUS = {
+  BAD_REQUEST: 400,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  UNPROCESSABLE_ENTITY: 422,
+  TOO_MANY_REQUESTS: 429,
+  SERVICE_UNAVAILABLE: 503,
+} as const
+
+export const AGENT_ERROR_CODE = {
+  AGENT_OFFLINE: 'AGENT_OFFLINE',
+  MODEL_UNAVAILABLE: 'MODEL_UNAVAILABLE',
+  AGENT_UNAVAILABLE: 'AGENT_UNAVAILABLE',
+  CAPACITY_EXHAUSTED: 'CAPACITY_EXHAUSTED',
+  CHAT_STREAM_BUSY: 'CHAT_STREAM_BUSY',
+} as const
+
+const DEFINITE_REJECTION_HTTP_STATUSES: readonly number[] = [
+  AGENT_HTTP_STATUS.BAD_REQUEST,
+  AGENT_HTTP_STATUS.FORBIDDEN,
+  AGENT_HTTP_STATUS.NOT_FOUND,
+  AGENT_HTTP_STATUS.CONFLICT,
+  AGENT_HTTP_STATUS.UNPROCESSABLE_ENTITY,
+  AGENT_HTTP_STATUS.TOO_MANY_REQUESTS,
+]
+
 export type TurnStatus = 'pending' | 'accepted' | 'running' | 'completed' | 'failed' | 'interrupted'
+
+export type ResponseKind = 'MODEL' | 'BLOCKLIST' | 'FAQ'
+
+export function isOfflineFallbackCode(code: string | null | undefined): boolean {
+  return code === AGENT_ERROR_CODE.AGENT_OFFLINE || code === AGENT_ERROR_CODE.MODEL_UNAVAILABLE
+}
 
 export type ChatProgressKind = 'queued' | 'thinking' | 'tool'
 
@@ -41,6 +74,8 @@ export interface ChatSnapshot {
   text: string
   sources?: string[]
   errorMes?: string | null
+  errorCode?: string | null
+  responseKind?: ResponseKind
   publicProgress?: ChatPublicProgress
 }
 
@@ -138,10 +173,11 @@ function readSnapshotErrorMessage(raw: {
 }
 
 function normalizeSnapshot<T extends ChatSnapshot>(
-  snapshot: T & { error?: { message?: unknown } | null; publicProgress?: unknown },
+  snapshot: T & { error?: { code?: unknown; message?: unknown } | null; publicProgress?: unknown },
 ): T {
-  const { publicProgress: rawPublicProgress, ...rest } = snapshot
+  const { error, errorCode: rawErrorCode, publicProgress: rawPublicProgress, ...rest } = snapshot
   const errorMes = readSnapshotErrorMessage(snapshot)
+  const errorCode = typeof error?.code === 'string' ? error.code : rawErrorCode
   const publicProgress = isActiveTurnStatus(snapshot.status)
     ? normalizePublicProgress(rawPublicProgress)
     : undefined
@@ -149,6 +185,7 @@ function normalizeSnapshot<T extends ChatSnapshot>(
     ...rest,
     sources: normalizeCitationSources(snapshot.sources),
     ...(errorMes !== undefined ? { errorMes } : {}),
+    ...(typeof errorCode === 'string' || errorCode === null ? { errorCode } : {}),
     ...(publicProgress ? { publicProgress } : {}),
   } as T
 }
@@ -163,12 +200,33 @@ export class AgentChatError extends Error {
     super(message)
   }
 
+  get errorCode() {
+    return this.code
+  }
+
   get retryableBusy() {
     return (
-      this.status === 429 &&
-      (this.code === 'CHAT_STREAM_BUSY' || this.code === 'CAPACITY_EXHAUSTED')
+      this.status === AGENT_HTTP_STATUS.TOO_MANY_REQUESTS &&
+      (this.code === AGENT_ERROR_CODE.CHAT_STREAM_BUSY ||
+        this.code === AGENT_ERROR_CODE.CAPACITY_EXHAUSTED)
     )
   }
+}
+
+export function isDefiniteAgentRejection(failure: unknown): failure is AgentChatError {
+  return (
+    failure instanceof AgentChatError &&
+    (DEFINITE_REJECTION_HTTP_STATUSES.includes(failure.status) ||
+      (failure.status === AGENT_HTTP_STATUS.SERVICE_UNAVAILABLE &&
+        isOfflineFallbackCode(failure.code)))
+  )
+}
+
+export function isAgentConversationUnavailable(failure: unknown): failure is AgentChatError {
+  return (
+    failure instanceof AgentChatError &&
+    (failure.status === AGENT_HTTP_STATUS.FORBIDDEN || failure.status === AGENT_HTTP_STATUS.NOT_FOUND)
+  )
 }
 
 export function createAgentChatApi(csrfToken: () => string) {
@@ -273,7 +331,7 @@ export function createAgentChatApi(csrfToken: () => string) {
   }
 
   return {
-    status: () => json<{ enabled: boolean }>('/status'),
+    status: () => json<{ enabled: boolean; offlineText?: string }>('/status'),
     claim: () => json<{ conversationId: string | null }>('/conversations/claim', 'POST', {}),
     create: (signal?: AbortSignal) =>
       json<{ conversationId: string }>('/conversations', 'POST', {}, signal),
