@@ -45,6 +45,12 @@ from app.workflow.chat_graph import (
 from app.workflow.portfolio_mcp import PortfolioToolResult
 
 
+def test_default_scope_policy_covers_code_writing_boundary() -> None:
+    assert len(DEFAULT_SCOPE_POLICY) == 453
+    assert "导读尺度" in DEFAULT_SCOPE_POLICY
+    assert "不得顺着写代码" in DEFAULT_SCOPE_POLICY
+
+
 @pytest.mark.parametrize("persona", [
     "表达自然、热情、接地气，可以适度幽默。",
     "轻松一点，适当地玩梗。",
