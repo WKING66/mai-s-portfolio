@@ -39,7 +39,7 @@ function removeId<T>(list: T[], id: T): T[] {
 
 /**
  * 协调数字人保护规则后台配置：系统模板正文编辑、拦截词与静态 FAQ 的加载、筛选、
- * 增删改与行内启停（含失败自动回滚与 404/409/422/503 错误语义处理）。
+ * 增删改与行内启停（含同行写入互斥、防旧刷新覆盖新写入与失败自动回滚）。
  */
 export function useAgentProtectionAdmin() {
   const api = useAgentProtectionApi()
@@ -52,6 +52,8 @@ export function useAgentProtectionAdmin() {
   const loadError = ref('')
   const loadErrorKind = ref<ProtectionErrorKind | null>(null)
   const saving = ref(false)
+  const savingBlockIds = ref<number[]>([])
+  const savingTemplateIds = ref<number[]>([])
   const togglingBlockIds = ref<number[]>([])
   const togglingFaqIds = ref<number[]>([])
   const deletingKeys = ref<string[]>([])
@@ -83,6 +85,7 @@ export function useAgentProtectionAdmin() {
     }),
   )
 
+  /** 与后端容量口径一致：未软删除拦截词 + FAQ 触发词合计（含停用项）。 */
   const totalRuleCount = computed(
     () => blocks.value.length + faqs.value.reduce((total, faq) => total + faq.aliases.length, 0),
   )
@@ -101,6 +104,28 @@ export function useAgentProtectionAdmin() {
       togglingFaqIds.value.length > 0 ||
       deletingKeys.value.length > 0,
   )
+
+  function isBlockBusy(id: number): boolean {
+    return (
+      togglingBlockIds.value.includes(id) ||
+      savingBlockIds.value.includes(id) ||
+      deletingKeys.value.includes(`block-${id}`)
+    )
+  }
+
+  function isFaqBusy(id: number): boolean {
+    return (
+      togglingFaqIds.value.includes(id) ||
+      savingTemplateIds.value.includes(id) ||
+      deletingKeys.value.includes(`faq-${id}`)
+    )
+  }
+
+  /** 任意写操作开始与完成时推进刷新序号，丢弃之前发出但晚到的 loadAll 响应，避免旧数据覆盖新写入。 */
+  function invalidatePendingLoad() {
+    loadSequence += 1
+    loading.value = false
+  }
 
   function replaceTemplate(updated: ProtectionTemplateView) {
     const index = templates.value.findIndex((item) => item.id === updated.id)
@@ -152,43 +177,85 @@ export function useAgentProtectionAdmin() {
     }
   }
 
+  function handleMutationError(failure: unknown, fallback: string): ProtectionActionResult<never> {
+    const errorKind = classifyProtectionError(failure)
+    const message = resolveProtectionErrorMessage(failure, fallback)
+    if (isProtectionNotFoundError(failure)) {
+      void loadAll()
+    }
+    return { ok: false, message, errorKind }
+  }
+
+  async function withSavingBlock<T>(editingId: number | undefined, work: () => Promise<T>) {
+    invalidatePendingLoad()
+    saving.value = true
+    if (editingId !== undefined) {
+      savingBlockIds.value = addId(savingBlockIds.value, editingId)
+    }
+    try {
+      return await work()
+    } finally {
+      if (editingId !== undefined) {
+        savingBlockIds.value = removeId(savingBlockIds.value, editingId)
+      }
+      saving.value = false
+    }
+  }
+
+  async function withSavingTemplate<T>(editingId: number | undefined, work: () => Promise<T>) {
+    invalidatePendingLoad()
+    saving.value = true
+    if (editingId !== undefined) {
+      savingTemplateIds.value = addId(savingTemplateIds.value, editingId)
+    }
+    try {
+      return await work()
+    } finally {
+      if (editingId !== undefined) {
+        savingTemplateIds.value = removeId(savingTemplateIds.value, editingId)
+      }
+      saving.value = false
+    }
+  }
+
   async function saveSystemTemplate(
     template: ProtectionTemplateView,
     answer: string,
   ): Promise<ProtectionActionResult<ProtectionTemplateView>> {
+    if (isFaqBusy(template.id)) {
+      return { ok: false, message: '该模板正在处理中，请稍候。', errorKind: 'unknown' }
+    }
     const answerError = validateSystemTemplateAnswer(answer)
     if (answerError) {
       return { ok: false, message: answerError, errorKind: 'validation' }
     }
-    saving.value = true
-    try {
-      // 系统模板只允许修改 answer，PUT 须原样保留 kind、templateKey、enabled 与空 aliases。
-      const updated = await api.updateTemplate(template.id, {
-        kind: PROTECTION_TEMPLATE_KIND.SYSTEM_TEMPLATE,
-        templateKey: template.templateKey,
-        answer,
-        enabled: true,
-        aliases: [],
-      })
-      replaceTemplate(updated)
-      feedback.success('已更新系统文案。')
-      return { ok: true, data: updated }
-    } catch (failure) {
-      const errorKind = classifyProtectionError(failure)
-      const message = resolveProtectionErrorMessage(failure, '保存系统文案失败。')
-      if (isProtectionNotFoundError(failure)) {
-        void loadAll()
+    return withSavingTemplate(template.id, async () => {
+      try {
+        // 系统模板只允许修改 answer，PUT 须原样保留 kind、templateKey、enabled 与空 aliases。
+        const updated = await api.updateTemplate(template.id, {
+          kind: PROTECTION_TEMPLATE_KIND.SYSTEM_TEMPLATE,
+          templateKey: template.templateKey,
+          answer,
+          enabled: true,
+          aliases: [],
+        })
+        invalidatePendingLoad()
+        replaceTemplate(updated)
+        feedback.success('已更新系统文案。')
+        return { ok: true, data: updated }
+      } catch (failure) {
+        return handleMutationError(failure, '保存系统文案失败。')
       }
-      return { ok: false, message, errorKind }
-    } finally {
-      saving.value = false
-    }
+    })
   }
 
   async function saveBlock(
     input: ProtectionBlockInput,
     editingId?: number,
   ): Promise<ProtectionActionResult<ProtectionBlockView>> {
+    if (editingId !== undefined && isBlockBusy(editingId)) {
+      return { ok: false, message: '该拦截词正在处理中，请稍候。', errorKind: 'unknown' }
+    }
     const validation = validateBlockForm(input)
     if (!validation.valid) {
       return {
@@ -197,38 +264,35 @@ export function useAgentProtectionAdmin() {
         errorKind: 'validation',
       }
     }
+    // 保留原始输入提交给后端，由后端统一执行一次归一化，避免二次 NFKC 改变组合字符。
     const payload: ProtectionBlockInput = {
       mode: input.mode,
-      phrase: validation.normalizedPhrase,
+      phrase: input.phrase,
       priority: input.priority,
       enabled: input.enabled,
     }
-    saving.value = true
-    try {
-      const saved =
-        editingId === undefined
-          ? await api.createBlock(payload)
-          : await api.updateBlock(editingId, payload)
-      replaceBlock(saved)
-      feedback.success(editingId === undefined ? '已新增拦截词。' : '已更新拦截词。')
-      return { ok: true, data: saved }
-    } catch (failure) {
-      const errorKind = classifyProtectionError(failure)
-      const message = resolveProtectionErrorMessage(failure, '保存拦截词失败。')
-      if (isProtectionNotFoundError(failure)) {
-        void loadAll()
+    return withSavingBlock(editingId, async () => {
+      try {
+        const saved =
+          editingId === undefined
+            ? await api.createBlock(payload)
+            : await api.updateBlock(editingId, payload)
+        invalidatePendingLoad()
+        replaceBlock(saved)
+        feedback.success(editingId === undefined ? '已新增拦截词。' : '已更新拦截词。')
+        return { ok: true, data: saved }
+      } catch (failure) {
+        return handleMutationError(failure, '保存拦截词失败。')
       }
-      return { ok: false, message, errorKind }
-    } finally {
-      saving.value = false
-    }
+    })
   }
 
   async function toggleBlock(block: ProtectionBlockView, nextEnabled: boolean): Promise<boolean> {
-    if (block.enabled === nextEnabled || togglingBlockIds.value.includes(block.id)) {
+    if (block.enabled === nextEnabled || isBlockBusy(block.id)) {
       return false
     }
     const previous = block.enabled
+    invalidatePendingLoad()
     togglingBlockIds.value = addId(togglingBlockIds.value, block.id)
     replaceBlock({ ...block, enabled: nextEnabled })
     try {
@@ -238,6 +302,7 @@ export function useAgentProtectionAdmin() {
         priority: block.priority,
         enabled: nextEnabled,
       })
+      invalidatePendingLoad()
       replaceBlock(updated)
       feedback.success(nextEnabled ? '已启用拦截词。' : '已停用拦截词。')
       return true
@@ -255,13 +320,15 @@ export function useAgentProtectionAdmin() {
   }
 
   async function removeBlock(block: ProtectionBlockView): Promise<ProtectionActionResult> {
-    const deleteKey = `block-${block.id}`
-    if (deletingKeys.value.includes(deleteKey)) {
-      return { ok: false, message: '删除处理中。', errorKind: 'unknown' }
+    if (isBlockBusy(block.id)) {
+      return { ok: false, message: '该拦截词正在处理中，请稍候。', errorKind: 'unknown' }
     }
+    const deleteKey = `block-${block.id}`
+    invalidatePendingLoad()
     deletingKeys.value = addId(deletingKeys.value, deleteKey)
     try {
       await api.deleteBlock(block.id)
+      invalidatePendingLoad()
       blocks.value = blocks.value.filter((item) => item.id !== block.id)
       feedback.success('已删除拦截词。')
       return { ok: true, data: undefined }
@@ -282,6 +349,9 @@ export function useAgentProtectionAdmin() {
     input: ProtectionTemplateInput,
     editingId?: number,
   ): Promise<ProtectionActionResult<ProtectionTemplateView>> {
+    if (editingId !== undefined && isFaqBusy(editingId)) {
+      return { ok: false, message: '该 FAQ 正在处理中，请稍候。', errorKind: 'unknown' }
+    }
     const validation = validateFaqForm(input)
     if (!validation.valid) {
       return {
@@ -290,36 +360,32 @@ export function useAgentProtectionAdmin() {
         errorKind: 'validation',
       }
     }
+    // 别名保留原始输入提交给后端，由后端统一执行一次归一化。
     const payload: ProtectionTemplateInput = {
       kind: PROTECTION_TEMPLATE_KIND.FAQ,
       templateKey: validation.key,
       answer: input.answer,
       enabled: input.enabled,
-      aliases: validation.normalizedAliases,
+      aliases: input.aliases.map((alias) => ({ phrase: alias.phrase, enabled: alias.enabled })),
     }
-    saving.value = true
-    try {
-      const saved =
-        editingId === undefined
-          ? await api.createTemplate(payload)
-          : await api.updateTemplate(editingId, payload)
-      replaceTemplate(saved)
-      feedback.success(editingId === undefined ? '已新增 FAQ。' : '已更新 FAQ。')
-      return { ok: true, data: saved }
-    } catch (failure) {
-      const errorKind = classifyProtectionError(failure)
-      const message = resolveProtectionErrorMessage(failure, '保存 FAQ 失败。')
-      if (isProtectionNotFoundError(failure)) {
-        void loadAll()
+    return withSavingTemplate(editingId, async () => {
+      try {
+        const saved =
+          editingId === undefined
+            ? await api.createTemplate(payload)
+            : await api.updateTemplate(editingId, payload)
+        invalidatePendingLoad()
+        replaceTemplate(saved)
+        feedback.success(editingId === undefined ? '已新增 FAQ。' : '已更新 FAQ。')
+        return { ok: true, data: saved }
+      } catch (failure) {
+        return handleMutationError(failure, '保存 FAQ 失败。')
       }
-      return { ok: false, message, errorKind }
-    } finally {
-      saving.value = false
-    }
+    })
   }
 
   async function toggleFaq(faq: ProtectionTemplateView, nextEnabled: boolean): Promise<boolean> {
-    if (faq.enabled === nextEnabled || togglingFaqIds.value.includes(faq.id)) {
+    if (faq.enabled === nextEnabled || isFaqBusy(faq.id)) {
       return false
     }
     if (nextEnabled && !hasEnabledAlias(faq)) {
@@ -327,6 +393,7 @@ export function useAgentProtectionAdmin() {
       return false
     }
     const previous = faq.enabled
+    invalidatePendingLoad()
     togglingFaqIds.value = addId(togglingFaqIds.value, faq.id)
     replaceTemplate({ ...faq, enabled: nextEnabled })
     try {
@@ -337,6 +404,7 @@ export function useAgentProtectionAdmin() {
         enabled: nextEnabled,
         aliases: faq.aliases,
       })
+      invalidatePendingLoad()
       replaceTemplate(updated)
       feedback.success(nextEnabled ? '已启用 FAQ。' : '已停用 FAQ。')
       return true
@@ -359,13 +427,15 @@ export function useAgentProtectionAdmin() {
       feedback.error(message)
       return { ok: false, message, errorKind: 'conflict' }
     }
-    const deleteKey = `faq-${faq.id}`
-    if (deletingKeys.value.includes(deleteKey)) {
-      return { ok: false, message: '删除处理中。', errorKind: 'unknown' }
+    if (isFaqBusy(faq.id)) {
+      return { ok: false, message: '该 FAQ 正在处理中，请稍候。', errorKind: 'unknown' }
     }
+    const deleteKey = `faq-${faq.id}`
+    invalidatePendingLoad()
     deletingKeys.value = addId(deletingKeys.value, deleteKey)
     try {
       await api.deleteTemplate(faq.id)
+      invalidatePendingLoad()
       templates.value = templates.value.filter((item) => item.id !== faq.id)
       feedback.success('已删除 FAQ。')
       return { ok: true, data: undefined }
@@ -415,6 +485,8 @@ export function useAgentProtectionAdmin() {
     statusFilter,
     blockModeFilter,
     hasActiveFilters,
+    isBlockBusy,
+    isFaqBusy,
     loadAll,
     saveSystemTemplate,
     saveBlock,

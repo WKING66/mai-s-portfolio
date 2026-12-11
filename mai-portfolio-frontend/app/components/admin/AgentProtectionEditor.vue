@@ -80,7 +80,8 @@ const sectionItems = computed<TabsItem[]>(() => [
     value: 'blocks',
     icon: 'i-lucide-ban',
     badge: {
-      label: `${admin.blocks.value.length} / ${PROTECTION_LIMITS.MAX_RULES}`,
+      // 规则总容量按后端口径统计（拦截词 + FAQ 触发词，含停用项，上限 512）。
+      label: `${admin.totalRuleCount.value} / ${PROTECTION_LIMITS.MAX_RULES}`,
       color: 'neutral',
       variant: 'subtle',
       size: 'sm',
@@ -199,13 +200,33 @@ function openCreateModal() {
 }
 
 function openEditBlock(block: ProtectionBlockView) {
+  if (admin.isBlockBusy(block.id)) {
+    return
+  }
   editingBlock.value = block
   blockModalOpen.value = true
 }
 
 function openEditFaq(faq: ProtectionTemplateView) {
+  if (admin.isFaqBusy(faq.id)) {
+    return
+  }
   editingFaq.value = faq
   faqModalOpen.value = true
+}
+
+function requestDeleteBlock(block: ProtectionBlockView) {
+  if (admin.isBlockBusy(block.id)) {
+    return
+  }
+  deleteTarget.value = { kind: 'block', item: block }
+}
+
+function requestDeleteFaq(faq: ProtectionTemplateView) {
+  if (admin.isFaqBusy(faq.id)) {
+    return
+  }
+  deleteTarget.value = { kind: 'faq', item: faq }
 }
 
 function iconTileClass(tone: 'primary' | 'warning' | 'neutral'): string {
@@ -305,6 +326,7 @@ onBeforeUnmount(() => {
                   color="neutral"
                   variant="ghost"
                   size="xs"
+                  :disabled="admin.isFaqBusy(template.id)"
                   :aria-label="`编辑${getSystemTemplateMeta(template.templateKey).label}`"
                   @click="editingSystem = template"
                 />
@@ -444,7 +466,7 @@ onBeforeUnmount(() => {
               <USwitch
                 :model-value="row.original.enabled"
                 :loading="isTogglingBlock(row.original.id)"
-                :disabled="isTogglingBlock(row.original.id)"
+                :disabled="admin.isBlockBusy(row.original.id)"
                 :aria-label="`切换拦截词 ${row.original.phrase} 启用状态`"
                 @update:model-value="void admin.toggleBlock(row.original, $event)"
               />
@@ -457,6 +479,7 @@ onBeforeUnmount(() => {
                   color="neutral"
                   variant="ghost"
                   size="xs"
+                  :disabled="admin.isBlockBusy(row.original.id)"
                   :aria-label="`编辑拦截词 ${row.original.phrase}`"
                   @click="openEditBlock(row.original)"
                 />
@@ -465,8 +488,9 @@ onBeforeUnmount(() => {
                   color="error"
                   variant="ghost"
                   size="xs"
+                  :disabled="admin.isBlockBusy(row.original.id)"
                   :aria-label="`删除拦截词 ${row.original.phrase}`"
-                  @click="deleteTarget = { kind: 'block', item: row.original }"
+                  @click="requestDeleteBlock(row.original)"
                 />
               </div>
             </template>
@@ -556,7 +580,7 @@ onBeforeUnmount(() => {
                 :model-value="row.original.enabled"
                 :loading="isTogglingFaq(row.original.id)"
                 :disabled="
-                  isTogglingFaq(row.original.id) ||
+                  admin.isFaqBusy(row.original.id) ||
                   (!row.original.enabled && !hasEnabledAlias(row.original))
                 "
                 :title="
@@ -576,6 +600,7 @@ onBeforeUnmount(() => {
                   color="neutral"
                   variant="ghost"
                   size="xs"
+                  :disabled="admin.isFaqBusy(row.original.id)"
                   :aria-label="`编辑 FAQ ${row.original.templateKey}`"
                   @click="openEditFaq(row.original)"
                 />
@@ -584,8 +609,9 @@ onBeforeUnmount(() => {
                   color="error"
                   variant="ghost"
                   size="xs"
+                  :disabled="admin.isFaqBusy(row.original.id)"
                   :aria-label="`删除 FAQ ${row.original.templateKey}`"
-                  @click="deleteTarget = { kind: 'faq', item: row.original }"
+                  @click="requestDeleteFaq(row.original)"
                 />
               </div>
             </template>

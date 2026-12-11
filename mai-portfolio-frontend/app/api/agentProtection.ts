@@ -62,6 +62,14 @@ export interface ProtectionTemplateView {
   aliases: ProtectionAlias[]
 }
 
+/**
+ * 创建 FAQ 或更新模板的写请求体。
+ *
+ * - 系统模板（`SYSTEM_TEMPLATE`）仅允许修改 `answer`，PUT 时须原样保留 `kind`、`templateKey`、
+ *   `enabled: true` 与空 `aliases`；
+ * - 静态 FAQ 的 `aliases` 采用全量替换语义，请求中省略的旧别名会被后端软删除；
+ * - 别名 `phrase` 由前端保留原始输入提交，交由后端统一执行一次归一化与落库校验。
+ */
 export interface ProtectionTemplateInput {
   kind?: ProtectionTemplateKind
   templateKey: string

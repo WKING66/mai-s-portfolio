@@ -9,13 +9,21 @@ import {
 import type { ProtectionActionResult } from '../../composables/useAgentProtectionAdmin'
 import {
   countCodePoints,
+  normalizeProtectionPhrase,
+  validateFaqAliases,
   validateFaqAnswer,
   validateFaqForm,
   validateFaqTemplateKey,
   validateSingleAlias,
 } from '../../utils/agent/protectionRules'
 
-const props = defineProps<{
+/**
+ * 静态 FAQ 新建/编辑弹窗契约：
+ * - `open` 为受控显隐状态；有未保存修改或提交中时禁用遮罩/Esc 静默关闭；
+ * - `onSubmit` 接收完整触发词原始输入集合并返回 `ProtectionActionResult`，失败保留输入，编辑 404 时标记目标失效；
+ * - 组件通过 `defineExpose({ dirty })` 向父级表单离开守卫上报脏状态。
+ */
+export interface AgentProtectionFaqModalProps {
   open: boolean
   faq: ProtectionTemplateView | null
   saving: boolean
@@ -23,7 +31,9 @@ const props = defineProps<{
     input: ProtectionTemplateInput,
     editingId?: number,
   ) => Promise<ProtectionActionResult<ProtectionTemplateView>>
-}>()
+}
+
+const props = defineProps<AgentProtectionFaqModalProps>()
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
@@ -35,12 +45,25 @@ const enabled = ref(true)
 const aliases = ref<ProtectionAlias[]>([])
 const aliasDraft = ref('')
 const aliasDraftError = ref('')
+const initialSnapshot = ref('')
 
 const keyTouched = ref(false)
 const answerTouched = ref(false)
 const submitted = ref(false)
 const submitError = ref('')
+const targetMissing = ref(false)
 
+function serializeDraft(): string {
+  return JSON.stringify({
+    templateKey: templateKey.value,
+    answer: answer.value,
+    enabled: enabled.value,
+    aliases: aliases.value,
+    aliasDraft: aliasDraft.value,
+  })
+}
+
+const isEditing = computed(() => Boolean(props.faq))
 const answerLength = computed(() => countCodePoints(answer.value))
 const answerOverLimit = computed(() => answerLength.value > PROTECTION_LIMITS.MAX_FAQ_ANSWER_LENGTH)
 
@@ -65,42 +88,10 @@ const aliasFieldError = computed(() => {
   if (!submitted.value) {
     return ''
   }
-  return validateFaqForm({
-    templateKey: templateKey.value,
-    answer: answer.value,
-    enabled: enabled.value,
-    aliases: aliases.value,
-  }).aliasError
+  return validateFaqAliases(aliases.value, enabled.value)
 })
 
-const dirty = computed(() => {
-  if (!props.open) {
-    return false
-  }
-  if (!props.faq) {
-    return (
-      templateKey.value.length > 0 ||
-      answer.value.length > 0 ||
-      aliases.value.length > 0 ||
-      aliasDraft.value.length > 0 ||
-      !enabled.value
-    )
-  }
-  if (
-    templateKey.value !== props.faq.templateKey ||
-    answer.value !== props.faq.answer ||
-    enabled.value !== props.faq.enabled ||
-    aliasDraft.value.length > 0 ||
-    aliases.value.length !== props.faq.aliases.length
-  ) {
-    return true
-  }
-  return aliases.value.some(
-    (alias, index) =>
-      alias.phrase !== props.faq?.aliases[index]?.phrase ||
-      alias.enabled !== props.faq?.aliases[index]?.enabled,
-  )
-})
+const dirty = computed(() => props.open && serializeDraft() !== initialSnapshot.value)
 
 watch(
   () => [props.open, props.faq] as const,
@@ -114,31 +105,40 @@ watch(
     aliases.value = current ? current.aliases.map((item) => ({ ...item })) : []
     aliasDraft.value = ''
     aliasDraftError.value = ''
+    initialSnapshot.value = serializeDraft()
     keyTouched.value = false
     answerTouched.value = false
     submitted.value = false
     submitError.value = ''
+    targetMissing.value = false
   },
   { immediate: true },
 )
 
-function addAlias() {
+function aliasDisplayLabel(rawPhrase: string): string {
+  return normalizeProtectionPhrase(rawPhrase) || rawPhrase
+}
+
+function addAlias(): boolean {
   if (props.saving) {
-    return
+    return false
   }
   const validation = validateSingleAlias(aliasDraft.value, aliases.value)
   if (validation.error) {
     aliasDraftError.value = validation.error
-    return
+    return false
   }
-  aliases.value = [...aliases.value, { phrase: validation.normalized, enabled: true }]
+  // 保留原始短语提交给后端执行单次归一化，避免二次 NFKC 改变组合字符。
+  aliases.value = [...aliases.value, { phrase: aliasDraft.value, enabled: true }]
   aliasDraft.value = ''
   aliasDraftError.value = ''
   submitError.value = ''
+  return true
 }
 
 function handleAliasKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Enter') {
+  // 中文等输入法组合选词态（IME）按下 Enter 必须放行，不能截断选词。
+  if (event.isComposing || event.keyCode === 229 || event.key !== 'Enter') {
     return
   }
   event.preventDefault()
@@ -167,8 +167,25 @@ function removeAlias(index: number) {
   aliasDraftError.value = ''
 }
 
+const canSave = computed(
+  () => !props.saving && !targetMissing.value && (!isEditing.value || dirty.value),
+)
+
+function applySubmitResult(result: ProtectionActionResult<ProtectionTemplateView>) {
+  if (result.ok) {
+    emit('update:open', false)
+    return
+  }
+  if (result.errorKind === 'not_found') {
+    targetMissing.value = true
+    submitError.value = `${result.message} 列表已刷新，请关闭弹窗后确认最新 FAQ。`
+    return
+  }
+  submitError.value = result.message
+}
+
 async function handleSave() {
-  if (props.saving) {
+  if (!canSave.value) {
     return
   }
   submitted.value = true
@@ -177,15 +194,9 @@ async function handleSave() {
   aliasDraftError.value = ''
   submitError.value = ''
 
-  // 若用户在输入框中留有未回车的触发词，先尝试校验加入，避免误丢最后一条输入。
-  if (aliasDraft.value.trim()) {
-    const draftCheck = validateSingleAlias(aliasDraft.value, aliases.value)
-    if (draftCheck.error) {
-      aliasDraftError.value = draftCheck.error
-      return
-    }
-    aliases.value = [...aliases.value, { phrase: draftCheck.normalized, enabled: true }]
-    aliasDraft.value = ''
+  // 若输入框中留有未回车的触发词，先尝试校验加入，避免误丢最后一条输入。
+  if (aliasDraft.value.trim() && !addAlias()) {
+    return
   }
 
   const validation = validateFaqForm({
@@ -204,15 +215,11 @@ async function handleSave() {
       templateKey: validation.key,
       answer: answer.value,
       enabled: enabled.value,
-      aliases: validation.normalizedAliases,
+      aliases: aliases.value.map((alias) => ({ phrase: alias.phrase, enabled: alias.enabled })),
     },
     props.faq?.id,
   )
-  if (result.ok) {
-    emit('update:open', false)
-  } else {
-    submitError.value = result.message
-  }
+  applySubmitResult(result)
 }
 
 function handleOpenChange(nextOpen: boolean) {
@@ -229,7 +236,7 @@ defineExpose({ dirty })
   <UModal
     :open="open"
     :title="faq ? '编辑 FAQ' : '新建 FAQ'"
-    :dismissible="!saving"
+    :dismissible="!dirty && !saving"
     @update:open="handleOpenChange"
   >
     <template #body>
@@ -268,7 +275,7 @@ defineExpose({ dirty })
           >
             <span
               v-for="(alias, index) in aliases"
-              :key="alias.phrase"
+              :key="`${index}-${aliasDisplayLabel(alias.phrase)}`"
               class="inline-flex max-w-full items-center gap-1 rounded px-2 py-0.5 text-xs font-medium"
               :class="
                 alias.enabled ? 'bg-primary/10 text-primary' : 'bg-elevated text-muted line-through'
@@ -286,12 +293,12 @@ defineExpose({ dirty })
                   class="size-1.5 shrink-0 rounded-full"
                   :class="alias.enabled ? 'bg-success' : 'bg-muted'"
                 />
-                <span class="truncate">{{ alias.phrase }}</span>
+                <span class="truncate">{{ aliasDisplayLabel(alias.phrase) }}</span>
               </button>
               <button
                 type="button"
                 class="ml-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/10"
-                :aria-label="`移除触发词 ${alias.phrase}`"
+                :aria-label="`移除触发词 ${aliasDisplayLabel(alias.phrase)}`"
                 :disabled="saving"
                 @click="removeAlias(index)"
               >
@@ -354,7 +361,7 @@ defineExpose({ dirty })
         >
           取消
         </UButton>
-        <UButton type="submit" form="protection-faq-form" :loading="saving" :disabled="saving">
+        <UButton type="submit" form="protection-faq-form" :loading="saving" :disabled="!canSave">
           保存
         </UButton>
       </div>

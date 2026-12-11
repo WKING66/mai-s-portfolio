@@ -19,6 +19,7 @@ import {
   getSystemTemplateMeta,
   normalizeProtectionPhrase,
   sortProtectionBlocks,
+  validateAliasPhrase,
   validateBlockForm,
   validateBlockPhrase,
   validateBlockPriority,
@@ -117,24 +118,40 @@ beforeEach(() => {
     sampleBlock({ id: 102, phrase: 'alpha_word', mode: PROTECTION_BLOCK_MODE.WORD, priority: 50 }),
     sampleBlock({ id: 101, phrase: '第一示例', priority: 50 }),
   ])
-  api.createBlock.mockImplementation(async (body) => ({ id: 301, ...body }))
-  api.updateBlock.mockImplementation(async (id, body) => ({ id, ...body }))
+  api.createBlock.mockImplementation(async (body) => ({
+    id: 301,
+    ...body,
+    phrase: normalizeProtectionPhrase(body.phrase),
+  }))
+  api.updateBlock.mockImplementation(async (id, body) => ({
+    id,
+    ...body,
+    phrase: normalizeProtectionPhrase(body.phrase),
+  }))
   api.deleteBlock.mockResolvedValue(undefined)
   api.createTemplate.mockImplementation(async (body) => ({
     id: 30,
     kind: PROTECTION_TEMPLATE_KIND.FAQ,
     ...body,
+    aliases: body.aliases.map((alias: { phrase: string; enabled: boolean }) => ({
+      phrase: normalizeProtectionPhrase(alias.phrase),
+      enabled: alias.enabled,
+    })),
   }))
   api.updateTemplate.mockImplementation(async (id, body) => ({
     id,
     kind: body.kind ?? PROTECTION_TEMPLATE_KIND.FAQ,
     ...body,
+    aliases: body.aliases.map((alias: { phrase: string; enabled: boolean }) => ({
+      phrase: normalizeProtectionPhrase(alias.phrase),
+      enabled: alias.enabled,
+    })),
   }))
   api.deleteTemplate.mockResolvedValue(undefined)
 })
 
 describe('保护规则短语归一化与纯校验', () => {
-  it('按 NFKC、小写、去零宽字符、折叠空白与仅去首尾空格归一化，并按 Unicode 码点计数', () => {
+  it('按 NFKC、小写、去零宽字符、折叠空白与仅去首尾空格归一化，并覆盖组合字符与码点边界', () => {
     expect(
       normalizeProtectionPhrase(
         '  Ａｌｐｈａ\u200B\u200C\u200D\u2060\uFEFF\t\n  Ｂｅｔａ　１２３  ',
@@ -142,6 +159,13 @@ describe('保护规则短语归一化与纯校验', () => {
     ).toBe('alpha beta 123')
     // U+001F 控制字符不得被首尾裁剪静默吞掉，留待校验层拒绝
     expect(normalizeProtectionPhrase(' \u001F示例短语 ')).toBe('\u001F示例短语')
+    // a + ZWSP + 组合上圆圈：单次归一化结果为 2 个码点 'a\u030A'（合法 CONTAINS），不可二次 NFKC 塌缩为单码点 'å'
+    const zwspCombining = 'a\u200B\u030A'
+    expect(normalizeProtectionPhrase(zwspCombining)).toBe('a\u030A')
+    expect(countCodePoints(normalizeProtectionPhrase(zwspCombining))).toBe(2)
+    expect(validateBlockPhrase(PROTECTION_BLOCK_MODE.CONTAINS, zwspCombining).error).toBe('')
+    expect(validateAliasPhrase(zwspCombining)).toEqual({ normalized: 'a\u030A', error: '' })
+
     expect(countCodePoints('示例😀短语')).toBe(5)
     expect('示例😀短语'.length).toBe(6)
   })
@@ -193,7 +217,7 @@ describe('保护规则短语归一化与纯校验', () => {
     expect(formResult.normalizedPhrase).toBe('alpha_word')
   })
 
-  it('校验模板标识、正文码点长度、NUL 字符、别名上限与启用约束', () => {
+  it('校验模板标识、Unicode White_Space 空白正文判定、码点长度、别名上限与启用约束', () => {
     expect(validateFaqTemplateKey('deploy-guide_01').error).toBe('')
     expect(validateFaqTemplateKey('system_custom').error).toContain('system_')
     expect(validateFaqTemplateKey('UpperCase').error).toContain('小写字母')
@@ -201,6 +225,12 @@ describe('保护规则短语归一化与纯校验', () => {
     expect(validateFaqTemplateKey(`a${'b'.repeat(64)}`).error).toContain('64')
 
     expect(validateSystemTemplateAnswer('   ')).toContain('不能为空')
+    // 对齐 Java UNICODE_CHARACTER_CLASS：U+0085 属于 White_Space 须拒绝，U+FEFF 非 White_Space 须放行
+    expect(validateSystemTemplateAnswer('\u0085')).toContain('不能为空')
+    expect(validateFaqAnswer('\u0085')).toContain('不能为空')
+    expect(validateSystemTemplateAnswer('\uFEFF')).toBe('')
+    expect(validateFaqAnswer('\uFEFF')).toBe('')
+
     expect(validateSystemTemplateAnswer('示例\0正文')).toContain('空字符')
     expect(validateSystemTemplateAnswer('😀'.repeat(400))).toBe('')
     expect(validateSystemTemplateAnswer('😀'.repeat(401))).toContain('400')
@@ -242,7 +272,7 @@ describe('保护规则短语归一化与纯校验', () => {
     ).toBe(true)
   })
 
-  it('按 priority ASC, id ASC 排序拦截词并支持关键词、状态与模式筛选', () => {
+  it('按 priority ASC、同优先级 WORD 先于 CONTAINS、再按 id ASC 排序，并支持关键词/状态/模式筛选', () => {
     const blocks = [
       sampleBlock({ id: 3, phrase: '第三示例', priority: 20, enabled: true }),
       sampleBlock({
@@ -252,9 +282,23 @@ describe('保护规则短语归一化与纯校验', () => {
         priority: 10,
         enabled: false,
       }),
-      sampleBlock({ id: 1, phrase: '第一示例', priority: 10, enabled: true }),
+      sampleBlock({
+        id: 1,
+        phrase: '第一示例',
+        mode: PROTECTION_BLOCK_MODE.CONTAINS,
+        priority: 10,
+        enabled: true,
+      }),
+      sampleBlock({
+        id: 5,
+        phrase: 'alpha_token',
+        mode: PROTECTION_BLOCK_MODE.WORD,
+        priority: 10,
+        enabled: true,
+      }),
     ]
-    expect(sortProtectionBlocks(blocks).map((item) => item.id)).toEqual([1, 2, 3])
+    // priority=10 时 WORD(id=2, 5) 排在 CONTAINS(id=1) 之前，再排 priority=20(id=3)
+    expect(sortProtectionBlocks(blocks).map((item) => item.id)).toEqual([2, 5, 1, 3])
     expect(
       filterProtectionBlocks(blocks, {
         keyword: '  BETA_TOKEN ',
@@ -316,7 +360,7 @@ describe('协议错误码分类与提示解析', () => {
 })
 
 describe('数字人保护规则后台状态协调', () => {
-  it('并发加载时丢弃过期的旧响应，并按系统模板/FAQ 拆分与优先级排序展示', async () => {
+  it('并发加载丢弃陈旧响应、按后端匹配顺序排序并按全量口径统计总规则容量', async () => {
     const admin = useAgentProtectionAdmin()
     let resolveSlowTemplates!: (value: ProtectionTemplateView[]) => void
     api.listTemplates.mockReturnValueOnce(
@@ -333,7 +377,10 @@ describe('数字人保护规则后台状态协调', () => {
       'system_offline',
     ])
     expect(admin.faqs.value.map((item) => item.templateKey)).toEqual(['deploy-guide'])
-    expect(admin.filteredBlocks.value.map((item) => item.id)).toEqual([101, 102, 201])
+    // priority=50 时 WORD(id=102) 排在 CONTAINS(id=101) 之前，再排 priority=200(id=201)
+    expect(admin.filteredBlocks.value.map((item) => item.id)).toEqual([102, 101, 201])
+    // 3 条拦截词 + 2 条 FAQ 别名（含停用项）= 5
+    expect(admin.totalRuleCount.value).toBe(5)
 
     // 迟到的旧响应不能覆盖已加载的新数据
     resolveSlowTemplates([sampleSystemTemplate({ id: 99, answer: '陈旧内容' })])
@@ -359,26 +406,124 @@ describe('数字人保护规则后台状态协调', () => {
     expect(feedback.success).toHaveBeenCalled()
   })
 
-  it('拦截词支持新增、编辑、删除与行内启停，写失败时自动回滚且 404 时触发回源刷新', async () => {
+  it('拦截词与 FAQ 写接口提交原始输入（不重复归一化），确保 a\\u200B\\u030A 等组合字符交由后端单次归一化', async () => {
     const admin = useAgentProtectionAdmin()
     await admin.loadAll()
 
-    // 新增（自动归一化）
-    const created = await admin.saveBlock({
-      mode: PROTECTION_BLOCK_MODE.WORD,
-      phrase: '  GAMMA_KEY  ',
+    const rawCombining = 'a\u200B\u030A'
+    const blockResult = await admin.saveBlock({
+      mode: PROTECTION_BLOCK_MODE.CONTAINS,
+      phrase: rawCombining,
       priority: 10,
       enabled: true,
     })
-    expect(created.ok).toBe(true)
+    expect(blockResult.ok).toBe(true)
     expect(api.createBlock).toHaveBeenCalledWith({
-      mode: PROTECTION_BLOCK_MODE.WORD,
-      phrase: 'gamma_key',
+      mode: PROTECTION_BLOCK_MODE.CONTAINS,
+      phrase: rawCombining,
       priority: 10,
       enabled: true,
     })
 
-    // 行内停用遇到 503 失败 -> 必须回滚为启用
+    const faqResult = await admin.saveFaq({
+      templateKey: 'combining-demo',
+      answer: '组合字符示例回复',
+      enabled: true,
+      aliases: [{ phrase: rawCombining, enabled: true }],
+    })
+    expect(faqResult.ok).toBe(true)
+    expect(api.createTemplate).toHaveBeenCalledWith({
+      kind: PROTECTION_TEMPLATE_KIND.FAQ,
+      templateKey: 'combining-demo',
+      answer: '组合字符示例回复',
+      enabled: true,
+      aliases: [{ phrase: rawCombining, enabled: true }],
+    })
+  })
+
+  it('同行写入互斥：启停进行中拦截同行编辑/删除；迟到的旧刷新响应不能覆盖新写入或复活已删行', async () => {
+    const admin = useAgentProtectionAdmin()
+    await admin.loadAll()
+
+    // 1. 同一拦截词在 toggle 进行中时，同行 saveBlock / removeBlock 须被互斥阻断
+    const block101 = admin.blocks.value.find((item) => item.id === 101)!
+    let resolveToggle!: (value: ProtectionBlockView) => void
+    api.updateBlock.mockReturnValueOnce(
+      new Promise<ProtectionBlockView>((resolve) => {
+        resolveToggle = resolve
+      }),
+    )
+    const togglePromise = admin.toggleBlock(block101, false)
+    expect(admin.isBlockBusy(101)).toBe(true)
+
+    const concurrentEdit = await admin.saveBlock(
+      { mode: block101.mode, phrase: '同行并发编辑', priority: 10, enabled: true },
+      101,
+    )
+    const concurrentDelete = await admin.removeBlock(block101)
+    expect(concurrentEdit.ok).toBe(false)
+    expect(concurrentDelete.ok).toBe(false)
+    expect(api.deleteBlock).not.toHaveBeenCalled()
+
+    resolveToggle({ ...block101, enabled: false })
+    expect(await togglePromise).toBe(true)
+    expect(admin.isBlockBusy(101)).toBe(false)
+
+    // 2. 同一 FAQ 在 toggle 进行中时，同行 saveFaq / removeFaq 须被互斥阻断
+    const faq10 = admin.faqs.value.find((item) => item.id === 10)!
+    let resolveFaqToggle!: (value: ProtectionTemplateView) => void
+    api.updateTemplate.mockReturnValueOnce(
+      new Promise<ProtectionTemplateView>((resolve) => {
+        resolveFaqToggle = resolve
+      }),
+    )
+    const faqTogglePromise = admin.toggleFaq(faq10, false)
+    expect(admin.isFaqBusy(10)).toBe(true)
+
+    const concurrentFaqEdit = await admin.saveFaq(
+      {
+        templateKey: faq10.templateKey,
+        answer: '同行并发编辑正文',
+        enabled: true,
+        aliases: faq10.aliases,
+      },
+      10,
+    )
+    const concurrentFaqDelete = await admin.removeFaq(faq10)
+    expect(concurrentFaqEdit.ok).toBe(false)
+    expect(concurrentFaqDelete.ok).toBe(false)
+    expect(api.deleteTemplate).not.toHaveBeenCalled()
+
+    resolveFaqToggle({ ...faq10, enabled: false })
+    expect(await faqTogglePromise).toBe(true)
+    expect(admin.isFaqBusy(10)).toBe(false)
+
+    // 3. 发起慢 loadAll，期间删除 block 101；旧 loadAll 晚到返回含 101 的快照时不得复活该行
+    let resolveStaleBlocks!: (value: ProtectionBlockView[]) => void
+    api.listBlocks.mockReturnValueOnce(
+      new Promise<ProtectionBlockView[]>((resolve) => {
+        resolveStaleBlocks = resolve
+      }),
+    )
+    const staleLoad = admin.loadAll()
+    const latestBlock101 = admin.blocks.value.find((item) => item.id === 101)!
+    const removeResult = await admin.removeBlock(latestBlock101)
+    expect(removeResult.ok).toBe(true)
+    expect(admin.blocks.value.some((item) => item.id === 101)).toBe(false)
+
+    resolveStaleBlocks([
+      sampleBlock({ id: 101, phrase: '陈旧快照中的已删行', priority: 50 }),
+      sampleBlock({ id: 201, phrase: '第二示例', priority: 200 }),
+    ])
+    expect(await staleLoad).toBe(false)
+    expect(admin.blocks.value.some((item) => item.id === 101)).toBe(false)
+    expect(admin.loading.value).toBe(false)
+  })
+
+  it('拦截词行内启停写失败时自动回滚，404 时触发回源刷新', async () => {
+    const admin = useAgentProtectionAdmin()
+    await admin.loadAll()
+
     const target = admin.blocks.value.find((item) => item.id === 101)!
     api.updateBlock.mockRejectedValueOnce(
       new ApiRequestError(
@@ -391,7 +536,6 @@ describe('数字人保护规则后台状态协调', () => {
     expect(admin.blocks.value.find((item) => item.id === 101)?.enabled).toBe(true)
     expect(feedback.error).toHaveBeenCalledWith('暂时无法保存配置')
 
-    // 行内停用遇到 404 -> 回滚并回源刷新
     const listCallsBefore = api.listBlocks.mock.calls.length
     api.updateBlock.mockRejectedValueOnce(
       new ApiRequestError(
@@ -402,18 +546,12 @@ describe('数字人保护规则后台状态协调', () => {
     )
     expect(await admin.toggleBlock(target, false)).toBe(false)
     expect(api.listBlocks.mock.calls.length).toBeGreaterThan(listCallsBefore)
-
-    // 删除成功从本地列表移除
-    const removed = await admin.removeBlock(target)
-    expect(removed.ok).toBe(true)
-    expect(admin.blocks.value.some((item) => item.id === 101)).toBe(false)
   })
 
-  it('FAQ 保存处理 409 冲突与 422 校验错误，行内启用校验至少 1 条启用触发词且失败回滚，禁止删除系统模板', async () => {
+  it('FAQ 保存处理 409/422 错误，行内启用校验至少 1 条启用触发词且失败回滚，禁止删除系统模板', async () => {
     const admin = useAgentProtectionAdmin()
     await admin.loadAll()
 
-    // 409 冲突返回错误结果且不破坏本地列表
     api.createTemplate.mockRejectedValueOnce(
       new ApiRequestError(
         '模板键或规则已存在。',

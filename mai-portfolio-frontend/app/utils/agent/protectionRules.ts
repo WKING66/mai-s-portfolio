@@ -75,12 +75,12 @@ export const PROTECTION_BLOCK_MODE_FILTER_OPTIONS: ReadonlyArray<{
 ]
 
 const ZERO_WIDTH_PATTERN = /(?:\u200B|\u200C|\u200D|\u2060|\uFEFF)/g
-const UNICODE_WHITESPACE_PATTERN = /[\s\u0085]+/gu
+const UNICODE_WHITESPACE_PATTERN = /\p{White_Space}+/gu
+const ONLY_UNICODE_WHITESPACE_PATTERN = /^\p{White_Space}*$/u
 const EDGE_SPACE_PATTERN = /^ +| +$/g
 const CONTROL_CHAR_PATTERN = /\p{Cc}/u
 const ASCII_WORD_PATTERN = /^[a-z0-9_]+$/
 const TEMPLATE_KEY_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/
-const NON_WHITESPACE_PATTERN = /\S/u
 
 export function getSystemTemplateMeta(templateKey: string): SystemTemplateMeta {
   return (
@@ -103,7 +103,8 @@ export function countCodePoints(value: string): number {
 
 /**
  * 与后端 `AgentProtectionSnapshot.normalize` 对齐：
- * NFKC -> 小写 -> 去零宽字符 -> 空白折叠为单空格 -> 仅去首尾空格（保留控制字符待入口校验拒绝）。
+ * NFKC -> 小写 -> 去零宽字符 -> Unicode 空白折叠为单空格 -> 仅去首尾空格（保留控制字符待入口校验拒绝）。
+ * 仅用于前端预览、校验与检索，写接口须提交原始输入以防二次归一化改变字符组合。
  */
 export function normalizeProtectionPhrase(raw: string): string {
   const folded = raw.normalize('NFKC').toLowerCase()
@@ -113,7 +114,8 @@ export function normalizeProtectionPhrase(raw: string): string {
 }
 
 function validateAnswer(answer: string, maxCodePoints: number): string {
-  if (!NON_WHITESPACE_PATTERN.test(answer)) {
+  // 对齐后端 Java `Pattern.UNICODE_CHARACTER_CLASS` 的 Unicode White_Space 判定（如拒绝单独 U+0085、允许 U+FEFF）。
+  if (ONLY_UNICODE_WHITESPACE_PATTERN.test(answer)) {
     return '回复正文不能为空'
   }
   if (answer.includes('\0')) {
@@ -131,6 +133,24 @@ export function validateSystemTemplateAnswer(answer: string): string {
 
 export function validateFaqAnswer(answer: string): string {
   return validateAnswer(answer, PROTECTION_LIMITS.MAX_FAQ_ANSWER_LENGTH)
+}
+
+function validateBlockPhraseByMode(
+  mode: ProtectionBlockMode,
+  normalized: string,
+  length: number,
+): string {
+  const isAsciiWord = ASCII_WORD_PATTERN.test(normalized)
+  if (mode === PROTECTION_BLOCK_MODE.WORD) {
+    return isAsciiWord ? '' : '英文整词仅允许小写字母、数字与下划线'
+  }
+  if (isAsciiWord) {
+    return '单个英文词请切换为「英文整词」模式'
+  }
+  if (length < PROTECTION_LIMITS.MIN_CONTAINS_PHRASE_LENGTH) {
+    return `文本子串至少需要 ${PROTECTION_LIMITS.MIN_CONTAINS_PHRASE_LENGTH} 个字符`
+  }
+  return ''
 }
 
 export function validateBlockPhrase(
@@ -151,23 +171,7 @@ export function validateBlockPhrase(
       error: `短语长度不能超过 ${PROTECTION_LIMITS.MAX_BLOCK_PHRASE_LENGTH} 个字符`,
     }
   }
-  const isAsciiWord = ASCII_WORD_PATTERN.test(normalized)
-  if (mode === PROTECTION_BLOCK_MODE.WORD) {
-    if (!isAsciiWord) {
-      return { normalized, error: '英文整词仅允许小写字母、数字与下划线' }
-    }
-    return { normalized, error: '' }
-  }
-  if (isAsciiWord) {
-    return { normalized, error: '单个英文词请切换为「英文整词」模式' }
-  }
-  if (length < PROTECTION_LIMITS.MIN_CONTAINS_PHRASE_LENGTH) {
-    return {
-      normalized,
-      error: `文本子串至少需要 ${PROTECTION_LIMITS.MIN_CONTAINS_PHRASE_LENGTH} 个字符`,
-    }
-  }
-  return { normalized, error: '' }
+  return { normalized, error: validateBlockPhraseByMode(mode, normalized, length) }
 }
 
 export function validateBlockPriority(priority: unknown): string {
@@ -219,10 +223,8 @@ export function validateFaqTemplateKey(rawKey: string): { key: string; error: st
   return { key, error: '' }
 }
 
-export function validateSingleAlias(
-  rawPhrase: string,
-  existingAliases: readonly ProtectionAlias[],
-): { normalized: string; error: string } {
+/** 单条 FAQ 触发词基础校验（添加芯片、表单提交与 composable 写入口共用）。 */
+export function validateAliasPhrase(rawPhrase: string): { normalized: string; error: string } {
   const normalized = normalizeProtectionPhrase(rawPhrase)
   const length = countCodePoints(normalized)
   if (length === 0) {
@@ -237,17 +239,62 @@ export function validateSingleAlias(
       error: `触发词不能超过 ${PROTECTION_LIMITS.MAX_ALIAS_PHRASE_LENGTH} 个字符`,
     }
   }
-  if (existingAliases.some((alias) => normalizeProtectionPhrase(alias.phrase) === normalized)) {
-    return { normalized, error: '该触发词已存在' }
+  return { normalized, error: '' }
+}
+
+export function validateSingleAlias(
+  rawPhrase: string,
+  existingAliases: readonly ProtectionAlias[],
+): { normalized: string; error: string } {
+  const base = validateAliasPhrase(rawPhrase)
+  if (base.error) {
+    return base
+  }
+  if (
+    existingAliases.some((alias) => normalizeProtectionPhrase(alias.phrase) === base.normalized)
+  ) {
+    return { normalized: base.normalized, error: '该触发词已存在' }
   }
   if (existingAliases.length >= PROTECTION_LIMITS.MAX_ALIASES) {
-    return { normalized, error: `每个 FAQ 最多 ${PROTECTION_LIMITS.MAX_ALIASES} 条触发词` }
+    return {
+      normalized: base.normalized,
+      error: `每个 FAQ 最多 ${PROTECTION_LIMITS.MAX_ALIASES} 条触发词`,
+    }
   }
-  return { normalized, error: '' }
+  return base
 }
 
 export function hasEnabledAlias(template: Pick<ProtectionTemplateView, 'aliases'>): boolean {
   return template.aliases.some((alias) => alias.enabled)
+}
+
+function findAliasListItemError(aliases: readonly ProtectionAlias[]): string {
+  const seen = new Set<string>()
+  for (const alias of aliases) {
+    const check = validateAliasPhrase(alias.phrase)
+    if (check.error) {
+      return check.error
+    }
+    if (seen.has(check.normalized)) {
+      return '存在重复的触发词'
+    }
+    seen.add(check.normalized)
+  }
+  return ''
+}
+
+export function validateFaqAliases(aliases: readonly ProtectionAlias[], enabled: boolean): string {
+  if (aliases.length > PROTECTION_LIMITS.MAX_ALIASES) {
+    return `每个 FAQ 最多 ${PROTECTION_LIMITS.MAX_ALIASES} 条触发词`
+  }
+  const itemError = findAliasListItemError(aliases)
+  if (itemError) {
+    return itemError
+  }
+  if (enabled && !aliases.some((alias) => alias.enabled)) {
+    return '启用 FAQ 至少需要 1 条启用的触发词'
+  }
+  return ''
 }
 
 export function validateFaqForm(input: {
@@ -257,7 +304,6 @@ export function validateFaqForm(input: {
   aliases: readonly ProtectionAlias[]
 }): {
   key: string
-  normalizedAliases: ProtectionAlias[]
   keyError: string
   answerError: string
   aliasError: string
@@ -265,44 +311,9 @@ export function validateFaqForm(input: {
 } {
   const { key, error: keyError } = validateFaqTemplateKey(input.templateKey)
   const answerError = validateFaqAnswer(input.answer)
-  let aliasError = ''
-  const normalizedAliases: ProtectionAlias[] = []
-
-  if (input.aliases.length > PROTECTION_LIMITS.MAX_ALIASES) {
-    aliasError = `每个 FAQ 最多 ${PROTECTION_LIMITS.MAX_ALIASES} 条触发词`
-  } else {
-    const seen = new Set<string>()
-    for (const alias of input.aliases) {
-      const normalized = normalizeProtectionPhrase(alias.phrase)
-      const length = countCodePoints(normalized)
-      if (length === 0) {
-        aliasError = '触发词不能为空'
-        break
-      }
-      if (CONTROL_CHAR_PATTERN.test(normalized)) {
-        aliasError = '触发词不能包含控制字符'
-        break
-      }
-      if (length > PROTECTION_LIMITS.MAX_ALIAS_PHRASE_LENGTH) {
-        aliasError = `触发词不能超过 ${PROTECTION_LIMITS.MAX_ALIAS_PHRASE_LENGTH} 个字符`
-        break
-      }
-      if (seen.has(normalized)) {
-        aliasError = '存在重复的触发词'
-        break
-      }
-      seen.add(normalized)
-      normalizedAliases.push({ phrase: normalized, enabled: alias.enabled })
-    }
-  }
-
-  if (!aliasError && input.enabled && !normalizedAliases.some((alias) => alias.enabled)) {
-    aliasError = '启用 FAQ 至少需要 1 条启用的触发词'
-  }
-
+  const aliasError = validateFaqAliases(input.aliases, input.enabled)
   return {
     key,
-    normalizedAliases,
     keyError,
     answerError,
     aliasError,
@@ -326,11 +337,20 @@ export function splitProtectionTemplates(templates: readonly ProtectionTemplateV
   return { systemTemplates, faqs }
 }
 
-/** 拦截词列表按 priority 升序、id 升序排列，与真实匹配优先级一致。 */
+function blockModeSortRank(mode: ProtectionBlockMode): number {
+  return mode === PROTECTION_BLOCK_MODE.WORD ? 0 : 1
+}
+
+/** 拦截词列表按 priority 升序、同优先级 WORD 先于 CONTAINS、再按 id 升序，与后端快照匹配顺序对齐。 */
 export function sortProtectionBlocks(
   blocks: readonly ProtectionBlockView[],
 ): ProtectionBlockView[] {
-  return [...blocks].sort((left, right) => left.priority - right.priority || left.id - right.id)
+  return [...blocks].sort(
+    (left, right) =>
+      left.priority - right.priority ||
+      blockModeSortRank(left.mode) - blockModeSortRank(right.mode) ||
+      left.id - right.id,
+  )
 }
 
 function matchesStatus(enabled: boolean, status: ProtectionStatusFilter): boolean {

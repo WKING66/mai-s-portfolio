@@ -7,7 +7,13 @@ import {
   validateSystemTemplateAnswer,
 } from '../../utils/agent/protectionRules'
 
-const props = defineProps<{
+/**
+ * 系统模板正文编辑弹窗契约：
+ * - `open` 为受控显隐状态；有未保存修改或提交中时禁用遮罩/Esc 静默关闭；
+ * - `onSubmit` 负责调用写接口并返回 `ProtectionActionResult`，失败保留输入，404 时标记目标失效；
+ * - 组件通过 `defineExpose({ dirty })` 向父级表单离开守卫上报脏状态。
+ */
+export interface AgentProtectionSystemModalProps {
   open: boolean
   template: ProtectionTemplateView | null
   saving: boolean
@@ -15,15 +21,19 @@ const props = defineProps<{
     template: ProtectionTemplateView,
     answer: string,
   ) => Promise<ProtectionActionResult<ProtectionTemplateView>>
-}>()
+}
+
+const props = defineProps<AgentProtectionSystemModalProps>()
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
 }>()
 
 const answer = ref('')
+const initialAnswer = ref('')
 const touched = ref(false)
 const submitError = ref('')
+const targetMissing = ref(false)
 
 const meta = computed(() =>
   props.template ? getSystemTemplateMeta(props.template.templateKey) : null,
@@ -36,24 +46,24 @@ const answerError = computed(() => {
   }
   return validateSystemTemplateAnswer(answer.value)
 })
-const dirty = computed(() =>
-  Boolean(props.open && props.template && answer.value !== props.template.answer),
-)
+const dirty = computed(() => props.open && answer.value !== initialAnswer.value)
 
 watch(
   () => [props.open, props.template] as const,
   ([isOpen, current]) => {
     if (isOpen && current) {
       answer.value = current.answer
+      initialAnswer.value = current.answer
       touched.value = false
       submitError.value = ''
+      targetMissing.value = false
     }
   },
   { immediate: true },
 )
 
 async function handleSave() {
-  if (!props.template || props.saving) {
+  if (!props.template || props.saving || targetMissing.value || !dirty.value) {
     return
   }
   touched.value = true
@@ -65,9 +75,14 @@ async function handleSave() {
   const result = await props.onSubmit(props.template, answer.value)
   if (result.ok) {
     emit('update:open', false)
-  } else {
-    submitError.value = result.message
+    return
   }
+  if (result.errorKind === 'not_found') {
+    targetMissing.value = true
+    submitError.value = `${result.message} 列表已刷新，请关闭弹窗后核对最新模板。`
+    return
+  }
+  submitError.value = result.message
 }
 
 function handleOpenChange(nextOpen: boolean) {
@@ -81,7 +96,7 @@ defineExpose({ dirty })
 </script>
 
 <template>
-  <UModal :open="open" :dismissible="!saving" @update:open="handleOpenChange">
+  <UModal :open="open" :dismissible="!dirty && !saving" @update:open="handleOpenChange">
     <template #title>
       <span class="inline-flex items-center gap-2">
         <span>{{ meta?.label ?? '编辑系统文案' }}</span>
@@ -136,7 +151,7 @@ defineExpose({ dirty })
           type="submit"
           form="protection-system-form"
           :loading="saving"
-          :disabled="saving || !dirty"
+          :disabled="saving || targetMissing || !dirty"
         >
           保存
         </UButton>

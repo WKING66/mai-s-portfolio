@@ -16,7 +16,13 @@ import {
   validateBlockPriority,
 } from '../../utils/agent/protectionRules'
 
-const props = defineProps<{
+/**
+ * 拦截词新建/编辑弹窗契约：
+ * - `open` 为受控显隐状态；有未保存修改或提交中时禁用遮罩/Esc 静默关闭；
+ * - `onSubmit` 接收用户原始短语并返回 `ProtectionActionResult`，失败保留输入，编辑 404 时标记目标失效；
+ * - 组件通过 `defineExpose({ dirty })` 向父级表单离开守卫上报脏状态。
+ */
+export interface AgentProtectionBlockModalProps {
   open: boolean
   block: ProtectionBlockView | null
   saving: boolean
@@ -24,7 +30,9 @@ const props = defineProps<{
     input: ProtectionBlockInput,
     editingId?: number,
   ) => Promise<ProtectionActionResult<ProtectionBlockView>>
-}>()
+}
+
+const props = defineProps<AgentProtectionBlockModalProps>()
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
@@ -34,15 +42,27 @@ const mode = ref<ProtectionBlockMode>(PROTECTION_BLOCK_MODE.CONTAINS)
 const phrase = ref('')
 const priority = ref<number>(PROTECTION_LIMITS.DEFAULT_PRIORITY)
 const enabled = ref(true)
+const initialSnapshot = ref('')
 const phraseTouched = ref(false)
 const priorityTouched = ref(false)
 const submitError = ref('')
+const targetMissing = ref(false)
 
 const modeOptions: readonly ProtectionBlockMode[] = [
   PROTECTION_BLOCK_MODE.CONTAINS,
   PROTECTION_BLOCK_MODE.WORD,
 ]
 
+function serializeDraft(): string {
+  return JSON.stringify({
+    mode: mode.value,
+    phrase: phrase.value,
+    priority: priority.value,
+    enabled: enabled.value,
+  })
+}
+
+const isEditing = computed(() => Boolean(props.block))
 const normalizedPhrase = computed(() => normalizeProtectionPhrase(phrase.value))
 const phraseLength = computed(() => countCodePoints(normalizedPhrase.value))
 const showNormalizedPreview = computed(
@@ -64,25 +84,7 @@ const priorityError = computed(() => {
   return validateBlockPriority(priority.value)
 })
 
-const dirty = computed(() => {
-  if (!props.open) {
-    return false
-  }
-  if (!props.block) {
-    return (
-      phrase.value.length > 0 ||
-      mode.value !== PROTECTION_BLOCK_MODE.CONTAINS ||
-      priority.value !== PROTECTION_LIMITS.DEFAULT_PRIORITY ||
-      !enabled.value
-    )
-  }
-  return (
-    mode.value !== props.block.mode ||
-    phrase.value !== props.block.phrase ||
-    priority.value !== props.block.priority ||
-    enabled.value !== props.block.enabled
-  )
-})
+const dirty = computed(() => props.open && serializeDraft() !== initialSnapshot.value)
 
 watch(
   () => [props.open, props.block] as const,
@@ -94,9 +96,11 @@ watch(
     phrase.value = current ? current.phrase : ''
     priority.value = current ? current.priority : PROTECTION_LIMITS.DEFAULT_PRIORITY
     enabled.value = current ? current.enabled : true
+    initialSnapshot.value = serializeDraft()
     phraseTouched.value = false
     priorityTouched.value = false
     submitError.value = ''
+    targetMissing.value = false
   },
   { immediate: true },
 )
@@ -107,7 +111,7 @@ function selectMode(nextMode: ProtectionBlockMode) {
 }
 
 async function handleSave() {
-  if (props.saving) {
+  if (props.saving || targetMissing.value || (isEditing.value && !dirty.value)) {
     return
   }
   phraseTouched.value = true
@@ -121,10 +125,11 @@ async function handleSave() {
   if (!validation.valid) {
     return
   }
+  // 提交原始输入交由后端统一执行一次归一化，避免二次归一化导致组合字符变形。
   const result = await props.onSubmit(
     {
       mode: mode.value,
-      phrase: validation.normalizedPhrase,
+      phrase: phrase.value,
       priority: priority.value,
       enabled: enabled.value,
     },
@@ -132,9 +137,14 @@ async function handleSave() {
   )
   if (result.ok) {
     emit('update:open', false)
-  } else {
-    submitError.value = result.message
+    return
   }
+  if (result.errorKind === 'not_found') {
+    targetMissing.value = true
+    submitError.value = `${result.message} 列表已刷新，请关闭弹窗后确认最新规则。`
+    return
+  }
+  submitError.value = result.message
 }
 
 function handleOpenChange(nextOpen: boolean) {
@@ -151,7 +161,7 @@ defineExpose({ dirty })
   <UModal
     :open="open"
     :title="block ? '编辑拦截词' : '新建拦截词'"
-    :dismissible="!saving"
+    :dismissible="!dirty && !saving"
     @update:open="handleOpenChange"
   >
     <template #body>
@@ -250,7 +260,12 @@ defineExpose({ dirty })
         >
           取消
         </UButton>
-        <UButton type="submit" form="protection-block-form" :loading="saving" :disabled="saving">
+        <UButton
+          type="submit"
+          form="protection-block-form"
+          :loading="saving"
+          :disabled="saving || targetMissing || (isEditing && !dirty)"
+        >
           保存
         </UButton>
       </div>
