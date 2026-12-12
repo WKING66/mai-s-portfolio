@@ -13,6 +13,11 @@
 - [后端编码规范](docs/development/coding-style.md) — 后端代码组织、Java 排版、中文业务注释与持久化；修改后端前完整阅读，交付前对照差异。
 - [前端编码规范](docs/development/frontend-coding-style.md) — Nuxt 分层、编辑会话、交互性能与测试；修改前端前完整阅读，交付前对照差异。
 
+## PR 门禁与审查
+
+- 提交独立审查前、返工提交后及开 PR 前，按 [mai-pr-gate](.claude/skills/mai-pr-gate/SKILL.md) 运行 `python .github/scripts/pre_pr_gate.py`，随差异附上《验证证据表》。新增或升高的方法圈复杂度不得超过 8，已超限的老方法可保持或降低。
+- 异构独立首审和定向复核统一使用 [mai-pr-review](.claude/skills/mai-pr-review/SKILL.md)，按行为、契约及验证证据出结论。
+
 ## 授权与质量红线
 
 - **审批边界。** 已授权实现、必要局部修复、分级验证及任务提交与 PR 可自主执行。重大架构变化、破坏性数据库或 API 变更、认证权限语义变化、跨职责业务修改，以及合并、强推、重写公共历史、删除长期分支、改动 GitHub 保护或审批规则，须先获维护者明确批准。维护者负责合并，Agent 不启用或执行自动合并。
