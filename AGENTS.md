@@ -15,7 +15,7 @@
 
 ## PR 门禁与审查
 
-- 提交独立审查前、返工提交后及开 PR 前，按 [mai-pr-gate](.claude/skills/mai-pr-gate/SKILL.md) 运行 `python .github/scripts/pre_pr_gate.py`，随差异附上《验证证据表》。
+- 提交独立审查前、返工提交后及开 PR 前，按 [mai-pr-gate](.claude/skills/mai-pr-gate/SKILL.md) 运行 `python .github/scripts/pre_pr_gate.py`，随差异附上《验证证据表》。新增或升高的方法圈复杂度不得超过 8，已超限的老方法可保持或降低。
 - 异构独立首审和定向复核统一使用 [mai-pr-review](.claude/skills/mai-pr-review/SKILL.md)，按行为、契约及验证证据出结论。
 
 ## 授权与质量红线

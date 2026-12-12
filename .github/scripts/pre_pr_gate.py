@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import tokenize
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from html.parser import HTMLParser
@@ -38,6 +39,9 @@ FRONTEND_STATUS_PATH = re.compile(
 )
 FRONTEND_EXTENSIONS = {".ts", ".js", ".vue", ".mjs", ".cjs"}
 FRONTEND_APP_EXTENSIONS = {".ts", ".js", ".vue"}
+FRONTEND_COMPLEXITY_CONFIG = Path(__file__).with_name("frontend-complexity.config.mjs").resolve()
+ESLINT_COMPLEXITY = re.compile(r"(.+) has a complexity of (\d+)\. Maximum allowed is \d+\.")
+ESLINT_BODY = "pre-pr/body-locations"
 GATE_SCRIPTS = {".github/scripts/pre_pr_gate.py", ".github/scripts/test_pre_pr_gate.py"}
 SECRET = re.compile(
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
@@ -61,6 +65,30 @@ class Finding:
     line: int
     rule: str
     message: str
+
+
+@dataclass(frozen=True)
+class Complexity:
+    identity: tuple
+    name: str
+    line: int
+    first: int
+    last: int
+    score: int
+    waived: bool
+
+
+def complexity_findings(path: str, rule: str, old, new, affected: set[int]):
+    baseline = {method.identity: method.score for method in old}
+    for method in new:
+        previous = baseline.get(method.identity, 0)
+        if method.waived or method.score <= max(LIMIT, previous):
+            continue
+        if ranges_intersect(affected, method.first, method.last):
+            yield Finding(
+                path, method.line, rule,
+                f"{method.name} 圈复杂度 {previous} → {method.score}（阈值 {LIMIT}）",
+            )
 
 
 @dataclass(frozen=True)
@@ -88,6 +116,9 @@ class Diff:
         source = git("show", new_blob)
         _, added = changed_lines(old_blob, new_blob, source)
         return source, added
+
+    def previous(self, change: Change) -> bytes:
+        return git("show", f"{self.base}:{change.old}") if change.old else b""
 
 
 @contextmanager
@@ -306,6 +337,12 @@ def java_complexity(tokens: list[Token], start: int, end: int) -> int:
     )
 
 
+@dataclass(frozen=True)
+class JavaType:
+    qualified: tuple[str, ...] = ()
+    record_parameters: tuple | None = None
+
+
 @dataclass
 class JavaSource:
     path: str
@@ -314,53 +351,73 @@ class JavaSource:
     tokens: list[Token]
     pairs: dict[int, int]
     comments: dict[int, str]
+    methods: list[Complexity]
 
-    def type_body(self, kind: str, name: str, opening: int, end: int):
+    def type_body(self, kind: str, owner: JavaType, opening: int, end: int):
         if kind == "enum":
             # 枚举常量（包括匿名类体）在第一个分号之前，不能当作构造器。
+            constant = opening + 1
             for index in top_level(self.tokens, self.pairs, opening + 1, end):
                 if self.tokens[index].text == ";":
-                    yield from self.members(index + 1, end)
+                    yield from self.members(index + 1, end, owner)
                     return
                 if self.tokens[index].text == "{":
-                    yield from self.members(index + 1, self.pairs.get(index, index))
+                    header, _ = declaration(self.tokens, self.pairs, constant, index)
+                    nested = JavaType((*owner.qualified, self.tokens[header[0]].text))
+                    yield from self.members(index + 1, self.pairs.get(index, index), nested)
+                if self.tokens[index].text == ",":
+                    constant = index + 1
             return
-        yield from self.members(opening + 1, end, name if kind == "record" else "")
+        yield from self.members(opening + 1, end, owner)
 
-    def members(self, start: int, end: int, record_name: str = ""):
+    def members(self, start: int, end: int, owner: JavaType):
         for index in top_level(self.tokens, self.pairs, start, end):
             value = self.tokens[index].text
             if value == "{":
-                yield from self.member(start, index, record_name)
+                yield from self.member(start, index, owner)
                 start = self.pairs.get(index, index) + 1
             elif value == ";":
                 if CONTROLLER_PATH.fullmatch(self.path):
                     yield from self.mapping(start, index)
                 start = index + 1
 
-    def member(self, start: int, opening: int, record_name: str):
+    def member(self, start: int, opening: int, owner: JavaType):
         end = self.pairs.get(opening, opening)
         header, annotations = declaration(self.tokens, self.pairs, start, opening)
         kind, name = type_header(self.tokens, header)
         if kind:
-            yield from self.type_body(kind, name, opening, end)
+            signature = self.signature(next(index for index in header if self.tokens[index].text == "(")) if kind == "record" else None
+            yield from self.type_body(kind, JavaType((*owner.qualified, name), signature), opening, end)
             return
+        record_name = owner.qualified[-1] if owner.record_parameters is not None else ""
         method = method_name(self.tokens, header, record_name)
         if method is not None:
-            yield from self.method_complexity(method, opening, end)
+            self.add_method(owner, method, opening, end)
             yield from self.operation(annotations)
         elif "new" in (self.tokens[index].text for index in header):
-            yield from self.members(opening + 1, end)
+            names = [self.tokens[index].text for index in header]
+            field = names[names.index("=") - 1] if "=" in names else "<anonymous>"
+            yield from self.members(opening + 1, end, JavaType((*owner.qualified, field)))
 
-    def method_complexity(self, method: int, opening: int, end: int):
+    def add_method(self, owner: JavaType, method: int, opening: int, end: int):
         name = self.tokens[method]
-        if not ranges_intersect(self.added, self.tokens[opening].line, self.tokens[end].line):
-            return
-        if WAIVER_COMMENT.match(self.comments.get(name.line, "")[2:]):
-            return
+        if self.tokens[method + 1].text == "(":
+            signature = self.signature(method + 1)
+        else:
+            signature = owner.record_parameters
         score = java_complexity(self.tokens, opening + 1, end)
-        if score > LIMIT:
-            yield Finding(self.path, name.line, "JAVA_COMPLEXITY", f"{name.text} 圈复杂度 {score} > {LIMIT}")
+        self.methods.append(Complexity(
+            ((*owner.qualified, name.text), signature), name.text, name.line,
+            self.tokens[opening].line, self.tokens[end].line, score,
+            bool(WAIVER_COMMENT.match(self.comments.get(name.line, "")[2:])),
+        ))
+
+    def signature(self, opening: int) -> tuple:
+        end = self.pairs[opening]
+        return tuple(
+            java_parameter_type(self.tokens, self.pairs, start, stop)
+            for start, stop in record_components(self.tokens, self.pairs, opening, end)
+        )
 
     def mapping(self, start: int, end: int):
         header, annotations = declaration(self.tokens, self.pairs, start, end)
@@ -409,6 +466,26 @@ def record_components(tokens: list[Token], pairs: dict[int, int], opening: int, 
             first = index + 1
     if first < end:
         yield first, end
+
+
+def java_parameter_type(tokens: list[Token], pairs: dict[int, int], first: int, end: int) -> tuple[str, ...]:
+    # 参数名、修饰符和类型注解不参与 Java 方法签名，数组后缀仍属于参数类型。
+    values = []
+    while first < end:
+        value = tokens[first].text
+        if value == "@":
+            _, first = annotation(tokens, pairs, first)
+        elif value != "final":
+            values.append(value)
+        first += 1
+    dimensions = 0
+    while values[-2:] == ["[", "]"]:
+        dimensions += 1
+        del values[-2:]
+    kind = tuple(values[:-1])
+    if kind[-3:] == (".", ".", "."):
+        return kind[:-3] + ("[", "]")
+    return kind + ("[", "]") * dimensions
 
 
 def record_layout(java: JavaSource):
@@ -493,21 +570,28 @@ def java_line_findings(java: JavaSource):
             yield Finding(java.path, token.line, "JAVA_VAR_DIAMOND", "var 初始化须有明确类型")
 
 
-def java_findings(path: str, source: str, added: set[int]):
+def scan_java(path: str, source: str, added: set[int]):
+    tokens, comments, literal_lines = java_tokens(source)
+    lines = source.split("\n")
+    java = JavaSource(path, lines, added, tokens, paired_tokens(tokens), comments, [])
+    findings = list(java.members(0, len(tokens), JavaType()))
+    return java, literal_lines, findings
+
+
+def java_findings(path: str, source: str, previous: bytes, added: set[int]):
     crlf = source.find("\r\n")
     if crlf >= 0:
         yield Finding(path, source.count("\n", 0, crlf) + 1, "JAVA_CRLF", "Java 文件须使用 LF")
     if not added:
         return
-    tokens, comments, literal_lines = java_tokens(source)
-    lines = source.split("\n")
-    pairs = paired_tokens(tokens)
-    java = JavaSource(path, lines, added, tokens, pairs, comments)
-    code_lines = {token.line for token in tokens if token.text != OPAQUE}
+    java, literal_lines, findings = scan_java(path, source, added)
+    code_lines = {token.line for token in java.tokens if token.text != OPAQUE}
     for line in sorted(added & code_lines - literal_lines):
-        if re.match(r" *\t", lines[line - 1]):
+        if re.match(r" *\t", java.lines[line - 1]):
             yield Finding(path, line, "JAVA_TAB", "Java 缩进须使用空格")
-    yield from java.members(0, len(tokens))
+    old, _, _ = scan_java(path, previous.decode("utf-8", errors="surrogateescape"), set())
+    yield from complexity_findings(path, "JAVA_COMPLEXITY", old.methods, java.methods, added)
+    yield from findings
     yield from record_layout(java)
     yield from java_line_findings(java)
 
@@ -548,24 +632,33 @@ def python_branches(statements: list[ast.stmt]) -> int:
     return sum(map(statement_complexity, statements))
 
 
-def python_findings(path: str, source: bytes, added: set[int], scope: set[int]):
-    if not added:
-        return
-    tree = ast.parse(source, filename=path)
+def python_waivers(source: bytes) -> set[int]:
     encoding, _ = tokenize.detect_encoding(io.BytesIO(source).readline)
     tokens = tokenize.generate_tokens(io.StringIO(source.decode(encoding)).readline)
-    waivers = {
+    return {
         token.start[0] for token in tokens
         if token.type == tokenize.COMMENT and WAIVER_COMMENT.match(token.string[1:])
     }
-    for node in ast.walk(tree):
-        if not isinstance(node, FUNCTION) or node.lineno in waivers:
-            continue
-        if ranges_intersect(added, node.body[0].lineno, node.end_lineno):
-            scope.add(node.lineno)
-            score = 1 + python_branches(node.body)
-            if score > LIMIT:
-                yield Finding(path, node.lineno, "PY_COMPLEXITY", f"{node.name} 圈复杂度 {score} > {LIMIT}")
+
+
+def python_methods(node: ast.AST, waivers: set[int], owner: tuple = ()):
+    if isinstance(node, FUNCTION):
+        signature = ast.dump(node.args, include_attributes=False)
+        owner = (*owner, (node.name, signature))
+        yield Complexity(
+            owner, node.name, node.lineno, node.body[0].lineno, node.end_lineno,
+            1 + python_branches(node.body), node.lineno in waivers,
+        )
+    elif isinstance(node, ast.ClassDef):
+        owner = (*owner, (node.name, None))
+    for child in ast.iter_child_nodes(node):
+        yield from python_methods(child, waivers, owner)
+
+
+def python_findings(path: str, source: bytes, previous: bytes, added: set[int]):
+    old = python_methods(ast.parse(previous, filename=path), set())
+    new = python_methods(ast.parse(source, filename=path), python_waivers(source))
+    yield from complexity_findings(path, "PY_COMPLEXITY", old, new, added)
 
 
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
@@ -721,13 +814,13 @@ def python_app(path: str) -> bool:
     return path.startswith(f"{PYTHON}/app/") and path.endswith(".py") and "tests" not in path.split("/")
 
 
-def source_findings(path: str, raw: bytes, added: set[int], scope: set[int]):
+def source_findings(path: str, raw: bytes, previous: bytes, added: set[int]):
     source = raw.decode("utf-8", errors="surrogateescape")
     yield from path_findings(path, source, added)
     if JAVA_PATH.fullmatch(path):
-        yield from java_findings(path, source, added)
-    if python_app(path):
-        yield from python_findings(path, raw, added, scope)
+        yield from java_findings(path, source, previous, added)
+    if added and python_app(path):
+        yield from python_findings(path, raw, previous, added)
     if FRONTEND_STATUS_PATH.fullmatch(path) and "tests" not in path.split("/"):
         yield from frontend_findings(path, source, added)
 
@@ -736,7 +829,7 @@ def source_findings(path: str, raw: bytes, added: set[int], scope: set[int]):
 class Report:
     findings: list[Finding]
     audit_reasons: list[str]
-    lint_paths: dict[str, set[int]]
+    lint_paths: set[str]
 
     def scan(self, diff: Diff, change: Change):
         try:
@@ -751,16 +844,16 @@ class Report:
             self.findings.append(Finding(change.new, error.lineno or 1, "SOURCE_SYNTAX", error.msg))
 
     def scan_source(self, diff: Diff, change: Change):
-        scope: set[int] = set()
         raw, added = diff.source(change)
         path = change.new
-        self.findings.extend(source_findings(path, raw, added, scope))
+        previous = diff.previous(change) if added and (JAVA_PATH.fullmatch(path) or python_app(path)) else b""
+        self.findings.extend(source_findings(path, raw, previous, added))
         if lint_application(path):
-            self.lint_paths[path] = scope
+            self.lint_paths.add(path)
 
-    def collect(self, diff: Diff):
+    def collect(self, diff: Diff, changes: list[Change]):
         self.findings.extend(hygiene(diff))
-        for change in diff.changes():
+        for change in changes:
             self.scan(diff, change)
         body_missing = not has_audit(os.environ.get("PR_BODY", ""))
         if self.audit_reasons and os.environ.get("EVENT") == "pull_request" and body_missing:
@@ -796,36 +889,84 @@ def lint(application: str, command: list[str], paths: list[str], rule: str):
             yield Finding(application, 0, rule, message or f"{command[0]} 退出码 {result.returncode}")
 
 
-def ruff_complexity(scopes: dict[str, set[int]]):
-    if not scopes:
-        return
-    command = [
-        "uv", "run", "--locked", "ruff", "check", "--select", "C901",
-        "--config", f"lint.mccabe.max-complexity = {LIMIT}", "--output-format", "json", "--ignore-noqa",
-    ]
-    result = invoke_linter(PYTHON, command, sorted(scopes))
-    if result.returncode not in {0, 1}:
-        yield Finding(PYTHON, 0, "RUFF", result.stderr.strip() or "Ruff C901 执行失败")
-        return
-    for item in json.loads(result.stdout):
-        path = Path(item["filename"]).relative_to(Path.cwd()).as_posix()
-        line = item["location"]["row"]
-        if line in scopes[path]:
-            yield Finding(path, line, "PY_COMPLEXITY", item["message"])
-
-
-def run_linters(paths: dict[str, set[int]]):
+def run_linters(paths: set[str]):
     python_files = sorted(path for path in paths if lint_application(path) == PYTHON)
     frontend_files = sorted(path for path in paths if lint_application(path) == FRONTEND)
-    frontend_app = [
-        path for path in frontend_files
-        if path.startswith(f"{FRONTEND}/app/") and PurePosixPath(path).suffix in FRONTEND_APP_EXTENSIONS
-    ]
     yield from lint(PYTHON, ["uv", "run", "--locked", "ruff", "check"], python_files, "RUFF")
-    yield from ruff_complexity({path: paths[path] for path in python_files if python_app(path)})
     eslint = ["pnpm", "exec", "eslint", "--max-warnings=0"]
     yield from lint(FRONTEND, eslint, frontend_files, "ESLINT")
-    yield from lint(FRONTEND, [*eslint, "--rule", f'complexity: ["error", {LIMIT}]'], frontend_app, "ESLINT_CC")
+
+
+def frontend_app(path: str) -> bool:
+    return path.startswith(f"{FRONTEND}/app/") and PurePosixPath(path).suffix in FRONTEND_APP_EXTENSIONS
+
+
+def eslint_json(path: str, source: bytes) -> list[dict]:
+    pnpm = shutil.which("pnpm")
+    if pnpm is None:
+        raise FileNotFoundError("pnpm")
+    relative = path.split("/", 1)[1]
+    result = subprocess.run(
+        [pnpm, "exec", "eslint", "--stdin", "--stdin-filename", relative, "--format", "json",
+         "--no-warn-ignored", "--no-inline-config", "--config", str(FRONTEND_COMPLEXITY_CONFIG),
+         "--rule", f'complexity: ["error", {LIMIT}]'],
+        cwd=FRONTEND, input=source, capture_output=True, check=False,
+    )
+    if result.returncode not in {0, 1}:
+        raise ValueError(result.stderr.decode("utf-8", errors="replace").strip() or "ESLint 执行失败")
+    return json.loads(result.stdout)[0]["messages"]
+
+
+def eslint_methods(messages: list[dict]):
+    # 以源码顺序给同名函数编号，即使中间的函数没有超过阈值。
+    ordinals: Counter[str] = Counter()
+    above = set()
+    for item in messages:
+        if item.get("ruleId") == "complexity":
+            name, score = ESLINT_COMPLEXITY.fullmatch(item["message"]).groups()
+            above.add((item["line"], item["column"], name, int(score)))
+    for item in messages:
+        if item.get("ruleId") != ESLINT_BODY:
+            continue
+        body = json.loads(item["message"])
+        name, score = body["name"], body["score"]
+        ordinals[name] += 1
+        key = (item["line"], item["column"], name, score)
+        above.discard(key)
+        yield Complexity(
+            (name, ordinals[name]), name, item["line"], body["first"], body["last"], score, body["waived"],
+        )
+    if above:
+        raise ValueError("ESLint 圈复杂度诊断缺少函数体位置")
+
+
+def frontend_methods(path: str, source: bytes):
+    messages = eslint_json(path, source)
+    for item in messages:
+        if item.get("fatal"):
+            raise ValueError(item["message"])
+    return list(eslint_methods(messages))
+
+
+def frontend_complexity(diff: Diff, changes: list[Change]):
+    for change in changes:
+        if not frontend_app(change.new):
+            continue
+        source, added = diff.source(change)
+        if added:
+            yield from frontend_complexity_file(diff, change, source, added)
+
+
+def frontend_complexity_file(diff: Diff, change: Change, source: bytes, added: set[int]):
+    try:
+        head = frontend_methods(change.new, source)
+        if not any(method.score > LIMIT for method in head):
+            return
+        base_path = change.old if frontend_app(change.old) else change.new
+        old = frontend_methods(base_path, diff.previous(change)) if change.old else []
+        yield from complexity_findings(change.new, "FE_COMPLEXITY", old, head, added)
+    except (ValueError, IndexError, KeyError, AttributeError) as error:
+        yield Finding(change.new, 0, "ESLINT", str(error))
 
 
 def lint_report(report: Report, diff: Diff):
@@ -862,12 +1003,15 @@ def parse_args() -> argparse.Namespace:
     modes.add_argument("--staged", action="store_true", help="检查 HEAD 与暂存区的差异")
     modes.add_argument("--working-tree", action="store_true", help="检查基线与当前已跟踪文件的差异")
     parser.add_argument("--skip-linters", action="store_true", help="仅运行 Git 与 Python 标准库检查")
+    parser.add_argument("--frontend-complexity-only", action="store_true", help="只运行前端圈复杂度棘轮")
     parser.add_argument("--json", action="store_true", help="输出 JSON 报告")
     args = parser.parse_args()
     if args.staged and any((args.base, args.head, args.base_option, args.head_option)):
         parser.error("--staged 固定比较 HEAD 与暂存区")
     if args.working_tree and (args.head or args.head_option):
         parser.error("--working-tree 使用当前工作区作为 head")
+    if args.frontend_complexity_only and args.skip_linters:
+        parser.error("--frontend-complexity-only 需要 ESLint")
     return args
 
 
@@ -890,14 +1034,19 @@ def print_report(report: Report, *, json_output: bool):
 
 
 def check(diff: Diff, report: Report, args: argparse.Namespace):
-    report.collect(diff)
+    changes = list(diff.changes())
+    if args.frontend_complexity_only:
+        report.findings.extend(frontend_complexity(diff, changes))
+        return
+    report.collect(diff, changes)
     if not args.skip_linters and not report.findings:
         lint_report(report, diff)
+        report.findings.extend(frontend_complexity(diff, changes))
 
 
 def main() -> int:
     args = parse_args()
-    report = Report([], [], {})
+    report = Report([], [], set())
     try:
         os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\r\n")))
         base = "HEAD" if args.staged else (args.base_option or args.base or default_base())

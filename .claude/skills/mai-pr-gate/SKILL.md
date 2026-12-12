@@ -31,11 +31,13 @@ python .github/scripts/pre_pr_gate.py --skip-linters origin/dev HEAD
 | --- | --- |
 | Git 与测试 | 差异空白和冲突标记、新增无条件跳跑或聚焦标记。删测和受保护路径变更提示 PR 正文填写 `## 删测与验收变更审计` |
 | 私有内容 | 私有路径、非模板环境文件及新增的高置信度凭据字面量 |
-| Java 生产代码 | LF、缩进 Tab、受影响方法体圈复杂度 ≤ 8、单行 Stream 调用链、`var` 配菱形构造或 `null`、record 组件布局及新增 Controller 映射的 `@Operation` |
-| Python AI 服务 | 受影响生产函数圈复杂度 ≤ 8。完整模式运行 Ruff，并在生产文件上核对 C901 |
-| 前端 | 界面层状态比较使用 `app/api/` 常量。完整模式另跑变更文件 ESLint 和生产文件圈复杂度 ≤ 8 |
+| Java 生产代码 | LF、缩进 Tab、圈复杂度棘轮、单行 Stream 调用链、`var` 配菱形构造或 `null`、record 组件布局及新增 Controller 映射的 `@Operation` |
+| Python AI 服务 | 生产函数圈复杂度棘轮，按 Ruff C901 计数。完整模式另跑 Ruff |
+| 前端 | 界面层状态比较使用 `app/api/` 常量。完整模式另跑变更文件 ESLint 和生产文件圈复杂度棘轮 |
 
-- 按 `path:line [RULE_ID]` 修复受影响的代码，复跑相同范围。凭据移出提交，审计提示按实际删改和受保护路径填写。Java/Python 确需保留高复杂度时在声明行加对应的 `// pr-gate: allow-complexity` 或 `# pr-gate: allow-complexity`，并说明实际业务原因。
+新增或升高的方法圈复杂度不得超过 8。已超限的老方法可保持或降低。门禁比较与改动行相交的方法体，报告基线和当前计数。前端 CI 用 `--frontend-complexity-only` 运行同一棘轮。
+
+- 按 `path:line [RULE_ID]` 修复受影响的代码，复跑相同范围。凭据移出提交，审计提示按实际删改和受保护路径填写。确需豁免时，Java/前端在声明行加 `// pr-gate: allow-complexity`，Python 用 `# pr-gate: allow-complexity`，并说明实际业务原因。
 - 按 [Git 工作流的验证分级](../../../docs/development/git-workflow.md#最小充分验证)补齐行为验证。把门禁结果和《验证证据表》随差异交给 [mai-pr-review](../mai-pr-review/SKILL.md)。
 
 ## 验证证据表

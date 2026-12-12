@@ -4,7 +4,7 @@
 
 ## 强制执行方式
 
-- 对任务差异运行 `python .github/scripts/pre_pr_gate.py`。[mai-pr-gate](../../.claude/skills/mai-pr-gate/SKILL.md) 检查 Java 生产代码的 LF、缩进 Tab、受影响方法圈复杂度 ≤ 8、单行 Stream 调用链、`var` 的菱形构造或 `null`、record 组件布局和新增 Controller 映射的 `@Operation`。
+- 对任务差异运行 `python .github/scripts/pre_pr_gate.py`。[mai-pr-gate](../../.claude/skills/mai-pr-gate/SKILL.md) 检查 Java 生产代码的 LF、缩进 Tab、单行 Stream 调用链、`var` 的菱形构造或 `null`、record 组件布局和新增 Controller 映射的 `@Operation`。Java 和 Python 使用圈复杂度棘轮。新增或升高的方法圈复杂度不得超过 8，已超限的老方法可保持或降低。
 - Agent 不使用 Google Java Format、Spotless 等重排命令，不启用 IDE 保存或提交时自动格式化。引入格式工具前须验证规则兼容并由维护者批准。私人 IDE 设置留在 Git 外。
 
 ## 不改变业务事实

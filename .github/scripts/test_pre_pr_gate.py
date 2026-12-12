@@ -5,7 +5,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
+from pre_pr_gate import Diff, frontend_complexity
 from test_classify_pr import GitScriptTest
 
 SCRIPT = Path(__file__).with_name("pre_pr_gate.py").resolve()
@@ -16,6 +18,32 @@ PYTHON = "mai-portfolio-ai-server/app/example.py"
 FRONTEND = "mai-portfolio-frontend/app"
 HIGH_JAVA = "if (a && b || c) { if (d && e || f) { while (g && h) { run(); } } }"
 HIGH_PYTHON = "".join(f"    if value == {index}:\n        return {index}\n" for index in range(8))
+
+
+def java_function(name, decisions, parameter="int value", comment=""):
+    branches = "".join(f"        if (value == {index}) {{ run(); }}\n" for index in range(decisions))
+    suffix = f" {comment}" if comment else ""
+    return f"    void {name}({parameter}) {{{suffix}\n{branches}        run();\n    }}\n"
+
+
+def python_function(name, decisions, parameter="value"):
+    branches = "".join(f"    if value == {index}:\n        return {index}\n" for index in range(decisions))
+    return f"def {name}({parameter}):\n{branches}    return 0\n"
+
+
+def eslint_function(name, score, line, end, *, waived=False):
+    reports = [{
+        "ruleId": "pre-pr/body-locations", "line": line, "column": 1,
+        "message": json.dumps({
+            "name": name, "score": score, "first": line, "last": end, "waived": waived,
+        }),
+    }]
+    if score > 8:
+        reports.append({
+            "ruleId": "complexity", "line": line, "column": 1,
+            "message": f"{name} has a complexity of {score}. Maximum allowed is 8.",
+        })
+    return reports
 
 
 class PrePrGateTest(GitScriptTest):
@@ -197,7 +225,7 @@ class PrePrGateTest(GitScriptTest):
         self.write(JAVA, source)
         self.commit()
         finding, = self.gate(expected=["JAVA_COMPLEXITY"])["findings"]
-        self.assertIn("9 > 8", finding["message"])
+        self.assertIn("0 → 9", finding["message"])
 
     def test_enum_constant_bodies_are_member_scopes(self):
         self.write(JAVA, f"""enum Example {{
@@ -302,7 +330,97 @@ def waived(value):  # pr-gate: allow-complexity 固定协议分支表
         self.commit()
         finding, = self.gate(expected=["PY_COMPLEXITY"])["findings"]
         self.assertEqual(finding["line"], 2)
-        self.assertIn("9 > 8", finding["message"])
+        self.assertIn("0 → 9", finding["message"])
+
+    def test_java_ratchet_matches_qualified_methods_and_parameter_types(self):
+        before = "".join(java_function(name, 11) for name in ("kept", "raised", "lowered", "original"))
+        before += java_function("overload", 11) + java_function("overload", 0, "long value")
+        self.write(JAVA, "class Example {\n" + before + "}\n")
+        base = self.commit()
+        after = "".join(
+            java_function(name, decisions).replace("        run();\n    }", "        finish();\n    }")
+            for name, decisions in (("kept", 11), ("raised", 12), ("lowered", 8), ("renamed", 8))
+        )
+        after += java_function("overload", 11) + java_function("overload", 8, "long value")
+        after += java_function("waived", 8, comment="// pr-gate: allow-complexity 固定分支表")
+        self.write(JAVA, "class Example {\n" + after + "}\n")
+        self.commit()
+        report = self.gate(base, expected=["JAVA_COMPLEXITY"] * 3)
+        self.assertEqual([item["message"].split("（")[0] for item in report["findings"]], [
+            "raised 圈复杂度 12 → 13", "renamed 圈复杂度 0 → 9", "overload 圈复杂度 1 → 9",
+        ])
+
+    def test_java_ratchet_follows_git_file_rename(self):
+        before = "class Example {\n" + java_function("legacy", 11) + "}\n"
+        self.write(JAVA, before)
+        base = self.commit()
+        new_path = f"{BACKEND}/Moved.java"
+        self.git("mv", JAVA, new_path)
+        self.write(new_path, before.replace("        run();\n    }", "        finish();\n    }"))
+        self.commit()
+        self.assertIn("R", self.git("diff", "--name-status", "--find-renames", base, "HEAD"))
+        self.gate(base)
+
+    def test_moved_methods_and_new_files_start_at_zero(self):
+        self.write(JAVA, "class Example {\n" + java_function("legacy", 11) + "}\n")
+        base = self.commit()
+        self.write(JAVA, "class Example {}\n")
+        self.write(f"{BACKEND}/Target.java", "class Target {\n" + java_function("legacy", 11) + "}\n")
+        self.write(PYTHON, python_function("fresh", 8))
+        self.commit()
+        report = self.gate(base, expected=["JAVA_COMPLEXITY", "PY_COMPLEXITY"])
+        self.assertEqual([item["message"].split("（")[0] for item in report["findings"]], [
+            "fresh 圈复杂度 0 → 9", "legacy 圈复杂度 0 → 12",
+        ])
+
+    def test_python_ratchet_matches_qualified_name_and_signature(self):
+        before = "".join(python_function(name, 11) for name in ("kept", "raised", "lowered", "signature", "moved"))
+        self.write(PYTHON, before)
+        base = self.commit()
+        after = "".join(
+            python_function(name, decisions).replace("    return 0\n", "    return -1\n")
+            for name, decisions in (("kept", 11), ("raised", 12), ("lowered", 8))
+        )
+        after += python_function("signature", 8, "value, extra=None").replace("    return 0\n", "    return extra\n")
+        after += "class Target:\n" + "".join("    " + line for line in python_function("moved", 8).splitlines(True))
+        after += python_function("waived", 8).replace(
+            "def waived(value):", "def waived(value):  # pr-gate: allow-complexity 固定分支表",
+        )
+        self.write(PYTHON, after)
+        self.commit()
+        report = self.gate(base, expected=["PY_COMPLEXITY"] * 3)
+        self.assertEqual([item["message"].split("（")[0] for item in report["findings"]], [
+            "raised 圈复杂度 12 → 13", "signature 圈复杂度 0 → 9", "moved 圈复杂度 0 → 9",
+        ])
+
+    def test_frontend_ratchet_matches_ordinals_and_changed_bodies(self):
+        path = f"{FRONTEND}/stores/example.ts"
+        before = "\n".join(f"line {index}" for index in range(1, 21)) + "\n"
+        after = before.replace("line 5\n", "changed 5\n").replace("line 9\n", "changed 9\n")
+        after = after.replace("line 13\n", "changed 13\n").replace("line 17\n", "changed 17\n")
+        self.write(path, before)
+        base = self.commit()
+        self.write(path, after)
+        head = self.commit()
+        label = "Arrow function"
+        old = eslint_function(label, 1, 4, 6) + eslint_function(label, 12, 8, 10)
+        old += eslint_function(label, 12, 12, 14) + eslint_function("Function 'old'", 12, 16, 18)
+        new = eslint_function(label, 9, 4, 6) + eslint_function(label, 9, 8, 10)
+        new += eslint_function(label, 13, 12, 14)
+        new += eslint_function("Function 'waived'", 9, 16, 18, waived=True)
+        new += eslint_function("Function 'untouched'", 9, 19, 20)
+        current = Path.cwd()
+        self.addCleanup(os.chdir, current)
+        os.chdir(self.repo)
+        diff = Diff(base, head)
+        with patch("pre_pr_gate.eslint_json", side_effect=[new, old]) as invoke:
+            findings = list(frontend_complexity(diff, list(diff.changes())))
+        self.assertEqual([call.args for call in invoke.call_args_list], [
+            (path, after.encode()), (path, before.encode()),
+        ])
+        self.assertEqual([(item.line, item.message.split("（")[0]) for item in findings], [
+            (4, "Arrow function 圈复杂度 1 → 9"), (12, "Arrow function 圈复杂度 12 → 13"),
+        ])
 
     def test_python_only_changed_production_bodies_block(self):
         legacy = "def legacy(value):\n" + HIGH_PYTHON
