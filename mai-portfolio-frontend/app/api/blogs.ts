@@ -1,7 +1,7 @@
 import { useFetch, useNuxtApp } from '#app'
 import { toValue, type MaybeRefOrGetter } from 'vue'
 import { useAuthState } from '../composables/useAuthState'
-import { ApiRequestError } from './request'
+import { ApiRequestError, requestApi } from './request'
 import type { ApiResponse } from './types'
 import { AUTH_ACCESS } from '../constants/auth'
 import type { KnowledgeVisibilityCode } from './knowledgeAdmin'
@@ -15,6 +15,11 @@ import {
   BLOG_PUBLIC_CACHE_PREFIX,
 } from '../constants/blogs'
 export const BLOG_PATH = '/api/v1/blogs'
+const BLOG_HTTP_STATUS = { FORBIDDEN: 403, NOT_FOUND: 404 } as const
+
+function publicArticlePath(slug: string): string {
+  return BLOG_PATH + '/by-slug/' + encodeURIComponent(slug)
+}
 
 /** 公开文章缓存校验所需的最小 Nuxt 上下文。 */
 export interface PublicBlogCacheContext {
@@ -51,12 +56,16 @@ export function getPublicBlogCachedData(
 /** 公开文章详情返回 404/403 时生成对应的致命路由错误配置。 */
 export function toPublicBlogVisibilityError(
   error: { statusCode?: number } | null | undefined,
-): { statusCode: 403 | 404; statusMessage: string; fatal: true } | null {
-  if (error?.statusCode === 404) {
-    return { statusCode: 404, statusMessage: '文章不存在或未公开', fatal: true }
+): {
+  statusCode: (typeof BLOG_HTTP_STATUS)[keyof typeof BLOG_HTTP_STATUS]
+  statusMessage: string
+  fatal: true
+} | null {
+  if (error?.statusCode === BLOG_HTTP_STATUS.NOT_FOUND) {
+    return { statusCode: BLOG_HTTP_STATUS.NOT_FOUND, statusMessage: '文章不存在或未公开', fatal: true }
   }
-  if (error?.statusCode === 403) {
-    return { statusCode: 403, statusMessage: '你没有访问此文章的权限', fatal: true }
+  if (error?.statusCode === BLOG_HTTP_STATUS.FORBIDDEN) {
+    return { statusCode: BLOG_HTTP_STATUS.FORBIDDEN, statusMessage: '你没有访问此文章的权限', fatal: true }
   }
   return null
 }
@@ -67,12 +76,21 @@ export function toPublicBlogVisibilityError(
  */
 export function usePublicBlogArticle(articleSlug: MaybeRefOrGetter<string>) {
   return useFetch<ApiResponse<Blog>>(
-    () => BLOG_PATH + '/by-slug/' + encodeURIComponent(toValue(articleSlug)),
+    () => publicArticlePath(toValue(articleSlug)),
     {
       key: () => publicBlogCacheKey(toValue(articleSlug)),
       getCachedData: (cacheKey, nuxtApp) => getPublicBlogCachedData(cacheKey, nuxtApp),
     },
   )
+}
+
+export async function reportBlogView(slug: string): Promise<number | null> {
+  const response = await requestApi<number>(
+    publicArticlePath(slug) + '/views',
+    { method: 'POST', credentials: 'same-origin' },
+    '文章浏览量上报失败',
+  )
+  return response.data
 }
 /** 资源引用的展示投影；resourceUrl/expiresAt 可刷新，key/assetId 才是稳定身份。 */
 export interface DocumentResource {
@@ -105,6 +123,7 @@ export interface BlogCard {
   stage: 'DRAFT' | 'PUBLISHED'
   hasDraft: boolean | null
   hasPublished: boolean
+  viewCount: number
   publishedAt: string | null
 }
 /** 管理投影为草稿 Markdown，公开投影为已发布 Markdown；资源地址只作展示投影。 */
@@ -238,7 +257,7 @@ export function useBlogApi() {
       )
     } catch (cause) {
       // 删除响应丢失后重试可能为404：目标已不存在，同样清理旧公开缓存。
-      if (!(cause instanceof ApiRequestError && cause.status === 404)) {
+      if (!(cause instanceof ApiRequestError && cause.status === BLOG_HTTP_STATUS.NOT_FOUND)) {
         throw cause
       }
     }

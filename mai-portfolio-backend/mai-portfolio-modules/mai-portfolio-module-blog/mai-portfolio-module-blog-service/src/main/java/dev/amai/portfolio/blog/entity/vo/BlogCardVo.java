@@ -25,4 +25,7 @@ public record BlogCardVo(
 
         boolean hasPublished,
 
+        // 累计公开浏览量
+        Long viewCount,
+
         LocalDateTime publishedAt) {}

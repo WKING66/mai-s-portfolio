@@ -33,6 +33,10 @@ public final class RedisKeys {
         return subjectKey(RATE_KEY_NAMESPACE_PREFIX + namespace, subject);
     }
 
+    public String blogView(long blogPostId, String subject) {
+        return keyPrefix + ":blog:view:" + blogPostId + ":" + subject;
+    }
+
     /** Sa-Token 管理的 token、会话及角色缓存统一前缀，TTL 由 Sa-Token 控制。 */
     public String saTokenPrefix() {
         return keyPrefix + SA_TOKEN_NAMESPACE_SUFFIX;

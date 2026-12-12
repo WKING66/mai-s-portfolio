@@ -169,6 +169,10 @@ usePortfolioSeo({
             <time v-if="article.publishedAt" :datetime="article.publishedAt">{{
               displayDate(article.publishedAt)
             }}</time>
+            <span v-if="article.viewCount != null" class="journal-entry-views">
+              <UIcon name="i-lucide-eye" aria-hidden="true" />
+              <span class="sr-only">浏览量</span>{{ article.viewCount }}
+            </span>
             <span class="journal-entry-arrow" aria-hidden="true">↗</span>
           </div>
         </article>
@@ -422,6 +426,11 @@ usePortfolioSeo({
   font-size: 0.8rem;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.journal-entry-views {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
 }
 .journal-entry-arrow {
   transition: transform 180ms ease;

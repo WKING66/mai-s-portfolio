@@ -25,7 +25,7 @@ class BlogPublicReadTest {
         BlogPostMapper blogPostMapper = mock(BlogPostMapper.class);
         DocumentService documentService = mock(DocumentService.class);
         BlogServiceImpl blogService = new BlogServiceImpl(blogPostMapper, documentService, null, null, null,
-                null, null, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class));
+                null, null, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class), null, null);
         List<String> slugs = List.of("public-post", "unavailable");
         BlogMetaVo published = new BlogMetaVo(1, "public-post", "正式标题", LocalDateTime.now());
         when(blogPostMapper.selectPublicMeta(null, ContentStage.PUBLISHED.code())).thenReturn(List.of(published));
@@ -46,7 +46,7 @@ class BlogPublicReadTest {
         var documentService = mock(DocumentService.class);
         var renderer = mock(DocumentResourceViewService.class);
         var service = new BlogServiceImpl(blogPostMapper, documentService, null, null, null,
-                renderer, null, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class));
+                renderer, null, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class), null, null);
         var article = new PublishedBlogData();
         var blog = new BlogPostDO();
         blog.setId(1L);
@@ -79,7 +79,7 @@ class BlogPublicReadTest {
         var documentService = mock(DocumentService.class);
         var renderer = mock(DocumentResourceViewService.class);
         var service = new BlogServiceImpl(blogPostMapper, documentService, null, null, null,
-                renderer, null, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class));
+                renderer, null, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class), null, null);
 
         assertThatThrownBy(() -> service.publicArticle("hidden"))
                 .isInstanceOfSatisfying(ApiException.class,

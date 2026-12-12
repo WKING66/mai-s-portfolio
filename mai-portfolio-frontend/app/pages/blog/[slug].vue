@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   publicBlogCacheKey,
+  reportBlogView,
   toPublicBlogVisibilityError,
   useBlogApi,
   usePublicBlogArticle,
@@ -29,6 +30,39 @@ watch(blogError, (currentError) => {
   }
 })
 const blogPost = computed(() => blogResponse.value?.data)
+const viewCount = computed(() => blogResponse.value?.data?.viewCount)
+if (import.meta.client) {
+  const activeArticle = computed(() => blogError.value ? null : blogPost.value)
+  let reportedVisit: { slug: string } | undefined
+  onScopeDispose(() => {
+    reportedVisit = undefined
+  })
+  watch(
+    [articleSlug, () => activeArticle.value?.slug],
+    async ([slug, loadedSlug], [previousSlug]) => {
+      if (slug !== previousSlug) {
+        reportedVisit = undefined
+      }
+      if (loadedSlug !== slug || reportedVisit?.slug === slug) {
+        return
+      }
+      const visit = { slug }
+      reportedVisit = visit
+      const count = await reportBlogView(slug).catch(() => null)
+      const currentArticle = activeArticle.value
+      if (
+        typeof count === 'number' &&
+        reportedVisit === visit &&
+        articleSlug.value === slug &&
+        currentArticle?.slug === slug
+      ) {
+        currentArticle.viewCount = count
+        triggerRef(blogResponse)
+      }
+    },
+    { immediate: true },
+  )
+}
 const feedback = useFeedback()
 const blogApi = useBlogApi()
 const includeResources = ref(false)
@@ -83,6 +117,7 @@ async function downloadBlogPost() {
       :title="blogPost.title ?? ''"
       :summary="blogPost.summary"
       :published-at="blogPost.publishedAt"
+      :view-count="viewCount"
       :updated-at="blogPost.updatedAt"
       :cache-key="'public:' + blogPost.contentId"
       :markdown="blogPost.content"

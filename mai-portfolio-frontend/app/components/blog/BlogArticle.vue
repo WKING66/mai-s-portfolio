@@ -7,6 +7,7 @@ withDefaults(
     title: string
     summary?: string | null
     publishedAt?: string | null
+    viewCount?: number | null
     updatedAt?: string | null
     markdown: string
     resources?: DocumentResource[]
@@ -18,6 +19,7 @@ withDefaults(
     resources: () => [],
     summary: undefined,
     publishedAt: undefined,
+    viewCount: undefined,
     updatedAt: undefined,
     shareable: true,
     cacheKey: undefined,
@@ -32,6 +34,7 @@ defineEmits<{ share: [] }>()
       :title="title"
       :summary="summary"
       :published-at="publishedAt"
+      :view-count="viewCount"
       :updated-at="updatedAt"
       :shareable="shareable"
       @share="$emit('share')"

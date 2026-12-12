@@ -1,5 +1,7 @@
 package dev.amai.portfolio;
 
+import static org.mockito.Mockito.mock;
+
 import cn.dev33.satoken.dao.SaTokenDao;
 import cn.dev33.satoken.dao.SaTokenDaoDefaultImpl;
 import dev.amai.portfolio.redis.rate.RedisRateLimiter;
@@ -7,6 +9,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
+import org.redisson.api.RedissonClient;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -15,6 +19,12 @@ import org.springframework.context.annotation.Configuration;
 @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
     name = "portfolio.test.in-memory-redis", havingValue = "true", matchIfMissing = true)
 class RedisTestConfiguration {
+    @Bean
+    @ConditionalOnMissingBean(RedissonClient.class)
+    RedissonClient testRedissonClient() {
+        return mock(RedissonClient.class);
+    }
+
     @Bean
     SaTokenDao testSaTokenDao() {
         return new SaTokenDaoDefaultImpl();

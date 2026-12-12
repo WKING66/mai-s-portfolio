@@ -23,7 +23,7 @@ class BlogListSearchTest {
     private final DocumentService documents = mock(DocumentService.class);
     private final BlogServiceImpl service = new BlogServiceImpl(mapper, documents, null, null, null,
             mock(DocumentResourceViewService.class), null, null, null, null,
-            mock(PlatformTransactionManager.class), mock(Validator.class));
+            mock(PlatformTransactionManager.class), mock(Validator.class), null, null);
 
     @Test
     void manageFiltersBeforePaginationAndReturnsFilteredTotal() {

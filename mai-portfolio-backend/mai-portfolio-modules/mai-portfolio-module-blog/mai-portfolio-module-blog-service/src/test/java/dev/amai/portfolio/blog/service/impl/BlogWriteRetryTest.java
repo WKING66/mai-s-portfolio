@@ -27,7 +27,7 @@ class BlogWriteRetryTest {
         var renderer = mock(DocumentResourceViewService.class);
         var files = mock(AssetFileService.class);
         var service = new BlogServiceImpl(blogPostMapper, documentService, null, resolver,
-                null, renderer, files, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class));
+                null, renderer, files, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class), null, null);
         var request = new BlogRequest(null, "9872cfc3-65e1-4bfb-968d-09a3f0663900",
                 "my-article", "中文标题", "摘要", "纯正文", List.of(1L, 2L), true, false);
         // 前一实现生成并保存的摘要；内联后不能使同一输入被误判为内容改变。

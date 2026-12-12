@@ -42,6 +42,9 @@ public record BlogVo(
 
         boolean allowDownload,
 
+        // 累计公开浏览量
+        Long viewCount,
+
         LocalDateTime publishedAt,
 
         LocalDateTime updatedAt) {}
