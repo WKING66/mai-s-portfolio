@@ -8,6 +8,7 @@ import AgentModelTest from './AgentModelTest.vue'
 import AgentPromptEditor from './AgentPromptEditor.vue'
 import AgentWallets from './AgentWallets.vue'
 import AgentSiteSettings from './AgentSiteSettings.vue'
+import AgentProtectionEditor from './AgentProtectionEditor.vue'
 import { useAdminFormLeave } from '../../composables/useAdminFormLeave'
 const providerForm = useTemplateRef('providerForm')
 const modelForm = useTemplateRef('modelForm')
@@ -15,6 +16,7 @@ const chatChain = useTemplateRef('chatChain')
 const embeddingChain = useTemplateRef('embeddingChain')
 const promptEditor = useTemplateRef('promptEditor')
 const siteSettings = useTemplateRef('siteSettings')
+const protectionEditor = useTemplateRef('protectionEditor')
 const forms = computed(() => [
   providerForm.value,
   modelForm.value,
@@ -22,6 +24,7 @@ const forms = computed(() => [
   embeddingChain.value,
   promptEditor.value,
   siteSettings.value,
+  protectionEditor.value,
 ])
 const dirty = computed(() => forms.value.some((form) => form?.dirty))
 const saving = computed(() => forms.value.some((form) => form?.pending))
@@ -35,12 +38,16 @@ let disposed = false
 const tab = ref('providers')
 const walletOpened = ref(false)
 const siteOpened = ref(false)
+const protectionOpened = ref(false)
 watch(tab, (value) => {
   if (value === 'site') {
     siteOpened.value = true
   }
   if (value === 'wallets') {
     walletOpened.value = true
+  }
+  if (value === 'protection') {
+    protectionOpened.value = true
   }
 })
 const tabs = [
@@ -49,6 +56,7 @@ const tabs = [
   { label: 'Prompt', value: 'prompts', icon: 'i-lucide-text-cursor-input' },
   { label: '钱包', value: 'wallets', icon: 'i-lucide-wallet' },
   { label: '站点与限额', value: 'site', icon: 'i-lucide-sliders-horizontal' },
+  { label: '保护规则', value: 'protection', icon: 'i-lucide-shield-check' },
 ]
 const providerOpen = ref(false)
 const providerToEdit = shallowRef<AgentProvider>()
@@ -128,7 +136,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <UAlert
-      v-if="error && tab !== 'site'"
+      v-if="error && tab !== 'site' && tab !== 'protection'"
       color="error"
       variant="subtle"
       title="读取配置失败"
@@ -136,7 +144,7 @@ onBeforeUnmount(() => {
       :actions="[{ label: '重试', onClick: read }]"
     />
     <div
-      v-if="!catalog && pending && tab !== 'site'"
+      v-if="!catalog && pending && tab !== 'site' && tab !== 'protection'"
       class="grid gap-5 xl:grid-cols-2"
       role="status"
       aria-label="正在读取模型目录"
@@ -254,6 +262,11 @@ onBeforeUnmount(() => {
       <AgentWallets v-if="walletOpened" v-show="tab === 'wallets'" :providers="catalog.providers" />
     </template>
     <AgentSiteSettings v-if="siteOpened" v-show="tab === 'site'" ref="siteSettings" />
+    <AgentProtectionEditor
+      v-if="protectionOpened"
+      v-show="tab === 'protection'"
+      ref="protectionEditor"
+    />
     <UModal
       v-model:open="providerOpen"
       :title="providerToEdit ? '编辑供应商' : '添加供应商'"
