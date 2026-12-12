@@ -38,7 +38,6 @@ jobs:
             base_sha=$(git rev-parse HEAD^1)
           fi
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
-          git diff --check "$base_sha" HEAD
           python3 -m unittest discover -s .github/scripts
           python3 .github/scripts/classify_pr.py "$base_sha" HEAD >> "$GITHUB_OUTPUT"
       - name: 检查测试完整性
@@ -47,6 +46,10 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 .github/scripts/check_test_integrity.py "$BASE_SHA" HEAD
+      - name: 检查 Pre-PR 快速门禁
+        env:
+          BASE_SHA: ${{ steps.diff.outputs.base_sha }}
+        run: python3 .github/scripts/pre_pr_gate.py --skip-linters "$BASE_SHA" HEAD
   java:
     needs: changes
     if: needs.changes.outputs.java == 'true'
@@ -130,6 +133,7 @@ jobs:
           git diff --name-only --relative -z "$BASE_SHA" HEAD -- . > "$changed"
           mapfile -d '' -t paths < "$changed"
           files=()
+          app_files=()
           run_unit_suite=false
           for path in "${paths[@]}"; do
             case "$path" in
@@ -142,6 +146,14 @@ jobs:
             esac
           done
           if (( ${#files[@]} )); then pnpm exec eslint --max-warnings=0 -- "${files[@]}"; fi
+          for path in "${files[@]}"; do
+            case "$path" in
+              app/*.ts|app/*.js|app/*.vue) app_files+=("$path") ;;
+            esac
+          done
+          if (( ${#app_files[@]} )); then
+            pnpm exec eslint --max-warnings=0 --rule 'complexity: ["error", 8]' -- "${app_files[@]}"
+          fi
           if ! "$run_unit_suite" && (( ${#files[@]} )); then
             report="$RUNNER_TEMP/frontend-related.json"
             pnpm exec vitest related --run --passWithNoTests --reporter=default --reporter=json \
