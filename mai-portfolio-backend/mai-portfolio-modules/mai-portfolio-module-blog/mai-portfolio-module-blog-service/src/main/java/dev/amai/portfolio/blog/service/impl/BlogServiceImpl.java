@@ -31,6 +31,7 @@ import dev.amai.portfolio.document.entity.domain.Document;
 import dev.amai.portfolio.document.entity.domain.DocumentDraft;
 import dev.amai.portfolio.document.entity.domain.DocumentInputResource;
 import dev.amai.portfolio.document.entity.domain.DocumentResource;
+import dev.amai.portfolio.document.entity.domain.DocumentSummary;
 import dev.amai.portfolio.document.entity.domain.PreparedDocument;
 import dev.amai.portfolio.document.entity.vo.DocumentResourceVo;
 import dev.amai.portfolio.document.enums.ContentStage;
@@ -132,6 +133,26 @@ public class BlogServiceImpl implements BlogService {
         boolean manage = MANAGE_VIEW.equals(request.getView());
         int page = request.getPage();
         int size = request.sizeOrDefault();
+        Integer status = listStatus(request, manage);
+        Page<BlogPostDO> result = blogPostMapper.selectListPage(new Page<>(page, size), status,
+                request.getKeyword(), manage, ContentStage.DRAFT.code(), ContentStage.PUBLISHED.code());
+        Map<Long, DocumentSummary> summaries = documentService.summaries(result.getRecords().stream()
+                .map(BlogPostDO::getDocumentId)
+                .collect(Collectors.toSet()), manage);
+        List<BlogCardVo> cards = result.getRecords().stream()
+                .map(blogPost -> {
+                    DocumentSummary summary = summaries.get(blogPost.getDocumentId());
+                    if (summary == null) {
+                        throw new ApiException(ApiErrorCode.INTERNAL_ERROR, "文章内容缺失");
+                    }
+                    return BlogConvert.MAPPER.to(blogPost, summary, state(blogPost),
+                            manage ? summary.hasDraft() : null);
+                })
+                .toList();
+        return new ViewPageVO<>(manage ? MANAGE_VIEW : PUBLIC_VIEW, page, size, result.getTotal(), cards);
+    }
+
+    private Integer listStatus(ContentListRequest request, boolean manage) {
         // 公开查询固定为已上架状态，只搜索正式正文；管理查询才按草稿优先选择标题。
         // keyword 只是缩小各自可见范围，不承担权限判断，也不因此拒绝公开搜索。
         if (!manage && request.getStatus() != null) {
@@ -145,22 +166,7 @@ public class BlogServiceImpl implements BlogService {
             status = "DRAFT".equals(request.getStatus()) ? DocumentPublishStatus.UNPUBLISHED.code()
                     : DocumentPublishStatus.PUBLISHED.code();
         }
-        var result = blogPostMapper.selectListPage(new Page<>(page, size), status,
-                request.getKeyword(), manage, ContentStage.DRAFT.code(), ContentStage.PUBLISHED.code());
-        var summaries = documentService.summaries(result.getRecords().stream()
-                .map(BlogPostDO::getDocumentId)
-                .collect(Collectors.toSet()), manage);
-        var cards = result.getRecords().stream()
-                .map(blog -> {
-                    var summary = summaries.get(blog.getDocumentId());
-                    if (summary == null) {
-                        throw new ApiException(ApiErrorCode.INTERNAL_ERROR, "文章内容缺失");
-                    }
-                    return BlogConvert.MAPPER.to(blog, summary, state(blog),
-                            manage ? summary.hasDraft() : null);
-                })
-                .toList();
-        return new ViewPageVO<>(manage ? MANAGE_VIEW : PUBLIC_VIEW, page, size, result.getTotal(), cards);
+        return status;
     }
 
     /** 读取当前编辑内容；没有草稿时以正式正文初始化编辑，不因打开页面就创建一份草稿。 */
@@ -253,36 +259,28 @@ public class BlogServiceImpl implements BlogService {
     public BlogVo saveContent(long id, BlogContentRequest request) {
         long account = AccountContext.currentAccount().id();
         String hash = contentFingerprint(request);
-        var initial = required(id);
-        var current = documentService.read(initial.getDocumentId(), true);
+        BlogPostDO initial = required(id);
+        Document current = documentService.read(initial.getDocumentId(), true);
         if (current.revision() != request.revision()) {
             return savedRetry(initial, request.revision(), request.requestId(), hash);
         }
-        boolean retryResources = current.resources()
-                .stream()
-                .anyMatch(resource -> resource.canRetryRemote(request.remoteRightsConfirmed()));
-        // 正文完全未变时不解析 Markdown、不查资源清单；明确重试失败网络图片是实际业务操作，不能跳过。
-        var prepared = Objects.equals(current.content(), request.content()) && !retryResources
-                ? new PreparedDocument(current.content(), current.resources(), Set.of())
-                : documentResourcePreparationService.prepare(request.content(),
-                        documentService.references(initial.getDocumentId()), Map.of(),
-                        request.remoteRightsConfirmed(), account);
+        PreparedDocument prepared = prepareContent(initial, current, request, account);
         SavedDraft saved;
         try {
             saved = transactionTemplate.execute(status -> {
                 boolean apply = documentService.beginWrite(initial.getDocumentId(),
                         request.revision(), request.requestId(), hash);
-                var blog = required(id);
-                var latest = documentService.read(blog.getDocumentId(), true);
+                BlogPostDO blogPost = required(id);
+                Document latest = documentService.read(blogPost.getDocumentId(), true);
                 if (!apply || Objects.equals(latest.content(), prepared.content())
                         && latest.resources().equals(prepared.resources())) {
                     // 没有修改不创建草稿、不推进修订或改时间；未发生写入的新 requestId 不登记为已提交。
-                    return new SavedDraft(blog, latest);
+                    return new SavedDraft(blogPost, latest);
                 }
                 documentService.saveContent(latest, prepared, account);
-                documentService.recordWrite(blog.getDocumentId(), request.requestId(), hash);
-                blog.setUpdatedAt(updateBlogTime(blog.getId()));
-                return new SavedDraft(blog, documentService.read(blog.getDocumentId(), true));
+                documentService.recordWrite(blogPost.getDocumentId(), request.requestId(), hash);
+                blogPost.setUpdatedAt(updateBlogTime(blogPost.getId()));
+                return new SavedDraft(blogPost, documentService.read(blogPost.getDocumentId(), true));
             });
         } catch (DuplicateKeyException failure) {
             discardCreated(prepared, account);
@@ -295,6 +293,19 @@ public class BlogServiceImpl implements BlogService {
         return project(saved.blog(), saved.document(), true);
     }
 
+    private PreparedDocument prepareContent(BlogPostDO initial, Document current, BlogContentRequest request,
+            long account) {
+        boolean retryResources = current.resources()
+                .stream()
+                .anyMatch(resource -> resource.canRetryRemote(request.remoteRightsConfirmed()));
+        // 正文完全未变时不解析 Markdown、不查资源清单；明确重试失败网络图片是实际业务操作，不能跳过。
+        return Objects.equals(current.content(), request.content()) && !retryResources
+                ? new PreparedDocument(current.content(), current.resources(), Set.of())
+                : documentResourcePreparationService.prepare(request.content(),
+                        documentService.references(initial.getDocumentId()), Map.of(),
+                        request.remoteRightsConfirmed(), account);
+    }
+
     /**
      * 属性表单完整提交，但不接收正文。标题、摘要和标签属于草稿，
      * 下载开关属于博客设置并立即生效；只改设置时不制造一份相同正文草稿。
@@ -302,43 +313,34 @@ public class BlogServiceImpl implements BlogService {
     @Override
     public BlogVo saveProperties(long id, BlogPropertiesRequest request) {
         long account = AccountContext.currentAccount().id();
-        var initial = required(id);
+        BlogPostDO initial = required(id);
         String hash = propertiesFingerprint(request);
         SavedDraft saved;
         try {
             saved = transactionTemplate.execute(status -> {
                 boolean apply = documentService.beginWrite(initial.getDocumentId(),
                         request.revision(), request.requestId(), hash);
-                var blog = required(id);
-                var current = documentService.read(blog.getDocumentId(), true);
+                BlogPostDO blogPost = required(id);
+                Document current = documentService.read(blogPost.getDocumentId(), true);
                 if (!apply) {
-                    return new SavedDraft(blog, current);
+                    return new SavedDraft(blogPost, current);
                 }
                 String slug = cleanSlug(request.slug());
-                boolean slugChanged = !Objects.equals(blog.getSlug(), slug);
+                boolean slugChanged = !Objects.equals(blogPost.getSlug(), slug);
                 if (slugChanged) {
-                    validateChangedSlug(blog, current, request, slug);
+                    validateChangedSlug(blogPost, current, request, slug);
                 }
                 String title = StrUtil.emptyToNull(request.title());
                 String summary = StrUtil.emptyToNull(request.summary());
-                var tagIds = current.tags()
-                        .stream()
-                        .map(TagData::id)
-                        .collect(Collectors.toSet());
-                boolean sameTags = current.tags().size() == request.tagIds().size()
-                        && tagIds.equals(new HashSet<>(request.tagIds()));
-                boolean draftChanged = !Objects.equals(StrUtil.emptyToNull(current.title()), title)
-                        || !Objects.equals(StrUtil.emptyToNull(current.summary()), summary) || !sameTags;
+                boolean sameTags = sameTags(current, request);
+                boolean draftChanged = draftChanged(current, title, summary, sameTags);
                 int download = request.allowDownload() ? VISITOR_DOWNLOAD_ENABLED : VISITOR_DOWNLOAD_DISABLED;
-                DocumentPublicationOptions publicationOptions = request.publicationOptions();
-                boolean publicationChanged = publicationOptions.hasChanges()
-                        && documentService.changePublication(blog.getDocumentId(), null, publicationOptions);
-                if (!draftChanged && !slugChanged && blog.getAllowVisitorDownload() == download
-                        && !publicationChanged) {
-                    return new SavedDraft(blog, current);
+                boolean publicationChanged = applyPublication(blogPost, request);
+                if (propertiesUnchanged(blogPost, draftChanged, slugChanged, download, publicationChanged)) {
+                    return new SavedDraft(blogPost, current);
                 }
                 if (draftChanged) {
-                    var tags = sameTags ? current.tags() : taxonomyQueryService.requireTags(request.tagIds());
+                    List<TagData> tags = sameTags ? current.tags() : taxonomyQueryService.requireTags(request.tagIds());
                     documentService.saveProperties(current, title, summary, tags, account);
                 }
                 // 定向写入属性列，不用旧 Blog 对象整行覆盖其他操作的状态。
@@ -347,8 +349,8 @@ public class BlogServiceImpl implements BlogService {
                         .set(BlogPostDO::getSlug, slug)
                         .set(BlogPostDO::getAllowVisitorDownload, download)
                         .set(BlogPostDO::getUpdatedAt, now()));
-                documentService.recordWrite(blog.getDocumentId(), request.requestId(), hash);
-                return new SavedDraft(required(id), documentService.read(blog.getDocumentId(), true));
+                documentService.recordWrite(blogPost.getDocumentId(), request.requestId(), hash);
+                return new SavedDraft(required(id), documentService.read(blogPost.getDocumentId(), true));
             });
         } catch (DuplicateKeyException failure) {
             // 预检查后仍发生竞争时只将真实的其他文章占用标识映射为 slug 错误，不能误指所有唯一键冲突。
@@ -356,6 +358,32 @@ public class BlogServiceImpl implements BlogService {
             throw new ApiException(ApiErrorCode.DATA_CONFLICT, "属性发生写入冲突，请重新读取后保存");
         }
         return project(saved.blog(), saved.document(), true);
+    }
+
+    private boolean applyPublication(BlogPostDO blogPost, BlogPropertiesRequest request) {
+        DocumentPublicationOptions publicationOptions = request.publicationOptions();
+        return publicationOptions.hasChanges()
+                && documentService.changePublication(blogPost.getDocumentId(), null, publicationOptions);
+    }
+
+    private static boolean propertiesUnchanged(BlogPostDO blogPost, boolean draftChanged, boolean slugChanged,
+            int download, boolean publicationChanged) {
+        return !draftChanged && !slugChanged && blogPost.getAllowVisitorDownload() == download
+                && !publicationChanged;
+    }
+
+    private static boolean draftChanged(Document current, String title, String summary, boolean sameTags) {
+        return !Objects.equals(StrUtil.emptyToNull(current.title()), title)
+                || !Objects.equals(StrUtil.emptyToNull(current.summary()), summary) || !sameTags;
+    }
+
+    private static boolean sameTags(Document current, BlogPropertiesRequest request) {
+        Set<Long> tagIds = current.tags()
+                .stream()
+                .map(TagData::id)
+                .collect(Collectors.toSet());
+        return current.tags().size() == request.tagIds().size()
+                && tagIds.equals(new HashSet<>(request.tagIds()));
     }
 
     /** 只对实际改变的 slug 检查格式与占用；历史原值不动时不会阻止保存属性，更不会阻止正文保存。 */
@@ -523,7 +551,7 @@ public class BlogServiceImpl implements BlogService {
     /** 发布草稿、下架正文、恢复正文和丢弃草稿是四种不同业务动作，不能相互代替。 */
     @Override
     public BlogVo transition(long id, BlogRevisionRequest request, BlogAction action) {
-        var initial = required(id);
+        BlogPostDO initial = required(id);
         DocumentPublicationOptions publicationOptions = request.publicationOptions(action == BlogAction.UNPUBLISH);
         String command = publicationOptions.equals(new DocumentPublicationOptions(null, null, false))
                 ? action.name() : action.name() + publicationOptions;
@@ -534,50 +562,56 @@ public class BlogServiceImpl implements BlogService {
                     request.requestId(), actionHash)) {
                 return;
             }
-            var blog = required(id);
-            var current = documentService.read(blog.getDocumentId(), true);
+            BlogPostDO blogPost = required(id);
+            Document current = documentService.read(blogPost.getDocumentId(), true);
             // 2. 发布提升草稿；恢复只开放正式正文；下架不删除内容。
             switch (action) {
-                case PUBLISH -> {
-                    // 发布只接受已经保存的草稿，不能把客户端尚未保存的编辑或旧正式正文当作新发布内容。
-                    if (!current.hasDraft()) {
-                        throw invalid("没有已保存的草稿；重新上架请使用恢复操作");
-                    }
-                    validatePublish(blog, current);
-                    LocalDateTime publishedAt = now();
-                    blogPostMapper.update(null, Wrappers.<BlogPostDO>lambdaUpdate()
-                            .eq(BlogPostDO::getId, blog.getId())
-                            .set(BlogPostDO::getPublishedAt, publishedAt)
-                            .set(BlogPostDO::getUpdatedAt, publishedAt));
-                    documentService.publish(blog.getDocumentId(), publicationOptions);
-                }
-                case UNPUBLISH -> {
-                    // 下架只关闭公开入口，正文和正在编辑的草稿都保留，已签发的静态资源地址不要求立即失效。
-                    if (blog.getPublishStatus() != DocumentPublishStatus.PUBLISHED.code()) {
-                        throw invalid("文章当前未上架");
-                    }
-                    documentService.changePublication(blog.getDocumentId(), DocumentPublishStatus.OFFLINE, publicationOptions);
-                }
-                case RESTORE -> {
-                    // 恢复的是最近正式正文：即使同时有草稿，也不能把未发布修改提前展示给访客。
-                    if (blog.getPublishStatus() != DocumentPublishStatus.OFFLINE.code() || !current.hasPublished()) {
-                        throw invalid("只有已下架且存在正式正文的文章才能恢复");
-                    }
-                    validatePublish(blog, documentService.read(blog.getDocumentId(), false));
-                    documentService.changePublication(blog.getDocumentId(), DocumentPublishStatus.PUBLISHED, publicationOptions);
-                }
+                case PUBLISH -> publishDraft(blogPost, current, publicationOptions);
+                case UNPUBLISH -> unpublish(blogPost, publicationOptions);
+                case RESTORE -> restorePublished(blogPost, current, publicationOptions);
                 case DISCARD_DRAFT -> {
                     // 只丢弃正在编辑的副本；正式正文及其上架状态保持原样。
-                    documentService.discardDraft(blog.getDocumentId());
+                    documentService.discardDraft(blogPost.getDocumentId());
                 }
             }
             if (action != BlogAction.PUBLISH) {
-                updateBlogTime(blog.getId());
+                updateBlogTime(blogPost.getId());
             }
-            documentService.recordWrite(blog.getDocumentId(), request.requestId(),
+            documentService.recordWrite(blogPost.getDocumentId(), request.requestId(),
                     actionHash);
         });
         return get(id);
+    }
+
+    private void unpublish(BlogPostDO blogPost, DocumentPublicationOptions publicationOptions) {
+        // 下架只关闭公开入口，正文和正在编辑的草稿都保留，已签发的静态资源地址不要求立即失效。
+        if (blogPost.getPublishStatus() != DocumentPublishStatus.PUBLISHED.code()) {
+            throw invalid("文章当前未上架");
+        }
+        documentService.changePublication(blogPost.getDocumentId(), DocumentPublishStatus.OFFLINE, publicationOptions);
+    }
+
+    private void restorePublished(BlogPostDO blogPost, Document current, DocumentPublicationOptions publicationOptions) {
+        // 恢复的是最近正式正文：即使同时有草稿，也不能把未发布修改提前展示给访客。
+        if (blogPost.getPublishStatus() != DocumentPublishStatus.OFFLINE.code() || !current.hasPublished()) {
+            throw invalid("只有已下架且存在正式正文的文章才能恢复");
+        }
+        validatePublish(blogPost, documentService.read(blogPost.getDocumentId(), false));
+        documentService.changePublication(blogPost.getDocumentId(), DocumentPublishStatus.PUBLISHED, publicationOptions);
+    }
+
+    private void publishDraft(BlogPostDO blogPost, Document current, DocumentPublicationOptions publicationOptions) {
+        // 发布只接受已经保存的草稿，不能把客户端尚未保存的编辑或旧正式正文当作新发布内容。
+        if (!current.hasDraft()) {
+            throw invalid("没有已保存的草稿；重新上架请使用恢复操作");
+        }
+        validatePublish(blogPost, current);
+        LocalDateTime publishedAt = now();
+        blogPostMapper.update(null, Wrappers.<BlogPostDO>lambdaUpdate()
+                .eq(BlogPostDO::getId, blogPost.getId())
+                .set(BlogPostDO::getPublishedAt, publishedAt)
+                .set(BlogPostDO::getUpdatedAt, publishedAt));
+        documentService.publish(blogPost.getDocumentId(), publicationOptions);
     }
 
     /** 发布/恢复前检查内容已完整保存、所有图片附件已归档，避免访客看到缺正文或坏引用的文章。 */
