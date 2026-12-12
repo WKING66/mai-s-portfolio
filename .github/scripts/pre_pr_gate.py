@@ -15,16 +15,18 @@ import tempfile
 import tokenize
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 
 from check_test_integrity import (
     AUDIT_TITLE,
+    HUNK,
     Change,
     changed_lines,
     check_change,
     has_audit,
+    line_range,
 )
 from classify_pr import git
 
@@ -35,7 +37,7 @@ LIMIT = 8
 JAVA_PATH = re.compile(rf"{JAVA}/(?:[^/]+/)*src/main/java/.+\.java")
 CONTROLLER_PATH = re.compile(r".*/controller/[^/]*Controller\.java")
 FRONTEND_STATUS_PATH = re.compile(
-    rf"{FRONTEND}/app/(?:components|composables|pages|stores)/.+\.(?:ts|vue)"
+    rf"{FRONTEND}/app/(?:(?:components|composables|pages|stores|middleware)/.+|app|error)\.(?:ts|vue)"
 )
 FRONTEND_EXTENSIONS = {".ts", ".js", ".vue", ".mjs", ".cjs"}
 FRONTEND_APP_EXTENSIONS = {".ts", ".js", ".vue"}
@@ -111,14 +113,16 @@ class Diff:
                 yield Change("" if status == "A" else path, "" if status == "D" else path)
 
     def source(self, change: Change) -> tuple[bytes, set[int]]:
-        old_blob = f"{self.base}:{change.old}" if change.old else ""
-        new_blob = f"{self.head}:{change.new}"
+        old_blob, new_blob = self.blobs(change)
         source = git("show", new_blob)
         _, added = changed_lines(old_blob, new_blob, source)
         return source, added
 
     def previous(self, change: Change) -> bytes:
         return git("show", f"{self.base}:{change.old}") if change.old else b""
+
+    def blobs(self, change: Change) -> tuple[str, str]:
+        return (f"{self.base}:{change.old}" if change.old else "", f"{self.head}:{change.new}")
 
 
 @contextmanager
@@ -790,12 +794,18 @@ STATUS_EXPRESSION_SUFFIX = {
 
 
 def status_comparisons(tokens: list[Token]):
-    for status, operator, code, following in zip(tokens, tokens[1:], tokens[2:], [*tokens[3:], None]):
+    for index, status in enumerate(tokens):
         if status.text not in {"status", "statusCode", "httpStatus"}:
             continue
+        offset = index + 1
+        if [token.text for token in tokens[offset:offset + 2]] == [".", "value"]:
+            offset += 2
+        if offset + 1 >= len(tokens):
+            continue
+        operator, code = tokens[offset:offset + 2]
         if operator.text not in {"==", "===", "!=", "!=="} or code.text not in HTTP_CODES:
             continue
-        if following and following.text in STATUS_EXPRESSION_SUFFIX:
+        if offset + 2 < len(tokens) and tokens[offset + 2].text in STATUS_EXPRESSION_SUFFIX:
             continue
         yield status.line, code.line
 
@@ -948,23 +958,93 @@ def frontend_methods(path: str, source: bytes):
     return list(eslint_methods(messages))
 
 
+def frontend_diff(diff: Diff, change: Change) -> tuple[bytes, list[tuple[range, range]]]:
+    old_blob, new_blob = diff.blobs(change)
+    source = git("show", new_blob)
+    if not old_blob:
+        return source, [(range(0), range(1, len(source.splitlines()) + 1))]
+    patch = git(
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text",
+        "--unified=0", "--inter-hunk-context=0", old_blob, new_blob,
+    )
+    return source, [
+        (line_range(old_line, old_count or None), line_range(new_line, new_count or None))
+        for old_line, old_count, new_line, new_count in HUNK.findall(patch)
+    ]
+
+
+def unchanged_lines(hunks: list[tuple[range, range]], last: int) -> dict[int, int]:
+    old_start = head_start = 1
+    mapped = {}
+    for old, head in hunks:
+        # Git 的零长度范围定位到改动前一行。
+        head_end = head.start + (not head)
+        mapped.update(zip(range(head_start, head_end), range(old_start, old_start + head_end - head_start)))
+        old_start, head_start = old.stop + (not old), head.stop + (not head)
+    mapped.update(zip(range(head_start, last + 1), range(old_start, old_start + last - head_start + 1)))
+    return mapped
+
+
+def span_overlap(method: Complexity, lines: range) -> int:
+    return max(0, min(method.last + 1, lines.stop) - max(method.line, lines.start))
+
+
+def replacement_overlap(old: Complexity, head: Complexity, hunks: list[tuple[range, range]]) -> int:
+    return max((
+        span_overlap(old, old_lines)
+        for old_lines, head_lines in hunks
+        if old_lines and head.line in head_lines and head.last in head_lines
+    ), default=0)
+
+
+def pairing_candidates(old: list[Complexity], head: list[Complexity], hunks: list[tuple[range, range]]):
+    mapped = unchanged_lines(hunks, max(method.last for method in head))
+    for index, method in enumerate(head):
+        lines = [mapped[line] for line in range(method.line, method.last + 1) if line in mapped]
+        for previous, baseline in enumerate(old):
+            if method.name != baseline.name:
+                continue
+            overlap = sum(baseline.line <= line <= baseline.last for line in lines)
+            width = (baseline.last - baseline.line, method.last - method.line)
+            if overlap:
+                yield (0, -overlap, *width, index, previous)
+            elif overlap := replacement_overlap(baseline, method, hunks):
+                yield (1, -overlap, *width, index, previous)
+            elif "'" in method.name and method.identity == baseline.identity:
+                yield (2, 0, *width, index, previous)
+
+
+def frontend_baseline(old: list[Complexity], head: list[Complexity], hunks: list[tuple[range, range]]):
+    # 先处理未改动行的证据，再使用替换 hunk，最后匹配移动后的具名函数。
+    matched_head = set()
+    matched_old = set()
+    for *_, index, previous in sorted(pairing_candidates(old, head, hunks)):
+        if index in matched_head or previous in matched_old:
+            continue
+        matched_head.add(index)
+        matched_old.add(previous)
+        yield replace(old[previous], identity=head[index].identity)
+
+
 def frontend_complexity(diff: Diff, changes: list[Change]):
     for change in changes:
         if not frontend_app(change.new):
             continue
-        source, added = diff.source(change)
-        if added:
-            yield from frontend_complexity_file(diff, change, source, added)
+        source, hunks = frontend_diff(diff, change)
+        if any(head for _, head in hunks):
+            yield from frontend_complexity_file(diff, change, source, hunks)
 
 
-def frontend_complexity_file(diff: Diff, change: Change, source: bytes, added: set[int]):
+def frontend_complexity_file(diff: Diff, change: Change, source: bytes, hunks: list[tuple[range, range]]):
     try:
         head = frontend_methods(change.new, source)
         if not any(method.score > LIMIT for method in head):
             return
         base_path = change.old if frontend_app(change.old) else change.new
         old = frontend_methods(base_path, diff.previous(change)) if change.old else []
-        yield from complexity_findings(change.new, "FE_COMPLEXITY", old, head, added)
+        added = {line for _, lines in hunks for line in lines}
+        baseline = frontend_baseline(old, head, hunks) if old else []
+        yield from complexity_findings(change.new, "FE_COMPLEXITY", baseline, head, added)
     except (ValueError, IndexError, KeyError, AttributeError) as error:
         yield Finding(change.new, 0, "ESLINT", str(error))
 

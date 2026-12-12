@@ -422,6 +422,46 @@ def waived(value):  # pr-gate: allow-complexity 固定协议分支表
             (4, "Arrow function 圈复杂度 1 → 9"), (12, "Arrow function 圈复杂度 12 → 13"),
         ])
 
+    def test_frontend_ratchet_does_not_inherit_shifted_anonymous_baselines(self):
+        path = f"{FRONTEND}/stores/example.ts"
+        before = (
+            "const kept = watch(() => {\n  return currentValue\n})\n\n"
+            "const raised = watch(() => {\n  return previousValue\n})\n"
+        )
+        inserted = "const added = computed(() => {\n  return newValue\n})\n\n"
+        after = inserted + before.replace("currentValue", "currentLabel").replace("previousValue", "nextValue")
+        self.write(path, before)
+        base = self.commit()
+        self.write(path, after)
+        head = self.commit()
+        label = "Arrow function"
+        old = eslint_function(label, 12, 1, 3) + eslint_function(label, 12, 5, 7)
+        new = eslint_function(label, 9, 1, 3) + eslint_function(label, 12, 5, 7)
+        new += eslint_function(label, 13, 9, 11)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.repo)
+        diff = Diff(base, head)
+        with patch("pre_pr_gate.eslint_json", side_effect=[new, old]):
+            findings = list(frontend_complexity(diff, list(diff.changes())))
+        self.assertEqual([(item.line, item.message.split("（")[0]) for item in findings], [
+            (1, "Arrow function 圈复杂度 0 → 9"), (9, "Arrow function 圈复杂度 12 → 13"),
+        ])
+
+    def test_frontend_ratchet_matches_callback_entirely_replaced_in_hunk(self):
+        path = f"{FRONTEND}/stores/example.ts"
+        self.write(path, "// Stable prefix\nwatch(first, () => useOldValue())\n// Stable suffix\n")
+        base = self.commit()
+        self.write(path, "// Stable prefix\nwatch(second, () => useNewValue())\n// Stable suffix\n")
+        head = self.commit()
+        old = eslint_function("Arrow function", 12, 2, 2)
+        new = eslint_function("Arrow function", 13, 2, 2)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.repo)
+        diff = Diff(base, head)
+        with patch("pre_pr_gate.eslint_json", side_effect=[new, old]):
+            finding, = list(frontend_complexity(diff, list(diff.changes())))
+        self.assertIn("12 → 13", finding.message)
+
     def test_python_only_changed_production_bodies_block(self):
         legacy = "def legacy(value):\n" + HIGH_PYTHON
         self.write(PYTHON, legacy)
@@ -462,6 +502,24 @@ const second = response.httpStatus /* comment */ === 504
         self.commit()
         report = self.gate(expected=["FE_MAGIC_HTTP_STATUS"] * 4)
         self.assertEqual([item["line"] for item in report["findings"]], [5, 9, 5, 10])
+
+    def test_frontend_checks_ref_status_in_error_app_and_middleware(self):
+        self.write(f"{FRONTEND}/error.vue", """<script setup lang="ts">
+const missing = statusCode.value === 404
+const calculated = statusCode.value === 404 + offset
+const fractional = statusCode.value === 404.5
+</script>
+""")
+        self.write(f"{FRONTEND}/app.vue", """<script setup lang="ts">
+const authorized = status.value !== 401
+</script>
+""")
+        self.write(f"{FRONTEND}/middleware/auth.ts", "const failed = httpStatus.value == 500\n")
+        self.commit()
+        report = self.gate(expected=["FE_MAGIC_HTTP_STATUS"] * 3)
+        self.assertEqual([(item["path"], item["line"]) for item in report["findings"]], [
+            (f"{FRONTEND}/app.vue", 2), (f"{FRONTEND}/error.vue", 2), (f"{FRONTEND}/middleware/auth.ts", 1),
+        ])
 
     def test_script_without_changed_apps_needs_no_linters(self):
         self.write("README.md", "change\n")
