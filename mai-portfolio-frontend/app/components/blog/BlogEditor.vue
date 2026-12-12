@@ -107,14 +107,6 @@ function createSessionResources(current: number) {
 }
 
 function installSession(post: Blog | null, document: JSONContent, current: number) {
-  metadata.value = {
-    title: post?.title ?? '',
-    slug: post?.slug ?? '',
-    summary: post?.summary ?? '',
-    allowDownload: post?.allowDownload ?? true,
-    remoteRightsConfirmed: false,
-    tagIds: post?.tags.map((tag) => tag.id) ?? [],
-  }
   resources.value = post?.resources ?? []
   uploaded.value = []
   persistence.value?.resources.dispose()
@@ -167,6 +159,14 @@ async function load() {
     }
     if (disposed || current !== generation) {
       return
+    }
+    metadata.value = {
+      title: post?.title ?? '',
+      slug: post?.slug ?? '',
+      summary: post?.summary ?? '',
+      allowDownload: post?.allowDownload ?? true,
+      remoteRightsConfirmed: false,
+      tagIds: post?.tags.map((tag) => tag.id) ?? [],
     }
     installSession(post, result.document, current)
     // 标签读取失败不清空正文中的既有标签；保留当前标签并允许重试目录。
