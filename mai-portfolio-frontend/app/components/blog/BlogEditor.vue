@@ -80,6 +80,54 @@ function received(post: Blog, scope: BlogSaveScope) {
     void navigateTo(`${ADMIN_PATHS.blogs}/${post.id}`, { replace: true })
   }
 }
+
+function createSessionResources(current: number) {
+  return createCanvasResources(async (file, image) => {
+    const type = image ? 'IMAGE' : 'ATTACHMENT'
+    const asset = await assets.upload(file, type)
+    if (disposed || current !== generation) {
+      throw new Error('编辑会话已经关闭。')
+    }
+    uploaded.value = [
+      ...uploaded.value,
+      {
+        key: 'pending-asset-' + asset.id,
+        type,
+        status: 'READY',
+        assetId: asset.id,
+        resourceUrl: asset.resourceUrl,
+        expiresAt: asset.expiresAt,
+        originalUri: null,
+        filename: file.name,
+        contentType: asset.contentType,
+      },
+    ]
+    return 'asset://' + asset.id
+  })
+}
+
+function installSession(post: Blog | null, document: JSONContent, current: number) {
+  resources.value = post?.resources ?? []
+  uploaded.value = []
+  persistence.value?.resources.dispose()
+  const local = createSessionResources(current)
+  session.value = markRaw(createBlogPersistence(api, post, received))
+  persistence.value = markRaw({
+    adapter: session.value.adapter,
+    resources: local,
+    saveProperties: session.value.saveProperties,
+  })
+  initialContent.value = markRaw(document)
+  if (editorLoading) {
+    editorLoading.value = {
+      phase: '正在装载文章',
+      loaded: 0,
+      total: document.content?.length || undefined,
+    }
+  }
+  documentKey.value++
+}
+
 async function load() {
   const current = ++generation
   loading.value = true
@@ -120,45 +168,7 @@ async function load() {
       remoteRightsConfirmed: false,
       tagIds: post?.tags.map((tag) => tag.id) ?? [],
     }
-    resources.value = post?.resources ?? []
-    uploaded.value = []
-    persistence.value?.resources.dispose()
-    const local = createCanvasResources(async (file, image) => {
-      const asset = await assets.upload(file, image ? 'IMAGE' : 'ATTACHMENT')
-      if (disposed || current !== generation) {
-        throw new Error('编辑会话已经关闭。')
-      }
-      uploaded.value = [
-        ...uploaded.value,
-        {
-          key: 'pending-asset-' + asset.id,
-          type: image ? 'IMAGE' : 'ATTACHMENT',
-          status: 'READY',
-          assetId: asset.id,
-          resourceUrl: asset.resourceUrl,
-          expiresAt: asset.expiresAt,
-          originalUri: null,
-          filename: file.name,
-          contentType: asset.contentType,
-        },
-      ]
-      return 'asset://' + asset.id
-    })
-    session.value = markRaw(createBlogPersistence(api, post, received))
-    persistence.value = markRaw({
-      adapter: session.value.adapter,
-      resources: local,
-      saveProperties: session.value.saveProperties,
-    })
-    initialContent.value = markRaw(result.document)
-    if (editorLoading) {
-      editorLoading.value = {
-        phase: '正在装载文章',
-        loaded: 0,
-        total: result.document.content?.length || undefined,
-      }
-    }
-    documentKey.value++
+    installSession(post, result.document, current)
     // 标签读取失败不清空正文中的既有标签；保留当前标签并允许重试目录。
     tags.value = post?.tags ?? []
     void loadTags(current)

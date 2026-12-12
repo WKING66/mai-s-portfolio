@@ -2,7 +2,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -207,6 +207,104 @@ def rejects_chat_tools(error: BaseException) -> bool:
     return any(marker in detail for marker in ("tool", "thinking", "reasoning_content", "function call"))
 
 
+def _prepare_chat_candidates(
+    available: list[Candidate], messages: list[BaseMessage],
+    max_output_tokens: int | None, use_tool_routing_context: bool,
+) -> list[tuple[Candidate, ChatParameters, list[BaseMessage]]]:
+    eligible: list[tuple[Candidate, ChatParameters, list[BaseMessage]]] = []
+    for candidate in available:
+        parameters = ChatParameters.model_validate(candidate.config)
+        if max_output_tokens is not None:
+            parameters = parameters.model_copy(update={"max_output_tokens": max_output_tokens})
+        try:
+            context = (
+                fit_tool_routing_context(candidate, messages, parameters.max_output_tokens)
+                if use_tool_routing_context
+                else fit_chat_context(messages, parameters.max_output_tokens)
+            )
+        except ExecutionRejected:
+            continue
+        eligible.append((candidate, parameters, context))
+    return eligible
+
+
+async def _first_chat_chunk(stream: AsyncGenerator[AIMessageChunk]) -> AIMessageChunk | None:
+    async with asyncio.timeout(MODEL_RESPONSE_TIMEOUT):
+        try:
+            return await anext(stream, None)
+        except ValueError as error:
+            # LangChain 把首块前的正常 EOF 包装为此异常。
+            if str(error) != "No generation chunks were returned":
+                raise
+            return None
+
+
+@dataclass(slots=True)
+class _ChatAttempt:
+    tools_enabled: bool
+    usage: UsageMetadata | None = None
+    observed_cached: int | None = None
+    finish_signal: FinishReason | None = None
+    emitted: bool = False
+    prefix: list[str] = field(default_factory=list)
+    saw_tool: bool = False
+    tool_call: AIMessageChunk | None = None
+
+    def _observe_metadata(self, usage: UsageMetadata | None, upstream_reason: object) -> None:
+        if usage is not None:
+            self.usage = usage
+            cached = extract_cached_tokens(self.usage)
+            if cached is not None:
+                self.observed_cached = cached
+        if upstream_reason == "length":
+            self.finish_signal = FinishReason.OUTPUT_LIMIT
+        elif upstream_reason == "content_filter":
+            self.finish_signal = FinishReason.UPSTREAM_REJECTED
+
+    def feed(
+        self, chunk: AIMessageChunk, diagnostics: ExecutionDiagnostics, probe: ModelAttemptTiming | None,
+    ) -> AIMessageChunk | None:
+        content = chunk.text
+        visible = bool(content.strip())
+        diagnostics.observe(visible)
+        if probe is not None:
+            probe.mark_text(content)
+        upstream_reason = chunk.response_metadata.get("finish_reason")
+        self._observe_metadata(chunk.usage_metadata, upstream_reason)
+
+        if self.tools_enabled and (chunk.tool_call_chunks or upstream_reason == "tool_calls"):
+            # 正文一旦发出就不能切换到工具，只保留迟到工具帧中的文本。
+            if self.emitted:
+                return AIMessageChunk(content=content) if content else None
+            self.saw_tool = True
+            self.prefix.clear()
+            if chunk.tool_call_chunks:
+                fragment = AIMessageChunk(content="", tool_call_chunks=chunk.tool_call_chunks)
+                self.tool_call = fragment if self.tool_call is None else self.tool_call + fragment
+            return None
+        if self.emitted:
+            return chunk
+        if self.saw_tool or not content:
+            return None
+        self.prefix.append(content)
+        if not visible or (self.tools_enabled and len("".join(self.prefix).strip()) < DIRECT_ANSWER_PREFIX):
+            return None
+        self.emitted = True
+        answer = chunk.model_copy(update={"content": "".join(self.prefix)})
+        self.prefix.clear()
+        return answer
+
+    def short_answer_at_eof(self) -> AIMessageChunk | None:
+        # 只有正常结束才释放未达分流阈值的正文，保留原始空白。
+        if self.emitted or self.finish_signal is not None:
+            return None
+        buffered = "".join(self.prefix)
+        if not buffered.strip():
+            return None
+        self.emitted = True
+        return AIMessageChunk(content=buffered)
+
+
 class ModelRouting:
     def __init__(self, http: AsyncClient) -> None:
         self.http = http
@@ -223,6 +321,25 @@ class ModelRouting:
         if isinstance(error, APIStatusError) and error.code == "AllocationQuota.FreeTierOnly":
             delay = MODEL_FREE_QUOTA_COOLDOWN
         self.retry_at[candidate.revision_key] = monotonic() + delay
+
+    def _chat_model(
+        self, candidate: Candidate, parameters: ChatParameters, enable_think: bool | None,
+        on_thinking: Callable[[], None] | None,
+    ) -> ChatOpenAIWithThinkingProgress:
+        model = ChatOpenAIWithThinkingProgress(
+            model=candidate.model_key,
+            base_url=candidate.base_url,
+            api_key=candidate.api_key,
+            use_responses_api=False,
+            extra_body=chat_extra_body(
+                candidate.base_url, candidate.model_key,
+                parameters.enable_think if enable_think is None else enable_think,
+            ),
+            max_retries=0,
+            http_async_client=self.http,
+        )
+        model.track_thinking(on_thinking)
+        return model
 
     async def stream_chat(
         self, candidates: list[Candidate], messages: list[BaseMessage],
@@ -246,38 +363,12 @@ class ModelRouting:
                 [candidate.model_id for candidate in candidates],
                 [candidate.model_id for candidate in available],
             )
-        eligible: list[tuple[Candidate, ChatParameters, list[BaseMessage]]] = []
-        reason = FinishReason.UNAVAILABLE
+        eligible = _prepare_chat_candidates(available, messages, max_output_tokens, use_tool_routing_context)
+        reason = FinishReason.CONTEXT_LIMIT if available and not eligible else FinishReason.UNAVAILABLE
         tool_rejected = False
-        for candidate in available:
-            parameters = ChatParameters.model_validate(candidate.config)
-            if max_output_tokens is not None:
-                parameters = parameters.model_copy(update={"max_output_tokens": max_output_tokens})
-            try:
-                context = (
-                    fit_tool_routing_context(candidate, messages, parameters.max_output_tokens)
-                    if use_tool_routing_context
-                    else fit_chat_context(messages, parameters.max_output_tokens)
-                )
-            except ExecutionRejected:
-                reason = FinishReason.CONTEXT_LIMIT
-            else:
-                eligible.append((candidate, parameters, context))
-
         for index, (candidate, parameters, context) in enumerate(eligible):
-            model = ChatOpenAIWithThinkingProgress(
-                model=candidate.model_key,
-                base_url=candidate.base_url,
-                api_key=candidate.api_key,
-                use_responses_api=False,
-                extra_body=chat_extra_body(
-                    candidate.base_url, candidate.model_key,
-                    parameters.enable_think if enable_think is None else enable_think,
-                ),
-                max_retries=0,
-                http_async_client=self.http,
-            )
-            model.track_thinking(on_thinking)
+            model = self._chat_model(candidate, parameters, enable_think, on_thinking)
+            next_candidate = 1 if index + 1 < len(eligible) else 0
             for attempt_number in range(1, MAX_ATTEMPTS + 1):
                 await diagnostics.wait_for_dispatch()
                 diagnostics.start(candidate.model_id, candidate.model_revision)
@@ -286,14 +377,7 @@ class ModelRouting:
                     if timing is not None else None
                 )
                 model.track_timing(probe)
-                usage: UsageMetadata | None = None
-                observed_cached: int | None = None
-                emitted = False
-                finish_signal: FinishReason | None = None
-                prefix: list[str] = []
-                tool_call: AIMessageChunk | None = None
-                saw_tool = False
-                next_candidate = 1 if index + 1 < len(eligible) else 0
+                attempt = _ChatAttempt(tools_enabled=active_tools is not None)
                 try:
                     tool_options = {"tools": active_tools, "tool_choice": "auto"} if active_tools is not None else {}
                     stream = cast(AsyncGenerator[AIMessageChunk], model.astream(
@@ -301,53 +385,13 @@ class ModelRouting:
                         **tool_options,
                     ))
                     async with aclosing(stream):
-                        async with asyncio.timeout(MODEL_RESPONSE_TIMEOUT):
-                            try:
-                                chunk = await anext(stream, None)
-                            except ValueError as error:
-                                # LangChain 把首块前的正常 EOF 包装为此异常。
-                                if str(error) != "No generation chunks were returned":
-                                    raise
-                                chunk = None
+                        chunk = await _first_chat_chunk(stream)
                         if probe is not None and chunk is not None:
                             probe.first_chunk_ms = probe.chat.elapsed_ms()
                         while chunk is not None:
-                            content = chunk.text
-                            visible = bool(content.strip())
-                            diagnostics.observe(visible)
-                            if probe is not None:
-                                probe.mark_text(content)
-                            if chunk.usage_metadata is not None:
-                                usage = chunk.usage_metadata
-                                chunk_cached = extract_cached_tokens(usage)
-                                if chunk_cached is not None:
-                                    observed_cached = chunk_cached
-                            upstream_reason = chunk.response_metadata.get("finish_reason")
-                            if upstream_reason == "length":
-                                finish_signal = FinishReason.OUTPUT_LIMIT
-                            elif upstream_reason == "content_filter":
-                                finish_signal = FinishReason.UPSTREAM_REJECTED
-                            if active_tools is not None and (chunk.tool_call_chunks or upstream_reason == "tool_calls"):
-                                if emitted:
-                                    if content:
-                                        yield AIMessageChunk(content=content)
-                                else:
-                                    saw_tool = True
-                                    prefix.clear()
-                                    if chunk.tool_call_chunks:
-                                        fragment = AIMessageChunk(content="", tool_call_chunks=chunk.tool_call_chunks)
-                                        tool_call = fragment if tool_call is None else tool_call + fragment
-                            elif emitted:
-                                yield chunk
-                            elif not saw_tool and content:
-                                # 短正文留到分流决定。公开正文一旦发出，答案路径即固定。
-                                prefix.append(content)
-                                if visible and (
-                                    active_tools is None or len("".join(prefix).strip()) >= DIRECT_ANSWER_PREFIX
-                                ):
-                                    emitted = True
-                                    yield chunk.model_copy(update={"content": "".join(prefix)})
-                                    prefix.clear()
+                            output = attempt.feed(chunk, diagnostics, probe)
+                            if output is not None:
+                                yield output
                             chunk = await anext(stream, None)
                 except (TimeoutError, APIError) as error:
                     if probe is not None:
@@ -357,15 +401,15 @@ class ModelRouting:
                     )
                     retriable = can_retry(error)
                     if report_usage is not None and (
-                        usage is not None or stream_error or isinstance(error, TimeoutError)
+                        attempt.usage is not None or stream_error or isinstance(error, TimeoutError)
                         or (isinstance(error, APIConnectionError) and not retriable)
                         or (isinstance(error, APIStatusError) and error.status_code >= 500)
                     ):
-                        report_usage(_merge_observed_cache(usage, observed_cached))
+                        report_usage(_merge_observed_cache(attempt.usage, attempt.observed_cached))
                     if model.refused:
-                        finish_signal = FinishReason.UPSTREAM_REJECTED
-                    reason = finish_signal or upstream_finish_reason(error)
-                    if emitted:
+                        attempt.finish_signal = FinishReason.UPSTREAM_REJECTED
+                    reason = attempt.finish_signal or upstream_finish_reason(error)
+                    if attempt.emitted:
                         if reason in (FinishReason.FIRST_CHUNK_TIMEOUT, FinishReason.UNAVAILABLE):
                             reason = FinishReason.STREAM_INTERRUPTED
                         diagnostics.end(reason)
@@ -398,28 +442,30 @@ class ModelRouting:
                     raise
                 else:
                     if report_usage is not None:
-                        report_usage(_merge_observed_cache(usage, observed_cached))
+                        report_usage(_merge_observed_cache(attempt.usage, attempt.observed_cached))
                     if model.refused:
-                        finish_signal = FinishReason.UPSTREAM_REJECTED
-                    if saw_tool and finish_signal != FinishReason.UPSTREAM_REJECTED:
+                        attempt.finish_signal = FinishReason.UPSTREAM_REJECTED
+                    if attempt.saw_tool and attempt.finish_signal != FinishReason.UPSTREAM_REJECTED:
                         # 工具结束帧自身就是本拍结果，正文为空也无需冷却模型。
                         diagnostics.end(FinishReason.COMPLETED)
                         diagnostics.finish_reason = FinishReason.COMPLETED
                         self.retry_at.pop(candidate.revision_key, None)
-                        yield (tool_call or AIMessageChunk(content="")).model_copy(
+                        yield (attempt.tool_call or AIMessageChunk(content="")).model_copy(
                             update={"response_metadata": {"finish_reason": "tool_calls"}},
                         )
                         return
-                    if not emitted and finish_signal is None and (buffered := "".join(prefix)).strip():
-                        emitted = True
-                        yield AIMessageChunk(content=buffered)
-                    reason = finish_signal or (FinishReason.COMPLETED if emitted else FinishReason.EMPTY_BODY)
+                    short_answer = attempt.short_answer_at_eof()
+                    if short_answer is not None:
+                        yield short_answer
+                    reason = attempt.finish_signal or (
+                        FinishReason.COMPLETED if attempt.emitted else FinishReason.EMPTY_BODY
+                    )
                     if reason == FinishReason.COMPLETED:
                         diagnostics.end(reason)
                         diagnostics.finish_reason = reason
                         self.retry_at.pop(candidate.revision_key, None)
                         return
-                    if emitted:
+                    if attempt.emitted:
                         diagnostics.end(reason)
                         diagnostics.finish_reason = reason
                         raise ExecutionRejected(503, "MODEL_STREAM_INTERRUPTED", "模型输出已中断。")
