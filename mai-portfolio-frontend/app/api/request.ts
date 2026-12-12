@@ -14,13 +14,14 @@ export class ApiRequestError extends Error {
   }
 }
 
+function hasResponseCode(value: unknown): value is { code: string } {
+  return (
+    typeof value === 'object' && value !== null && 'code' in value && typeof value.code === 'string'
+  )
+}
+
 function responseCode(value: unknown): string | null {
-  return typeof value === 'object' &&
-    value !== null &&
-    'code' in value &&
-    typeof value.code === 'string' &&
-    'details' in value &&
-    Array.isArray(value.details)
+  return hasResponseCode(value) && 'details' in value && Array.isArray(value.details)
     ? value.code
     : null
 }
@@ -28,10 +29,7 @@ function responseCode(value: unknown): string | null {
 /** 只展示服务端统一响应中的业务提示，网络错误不向界面泄露请求地址等细节。 */
 function responseMessage(value: unknown, fallbackMessage: string): string {
   if (
-    typeof value === 'object' &&
-    value !== null &&
-    'code' in value &&
-    typeof value.code === 'string' &&
+    hasResponseCode(value) &&
     'message' in value &&
     typeof value.message === 'string' &&
     value.message.trim() &&
@@ -41,6 +39,15 @@ function responseMessage(value: unknown, fallbackMessage: string): string {
     return value.message
   }
   return fallbackMessage
+}
+
+function fetchErrorStatus(error: unknown): number | null {
+  return typeof error === 'object' &&
+    error !== null &&
+    'statusCode' in error &&
+    typeof error.statusCode === 'number'
+    ? error.statusCode
+    : null
 }
 
 /** Nuxt 内置请求入口：同时处理非 2xx 的 FetchError 和统一响应中的业务失败。 */
@@ -57,13 +64,7 @@ export async function requestApi<T>(
     // 2. 提取稳定 HTTP 状态与业务码；界面只显示统一错误提示。
     const errorPayload =
       typeof error === 'object' && error !== null && 'data' in error ? error.data : undefined
-    const status =
-      typeof error === 'object' &&
-      error !== null &&
-      'statusCode' in error &&
-      typeof error.statusCode === 'number'
-        ? error.statusCode
-        : null
+    const status = fetchErrorStatus(error)
     throw new ApiRequestError(
       responseMessage(errorPayload, fallbackMessage),
       status,
@@ -81,28 +82,44 @@ export async function requestApi<T>(
   return response
 }
 
-/** 优先读取 RFC 5987 的 UTF-8 文件名；普通 filename 仅作兼容，不能把编码文本当成用户文件名。 */
-function downloadFilename(headers: Headers): string {
-  const disposition = headers.get('content-disposition') || ''
+function plainFilename(disposition: string) {
   const plain = /(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"])*)"|([^;]*))/i.exec(disposition)
-  let filename = (plain?.[1] ?? plain?.[2])?.replace(/\\(["\\])/g, '$1')
+  return (plain?.[1] ?? plain?.[2])?.replace(/\\(["\\])/g, '$1')
+}
+
+function dispositionFilename(disposition: string) {
+  const filename = plainFilename(disposition)
   const extended = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i.exec(disposition)?.[1]
   if (extended) {
     try {
-      filename = decodeURIComponent(extended.trim())
+      return decodeURIComponent(extended.trim())
     } catch {
       // 无效扩展参数不阻断下载，继续使用普通文件名或容器类型兜底。
     }
   }
-  if (
-    filename?.trim() &&
+  return filename
+}
+
+function isDownloadFilename(filename: string | undefined): filename is string {
+  return (
+    !!filename?.trim() &&
     filename !== '.' &&
     filename !== '..' &&
     !Array.from(filename).some(
-      (character) => character === '/' || character === '\\' ||
-        character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
+      (character) =>
+        character === '/' ||
+        character === '\\' ||
+        character.charCodeAt(0) < 32 ||
+        character.charCodeAt(0) === 127,
     )
-  ) {
+  )
+}
+
+/** 优先读取 RFC 5987 的 UTF-8 文件名；普通 filename 仅作兼容，不能把编码文本当成用户文件名。 */
+function downloadFilename(headers: Headers): string {
+  const disposition = headers.get('content-disposition') || ''
+  const filename = dispositionFilename(disposition)
+  if (isDownloadFilename(filename)) {
     return filename
   }
   return headers.get('content-type')?.includes('zip') ? 'article.zip' : 'article.md'

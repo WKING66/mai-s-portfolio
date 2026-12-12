@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass
 from time import monotonic
@@ -19,7 +19,7 @@ from app.contracts.execution_diagnostics import ExecutionDiagnostics
 from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
 from app.contracts.wire import ExecutionRejected
-from app.knowledge.client import CatalogBlog, KnowledgeClient, SiteCatalog
+from app.knowledge.client import KnowledgeClient, SiteCatalog
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence, log_stage
 from app.provider.model_routing import (
     CONTEXT_TOKENS,
@@ -200,6 +200,21 @@ def bounded_history(entries: list[HistoryEntry]) -> list[BaseMessage]:
     return selected
 
 
+def _catalog_entries(catalog: SiteCatalog | None) -> Iterator[tuple[dict[str, object], str, str]]:
+    if catalog is None:
+        return
+    if catalog.profile is not None:
+        yield {"type": "profile", **catalog.profile.model_dump()}, "", ""
+    for project in catalog.projects:
+        yield {"type": "project", **project.model_dump()}, "", ""
+    for blog in catalog.blogs:
+        payload: dict[str, object] = {"type": "blog", **blog.model_dump(exclude={"slug", "summary"})}
+        slug = blog.slug.strip()
+        if slug:
+            payload["citation"] = CitationProtocol.format_model_marker(slug)
+        yield payload, slug, blog.summary
+
+
 def build_catalog_section(
     catalog: SiteCatalog | None,
     *,
@@ -214,32 +229,17 @@ def build_catalog_section(
     pending_summaries: list[tuple[int, dict[str, object], str]] = []
     allowed_slugs: dict[str, None] = {}
     remaining = max(0, max_bytes)
-    if catalog is not None:
-        sections = (
-            ("profile", [catalog.profile] if catalog.profile is not None else []),
-            ("project", catalog.projects),
-            ("blog", catalog.blogs),
-        )
-        for kind, entries in sections:
-            for entry in entries:
-                slug = ""
-                if isinstance(entry, CatalogBlog):
-                    fields = entry.model_dump(exclude={"slug", "summary"})
-                    slug = entry.slug.strip()
-                    payload: dict[str, object] = {"type": kind, **fields}
-                    if slug:
-                        payload["citation"] = CitationProtocol.format_model_marker(slug)
-                else:
-                    payload = {"type": kind, **entry.model_dump()}
-                record = json.dumps(payload, ensure_ascii=False)
-                cost = len(record.encode("utf-8")) + 1
-                if cost <= remaining:
-                    if slug:
-                        allowed_slugs[slug] = None
-                    if include_summaries and isinstance(entry, CatalogBlog) and entry.summary:
-                        pending_summaries.append((len(records), payload, entry.summary))
-                    records.append(record)
-                    remaining -= cost
+    for payload, slug, summary in _catalog_entries(catalog):
+        record = json.dumps(payload, ensure_ascii=False)
+        cost = len(record.encode("utf-8")) + 1
+        if cost > remaining:
+            continue
+        if slug:
+            allowed_slugs[slug] = None
+        if include_summaries and summary:
+            pending_summaries.append((len(records), payload, summary))
+        records.append(record)
+        remaining -= cost
 
     for index, payload, summary in pending_summaries:
         record = json.dumps({**payload, "summary": summary}, ensure_ascii=False)
@@ -302,26 +302,18 @@ def parse_tool_calls(
         if not name or name not in allowed:
             continue
         raw_args = (chunk.get("args") or "").strip()
-        if name == "search_knowledge":
-            search_chunks.append(chunk)
-        elif name == "get_site_profile":
-            if not raw_args or raw_args == "{}":
-                fetch_profile = True
-            else:
-                try:
+        try:
+            if name == "search_knowledge":
+                search_chunks.append(chunk)
+            elif name == "get_site_profile":
+                if raw_args and raw_args != "{}":
                     SiteProfileArguments.model_validate_json(raw_args)
-                except ValidationError:
-                    continue
                 fetch_profile = True
-        elif name == "list_public_projects":
-            if not raw_args or raw_args == "{}":
-                project_keywords[None] = None
-            else:
-                try:
-                    parsed = PublicProjectsArguments.model_validate_json(raw_args)
-                except ValidationError:
-                    continue
+            elif name == "list_public_projects":
+                parsed = PublicProjectsArguments.model_validate_json(raw_args or "{}")
                 project_keywords[parsed.keyword or None] = None
+        except ValidationError:
+            continue
 
     return PlannedTools(
         search_query=search_query(search_chunks) if search_chunks else None,
@@ -444,6 +436,108 @@ def _build_user_turn(state: ChatState) -> str:
     return question
 
 
+def _append_retrieval(
+    lines: list[str], retrieval: RetrievalResult, remaining_bytes: int, allowed_slugs: dict[str, None],
+) -> int:
+    if retrieval.status not in {"found", "empty"}:
+        lines.append(
+            "- 博客正文检索（search_knowledge）：unavailable（博客正文检索暂不可用；"
+            "可结合站点目录自然作答，勿声称已检索正文或编造细节。）"
+        )
+        return remaining_bytes
+    rag_records: list[str] = []
+    omitted_rag = 0
+    char_budget = EVIDENCE_MAX_CHARS
+    evidence = retrieval.evidence if retrieval.status == "found" else ()
+    for item in evidence:
+        slug = item.slug.strip() if item.slug else ""
+        record = json.dumps({
+            "sourceType": item.evidence.source.source_type,
+            "title": item.title,
+            "citation": CitationProtocol.format_model_marker(slug) if slug else BACKGROUND_CITATION,
+            "text": item.evidence.text,
+        }, ensure_ascii=False)
+        char_cost = len(record) + 1
+        byte_cost = len(record.encode("utf-8")) + 1
+        if char_cost > char_budget or byte_cost > remaining_bytes:
+            omitted_rag += 1
+            continue
+        rag_records.append(record)
+        char_budget -= char_cost
+        remaining_bytes -= byte_cost
+        if slug:
+            allowed_slugs[slug] = None
+    if rag_records:
+        if omitted_rag:
+            lines.append(
+                f"- 博客正文检索（search_knowledge）：found（已纳入 {len(rag_records)} 条，"
+                f"另有 {omitted_rag} 条已核验片段因上下文上限省略；请仅依据以下已呈现正文作答，勿臆测省略部分）"
+            )
+        else:
+            lines.append(
+                "- 博客正文检索（search_knowledge）：found（每行一条 JSON，含已核验正文与博客引用标记）"
+            )
+        lines.extend(rag_records)
+    elif omitted_rag:
+        lines.append(
+            f"- 博客正文检索（search_knowledge）：partial_omitted（共核验 {omitted_rag} 条片段，"
+            "部分证据因上下文上限省略而无法完整呈现；可结合站点目录自然作答，勿编造未呈现的正文细节。）"
+        )
+    else:
+        lines.append(
+            "- 博客正文检索（search_knowledge）：empty（未检索到相关博客正文片段；"
+            "可结合站点目录自然说明现状并顺势推荐相关内容，勿编造未写过的文章。）"
+        )
+    return remaining_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _FactMessages:
+    title: str
+    omitted: str
+    empty: str
+    unavailable: str
+
+
+_PROFILE_MESSAGES = _FactMessages(
+    title="站长公开资料（get_site_profile）",
+    omitted="部分证据因上下文上限省略，勿编造未呈现字段。",
+    empty="当前未返回额外公开资料字段。",
+    unavailable="站长资料查询暂不可用，勿编造联系方式或履历。",
+)
+_PROJECT_MESSAGES = _FactMessages(
+    title="公开项目卡片（list_public_projects）",
+    omitted="部分证据因上下文上限省略，勿编造未呈现项目成果。",
+    empty="未匹配到对应公开项目卡片，可结合站点目录中的公开项目回答。",
+    unavailable="项目详情查询暂不可用，可结合站点目录简介作答，勿编造成果。",
+)
+
+
+def _append_facts(
+    lines: list[str], result: PortfolioToolResult, remaining_bytes: int, messages: _FactMessages,
+) -> int:
+    prefix = f"- {messages.title}："
+    if result.status == "empty":
+        lines.append(f"{prefix}empty（{messages.empty}）")
+    elif result.status != "found" or not result.records:
+        lines.append(f"{prefix}unavailable（{messages.unavailable}）")
+    else:
+        kept: list[str] = []
+        for fact in result.records:
+            cost = len(fact.encode("utf-8")) + 1
+            if cost <= remaining_bytes:
+                kept.append(fact)
+                remaining_bytes -= cost
+        if kept:
+            omitted = len(result.records) - len(kept)
+            note = f"；另有 {omitted} 条因上下文上限省略" if omitted else ""
+            lines.append(f"{prefix}found（依返回字段如实作答，缺失字段不臆测，无博客引用标记{note}）")
+            lines.extend(kept)
+        else:
+            lines.append(f"{prefix}partial_omitted（{messages.omitted}）")
+    return remaining_bytes
+
+
 def _build_tool_results_block(
     tool_results: ToolExecutionResults,
     catalog_slugs: list[str],
@@ -465,118 +559,11 @@ def _build_tool_results_block(
         )
 
     if tool_results.retrieval is not None:
-        retrieval = tool_results.retrieval
-        if retrieval.status == "found":
-            rag_records: list[str] = []
-            omitted_rag = 0
-            char_budget = EVIDENCE_MAX_CHARS
-            for item in retrieval.evidence:
-                slug = item.slug.strip() if item.slug else ""
-                record = json.dumps({
-                    "sourceType": item.evidence.source.source_type,
-                    "title": item.title,
-                    "citation": CitationProtocol.format_model_marker(slug) if slug else BACKGROUND_CITATION,
-                    "text": item.evidence.text,
-                }, ensure_ascii=False)
-                char_cost = len(record) + 1
-                byte_cost = len(record.encode("utf-8")) + 1
-                if char_cost > char_budget or byte_cost > remaining_bytes:
-                    omitted_rag += 1
-                    continue
-                rag_records.append(record)
-                char_budget -= char_cost
-                remaining_bytes -= byte_cost
-                if slug:
-                    allowed_slugs[slug] = None
-            if rag_records:
-                if omitted_rag:
-                    lines.append(
-                        f"- 博客正文检索（search_knowledge）：found（已纳入 {len(rag_records)} 条，"
-                        f"另有 {omitted_rag} 条已核验片段因上下文上限省略；请仅依据以下已呈现正文作答，勿臆测省略部分）"
-                    )
-                else:
-                    lines.append(
-                        "- 博客正文检索（search_knowledge）：found（每行一条 JSON，含已核验正文与博客引用标记）"
-                    )
-                lines.extend(rag_records)
-            elif omitted_rag:
-                lines.append(
-                    f"- 博客正文检索（search_knowledge）：partial_omitted（共核验 {omitted_rag} 条片段，"
-                    "部分证据因上下文上限省略而无法完整呈现；可结合站点目录自然作答，勿编造未呈现的正文细节。）"
-                )
-            else:
-                lines.append(
-                    "- 博客正文检索（search_knowledge）：empty（未检索到相关博客正文片段；"
-                    "可结合站点目录自然说明现状并顺势推荐相关内容，勿编造未写过的文章。）"
-                )
-        elif retrieval.status == "empty":
-            lines.append(
-                "- 博客正文检索（search_knowledge）：empty（未检索到相关博客正文片段；"
-                "可结合站点目录自然说明现状并顺势推荐相关内容，勿编造未写过的文章。）"
-            )
-        else:
-            lines.append(
-                "- 博客正文检索（search_knowledge）：unavailable（博客正文检索暂不可用；"
-                "可结合站点目录自然作答，勿声称已检索正文或编造细节。）"
-            )
-
+        remaining_bytes = _append_retrieval(lines, tool_results.retrieval, remaining_bytes, allowed_slugs)
     if tool_results.profile is not None:
-        profile = tool_results.profile
-        if profile.status == "found" and profile.records:
-            kept: list[str] = []
-            omitted = 0
-            for fact in profile.records:
-                cost = len(fact.encode("utf-8")) + 1
-                if cost <= remaining_bytes:
-                    kept.append(fact)
-                    remaining_bytes -= cost
-                else:
-                    omitted += 1
-            if kept:
-                note = f"；另有 {omitted} 条因上下文上限省略" if omitted else ""
-                lines.append(
-                    f"- 站长公开资料（get_site_profile）：found（依返回字段如实作答，缺失字段不臆测，无博客引用标记{note}）"
-                )
-                lines.extend(kept)
-            else:
-                lines.append(
-                    "- 站长公开资料（get_site_profile）：partial_omitted（部分证据因上下文上限省略，勿编造未呈现字段。）"
-                )
-        elif profile.status == "empty":
-            lines.append("- 站长公开资料（get_site_profile）：empty（当前未返回额外公开资料字段。）")
-        else:
-            lines.append("- 站长公开资料（get_site_profile）：unavailable（站长资料查询暂不可用，勿编造联系方式或履历。）")
-
+        remaining_bytes = _append_facts(lines, tool_results.profile, remaining_bytes, _PROFILE_MESSAGES)
     if tool_results.projects is not None:
-        projects = tool_results.projects
-        if projects.status == "found" and projects.records:
-            kept = []
-            omitted = 0
-            for fact in projects.records:
-                cost = len(fact.encode("utf-8")) + 1
-                if cost <= remaining_bytes:
-                    kept.append(fact)
-                    remaining_bytes -= cost
-                else:
-                    omitted += 1
-            if kept:
-                note = f"；另有 {omitted} 条因上下文上限省略" if omitted else ""
-                lines.append(
-                    f"- 公开项目卡片（list_public_projects）：found（依返回字段如实作答，缺失字段不臆测，无博客引用标记{note}）"
-                )
-                lines.extend(kept)
-            else:
-                lines.append(
-                    "- 公开项目卡片（list_public_projects）：partial_omitted（部分证据因上下文上限省略，勿编造未呈现项目成果。）"
-                )
-        elif projects.status == "empty":
-            lines.append(
-                "- 公开项目卡片（list_public_projects）：empty（未匹配到对应公开项目卡片，可结合站点目录中的公开项目回答。）"
-            )
-        else:
-            lines.append(
-                "- 公开项目卡片（list_public_projects）：unavailable（项目详情查询暂不可用，可结合站点目录简介作答，勿编造成果。）"
-            )
+        _append_facts(lines, tool_results.projects, remaining_bytes, _PROJECT_MESSAGES)
 
     return "\n".join(lines), list(allowed_slugs)
 

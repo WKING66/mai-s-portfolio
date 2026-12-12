@@ -5,6 +5,7 @@ from collections.abc import Iterator
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_block import StateBlock
+from markdown_it.token import Token
 
 TARGET = 700
 HARD_LIMIT = 1200
@@ -145,43 +146,54 @@ def _blocks(markdown: str, title: str) -> Iterator[tuple[str, bool, str]]:
         if token.map is None or token.map[0] < cursor:
             continue
         start, end = token.map
+        cursor = end
         if token.type == "heading_open" and token.level == 0:
-            cursor = end
             headings = {level: value for level, value in headings.items() if level < token.tag}
             headings[token.tag] = " ".join(tokens[index + 1].content.split())
             prefix = " > ".join(f"{'#' * int(level[1])} {value[:100]}" for level, value in headings.items())
             prefix += "\n\n"
             continue
 
-        cursor = end
-        raw = "\n".join(lines[start:end]).strip("\n")
+        rows = lines[start:end]
+        raw = "\n".join(rows).strip("\n")
         limit = HARD_LIMIT - len(prefix)
-        if token.type in {"fence", "code_block"}:
-            marker = token.markup or "```"
-            # 保留语法标识及围栏，超长代码按行组成可单独解析的续块。
-            info = token.info.rstrip()[:200]
-            yield from ((prefix, False, value) for value in _fenced_blocks(token.content, marker, info, limit))
-        elif token.type == "math_block" and (len(raw) > limit or token.level > 0):
-            closing = "$$" if token.markup == "$$" else r"\]"
-            yield from ((prefix, False, value) for value in _wrapped_rows(
-                token.content.split("\n"), token.markup + "\n", "\n" + closing, limit,
-            ))
-        elif token.type == "table_open" and (len(raw) > limit or token.level > 0):
-            rows = [re.sub(r"^\s*(?:>\s*)+", "", line).lstrip() for line in lines[start:end]]
-            yield from ((prefix, False, value) for value in _table_blocks(rows, limit))
-        elif token.type in {"bullet_list_open", "ordered_list_open", "list_item_open", "blockquote_open"} and len(raw) > limit:
+        if token.type in {"bullet_list_open", "ordered_list_open", "list_item_open", "blockquote_open"} and len(raw) > limit:
             # 让内部语法节点各自处理长块，避免在任意字符处拆断内嵌原子块。
             cursor = start
-        elif token.type == "paragraph_open":
-            width = max(160, TARGET - len(prefix) - OVERLAP - 2)
-            for offset in range(0, len(raw), width):
-                piece = raw[offset:offset + width].strip()
-                if piece:
-                    yield prefix, True, piece
-        elif len(raw) > limit:
-            yield from ((prefix, False, value) for value in _wrapped_rows(raw.split("\n"), "", "", limit))
-        elif raw:
-            yield prefix, False, raw
+            continue
+        yield from _token_blocks(token, rows, raw, prefix, limit)
+
+
+def _token_blocks(
+    token: Token, rows: list[str], raw: str, prefix: str, limit: int,
+) -> Iterator[tuple[str, bool, str]]:
+    if token.type in {"fence", "code_block"}:
+        marker = token.markup or "```"
+        # 保留语法标识及围栏，超长代码按行组成可单独解析的续块。
+        info = token.info.rstrip()[:200]
+        yield from ((prefix, False, value) for value in _fenced_blocks(token.content, marker, info, limit))
+    elif token.type == "math_block" and (len(raw) > limit or token.level > 0):
+        closing = "$$" if token.markup == "$$" else r"\]"
+        yield from ((prefix, False, value) for value in _wrapped_rows(
+            token.content.split("\n"), token.markup + "\n", "\n" + closing, limit,
+        ))
+    elif token.type == "table_open" and (len(raw) > limit or token.level > 0):
+        rows = [re.sub(r"^\s*(?:>\s*)+", "", line).lstrip() for line in rows]
+        yield from ((prefix, False, value) for value in _table_blocks(rows, limit))
+    elif token.type == "paragraph_open":
+        yield from _paragraph_blocks(raw, prefix)
+    elif len(raw) > limit:
+        yield from ((prefix, False, value) for value in _wrapped_rows(raw.split("\n"), "", "", limit))
+    elif raw:
+        yield prefix, False, raw
+
+
+def _paragraph_blocks(raw: str, prefix: str) -> Iterator[tuple[str, bool, str]]:
+    width = max(160, TARGET - len(prefix) - OVERLAP - 2)
+    for offset in range(0, len(raw), width):
+        piece = raw[offset:offset + width].strip()
+        if piece:
+            yield prefix, True, piece
 
 
 def markdown_chunks(markdown: str, title: str = "") -> Iterator[str]:
