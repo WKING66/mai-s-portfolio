@@ -12,7 +12,6 @@ import {
   normalizeProtectionPhrase,
   validateFaqAliases,
   validateFaqAnswer,
-  validateFaqForm,
   validateFaqTemplateKey,
   validateSingleAlias,
 } from '../../utils/agent/protectionRules'
@@ -196,6 +195,12 @@ function applySubmitResult(result: ProtectionActionResult<ProtectionTemplateView
     submitError.value = `${result.message} 列表已刷新，请关闭弹窗后确认最新 FAQ。`
     return
   }
+  if (
+    result.errorKind === 'validation' &&
+    (keyError.value || answerError.value || aliasFieldError.value)
+  ) {
+    return
+  }
   submitError.value = result.message
 }
 
@@ -214,20 +219,10 @@ async function handleSave() {
     return
   }
 
-  const validation = validateFaqForm({
-    templateKey: templateKey.value,
-    answer: answer.value,
-    enabled: enabled.value,
-    aliases: aliases.value,
-  })
-  if (!validation.valid) {
-    return
-  }
-
   const result = await props.onSubmit(
     {
       kind: PROTECTION_TEMPLATE_KIND.FAQ,
-      templateKey: validation.key,
+      templateKey: templateKey.value,
       answer: answer.value,
       enabled: enabled.value,
       aliases: aliases.value.map((alias) => ({ phrase: alias.phrase, enabled: alias.enabled })),

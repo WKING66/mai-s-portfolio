@@ -62,17 +62,7 @@ watch(
   { immediate: true },
 )
 
-async function handleSave() {
-  if (!props.template || props.saving || targetMissing.value || !dirty.value) {
-    return
-  }
-  touched.value = true
-  submitError.value = ''
-  const validationError = validateSystemTemplateAnswer(answer.value)
-  if (validationError) {
-    return
-  }
-  const result = await props.onSubmit(props.template, answer.value)
+function applySubmitResult(result: ProtectionActionResult<ProtectionTemplateView>) {
   if (result.ok) {
     emit('update:open', false)
     return
@@ -82,7 +72,20 @@ async function handleSave() {
     submitError.value = `${result.message} 列表已刷新，请关闭弹窗后核对最新模板。`
     return
   }
+  if (result.errorKind === 'validation' && answerError.value) {
+    return
+  }
   submitError.value = result.message
+}
+
+async function handleSave() {
+  if (!props.template || props.saving || targetMissing.value || !dirty.value) {
+    return
+  }
+  touched.value = true
+  submitError.value = ''
+  const result = await props.onSubmit(props.template, answer.value)
+  applySubmitResult(result)
 }
 
 function handleOpenChange(nextOpen: boolean) {

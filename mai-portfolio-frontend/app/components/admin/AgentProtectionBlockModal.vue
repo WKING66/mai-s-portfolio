@@ -11,7 +11,6 @@ import {
   countCodePoints,
   normalizeProtectionPhrase,
   PROTECTION_BLOCK_MODE_META,
-  validateBlockForm,
   validateBlockPhrase,
   validateBlockPriority,
 } from '../../utils/agent/protectionRules'
@@ -123,6 +122,9 @@ function applySubmitResult(result: ProtectionActionResult<ProtectionBlockView>) 
     submitError.value = `${result.message} 列表已刷新，请关闭弹窗后确认最新规则。`
     return
   }
+  if (result.errorKind === 'validation' && (phraseError.value || priorityError.value)) {
+    return
+  }
   submitError.value = result.message
 }
 
@@ -133,14 +135,6 @@ async function handleSave() {
   phraseTouched.value = true
   priorityTouched.value = true
   submitError.value = ''
-  const validation = validateBlockForm({
-    mode: mode.value,
-    phrase: phrase.value,
-    priority: priority.value,
-  })
-  if (!validation.valid) {
-    return
-  }
   // 提交原始输入交由后端统一执行一次归一化，避免二次归一化导致组合字符变形。
   const result = await props.onSubmit(
     {
