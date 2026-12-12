@@ -225,8 +225,61 @@ export function isDefiniteAgentRejection(failure: unknown): failure is AgentChat
 export function isAgentConversationUnavailable(failure: unknown): failure is AgentChatError {
   return (
     failure instanceof AgentChatError &&
-    (failure.status === AGENT_HTTP_STATUS.FORBIDDEN || failure.status === AGENT_HTTP_STATUS.NOT_FOUND)
+    (failure.status === AGENT_HTTP_STATUS.FORBIDDEN ||
+      failure.status === AGENT_HTTP_STATUS.NOT_FOUND)
   )
+}
+
+function chatRequestError(response: Response, error: { message?: unknown; code?: unknown } | null) {
+  const message = typeof error?.message === 'string' ? error.message : '模型服务暂不可用。'
+  const code = typeof error?.code === 'string' ? error.code : undefined
+  const retryAfter = response.headers.get('Retry-After')
+  const retryAfterMs =
+    retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1_000 : undefined
+  return new AgentChatError(message, response.status, code, retryAfterMs)
+}
+
+function chatEventReader(response: Response) {
+  if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+    throw new AgentChatError('未能连接回答流。', response.status)
+  }
+  return response.body.pipeThrough(new TextDecoderStream()).getReader()
+}
+
+function parseChatEvent(block: string): ChatEvent | undefined {
+  const lines = block.split(/\r?\n/)
+  const kind = lines
+    .find((line) => line.startsWith('event:'))
+    ?.slice(6)
+    .trim()
+  const data = lines
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trimStart())
+    .join('\n')
+  if (!data) {
+    return
+  }
+  switch (kind) {
+    case 'snapshot':
+    case 'terminal':
+      return { kind, value: normalizeSnapshot(JSON.parse(data) as ChatSnapshot) }
+    case 'accepted':
+    case 'delta':
+      return { kind, value: JSON.parse(data) }
+    default:
+      return parseOptionalEvent(kind, data)
+  }
+}
+
+function parseOptionalEvent(kind: string | undefined, data: string): ChatEvent | undefined {
+  if (kind === 'progress') {
+    const progress = readProgress(data)
+    return progress && { kind, value: progress }
+  }
+  if (kind === 'sources') {
+    const sources = readSources(data)
+    return sources && { kind, value: { sources } }
+  }
 }
 
 export function createAgentChatApi(csrfToken: () => string) {
@@ -245,12 +298,7 @@ export function createAgentChatApi(csrfToken: () => string) {
     })
     if (!response.ok) {
       const error = await response.json().catch(() => null)
-      const message = typeof error?.message === 'string' ? error.message : '模型服务暂不可用。'
-      const code = typeof error?.code === 'string' ? error.code : undefined
-      const retryAfter = response.headers.get('Retry-After')
-      const retryAfterMs =
-        retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1_000 : undefined
-      throw new AgentChatError(message, response.status, code, retryAfterMs)
+      throw chatRequestError(response, error)
     }
     return response
   }
@@ -276,10 +324,7 @@ export function createAgentChatApi(csrfToken: () => string) {
     body?: SubmitTurnRequest,
   ) {
     const response = await request(path, body ? 'POST' : 'GET', body, signal)
-    if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
-      throw new AgentChatError('未能连接回答流。', response.status)
-    }
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+    const reader = chatEventReader(response)
     let buffered = ''
     let terminal = false
     try {
@@ -293,30 +338,11 @@ export function createAgentChatApi(csrfToken: () => string) {
         while (boundary) {
           const block = buffered.slice(0, boundary.index)
           buffered = buffered.slice(boundary.index + boundary[0].length)
-          const lines = block.split(/\r?\n/)
-          const kind = lines
-            .find((line) => line.startsWith('event:'))
-            ?.slice(6)
-            .trim()
-          const data = lines
-            .filter((line) => line.startsWith('data:'))
-            .map((line) => line.slice(5).trimStart())
-            .join('\n')
-          if (data && kind === 'progress') {
-            const progress = readProgress(data)
-            if (progress) {
-              receive({ kind, value: progress })
-            }
-          } else if (data && kind === 'sources') {
-            const sources = readSources(data)
-            if (sources) {
-              receive({ kind, value: { sources } })
-            }
-          } else if (data && (kind === 'snapshot' || kind === 'terminal')) {
-            receive({ kind, value: normalizeSnapshot(JSON.parse(data) as ChatSnapshot) })
-            terminal ||= kind === 'terminal'
-          } else if (data && (kind === 'accepted' || kind === 'delta')) {
-            receive({ kind, value: JSON.parse(data) })
+          const event = parseChatEvent(block)
+          if (event) {
+            const isTerminal = event.kind === 'terminal'
+            receive(event)
+            terminal ||= isTerminal
           }
           boundary = /\r?\n\r?\n/.exec(buffered)
         }

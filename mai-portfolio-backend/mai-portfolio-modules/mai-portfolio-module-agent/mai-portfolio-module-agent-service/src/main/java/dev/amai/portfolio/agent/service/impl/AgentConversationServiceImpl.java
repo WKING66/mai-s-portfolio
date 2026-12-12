@@ -21,6 +21,7 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.ROLE_
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.ROLE_USER;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.SUBMISSION_BUDGET_SECONDS;
 
+import cn.hutool.core.util.StrUtil;
 import dev.amai.portfolio.agent.client.AgentAiClient;
 import dev.amai.portfolio.agent.component.AgentGlobalQuota;
 import dev.amai.portfolio.agent.component.AgentProtectionSnapshot;
@@ -321,16 +322,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         }
         // 查回原执行，或在本次发送的剩余预算和原受理窗口内尝试受理。
         try {
-            if (!submission.firstAttempt() || acceptanceExpired(turn)) {
-                PendingLookup prior = lookupPending(turn, deadline);
-                if (prior.snapshot() != null) {
-                    return attach(turn, prior.snapshot().executionId(), deadline);
-                }
-                if (prior.expired()) {
-                    return rejectExpiredSubmission(turn);
-                }
-            }
-            return attemptSubmission(turn, input, quote, deadline, submission.firstAttempt());
+            return resumeOrSubmit(submission, turn, input, quote, deadline);
         } catch (AgentAiClient.AcceptanceExpired expired) {
             return rejectExpiredSubmission(turn);
         } catch (AgentAiClient.RequestConflict conflict) {
@@ -340,19 +332,33 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         }
     }
 
+    private AgentTurn resumeOrSubmit(StoredSubmission submission, AgentTurn turn, SubmitRequest input,
+            String quote, long deadline) {
+        if (!submission.firstAttempt() || acceptanceExpired(turn)) {
+            AgentTurn resolved = resolvePendingSubmission(turn, deadline);
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+        return attemptSubmission(turn, input, quote, deadline, submission.firstAttempt());
+    }
+
+    private AgentTurn resolvePendingSubmission(AgentTurn turn, long deadline) {
+        PendingLookup prior = lookupPending(turn, deadline);
+        if (prior.snapshot() != null) {
+            return attach(turn, prior.snapshot().executionId(), deadline);
+        }
+        if (prior.expired()) {
+            return rejectExpiredSubmission(turn);
+        }
+        return null;
+    }
+
     private AgentTurn attemptSubmission(AgentTurn turn, SubmitRequest input, String quote, long deadline,
             boolean firstAttempt) {
         // 查证和历史读取也消耗总预算。截止后不再尝试创建执行，交由补偿继续查证。
         remainingBudget(deadline);
-        List<AgentAiClient.History> history = new ArrayList<>();
-        List<AgentTurn> completedTurns =
-                agentTurnMapper.recentCompleted(turn.getConversationId(), HISTORY_TURN_LIMIT);
-        for (AgentTurn completedTurn : completedTurns.reversed()) {
-            history.add(new AgentAiClient.History(ROLE_USER, completedTurn.getQuestion()));
-            if (!completedTurn.getAnswer().isBlank()) {
-                history.add(new AgentAiClient.History(ROLE_ASSISTANT, boundedHistory(completedTurn.getAnswer())));
-            }
-        }
+        List<AgentAiClient.History> history = submissionHistory(turn);
         if (acceptanceExpired(turn)) {
             throw pendingSubmission();
         }
@@ -371,16 +377,26 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             throw error;
         } catch (AgentAiClient.CapacityRejected busy) {
             // 这次 POST 未受理。若旧尝试已受理，仍用剩余预算查回原执行。
-            PendingLookup prior = lookupPending(turn, deadline);
-            if (prior.snapshot() != null) {
-                return attach(turn, prior.snapshot().executionId(), deadline);
-            }
-            if (prior.expired()) {
-                return rejectExpiredSubmission(turn);
+            AgentTurn resolved = resolvePendingSubmission(turn, deadline);
+            if (resolved != null) {
+                return resolved;
             }
             throw new ApiException(ApiErrorCode.CAPACITY_EXHAUSTED, "模型执行队列繁忙，请稍后重试本轮。",
                     BUSY_RETRY_AFTER_SECONDS);
         }
+    }
+
+    private List<AgentAiClient.History> submissionHistory(AgentTurn turn) {
+        List<AgentAiClient.History> history = new ArrayList<>();
+        List<AgentTurn> completedTurns =
+                agentTurnMapper.recentCompleted(turn.getConversationId(), HISTORY_TURN_LIMIT);
+        for (AgentTurn completedTurn : completedTurns.reversed()) {
+            history.add(new AgentAiClient.History(ROLE_USER, completedTurn.getQuestion()));
+            if (!completedTurn.getAnswer().isBlank()) {
+                history.add(new AgentAiClient.History(ROLE_ASSISTANT, boundedHistory(completedTurn.getAnswer())));
+            }
+        }
+        return history;
     }
 
     private AgentTurn failSubmission(AgentTurn turn, ApiErrorCode code) {
@@ -426,21 +442,8 @@ public class AgentConversationServiceImpl implements AgentConversationService {
 
     @Override
     public Cancellation cancel(Long conversationId, String owner, String requestId) {
-        AgentTurn turn = transactionTemplate.execute(transaction -> {
-            // 1. 与发送、清空和归属转移共用个人锁，只读取当前会话中仍可见的请求。
-            agentTurnMapper.lockOwner(owner);
-            requireFound(agentConversationMapper.findOwned(conversationId, owner));
-            AgentTurn current = agentTurnMapper.byRequestId(conversationId, requestId);
-            if (current != null && current.getStatus() == AgentTurnState.PENDING
-                    && current.getExecutionId() == null) {
-                // 2. 未绑定请求在库内直接中断。条件更新失败时读回并发绑定后的状态。
-                if (agentTurnMapper.finishUnbound(requestId, AgentTurnState.INTERRUPTED, null) == 1) {
-                    agentConversationMapper.touch(conversationId);
-                }
-                return agentTurnMapper.byRequestId(conversationId, requestId);
-            }
-            return current;
-        });
+        AgentTurn turn = transactionTemplate.execute(
+                transaction -> cancelUnbound(conversationId, owner, requestId));
         if (turn == null) {
             return new Cancellation("not_found", null);
         }
@@ -457,6 +460,22 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             }
         }
         return new Cancellation(turn.getStatus().getApiValue(), executionIdText(turn));
+    }
+
+    private AgentTurn cancelUnbound(Long conversationId, String owner, String requestId) {
+        // 1. 与发送、清空和归属转移共用个人锁，只读取当前会话中仍可见的请求。
+        agentTurnMapper.lockOwner(owner);
+        requireFound(agentConversationMapper.findOwned(conversationId, owner));
+        AgentTurn current = agentTurnMapper.byRequestId(conversationId, requestId);
+        if (current != null && current.getStatus() == AgentTurnState.PENDING
+                && current.getExecutionId() == null) {
+            // 2. 未绑定请求在库内直接中断。条件更新失败时读回并发绑定后的状态。
+            if (agentTurnMapper.finishUnbound(requestId, AgentTurnState.INTERRUPTED, null) == 1) {
+                agentConversationMapper.touch(conversationId);
+            }
+            return agentTurnMapper.byRequestId(conversationId, requestId);
+        }
+        return current;
     }
 
     public AgentTurn ownedExecution(Long execution, String owner) {
@@ -508,18 +527,12 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 output.accept(event, agentAiClient.json(saved));
             } else if (EVENT_SNAPSHOT.equals(event)) {
                 AgentExecutionSnapshot snapshot = reconcile(turn, agentAiClient.snapshot(eventJson));
-                if (snapshot.text() != null && !snapshot.text().isEmpty()) {
+                if (StrUtil.isNotEmpty(snapshot.text())) {
                     bodyStarted.set(true);
                 }
                 output.accept(event, agentAiClient.json(snapshot));
             } else if (EVENT_PROGRESS.equals(event)) {
-                if (bodyStarted.get()) {
-                    return;
-                }
-                String progressJson = agentAiClient.publicProgress(eventJson);
-                if (progressJson != null) {
-                    output.accept(EVENT_PROGRESS, progressJson);
-                }
+                forwardProgress(eventJson, bodyStarted.get(), output);
             } else if (EVENT_DELTA.equals(event)) {
                 bodyStarted.set(true);
                 output.accept(event, eventJson);
@@ -527,6 +540,16 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 output.accept(event, eventJson);
             }
         }, keepAlive);
+    }
+
+    private void forwardProgress(String eventJson, boolean bodyStarted, BiConsumer<String, String> output) {
+        if (bodyStarted) {
+            return;
+        }
+        String progressJson = agentAiClient.publicProgress(eventJson);
+        if (progressJson != null) {
+            output.accept(EVENT_PROGRESS, progressJson);
+        }
     }
 
     @Scheduled(fixedDelay = RECOVERY_DELAY_MILLIS)
@@ -544,34 +567,38 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 recoveryCursor = 0;
                 turns = agentTurnMapper.unfinished(recoveryCursor, RECOVERY_BATCH_SIZE);
             }
-            // 3. 在剩余预算内逐条恢复。单条传输失败只保留该轮，下次扫过时重查。
-            boolean succeeded = turns.isEmpty();
-            int attempted = 0;
-            for (AgentTurn turn : turns) {
-                if (deadline - nanoTime.getAsLong() <= 0) {
-                    break;
-                }
-                recoveryCursor = turn.getId();
-                attempted++;
-                try {
-                    recoverTurn(turn, deadline);
-                    succeeded = true;
-                    recoveryBackoffRounds = 0;
-                } catch (RestClientException error) {
-                    // 上游未确认当前轮次的事实，保留本地状态，并继续查下一轮。
-                }
-            }
-            if (attempted == turns.size() && turns.size() < RECOVERY_BATCH_SIZE) {
-                recoveryCursor = 0;
-            }
-            // 4. 有一次成功查证就清除退避。所有已尝试的记录均失败时指数退避。
-            if (succeeded) {
-                recoveryBackoffRounds = 0;
-            } else if (attempted > 0) {
-                backOffRecovery();
-            }
+            recoverBatch(turns, deadline);
         } catch (DataAccessException error) {
             LOG.warn("会话补偿暂时无法访问数据库，保留轮次等待后续扫描", error);
+            backOffRecovery();
+        }
+    }
+
+    private void recoverBatch(List<AgentTurn> turns, long deadline) {
+        // 3. 在剩余预算内逐条恢复。单条传输失败只保留该轮，下次扫过时重查。
+        boolean succeeded = turns.isEmpty();
+        int attempted = 0;
+        for (AgentTurn turn : turns) {
+            if (deadline - nanoTime.getAsLong() <= 0) {
+                break;
+            }
+            recoveryCursor = turn.getId();
+            attempted++;
+            try {
+                recoverTurn(turn, deadline);
+                succeeded = true;
+                recoveryBackoffRounds = 0;
+            } catch (RestClientException error) {
+                // 上游未确认当前轮次的事实，保留本地状态，并继续查下一轮。
+            }
+        }
+        if (attempted == turns.size() && turns.size() < RECOVERY_BATCH_SIZE) {
+            recoveryCursor = 0;
+        }
+        // 4. 有一次成功查证就清除退避。所有已尝试的记录均失败时指数退避。
+        if (succeeded) {
+            recoveryBackoffRounds = 0;
+        } else if (attempted > 0) {
             backOffRecovery();
         }
     }

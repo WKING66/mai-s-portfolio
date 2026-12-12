@@ -307,15 +307,20 @@ export interface BlogKnowledgePolicyContext {
   baselineAiIndexEnabled?: boolean
 }
 
+function isPublishedDocument(ctx: BlogKnowledgePolicyContext) {
+  return ctx.documentStatus === undefined || ctx.documentStatus === 'PUBLISHED'
+}
+
+function isIndexable(ctx: BlogKnowledgePolicyContext) {
+  return isPublishedDocument(ctx) && ctx.visibilityLevel !== 3 && ctx.aiIndexEnabled !== false
+}
+
 /**
  * 判断本次属性保存后文档是否仍不具备索引资格且可能触发撤回/彻底清理。
  * 统一覆盖已下架（OFFLINE）、L3 隔离和关闭检索开关，确保表单提示与提交载荷一致。
  */
 export function canPurgeOnPropertiesSave(ctx: BlogKnowledgePolicyContext): boolean {
-  const isPublished = ctx.documentStatus === undefined || ctx.documentStatus === 'PUBLISHED'
-  const isProhibited = ctx.visibilityLevel === 3 || ctx.aiIndexEnabled === false
-  const willBeIndexable = isPublished && !isProhibited
-  if (willBeIndexable) {
+  if (isIndexable(ctx)) {
     return false
   }
   if (ctx.documentStatus === 'UNPUBLISHED') {
@@ -330,22 +335,23 @@ export function canPurgeOnPropertiesSave(ctx: BlogKnowledgePolicyContext): boole
   return true
 }
 
+function hasPolicyChanged(ctx: BlogKnowledgePolicyContext) {
+  return (
+    (ctx.baselineVisibilityLevel !== undefined &&
+      ctx.visibilityLevel !== ctx.baselineVisibilityLevel) ||
+    (ctx.baselineAiIndexEnabled !== undefined && ctx.aiIndexEnabled !== ctx.baselineAiIndexEnabled)
+  )
+}
+
 /**
  * 判断本次属性保存是否会真实推进索引同步。
  * 仅对已发布且本次具备索引资格、且发生策略变化或尚无/未领取任务的文档生效。
  */
 export function canSyncOnPropertiesSave(ctx: BlogKnowledgePolicyContext): boolean {
-  if (ctx.documentStatus !== undefined && ctx.documentStatus !== 'PUBLISHED') {
+  if (!isIndexable(ctx)) {
     return false
   }
-  if (ctx.visibilityLevel === 3 || ctx.aiIndexEnabled === false) {
-    return false
-  }
-  const policyChanged =
-    (ctx.baselineVisibilityLevel !== undefined &&
-      ctx.visibilityLevel !== ctx.baselineVisibilityLevel) ||
-    (ctx.baselineAiIndexEnabled !== undefined && ctx.aiIndexEnabled !== ctx.baselineAiIndexEnabled)
-  if (policyChanged) {
+  if (hasPolicyChanged(ctx)) {
     return true
   }
   if (ctx.indexStatus === undefined || ctx.indexStatus === null) {
@@ -373,50 +379,53 @@ export interface BlogKnowledgeEffectSummary {
   canPurge: boolean
 }
 
-/**
- * 依据当前表单选择、文章发布状态与索引状态计算面向用户的中文保存预期，
- * 与属性提交载荷组装共用同一套资格、清理和调度规则。
- */
-export function describeBlogKnowledgeEffect(
-  input: BlogKnowledgeEffectInput,
-): BlogKnowledgeEffectSummary {
-  const isPublished = input.documentStatus === undefined || input.documentStatus === 'PUBLISHED'
+function describeCitation(input: BlogKnowledgeEffectInput): string {
+  if (input.visibilityLevel === 3) {
+    return '禁止进入 AI 知识库'
+  }
+  if (!input.aiIndexEnabled) {
+    return '已暂停 AI 检索引用'
+  }
+  if (input.visibilityLevel !== 1) {
+    return '仅作背景参考，不暴露正文链接'
+  }
+  if (isPublishedDocument(input)) {
+    return '回答底部列出本文来源入口'
+  }
+  return input.documentStatus === 'OFFLINE'
+    ? '恢复上架后可作为公开来源引用'
+    : '发布后可作为公开来源引用'
+}
+
+function purgeAction(isOffline: boolean) {
+  return {
+    actionLabel: isOffline ? '本次保存即彻底清理历史向量' : '撤销检索并清理历史向量',
+    actionColor: 'error' as const,
+    scheduleText: isOffline ? '文章处于已下架状态，本次直接提交清理任务' : '已停用知识索引同步',
+    cleanupText: isOffline
+      ? '已下架文章本次保存即升级为彻底清理向量'
+      : '保存后异步彻底清除历史向量',
+  }
+}
+
+function describeIndexAction(input: BlogKnowledgeEffectInput, willPurgeNow: boolean) {
+  const isPublished = isPublishedDocument(input)
   const isOffline = input.documentStatus === 'OFFLINE'
   const isProhibited = input.visibilityLevel === 3 || !input.aiIndexEnabled
-  const canPurge = canPurgeOnPropertiesSave(input)
-  const canSync = canSyncOnPropertiesSave(input)
-  const willPurgeNow = canPurge && input.purgeVectorPayload
-
-  let citationText: string
-  if (input.visibilityLevel === 3) {
-    citationText = '禁止进入 AI 知识库'
-  } else if (!input.aiIndexEnabled) {
-    citationText = '已暂停 AI 检索引用'
-  } else if (input.visibilityLevel === 1) {
-    if (isPublished) {
-      citationText = '回答底部列出本文来源入口'
-    } else if (isOffline) {
-      citationText = '恢复上架后可作为公开来源引用'
-    } else {
-      citationText = '发布后可作为公开来源引用'
-    }
-  } else {
-    citationText = '仅作背景参考，不暴露正文链接'
-  }
-
+  let cleanupText = '不清理历史向量'
   let actionLabel: string
   let actionColor: KnowledgeBadgeColor
   let scheduleText: string
 
   if (willPurgeNow) {
-    actionLabel = isOffline ? '本次保存即彻底清理历史向量' : '撤销检索并清理历史向量'
-    actionColor = 'error'
-    scheduleText = isOffline ? '文章处于已下架状态，本次直接提交清理任务' : '已停用知识索引同步'
+    return purgeAction(isOffline)
   } else if (isProhibited) {
+    cleanupText = '立即撤销检索授权，按常规流程撤回'
     actionLabel = '撤销检索授权'
     actionColor = 'warning'
     scheduleText = '已停用知识索引同步'
   } else if (isOffline) {
+    cleanupText = '已下架状态可勾选此项以立即清理历史向量'
     actionLabel = '已保存策略，恢复上架后生效'
     actionColor = 'neutral'
     scheduleText = '恢复上架后立即登记构建任务'
@@ -424,7 +433,7 @@ export function describeBlogKnowledgeEffect(
     actionLabel = '已保存策略，待发布生效'
     actionColor = 'neutral'
     scheduleText = '发布草稿时立即登记构建任务'
-  } else if (!canSync) {
+  } else if (!canSyncOnPropertiesSave(input)) {
     actionLabel = '保持当前索引状态'
     actionColor = 'neutral'
     scheduleText = '本次仅保存文章属性，不重新触发同步队列'
@@ -434,17 +443,24 @@ export function describeBlogKnowledgeEffect(
     scheduleText = '本次保存立即登记或调整构建任务'
   }
 
-  let cleanupText = '不清理历史向量'
-  if (willPurgeNow) {
-    cleanupText = isOffline
-      ? '已下架文章本次保存即升级为彻底清理向量'
-      : '保存后异步彻底清除历史向量'
-  } else if (isProhibited) {
-    cleanupText = '立即撤销检索授权，按常规流程撤回'
-  } else if (isOffline) {
-    cleanupText = '已下架状态可勾选此项以立即清理历史向量'
-  }
+  return { actionLabel, actionColor, scheduleText, cleanupText }
+}
 
+/**
+ * 依据当前表单选择、文章发布状态与索引状态计算面向用户的中文保存预期，
+ * 与属性提交载荷组装共用同一套资格、清理和调度规则。
+ */
+export function describeBlogKnowledgeEffect(
+  input: BlogKnowledgeEffectInput,
+): BlogKnowledgeEffectSummary {
+  const canPurge = canPurgeOnPropertiesSave(input)
+  const willPurgeNow = canPurge && input.purgeVectorPayload
+
+  const citationText = describeCitation(input)
+  const { actionLabel, actionColor, scheduleText, cleanupText } = describeIndexAction(
+    input,
+    willPurgeNow,
+  )
   return {
     actionLabel,
     actionColor,

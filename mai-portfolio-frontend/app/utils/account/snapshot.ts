@@ -14,6 +14,54 @@ type SnapshotStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
 const isNullableString = (storedSnapshot: unknown): storedSnapshot is string | null =>
   storedSnapshot === null || typeof storedSnapshot === 'string'
 
+function isRoleList(roles: unknown): roles is string[] {
+  return Array.isArray(roles) && roles.every((role) => typeof role === 'string')
+}
+
+function isSession(
+  value: Record<string, unknown> | null,
+): value is Record<string, unknown> & SessionResponse {
+  return (
+    typeof value?.loggedIn === 'boolean' &&
+    isRoleList(value.roles) &&
+    isNullableString(value.username) &&
+    isNullableString(value.csrfToken)
+  )
+}
+
+function restoreSession(value: Record<string, unknown> | null): SessionResponse | null {
+  if (!isSession(value)) {
+    return null
+  }
+  const { loggedIn, username, csrfToken, roles } = value
+  if (!loggedIn) {
+    return { loggedIn: false, username: null, csrfToken: null, roles: [] }
+  }
+  return username && csrfToken ? { loggedIn, username, csrfToken, roles } : null
+}
+
+function hasFreshAvatar(profile: Record<string, unknown>): boolean {
+  return (profile.avatarUrl === null || profile.avatarExpiresAt !== null) && assetUrlsFresh(profile)
+}
+
+function restoreProfile(
+  profile: Record<string, unknown> | null,
+  username: string | null,
+): AccountProfileVo | null {
+  if (profile?.username !== username || username === null) {
+    return null
+  }
+  const { nickname, avatarUrl, avatarExpiresAt } = profile
+  if (
+    !isNullableString(nickname) ||
+    !isNullableString(avatarUrl) ||
+    !isNullableString(avatarExpiresAt)
+  ) {
+    return null
+  }
+  return hasFreshAvatar(profile) ? { username, nickname, avatarUrl, avatarExpiresAt } : null
+}
+
 /** 浏览器快照只恢复展示状态，不能替代服务端 Cookie、账号状态或角色校验。 */
 export function readAccountSnapshot(storage: SnapshotStorage): AccountSnapshot | null {
   try {
@@ -23,47 +71,14 @@ export function readAccountSnapshot(storage: SnapshotStorage): AccountSnapshot |
       return null
     }
     const storedSnapshot = JSON.parse(snapshotJson)
-    const snapshotSession = storedSnapshot?.session
-    if (
-      storedSnapshot?.version !== 1 ||
-      typeof snapshotSession?.loggedIn !== 'boolean' ||
-      !Array.isArray(snapshotSession.roles) ||
-      !snapshotSession.roles.every((role: unknown) => typeof role === 'string') ||
-      !isNullableString(snapshotSession.username) ||
-      !isNullableString(snapshotSession.csrfToken) ||
-      (snapshotSession.loggedIn && (!snapshotSession.username || !snapshotSession.csrfToken))
-    ) {
+    const session = storedSnapshot?.version === 1 && restoreSession(storedSnapshot.session)
+    if (!session) {
       storage.removeItem(ACCOUNT_SNAPSHOT_KEY)
       return null
     }
-    // 2. 匿名状态不保留账号信息；资料只恢复同账号且地址仍有效的字段。
-    const restoredSession: SessionResponse = snapshotSession.loggedIn
-      ? {
-          loggedIn: true,
-          username: snapshotSession.username,
-          csrfToken: snapshotSession.csrfToken,
-          roles: snapshotSession.roles,
-        }
-      : { loggedIn: false, username: null, csrfToken: null, roles: [] }
-    const snapshotProfile = storedSnapshot.profile
-    const isValidProfile =
-      restoredSession.loggedIn &&
-      snapshotProfile?.username === restoredSession.username &&
-      isNullableString(snapshotProfile.nickname) &&
-      isNullableString(snapshotProfile.avatarUrl) &&
-      isNullableString(snapshotProfile.avatarExpiresAt) &&
-      (snapshotProfile.avatarUrl === null || typeof snapshotProfile.avatarExpiresAt === 'string') &&
-      assetUrlsFresh(snapshotProfile)
     return {
-      session: restoredSession,
-      profile: isValidProfile
-        ? {
-            username: snapshotProfile.username,
-            nickname: snapshotProfile.nickname,
-            avatarUrl: snapshotProfile.avatarUrl,
-            avatarExpiresAt: snapshotProfile.avatarExpiresAt,
-          }
-        : null,
+      session,
+      profile: session.loggedIn ? restoreProfile(storedSnapshot.profile, session.username) : null,
     }
   } catch {
     // 禁用存储、损坏 JSON 或配额不足都只能影响缓存，不影响正常登录和 API 查询。

@@ -61,7 +61,7 @@ public class AssetFileServiceImpl implements AssetFileService {
         AssetUploadRequest request;
         // 2. 图片解码重编码；附件只保留安全文件名，使用通用下载 MIME。
         if (usage.assetType() == AssetType.IMAGE) {
-            var image = imageContentValidator.inspect(bytes, contentType, usage);
+            ImageContentValidator.CheckedImage image = imageContentValidator.inspect(bytes, contentType, usage);
             request =
                     new AssetUploadRequest(
                             usage,
@@ -72,13 +72,7 @@ public class AssetFileServiceImpl implements AssetFileService {
                             image.width(),
                             image.height());
         } else {
-            String name = filename == null ? "attachment" : filename.replace('\\', '/');
-            name = name.substring(name.lastIndexOf('/') + 1).strip();
-            if (name.isEmpty()
-                    || name.length() > MAX_FILENAME_LENGTH
-                    || name.codePoints().anyMatch(Character::isISOControl)) {
-                throw invalid();
-            }
+            String name = attachmentFilename(filename);
             request =
                     new AssetUploadRequest(
                             usage,
@@ -91,6 +85,17 @@ public class AssetFileServiceImpl implements AssetFileService {
         }
         // 3. 所有用途复用同一 PENDING/READY 生命周期，不各自实现 OSS 上传。
         return assetUploadComponent.upload(request);
+    }
+
+    private String attachmentFilename(String filename) {
+        String name = filename == null ? "attachment" : filename.replace('\\', '/');
+        name = name.substring(name.lastIndexOf('/') + 1).strip();
+        if (name.isEmpty()
+                || name.length() > MAX_FILENAME_LENGTH
+                || name.codePoints().anyMatch(Character::isISOControl)) {
+            throw invalid();
+        }
+        return name;
     }
 
     /** 供已完成业务授权的导出调用；调用方必须关闭返回流，普通展示只使用 AssetQueryService。 */

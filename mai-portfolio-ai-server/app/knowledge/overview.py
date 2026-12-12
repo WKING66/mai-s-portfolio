@@ -8,7 +8,7 @@ from typing import Literal, Self
 from app.contracts.wire import WireModel
 from app.knowledge.client import KnowledgeClient, SourceVersion
 from app.knowledge.rag import authorized_versions
-from app.knowledge.store import KnowledgeStore
+from app.knowledge.store import KnowledgeStore, SpacePointer
 from app.provider.embedding import (
     STRUCTURED_PREPROCESS_VERSION,
     EmbeddingSpace,
@@ -51,6 +51,26 @@ class SpaceOverview(WireModel):
     retrievable_documents: int = 0
 
 
+def _set_space_status(
+    result: SpaceOverview, pointer: SpacePointer, configured: EmbeddingSpace | None,
+) -> None:
+    if configured is None:
+        result.status = "INVALID_CONFIGURATION"
+    elif pointer.space_key is not None and configured.space_key != pointer.space_key:
+        result.status = "CONFIGURATION_CHANGED"
+    elif not pointer.has_documents:
+        result.status = "EMPTY"
+    else:
+        result.status = "AVAILABLE"
+
+
+async def _count_retrievable(client: KnowledgeClient, versions: list[SourceVersion]) -> int:
+    if not versions:
+        return 0
+    authorized = await authorized_versions(client, versions)
+    return len({source_id for _, source_id, _ in authorized})
+
+
 @dataclass(frozen=True, slots=True)
 class KnowledgeOverviewReader:
     """按现有 RAG 选择规则读取有效空间，并复核该空间的当前文档版本。"""
@@ -59,6 +79,17 @@ class KnowledgeOverviewReader:
     routing: ModelRouting
     candidates: Callable[[], Awaitable[list[Candidate]]]
     rag_client: KnowledgeClient | None
+
+    def _configure_overview(
+        self, result: SpaceOverview, candidate: Candidate, version: str,
+    ) -> EmbeddingSpace | None:
+        try:
+            configured = self.routing.embedding_space(candidate, version)
+        except InvalidEmbedding:
+            return None
+        if configured is not None:
+            result.configured_space = SpaceConfiguration.from_space(configured)
+        return configured
 
     async def read(self) -> SpaceOverview:
         """返回向量水位快照与授权计数，存储或授权服务异常向上抛出。"""
@@ -78,12 +109,7 @@ class KnowledgeOverviewReader:
             return result
 
         version = pointer.preprocess_version or STRUCTURED_PREPROCESS_VERSION
-        try:
-            configured = self.routing.embedding_space(candidates[0], version)
-        except InvalidEmbedding:
-            configured = None
-        if configured is not None:
-            result.configured_space = SpaceConfiguration.from_space(configured)
+        configured = self._configure_overview(result, candidates[0], version)
         if self.rag_client is None:
             return result
         try:
@@ -95,18 +121,9 @@ class KnowledgeOverviewReader:
             result.status = "MODEL_UNAVAILABLE"
             return result
         active = next((space for _, space in options if space.space_key == pointer.space_key), None)
-        if configured is None:
-            result.status = "INVALID_CONFIGURATION"
-        elif pointer.space_key is not None and configured.space_key != pointer.space_key:
-            result.status = "CONFIGURATION_CHANGED"
-        elif not pointer.has_documents:
-            result.status = "EMPTY"
-        else:
-            result.status = "AVAILABLE"
+        _set_space_status(result, pointer, configured)
         if active is not None:
             result.active_space = SpaceConfiguration.from_space(active)
             versions: list[SourceVersion] = [version for key, version in indexed if key == active.space_key]
-            if versions:
-                authorized = await authorized_versions(self.rag_client, versions)
-                result.retrievable_documents = len({source_id for _, source_id, _ in authorized})
+            result.retrievable_documents = await _count_retrievable(self.rag_client, versions)
         return result

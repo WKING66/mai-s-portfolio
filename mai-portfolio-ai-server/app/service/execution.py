@@ -19,6 +19,7 @@ from sqlalchemy import (
     DateTime,
     SmallInteger,
     Text,
+    Update,
     any_,
     bindparam,
     case,
@@ -691,6 +692,31 @@ class Executions:
                     raise ExecutionRejected(503, "DEPENDENCY_UNAVAILABLE", "Chat owner is unavailable for stop.")
                 return self.snapshot(row)
 
+    async def _append_body(
+        self, execution_id: int, statement: Update, expected: int, appended: int,
+    ) -> float | None:
+        loop = asyncio.get_running_loop()
+        for _ in range(2):
+            started = loop.time()
+            try:
+                async with short_transaction(self.sessions, "flush_body", seconds=2.5) as session:
+                    updated = await session.scalar(statement)
+                return started if updated is not None else None
+            except (SQLAlchemyError, TimeoutError) as error:
+                logger.warning("execution_flush_unconfirmed id=%s type=%s", execution_id, type(error).__name__)
+                # 锁行读回等前一笔事务提交或回滚。长度按数据库字符数计算，与 SSE 的 UTF-16 无关。
+                async with short_transaction(self.sessions, "confirm_body") as session:
+                    length = await session.scalar(
+                        select(func.char_length(col(Execution.text)))
+                        .where(*self.owned_execution(execution_id, ExecutionCode.RUNNING))
+                        .with_for_update()
+                    )
+                if length == appended:
+                    return started
+                if length != expected:
+                    break
+        return None
+
     async def flush_body(self, execution_id: int, body: BodyBatch) -> bool:
         """在正文锁内追加一批字符，提交结果未知时先读回长度再决定是否重试。"""
         if body.lost or body.status not in ACTIVE_CODES:
@@ -713,37 +739,17 @@ class Executions:
         if visible and not body.committed:
             statement = statement.values(is_body_committed=True)
         loop = asyncio.get_running_loop()
-        saved = False
+        append_started = None
         started = loop.time()
         try:
             async with asyncio.timeout_at(min(body.lease_deadline, started + CONTROL_TIMEOUT)):
-                for attempt in range(2):
-                    started = loop.time()
-                    try:
-                        async with short_transaction(self.sessions, "flush_body", seconds=2.5) as session:
-                            updated = await session.scalar(statement)
-                        saved = updated is not None
-                        break
-                    except (SQLAlchemyError, TimeoutError) as error:
-                        logger.warning("execution_flush_unconfirmed id=%s type=%s", execution_id, type(error).__name__)
-                        # 锁行读回等前一笔事务提交或回滚。长度按数据库字符数计算，与 SSE 的 UTF-16 无关。
-                        async with short_transaction(self.sessions, "confirm_body") as session:
-                            length = await session.scalar(
-                                select(func.char_length(col(Execution.text)))
-                                .where(*self.owned_execution(execution_id, ExecutionCode.RUNNING))
-                                .with_for_update()
-                            )
-                        if length == appended:
-                            saved = True
-                            break
-                        if length != expected or attempt == 1:
-                            break
+                append_started = await self._append_body(execution_id, statement, expected, appended)
         except (SQLAlchemyError, TimeoutError) as error:
             logger.warning("execution_flush_confirmation_failed id=%s type=%s", execution_id, type(error).__name__)
-        if not saved:
+        if append_started is None:
             self.lose_ownership(execution_id, body, "flush_rejected_or_unconfirmed")
             return False
-        self.confirm_lease(execution_id, body, started)
+        self.confirm_lease(execution_id, body, append_started)
         body.persisted_length = appended
         body.parts.clear()
         body.size = 0

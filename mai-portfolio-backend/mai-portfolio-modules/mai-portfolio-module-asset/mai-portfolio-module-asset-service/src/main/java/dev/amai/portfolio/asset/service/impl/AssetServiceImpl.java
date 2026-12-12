@@ -2,6 +2,7 @@ package dev.amai.portfolio.asset.service.impl;
 
 import dev.amai.portfolio.asset.api.AssetFileService;
 import dev.amai.portfolio.asset.api.AssetQueryService;
+import dev.amai.portfolio.asset.api.AssetResourceData;
 import dev.amai.portfolio.asset.api.AssetType;
 import dev.amai.portfolio.asset.api.AssetUsage;
 import dev.amai.portfolio.asset.component.ImageContentValidator;
@@ -65,11 +66,27 @@ public class AssetServiceImpl implements AssetService {
     @Override
     public AssetVo upload(MultipartFile file, AssetUsage usage) {
         // 1. 直接从共享上下文取当前账号，不接受客户端指定上传者。
-        var account = AccountContext.currentAccount();
-        long accountId = account.id();
+        long accountId = AccountContext.currentAccount().id();
         if (usage == null) {
             throw invalid(AssetMessageConstants.UPLOAD_INVALID);
         }
+        byte[] bytes = readUpload(file, usage);
+        // 3. 复用文件校验与唯一上传生命周期；成功后查询 READY 元数据及签名地址。
+        long id =
+                assetFileService.upload(
+                        usage, accountId, file.getOriginalFilename(), file.getContentType(), bytes);
+        AssetResourceData resource =
+                assetQueryService
+                        .findReady(id, usage.assetType())
+                        .orElseThrow(
+                                () ->
+                                        new ApiException(
+                                                ApiErrorCode.INTERNAL_ERROR,
+                                                AssetMessageConstants.UPLOAD_FAILED));
+        return AssetConvert.MAPPER.to(resource);
+    }
+
+    private byte[] readUpload(MultipartFile file, AssetUsage usage) {
         // 2. 先按用途校验声明大小，再有界读取，多读一字节识别不可靠的长度声明。
         if (file == null || file.isEmpty()) {
             throw invalid(AssetMessageConstants.FILE_EMPTY);
@@ -93,19 +110,7 @@ public class AssetServiceImpl implements AssetService {
         if (bytes.length > limit) {
             throw invalid(AssetMessageConstants.FILE_TOO_LARGE);
         }
-        // 3. 复用文件校验与唯一上传生命周期；成功后查询 READY 元数据及签名地址。
-        long id =
-                assetFileService.upload(
-                        usage, accountId, file.getOriginalFilename(), file.getContentType(), bytes);
-        var resource =
-                assetQueryService
-                        .findReady(id, usage.assetType())
-                        .orElseThrow(
-                                () ->
-                                        new ApiException(
-                                                ApiErrorCode.INTERNAL_ERROR,
-                                                AssetMessageConstants.UPLOAD_FAILED));
-        return AssetConvert.MAPPER.to(resource);
+        return bytes;
     }
 
     private ApiException invalid(String message) {
