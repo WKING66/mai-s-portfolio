@@ -39,6 +39,44 @@ export function isEditorPlaceholderParagraph(node: JSONContent): boolean {
       ))
   )
 }
+function isPlainText(node: JSONContent) {
+  return (
+    node.type === 'text' && !node.marks?.some((mark) => !['bold', 'italic'].includes(mark.type))
+  )
+}
+
+function trimParagraphEnd(children: JSONContent[] | undefined) {
+  // 段末换行是等待下一行输入的光标占位；中间换行仍逐个参与结构校验。
+  while (children?.length) {
+    const last = children.at(-1)!
+    if (last.type === 'hardBreak') {
+      children.pop()
+      continue
+    }
+    // 段末软换行在 lexer 中暂时恢复成两个空格；这些尾白不改变 Markdown 正文语义。
+    // 链接、行内代码和其他原子内容不参与此规范化。
+    if (isPlainText(last)) {
+      last.text = last.text?.replace(/[ \t]+$/, '')
+      if (!last.text) {
+        children.pop()
+        continue
+      }
+    }
+    break
+  }
+}
+
+function markMeaning(node: JSONContent) {
+  return node.type === 'hardBreak'
+    ? undefined
+    : node.marks?.map((mark) => ({
+        ...mark,
+        attrs: Object.fromEntries(
+          Object.entries(mark.attrs ?? {}).filter(([, value]) => value !== null),
+        ),
+      }))
+}
+
 /** 代码快照不影响语义；真实节点、文字、链接、资源属性与公式始终保留校验。 */
 export function editorContentMeaning(node: JSONContent): unknown {
   const {
@@ -50,27 +88,7 @@ export function editorContentMeaning(node: JSONContent): unknown {
   // Enter 产生的空段落属于编辑占位，Markdown 不区分其数量；不能因此阻断继续输入。
   const children = inlineMeaning(node.content)
   if (node.type === 'paragraph' || node.type === 'heading') {
-    // 段末换行是等待下一行输入的光标占位；中间换行仍逐个参与结构校验。
-    while (children?.length) {
-      const last = children.at(-1)!
-      if (last.type === 'hardBreak') {
-        children.pop()
-        continue
-      }
-      // 段末软换行在 lexer 中暂时恢复成两个空格；这些尾白不改变 Markdown 正文语义。
-      // 链接、行内代码和其他原子内容不参与此规范化。
-      if (
-        last.type === 'text' &&
-        !last.marks?.some((mark) => !['bold', 'italic'].includes(mark.type))
-      ) {
-        last.text = last.text?.replace(/[ \t]+$/, '')
-        if (!last.text) {
-          children.pop()
-          continue
-        }
-      }
-      break
-    }
+    trimParagraphEnd(children)
   }
   const content = children
     ?.filter((child) => !isEditorPlaceholderParagraph(child))
@@ -79,15 +97,7 @@ export function editorContentMeaning(node: JSONContent): unknown {
     type: node.type,
     text: node.text,
     attrs: Object.fromEntries(Object.entries(attrs).filter(([, value]) => value !== null)),
-    marks:
-      node.type === 'hardBreak'
-        ? undefined
-        : node.marks?.map((mark) => ({
-            ...mark,
-            attrs: Object.fromEntries(
-              Object.entries(mark.attrs ?? {}).filter(([, value]) => value !== null),
-            ),
-          })),
+    marks: markMeaning(node),
     content: content?.length ? content : undefined,
   }
 }

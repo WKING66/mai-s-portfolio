@@ -30,28 +30,50 @@ export function headingParent<T extends { depth: number }>(
   return ancestors.at(-1)
 }
 
-/** 仅按顶层 H1–H6 划分章节；可省略与首屏文章标题重复的最高级标题。 */
-export function buildBlogChapters(nodes: Node[], articleTitle?: string) {
-  // 文章标题层级由正文决定，不假定必须是 H1；多个同级标题只核对首个。
-  let articleHeading: ElementNode | undefined
-  if (articleTitle?.trim()) {
-    for (const node of nodes) {
-      if (
-        Array.isArray(node) &&
-        /^h[1-6]$/.test(String(node[0])) &&
-        (!articleHeading || String(node[0]) < articleHeading[0])
-      ) {
-        articleHeading = node as ElementNode
-      }
-    }
-    if (
-      articleHeading &&
-      String(articleHeading[1]['data-toc-label'] ?? textContent(articleHeading)).trim() !==
-        articleTitle.trim()
-    ) {
-      articleHeading = undefined
+function isHeading(node: Node): node is ElementNode {
+  return Array.isArray(node) && /^h[1-6]$/.test(String(node[0]))
+}
+
+function headingLabel(node: ElementNode) {
+  return String(node[1]['data-toc-label'] ?? textContent(node))
+}
+
+// 文章标题层级由正文决定，不假定必须是 H1；多个同级标题只核对首个。
+function findArticleHeading(nodes: Node[], title?: string) {
+  if (!title) {
+    return
+  }
+  let highest: ElementNode | undefined
+  for (const node of nodes) {
+    if (isHeading(node) && (!highest || String(node[0]) < highest[0])) {
+      highest = node
     }
   }
+  if (highest && headingLabel(highest).trim() === title) {
+    return highest
+  }
+}
+
+function appendChapter(node: ElementNode, ancestorStack: BlogChapter[], chapters: BlogChapter[]) {
+  const depth = Number(String(node[0]).slice(1))
+  const parentChapter = headingParent(ancestorStack, depth)
+  const chapter: BlogChapter = {
+    id: String(node[1].id),
+    text: headingLabel(node),
+    depth,
+    heading: node,
+    body: [],
+    children: [],
+    parentId: parentChapter?.id,
+  }
+  ;(parentChapter?.children ?? chapters).push(chapter)
+  ancestorStack.push(chapter)
+  return chapter
+}
+
+/** 仅按顶层 H1–H6 划分章节；可省略与首屏文章标题重复的最高级标题。 */
+export function buildBlogChapters(nodes: Node[], articleTitle?: string) {
+  const articleHeading = findArticleHeading(nodes, articleTitle?.trim())
   // 栈维护当前标题的祖先链，省略仅影响阅读投影，不修改源 AST。
   const chapters: BlogChapter[] = [],
     preamble: Node[] = [],
@@ -61,21 +83,9 @@ export function buildBlogChapters(nodes: Node[], articleTitle?: string) {
     if (node === articleHeading) {
       continue
     }
-    if (Array.isArray(node) && /^h[1-6]$/.test(String(node[0]))) {
-      const depth = Number(String(node[0]).slice(1))
-      const parentChapter = headingParent(ancestorStack, depth)
-      const chapter: BlogChapter = {
-        id: String(node[1].id),
-        text: String(node[1]['data-toc-label'] ?? textContent(node)),
-        depth,
-        heading: node as ElementNode,
-        body: [],
-        children: [],
-        parentId: parentChapter?.id,
-      }
-      ;(parentChapter?.children ?? chapters).push(chapter)
+    if (isHeading(node)) {
+      const chapter = appendChapter(node, ancestorStack, chapters)
       byId.set(chapter.id, chapter)
-      ancestorStack.push(chapter)
     } else {
       ;(ancestorStack.at(-1)?.body ?? preamble).push(node)
     }
