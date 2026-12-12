@@ -201,29 +201,39 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         // 避免后续普通下架或失去索引资格时将彻底清除降级为撤回（WITHDRAW）。
         KnowledgeSyncQueueDO currentQueueRow = knowledgeQueueMapper.lockSource(source.code(), id);
         KnowledgeQueueTarget queueTarget = target(source, id, purge || isPurge(currentQueueRow));
-        if (purge && !changed && queueTarget.action() == BUILD.code()) {
-            return false;
-        }
-        // 2. 从未入队且当前不可索引的源（如未授权文档或草稿）没有索引可撤回或清理。
-        if (currentQueueRow == null && queueTarget.action() != BUILD.code()) {
+        if (skipRegistration(currentQueueRow, queueTarget, purge, changed)) {
             return false;
         }
         // 3. 同类撤回或清除动作复用现有任务，避免递增 change_seq 导致重复清理向量。
         if (currentQueueRow != null && currentQueueRow.getAction() != BUILD.code()
                 && queueTarget.action() == currentQueueRow.getAction()) {
-            // 文档可能在清除任务完成之后才永久删除，此时可移除已完成的队列行。
-            if (purge && isCompletedPurge(currentQueueRow) && knowledgeSource.access(id) == null) {
-                removePurgedQueueRow(source, currentQueueRow);
-                return true;
-            }
-            // 源记录有变更时仍发布事件，让本实例重新复核正在读取的授权快照。
-            if (changed) {
-                events.publishEvent(new KnowledgeSourceChanged(source, id));
-            }
-            return false;
+            return reuseRemoval(source, id, currentQueueRow, purge, changed);
         }
         // 4. 源记录或同步目标有变更时，在同一事务中写入队列并发布变更事件。
         return (changed || differs(currentQueueRow, queueTarget)) && persist(source, queueTarget, false);
+    }
+
+    private static boolean skipRegistration(KnowledgeSyncQueueDO currentQueueRow, KnowledgeQueueTarget queueTarget,
+            boolean purge, boolean changed) {
+        if (purge && !changed && queueTarget.action() == BUILD.code()) {
+            return true;
+        }
+        // 2. 从未入队且当前不可索引的源（如未授权文档或草稿）没有索引可撤回或清理。
+        return currentQueueRow == null && queueTarget.action() != BUILD.code();
+    }
+
+    private boolean reuseRemoval(KnowledgeSourceType source, long id, KnowledgeSyncQueueDO currentQueueRow,
+            boolean purge, boolean changed) {
+        // 文档可能在清除任务完成之后才永久删除，此时可移除已完成的队列行。
+        if (purge && isCompletedPurge(currentQueueRow) && knowledgeSource.access(id) == null) {
+            removePurgedQueueRow(source, currentQueueRow);
+            return true;
+        }
+        // 源记录有变更时仍发布事件，让本实例重新复核正在读取的授权快照。
+        if (changed) {
+            events.publishEvent(new KnowledgeSourceChanged(source, id));
+        }
+        return false;
     }
 
     /**
@@ -272,19 +282,24 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
                     fail(dueQueueRow, now, KnowledgeSyncError.PROJECTION.code(), true, false);
                     continue;
                 }
-                Instant leaseUntil = now.plusSeconds(LEASE_SECONDS);
-                UUID leaseToken = UUID.randomUUID();
-                int attempts = dueQueueRow.getAttemptCount() + 1;
-                update(dueQueueRow.getId(), LEASED.code(), dueQueueRow.getDueAt(), leaseToken, leaseUntil,
-                        attempts, dueQueueRow.getLastError());
-                result.add(new Claim(dueQueueRow.getId(), dueQueueRow.getSourceType(), dueQueueRow.getSourceId(),
-                        dueQueueRow.getChangeSeq(), dueQueueRow.getAction(),
-                        sourceProjection == null ? null : sourceProjection.hex(), leaseToken.toString(), leaseUntil,
-                        attempts, sourceProjection == null ? null : sourceProjection.fields()));
+                result.add(leaseClaim(dueQueueRow, sourceProjection, now));
             }
         }
         // 3. 返回本次领取结果和下一次可能推进任务的时间。
         return new Claims(List.copyOf(result), nextDue(sourceType));
+    }
+
+    private Claim leaseClaim(KnowledgeSyncQueueDO dueQueueRow, KnowledgeProjections.Projection sourceProjection,
+            Instant now) {
+        Instant leaseUntil = now.plusSeconds(LEASE_SECONDS);
+        UUID leaseToken = UUID.randomUUID();
+        int attempts = dueQueueRow.getAttemptCount() + 1;
+        update(dueQueueRow.getId(), LEASED.code(), dueQueueRow.getDueAt(), leaseToken, leaseUntil,
+                attempts, dueQueueRow.getLastError());
+        return new Claim(dueQueueRow.getId(), dueQueueRow.getSourceType(), dueQueueRow.getSourceId(),
+                dueQueueRow.getChangeSeq(), dueQueueRow.getAction(),
+                sourceProjection == null ? null : sourceProjection.hex(), leaseToken.toString(), leaseUntil,
+                attempts, sourceProjection == null ? null : sourceProjection.fields());
     }
 
     /**
@@ -348,10 +363,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         if (!alreadyApplied) {
             requireLease(queueRow, lease.changeSeq(), lease.leaseToken());
         }
-        // 2. Java 不执行分块，按动作校验执行方回报：构建产生分块，撤回和彻底清除不产生分块。
-        if (chunkCount != null && (queueRow.getAction() == BUILD.code() ? chunkCount <= 0 : chunkCount != 0)) {
-            throw new InvalidChunkCountException();
-        }
+        validateChunkCount(queueRow, chunkCount);
         if (alreadyApplied) {
             return true;
         }
@@ -363,6 +375,13 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             events.publishEvent(new KnowledgeSourceChanged(knowledgeSource.sourceType(), queueRow.getSourceId()));
         }
         return false;
+    }
+
+    private static void validateChunkCount(KnowledgeSyncQueueDO queueRow, Integer chunkCount) {
+        // 2. Java 不执行分块，按动作校验执行方回报：构建产生分块，撤回和彻底清除不产生分块。
+        if (chunkCount != null && (queueRow.getAction() == BUILD.code() ? chunkCount <= 0 : chunkCount != 0)) {
+            throw new InvalidChunkCountException();
+        }
     }
 
     /**
@@ -480,17 +499,19 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         int enqueued = 0;
         for (long id : sourceIds) {
             // 2. 逐条在来源锁内检查资格，正常补录仅插入缺失任务。
-            if (Boolean.TRUE.equals(transaction.execute(status -> {
-                if (!knowledgeSource.lock(id) || bySource(sourceType.code(), id) != null) {
-                    return false;
-                }
-                KnowledgeQueueTarget queueTarget = target(sourceType, id, false);
-                return queueTarget.action() == BUILD.code() && (dryRun || persist(sourceType, queueTarget, true));
-            }))) {
+            if (Boolean.TRUE.equals(transaction.execute(status -> backfillSource(sourceType, id, dryRun)))) {
                 enqueued++;
             }
         }
         return new Backfill(sourceIds.size(), enqueued, sourceIds.size() - enqueued);
+    }
+
+    private boolean backfillSource(KnowledgeSourceType sourceType, long id, boolean dryRun) {
+        if (!knowledgeSource.lock(id) || bySource(sourceType.code(), id) != null) {
+            return false;
+        }
+        KnowledgeQueueTarget queueTarget = target(sourceType, id, false);
+        return queueTarget.action() == BUILD.code() && (dryRun || persist(sourceType, queueTarget, true));
     }
 
     /**
@@ -535,22 +556,24 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         int mismatched = 0;
         for (long id : reconciliationIds) {
             // 2. 按来源行、队列行取锁后计算目标，仅在目标不一致时写入。
-            if (Boolean.TRUE.equals(transaction.execute(status -> {
-                boolean exists = knowledgeSource.lock(id);
-                KnowledgeSyncQueueDO queueRow = knowledgeQueueMapper.lockSource(sourceType.code(), id);
-                if (!exists && isCompletedPurge(queueRow)) {
-                    if (!dryRun) {
-                        removePurgedQueueRow(sourceType, queueRow);
-                    }
-                    return true;
-                }
-                KnowledgeQueueTarget queueTarget = target(sourceType, id, isPurge(queueRow) || !exists);
-                return differs(queueRow, queueTarget) && (dryRun || persist(sourceType, queueTarget, false));
-            }))) {
+            if (Boolean.TRUE.equals(transaction.execute(status -> reconcileSource(sourceType, id, dryRun)))) {
                 mismatched++;
             }
         }
         return new Reconcile(reconciliationIds.size(), mismatched, dryRun ? 0 : mismatched);
+    }
+
+    private boolean reconcileSource(KnowledgeSourceType sourceType, long id, boolean dryRun) {
+        boolean exists = knowledgeSource.lock(id);
+        KnowledgeSyncQueueDO queueRow = knowledgeQueueMapper.lockSource(sourceType.code(), id);
+        if (!exists && isCompletedPurge(queueRow)) {
+            if (!dryRun) {
+                removePurgedQueueRow(sourceType, queueRow);
+            }
+            return true;
+        }
+        KnowledgeQueueTarget queueTarget = target(sourceType, id, isPurge(queueRow) || !exists);
+        return differs(queueRow, queueTarget) && (dryRun || persist(sourceType, queueTarget, false));
     }
 
     /** 一个当前可索引的文档及其 Java 来源序号，供离线空间覆盖校验。 */

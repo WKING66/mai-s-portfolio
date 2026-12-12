@@ -33,18 +33,26 @@ public record DocumentResource(
     }
 
     public DocumentResource {
-        if (key == null
-                || !RESOURCE_KEY.matcher(key).matches()
-                || type == null
-                || source == null
-                || status == null
-                || originalUri != null && originalUri.length() > MAX_RESOURCE_URI_LENGTH
-                || status == ResourceStatus.READY && (assetId == null || assetId < 1)
-                || status != ResourceStatus.READY && assetId != null
+        if (!validReference(key, type, source, status, originalUri)
+                || !validAsset(status, assetId)
                 || errorMessage != null && errorMessage.length() > MAX_RESOURCE_ERROR_LENGTH
                 || status == ResourceStatus.READY && errorMessage != null) {
             throw new IllegalArgumentException("Invalid document resource");
         }
+    }
+
+    private static boolean validReference(String key, ResourceType type, ResourceSource source,
+            ResourceStatus status, String originalUri) {
+        return key != null && RESOURCE_KEY.matcher(key).matches()
+                && type != null && source != null && status != null
+                && (originalUri == null || originalUri.length() <= MAX_RESOURCE_URI_LENGTH);
+    }
+
+    private static boolean validAsset(ResourceStatus status, Long assetId) {
+        if (status == ResourceStatus.READY) {
+            return assetId != null && assetId > 0;
+        }
+        return assetId == null;
     }
 
     /** 正文即使没改，作者重新确认网络抓取授权时仍可重试失败引用；稳定 key 必须沿用。 */

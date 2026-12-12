@@ -6,6 +6,7 @@ import dev.amai.portfolio.knowledge.api.KnowledgeSyncRegistrar;
 import dev.amai.portfolio.knowledge.api.KnowledgeSourceType;
 import static org.springframework.transaction.annotation.Isolation.REPEATABLE_READ;
 
+import cn.hutool.core.util.ObjectUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.*;
 import dev.amai.portfolio.common.event.PublicSiteCatalogChanged;
@@ -438,15 +439,10 @@ public class DocumentServiceImpl implements DocumentService {
         if (documentIdentity == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "文档不存在");
         }
-        if (promoteDraft) {
-            promoteDraft(id);
-        } else if (status != null && status != DocumentPublishStatus.UNPUBLISHED
-                && slot(id, ContentStage.PUBLISHED) == null) {
-            throw conflict("没有可上架或下架的正式正文");
-        }
+        preparePublication(id, status, promoteDraft);
         int published = status == null ? documentIdentity.getPublishStatus() : status.code();
-        int visibility = options.visibilityLevel() == null ? documentIdentity.getVisibilityLevel() : options.visibilityLevel();
-        boolean enabled = options.aiIndexEnabled() == null ? documentIdentity.getAiIndexEnabled() : options.aiIndexEnabled();
+        int visibility = ObjectUtil.defaultIfNull(options.visibilityLevel(), documentIdentity::getVisibilityLevel);
+        boolean enabled = ObjectUtil.defaultIfNull(options.aiIndexEnabled(), documentIdentity::getAiIndexEnabled);
         boolean changed = promoteDraft || published != documentIdentity.getPublishStatus()
                 || visibility != documentIdentity.getVisibilityLevel() || enabled != documentIdentity.getAiIndexEnabled();
         if (changed) {
@@ -457,6 +453,10 @@ public class DocumentServiceImpl implements DocumentService {
                     .set(DocumentDO::getAiIndexEnabled, enabled));
             events.publishEvent(new PublicSiteCatalogChanged());
         }
+        return registerPublication(id, options, changed);
+    }
+
+    private boolean registerPublication(long id, DocumentPublicationOptions options, boolean changed) {
         // 常规修订只推进队列序号并保留既有生效版本，构建完成才切换新索引。
         if (changed || options.purgeVectorPayload()) {
             boolean queueChanged = knowledgeSyncRegistrar.register(KnowledgeSourceType.DOCUMENT, id,
@@ -464,6 +464,15 @@ public class DocumentServiceImpl implements DocumentService {
             return changed || queueChanged;
         }
         return false;
+    }
+
+    private void preparePublication(long id, DocumentPublishStatus status, boolean promoteDraft) {
+        if (promoteDraft) {
+            promoteDraft(id);
+        } else if (status != null && status != DocumentPublishStatus.UNPUBLISHED
+                && slot(id, ContentStage.PUBLISHED) == null) {
+            throw conflict("没有可上架或下架的正式正文");
+        }
     }
 
     private DocumentDO locked(long id) {
