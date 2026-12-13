@@ -1,27 +1,17 @@
-# 站长数字人本地配置
+# 站长数字人本地联调
 
-## Python AI 服务
-
-Python 默认读取 `mai-portfolio-ai-server/.env`，从任意工作目录启动均使用这份文件。使用 `python -m app.keygen` 可以为新环境生成两项启动密钥，已有文件会拒绝覆盖。
-
-| 配置 | 用途 |
-| --- | --- |
-| `DATABASE_URL` | AI 独立 PostgreSQL 数据库。Windows 本机 Docker 使用 `127.0.0.1:5433/mai_portfolio_ai`，需要填入数据库账号和密码 |
-| `AI_SERVER_TOKEN` | Python 校验站间请求的唯一 Bearer 令牌。Spring 的 `site-guide.ai-server-token` 使用同一个值 |
-| `CONFIG_ENCRYPTION_KEY` | 加密数据库里的供应商密钥。升级时保留原值，否则已有供应商密钥无法解密 |
-
-迁移和服务都自动读取上述文件。常规开发启动先执行项目的 Alembic 迁移，再运行 FastAPI 的 `app.main:app_factory`。Windows 下 Uvicorn 使用 `asyncio:SelectorEventLoop`。默认本地监听 `127.0.0.1:9344`，就绪接口为 `/internal/v1/health/ready`。
+先按 [AI 服务安装说明](../mai-portfolio-ai-server/README.md)完成依赖、密钥、迁移和就绪检查，再按[快速开始](quickstart.md)启动 Java、Nuxt。
 
 ## Spring 网站后端
 
-在 Spring `application.yml` 的 `site-guide` 节点配置，或通过启动环境注入对应的环境变量。
+在 [application.yml](../mai-portfolio-backend/mai-portfolio-launch/src/main/resources/application.yml) 查看 `site-guide` 节点，通过启动环境注入配置，凭据不写回仓库。
 
 | 配置 | 用途 |
 | --- | --- |
 | `site-guide.ai-base-url` | Spring 访问 Python AI 服务的地址，本地默认 `http://127.0.0.1:9344` |
 | `site-guide.ai-server-token` | 通过 Spring 配置或环境变量 `SITE_GUIDE_AI_TOKEN` 指定，与 Python 的 `AI_SERVER_TOKEN` 相同 |
 
-站点开关和对话限额由 Spring 的 `site_config` 管理，通过后台「站点与限额」修改。全站限额由匿名访客和登录账号共同使用。个人限额按访客或账号统计最近 24 小时，清空会话或重试同一请求不增加额度。模型供应商自行计费。
+站点开关和对话限额由 Spring 的 `site_config` 管理，通过后台「站点与限额」修改。全站限额由匿名访客和登录账号共同使用。个人限额按访客或账号统计最近 24 小时，清空会话不退还额度，同一请求重试不重复计数。模型供应商自行计费。
 
 ## 发布与回退
 
@@ -43,6 +33,12 @@ Python 默认读取 `mai-portfolio-ai-server/.env`，从任意工作目录启动
 
 AI 每小时清理已终结超过 24 小时的执行正文，保留请求标识用于防重。问答接口见 [聊天接口契约](site-guide-chat-contract.md)。
 
+## 验证一次真实调用
+
+1. OWNER 保存供应商及 Chat 路由，开启站点助手。匿名窗口提一个未命中静态规则的项目问题。在网络面板检查 `POST /api/agent/v1/conversations/{id}/turns` 的 `text/event-stream`，按 `requestId` 和 `executionId` 对照 Java、AI 日志。正常收到 accepted、正文和 terminal 后刷新，历史应一致。
+2. 确认模型实际选择项目工具时，[PortfolioMcp](../mai-portfolio-ai-server/app/workflow/portfolio_mcp.py) 会反向请求 Spring `/internal/v1/mcp`。检查 Java 访问记录及 `portfolio_mcp_unavailable` 日志。直接回答不能证明工具成功。管理目录读取失败先核对两端 Bearer，SSE 整段到达先排查代理缓冲。
+3. 配好 Embedding 和向量空间，按 [知识链路](knowledge.md) 验证同步与引用。修改 Python 开关后重启服务。
+
 ## Python 代码分层
 
 - `app/main.py` 装配服务和数据库连接，管理执行恢复与定时清理的生命周期。
@@ -53,8 +49,8 @@ AI 每小时清理已终结超过 24 小时的执行正文，保留请求标识�
 ## 全站轮次额度与 Redis 恢复
 
 - 部署前确认入口已对全部聊天 HTTP 请求提供短时频率保护，包括重试和无效请求。
-- 新轮次必须取得 Redis 的全站滚动窗口许可，默认最近一小时最多 60 轮。Redis 超时或不可用时，新轮次返回 503。已受理轮次的恢复在业务层按 PostgreSQL 的原请求编号处理，站点的请求频率保护和登录本身仍依赖 Redis。
-- 切换新版时先停止旧 Java 实例的受理并等待在途事务结束，再启动新版，等 Java 就绪后恢复入口受理。Java 启动时用 PostgreSQL 中当前窗口内的 `quota_at` 和 `request_id` 补齐 Redis，已有登记保留原时间。
+- 模型分支的新轮次必须取得 Redis 的全站滚动窗口许可，默认最近一小时最多 60 轮。申请许可时 Redis 超时或不可用将返回 503。黑名单和 FAQ 仅计个人轮次。已受理轮次的恢复在业务层按 PostgreSQL 的原请求编号处理，站点的请求频率保护和登录本身仍依赖 Redis。
+- 切换新版时先停止旧 Java 实例的受理并等待在途事务结束，再启动新版，等 Java 就绪后恢复入口受理。Java 启动时用 PostgreSQL 中当前窗口内模型轮次的 `quota_at` 和 `request_id` 补齐 Redis，已有登记保留原时间。
 - 单机 Redis 短时断连后，原进程和原窗口仍在时，新轮次随连接恢复而恢复。Redis 进程重启后，旧快照可能缺少最近的轮次，新轮次继续返回 503。待 Redis 恢复后停止 Java 并等待旧实例退出，再启动 Java 重建窗口。若 Redis 窗口键被删除，也执行同样的 Java 重启步骤。
 
 ## 实机首字计时
