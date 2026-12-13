@@ -637,6 +637,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   }
 
   async function send(text: string, options?: SendTurnOptions): Promise<SendTurnOutcome> {
+    // 1. 统一换行符并拦截忙态、空问题或超出提问/摘录字数上限的输入，避免并发提交。
     const question = text.replace(/\r\n?/g, '\n').trim()
     const quoteText = options?.quote ? options.quote.replace(/\r\n?/g, '\n').trim() : ''
     if (
@@ -651,6 +652,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return { status: 'ignored' }
     }
 
+    // 2. 组装独立摘录字段、展示用提问文本与本轮幂等请求体（quote 不挤占 question 额度）。
     const source = quoteText ? normalizeAssistantQuoteSource(options?.source) : undefined
     const requestId = crypto.randomUUID()
     const displayQuestion = quoteText
@@ -663,6 +665,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       ...(source ? { source } : {}),
     }
 
+    // 3. 先落本地 pending 临时气泡，绑定当前代际与独立 AbortController 后交由 runTurn 消费流。
     turns.value.push({
       requestId,
       executionId: null,
@@ -896,6 +899,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
 
   /** 客户端挂载后幂等初始化向导开关与当前会话，整个应用生命周期仅执行一次。 */
   function bootstrap(): Promise<void> {
+    // 1. 已完成初始化或已有在途引导请求时直接复用，防止多入口重复触发。
     if (loaded) {
       return Promise.resolve()
     }
@@ -905,6 +909,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     const owner = generation
     bootstrapPromise = (async () => {
       try {
+        // 2. 先确认登录态再拉取向导总开关与离线文案；校验代际防止中途销毁或切换身份回写旧状态。
         await auth.ensureSession()
         const status = await api.status()
         if (owner !== generation) {
@@ -916,6 +921,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         loaded = true
         await initialize()
       } catch {
+        // 3. 引导接口失败时降级为关闭态并置 loaded，避免界面持续重试阻塞正常浏览。
         if (owner === generation) {
           enabled.value = false
           statusLoaded.value = true
