@@ -1,17 +1,52 @@
-# 首页与 Mock AI 向导
+# 站点助手 · 从发送到回填
 
-首页采用浅灰底、中性黑灰深色、独立项目卡片和文章列表。姓名、头像、联系方式、项目与文章继续来自现有公开接口；学生介绍使用维护者确认的首页文案。后台编辑入口及阅读页保持既有路由。
+浏览器只访问 Spring 的 `/api/agent/v1`。会话决定谁能读写，`requestId` 标识一次提交，`executionId` 指向可续订的 Python 执行。三者不能互换。先看[本地联调](site-guide-ai-local.md)和[聊天契约](site-guide-chat-contract.md)。
 
-AI 向导当前为明确标注的 Mock：仅从已读取的公开资料与摘要组织预设回答，无模型调用、无会话持久化、不读取管理草稿。回复通过异步字符增量输出，末尾跟随光标；可停止，取消后不再追加内容。页面卸载或关闭抽屉取消当前输出。
+```mermaid
+sequenceDiagram
+  participant B as 浏览器
+  participant J as Spring
+  participant A as AI 服务
+  B->>J: 初始化会话并提交 turns
+  J->>J: 归属、去重、个人额度、规则
+  alt 黑名单或 FAQ
+    J->>J: 保存静态终态
+    J-->>B: accepted、snapshot、terminal
+  else 模型请求
+    J->>J: 全站许可、保存 PENDING
+    J->>A: POST executions
+    A-->>J: executionId
+    J-->>B: accepted
+    J->>A: 订阅已有执行
+    A-->>J: 快照、进度、来源与正文
+    J-->>B: SSE
+    opt 连接中断且已知执行
+      B->>J: GET events 续订
+    end
+    J->>J: 保存正式结果
+    J-->>B: terminal
+  end
+```
 
-支持网页选区引用、移除引用、清空对话、按轮查看模拟资料管线和抽屉调宽；主动向上阅读时暂停滚动跟随，提供回到最新回复操作。键盘方向键可调抽屉宽度，减少动态效果偏好关闭动画。
+## 谁可以发送
 
-后续接入真实 AI 时，延续增量输出、停止、来源引用、异常保留部分回复与滚动规则；检索和服务端流式协议需另行确认，不新增未经协商的后台接口。
+[useSiteAssistant.ts](../mai-portfolio-frontend/app/composables/useSiteAssistant.ts) 的 `initialize`、`open` 和 `send` 管理抽屉、当前会话和临时气泡。[agentChat.ts](../mai-portfolio-frontend/app/api/agentChat.ts) 的 `createAgentChatApi` 负责同源请求和流解析。`GET /status` 提供开关及离线文案。匿名首次 `POST /conversations` 时，[AgentConversationOwnerResolver.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-agent/mai-portfolio-module-agent-service/src/main/java/dev/amai/portfolio/agent/component/AgentConversationOwnerResolver.java) 通过 HttpOnly Cookie `portfolio_agent_visitor` 标识访客。浏览器记住会话编号，正文由 Java 保存。重复初始化可找回当前会话，知道编号不能代替 Cookie。登录后 `POST /conversations/claim` 用原 Cookie 认领，账号可列出历史。
 
-博客详情页参考 https://misoto22.com/zh/blog/where-should-my-data-live ，使用轻衬线大标题、摘要和真实发布/更新时间组成自然流动的介绍区，介绍区完全由内容决定高度，不强制填满首屏、不补白，余下空间自然展示正文。标题使用纯文本与浏览器 text-wrap: balance 均衡换行，不按标点拆成不可换行片段，也不硬编码每行字数。摘要使用 64ch 最大行宽与自然段落换行。正文搜索图标仅在正文进入可视区后出现，隐藏时保留布局空间，避免滚动跳动。桌面目录位于正文右侧，保留调宽、折叠、锚点和手机目录抽屉；带章节锚点的链接仍直接定位正文。
+`POST /conversations/{id}/turns` 携带 UUID、问题和可选摘录。[AgentConversationController.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-agent/mai-portfolio-module-agent-service/src/main/java/dev/amai/portfolio/agent/controller/AgentConversationController.java) 解析身份，[AgentConversationServiceImpl.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-agent/mai-portfolio-module-agent-service/src/main/java/dev/amai/portfolio/agent/service/impl/AgentConversationServiceImpl.java) 的 `submit` 检查站点开关，`storeSubmission` 在事务内锁定所有者、确认会话归属并查原请求。同 ID 要匹配原会话和输入，已有执行走恢复。新问题还要排除同会话在途轮次。
 
-公开站点、阅读编辑页和管理后台共享全站主题：浅色为浅灰底和白色内容面，深色为中性黑灰，主题偏好跨页面同步。公开阅读和管理端“完成编辑”复用 BlogArticle（首屏与正文布局）、BlogArticleIntro 和 BlogRenderer；编辑画布保留原实例及撤销记录。管理端预览导出当前未保存草稿，不发起保存请求；返回编辑恢复原滚动位置。字体优先使用系统已有的宋体/衬线字体，无额外字体下载或依赖。接口未提供独立作者、阅读时长或浏览量，页面不虚构这些信息。本地视觉样本与截图不提交、不写入真实文章。
+## 哪些请求会调用模型
 
-博客列表 `/blog` 使用与阅读页一致的轻衬线标题、自然留白和横向文章列表，沿用全站主题；首页保留四篇最新文章并提供明确的“查看全部文章”入口。列表复用公开分页接口（每页 12 篇），仅展示已发布数据；标题/Slug 搜索提交后生效，条件与页码保存在 URL。分类、封面、阅读时长与浏览量未由列表接口提供，页面不虚构。搜索请求期间使用“没有找到相关文章”占位，无 loading 行或按钮转圈；文章计数区域持续保留，搜索框后仅保留提交箭头。错误重试、无匹配及越界空页有独立状态。博客日期统一按接口日期部分展示中文年月日，当年省略年份，SSR/水合共用当前年份。
+1. `checkPersonalQuota` 通过 [AgentTurnMapper.xml](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-agent/mai-portfolio-module-agent-service/src/main/resources/mapper/AgentTurnMapper.xml) 按所有者统计最近 24 小时 `quota_at`，访客与账号上限来自 `site_config`。清空、停止、失败不退还已登记额度。同一请求恢复不再扣一次。
+2. [AgentProtectionSnapshot.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-agent/mai-portfolio-module-agent-service/src/main/java/dev/amai/portfolio/agent/component/AgentProtectionSnapshot.java) 的 `match` 先规范化问题并检查黑名单，再做 FAQ 精确匹配。含摘录或规范化后超过 80 个码点跳过 FAQ。命中时 `insertStatic` 将答复、类型及零 token 写入 `agent_turn`，占个人额度，跳过全站模型许可。可以收到空执行编号的收据，直接读快照和终态。OWNER 通过 [AgentProtectionController.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-agent/mai-portfolio-module-agent-service/src/main/java/dev/amai/portfolio/agent/controller/AgentProtectionController.java) 的 `/api/v1/admin/agent/settings/protection` 管理 `templates` 与 `blocks`，对应 `site_static_template` 和 `agent_match_rule`。
+3. 未命中时 [AgentGlobalQuota.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-agent/mai-portfolio-module-agent-service/src/main/java/dev/amai/portfolio/agent/component/AgentGlobalQuota.java) 的 `requirePermit` 先申请滚动窗口许可。[RedisRateLimiter.java](../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-redis/src/main/java/dev/amai/portfolio/redis/rate/RedisRateLimiter.java) 用 [RedisKeys.java](../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-redis/src/main/java/dev/amai/portfolio/redis/define/cache/RedisKeys.java) 的 `rateLimit("sliding", "site-guide:chat")` 构造键，事件为请求编号。耗尽看 429，窗口不可用看 503，恢复见[Redis 说明](site-guide-ai-local.md)。随后 `insertPending` 登记，事务外 `sendStoredSubmission` 调 Python `POST /internal/v1/executions`，`attach` 绑定执行。[模型与工具](model-execution.md)可返回[文章引用](knowledge.md)。
+4. 离线文案由 `system_offline` 提供。`isOfflineFallbackCode` 识别 `AGENT_OFFLINE`、`MODEL_UNAVAILABLE`。展示无需再调用模型，但上游可能已尝试执行，不能凭离线提示判定未扣额度。
 
-首页项目在 700px 及以下使用 A 方案紧凑列表：86px 缩略图与标题/简介并列，标题和简介默认最多两行，先展示两项技术及剩余数量；点击项目详情恢复完整文字、贡献、成果、全部标签和链接。复用 ProjectCard，其他调用方默认保持完整布局，桌面首页亦保持原布局。悬停、聚焦及展开时提供主题色高亮，详情使用轻量网格/透明度过渡，减少动态效果偏好关闭过渡；收起内容立即退出键盘焦点顺序，无封面不预留图片空间。
+## 断流、刷新与主动停止
+
+- `runTurn` 处理 accepted，snapshot 覆盖旧正文，progress 只解释首字前阶段，sources 替换来源，delta 追加。Java `events` 通过 `reconcile/saveTerminal` 提交正式结果再发 terminal。浏览器失联时 Java 还可通过 `recoverTurn` 对账。刷新先读 `GET /conversations/{id}`，已完成的直接回填，活动执行按编号续订。
+- `streamWithRetry` 每次重试重新检查是否已收到执行编号。有则 `GET /executions/{id}/events`，否则保留原请求体重发。缺 terminal 的 EOF 按断线处理。收到收据但未收到终态且未超时时，`restoreAfterReceipt` 限时 3 秒查一次详情，按 requestId 找终态。仍无法确认且已有正文时保留文本并提示中断。
+- 首字预算从发送算 10 秒，及时收到 thinking 或 tool 可延至总计 20 秒，queued 不延期。首字前超时或网络失败会撤回临时气泡并尝试取消。主动 `stop` 先中止本地读取，未出字用 `POST /conversations/{id}/turns/{requestId}/cancel`，已有正文和执行编号则 `POST /executions/{id}/stop`。通知失败时以后续详情为准。
+
+## 排障演练 · 首段正文后网络断开
+
+保留浏览器网络记录，短暂断网再恢复。先查 accepted 的执行编号和续订 GET，确认快照覆盖旧文本且没有新 requestId。若续订失败，刷新并对比详情与网站 `agent_turn`。库中完成而页面重复，查 `runTurn` 事件应用。网站仍活动则按执行编号查 Python 快照和 Java `recoverTurn`。若 Python 也已失败，转查[供应商断流](model-execution.md)。前端目录运行 `pnpm test tests/unit/site/agentChat.test.ts tests/unit/site/siteAssistant.test.ts`。真实代理重连和 Cookie 归属另按上述步骤验证。

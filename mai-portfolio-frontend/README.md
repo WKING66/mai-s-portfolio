@@ -1,15 +1,26 @@
-# 前端代码检查
+# Nuxt 前端
 
-使用 Node.js 24 和 npm。`npm ci` 会执行 `nuxt prepare`，生成 Nuxt 类型和 ESLint 配置；
-已有依赖时也可以运行 `npx nuxt prepare`。生成目录不提交。
+从本目录运行。安装 Node.js 24 和 [package.json](package.json) 指定的 pnpm 12.4.1，先用 `node -v`、`pnpm -v` 核对。[安装前检查](scripts/check-package-manager.mjs) 会拒绝其他包管理器。首次按 [.env.example](.env.example) 新建 `.env`，保留 `NUXT_BACKEND_URL=http://127.0.0.1:9333`，填入同一密钥对的 Base64 SPKI 公钥 `NUXT_PUBLIC_AUTH_RSA_PUBLIC_KEY`。密钥生成和后端初始化见[快速开始](../resources/quickstart.md)。
 
 ```sh
-npm run lint
-npm run lint -- app/components/blog/BlogTocTree.vue
-npm run lint:fix -- nuxt.config.ts
-npm run format -- nuxt.config.ts package.json
-npm run format -- .
-npm run format:check
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+访问 <http://127.0.0.1:3000/login>。安装后自动执行 `nuxt prepare` 生成类型和 ESLint 配置，已有依赖可用 `pnpm exec nuxt prepare` 重建。修改环境变量后重启开发服务。页面能打开但接口失败时，先检查 9333 的 `/api/v1/profile` 和 Nuxt 代理目标，再查浏览器 Origin、会话 Cookie 和写请求 CSRF。
+
+## 代码检查
+
+```sh
+pnpm typecheck
+pnpm test
+pnpm build
+pnpm lint
+pnpm lint app/components/blog/BlogTocTree.vue
+pnpm lint:fix nuxt.config.ts
+pnpm format nuxt.config.ts package.json
+pnpm format .
+pnpm format:check
 ```
 
 `lint` 默认检查整个前端，也接受文件路径做定向检查。`format` 必须指定目标路径：
