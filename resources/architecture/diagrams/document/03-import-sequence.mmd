@@ -5,7 +5,7 @@ sequenceDiagram
     participant P as DocumentParser
     participant R as DocumentResourceResolver
     participant D as DocumentService
-    UI->>B: file / resources / tagIds / requestId
+    UI->>B: file / resources / remoteRightsConfirmed / requestId
     B->>T: begin（独立提交 PROCESSING）
     B->>T: recordSource（独立保存文件摘要）
     B->>P: parse

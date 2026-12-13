@@ -44,4 +44,4 @@ flowchart TD
 
 在 A 和 B 读同一修订号。A 实际修改标题并保存，B 再保存旧正文。检查 B 的 PATCH 是否携带旧 `revision`，对照 A 的响应和 `GET /api/v1/blogs/{id}`。若为 `409 DOCUMENT_REVISION_CONFLICT`，`blogPersistence.failed` 会保留输入、锁住后续写并尝试读取最新稿，读失败也不解除保护。先复制本地改动，重新读取，人工合并后再保存。`BLOG_SLUG_CONFLICT` 则先改 slug。不要只替换版本号重发。
 
-若同一页面连续保存也发生冲突，检查 `serial`、`accept` 和回包的修订号。若跨页面旧稿写入成功，检查 `beginWrite` 与事务范围。前端目录运行 `pnpm test tests/unit/blog/blogPersistence.test.ts`，再按上面步骤验证真实 409 和匿名页。
+若同一页面连续保存也发生冲突，检查 `serial`、`accept` 和回包的修订号。若跨页面旧稿写入成功，检查 `beginWrite` 与事务范围。后端回归见 [DocumentPartialWriteTest.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/test/java/dev/amai/portfolio/document/service/impl/DocumentPartialWriteTest.java) 的 `staleRevisionHasDedicatedCodeBeforeAnyContentWrite`，该用例验证旧修订号在正文写入前触发 `DOCUMENT_REVISION_CONFLICT`。前端目录运行 `pnpm test tests/unit/blog/blogPersistence.test.ts`，再按上面步骤验证真实 409 和匿名页。
