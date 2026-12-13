@@ -445,28 +445,47 @@ public class AgentAiClient implements AutoCloseable {
         return jsonMapper.readValue(data, AgentExecutionSnapshot.class);
     }
 
+    /**
+     * AI 服务受理执行请求后返回的收据。
+     */
     public record Accepted(
+            // 上游分配的执行编号
             String executionId,
 
+            // 受理时的初始执行状态
             String status) {}
 
+    /**
+     * 发送给 AI 服务的单条历史对话轮次上下文。
+     */
     public record History(
+            // 对话角色（user / assistant）
             String role,
 
+            // 历史消息文本（助手回复已按上限截断）
             String text) {}
 
+    /**
+     * 网站后端向 AI 服务提交新执行时的请求载荷。
+     */
     public record Submission(
+            // 客户端幂等请求号
             String requestId,
 
+            // 用户当前提问正文
             String question,
 
+            // 可选的独立划词摘录文本
             @JsonInclude(JsonInclude.Include.NON_NULL)
             String quote,
 
+            // 可选的摘录来源元信息
             @JsonInclude(JsonInclude.Include.NON_NULL)
             QuoteSource source,
 
+            // 按时间正序排列的近期已完成对话历史
             List<History> history,
 
+            // 本次提交的受理截止时间（UTC），超时后上游须拒绝受理
             OffsetDateTime acceptBefore) {}
 }

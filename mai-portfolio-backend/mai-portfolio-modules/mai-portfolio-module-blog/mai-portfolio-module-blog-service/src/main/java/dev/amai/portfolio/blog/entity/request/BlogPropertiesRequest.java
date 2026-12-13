@@ -8,52 +8,55 @@ import dev.amai.portfolio.document.api.DocumentPublicationOptions;
 import jakarta.validation.constraints.*;
 import java.util.List;
 
-//完整属性表单，仅修改博客属性。允许清空可选文字和标签。
+/**
+ * 博客完整属性提交表单，仅更新文章元信息与发布选项，不修改正文。
+ * 允许清空可选标题、摘要与标签；知识库配置项省略时保持当前设置不变。
+ */
 public record BlogPropertiesRequest(
-        //客户端读取到的写修订
+        // 客户端读取到的写修订
         @NotNull
         @Positive
         Long revision,
 
-        //用于识别同一写请求的标识
+        // 用于识别同一写请求的幂等标识
         @NotBlank
         @Pattern(regexp = REQUEST_ID_PATTERN)
         String requestId,
 
-        //文章标题，空值表示清空
+        // 文章标题，空值表示清空
         @Size(max = MAX_TITLE_LENGTH)
         String title,
 
-        //文章摘要，空值表示清空
+        // 文章摘要，空值表示清空
         @Size(max = MAX_SUMMARY_LENGTH)
         String summary,
 
+        // 文章标识，仅修改时校验格式
         @Size(max = MAX_SLUG_LENGTH, groups = ValidationGroups.Update.class)
         @Pattern(
                 regexp = SLUG_PATTERN,
                 message = "文章标识仅支持小写字母、数字和短横线",
                 groups = ValidationGroups.Update.class)
-        //文章标识，仅修改时校验格式
         String slug,
 
-        //标签 ID 列表，空列表清空标签
+        // 标签 ID 列表，空列表清空标签
         @NotNull
         @Size(max = MAX_TAGS)
         List<@NotNull @Positive Long> tagIds,
 
-        //是否允许访客下载，必须明确提交
+        // 是否允许访客下载，必须明确提交
         @NotNull
         Boolean allowDownload,
 
-        //可见性等级编码，省略时保留当前等级
+        // 可见性等级编码，省略时保留当前等级
         @Min(1)
         @Max(3)
         Integer visibilityLevel,
 
-        //是否启用 AI 索引，省略时保留当前开关
+        // 是否启用 AI 索引，省略时保留当前开关
         Boolean aiIndexEnabled,
 
-        //本次失去索引资格时是否彻底清除向量数据
+        // 本次失去索引资格时是否彻底清除向量数据
         Boolean purgeVectorPayload) {
     public BlogPropertiesRequest(Long revision, String requestId, String title, String summary, String slug,
                                  List<Long> tagIds, Boolean allowDownload) {

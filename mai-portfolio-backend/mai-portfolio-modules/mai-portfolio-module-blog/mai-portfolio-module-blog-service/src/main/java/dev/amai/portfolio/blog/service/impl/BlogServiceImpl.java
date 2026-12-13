@@ -97,9 +97,14 @@ public class BlogServiceImpl implements BlogService {
 
     private final RedisKeys redisKeys;
 
+    /**
+     * 事务内落库完成后返回给外层的博客与文档最新快照对。
+     */
     private record SavedDraft(
+            // 最新博客记录
             BlogPostDO blog,
 
+            // 最新文档草稿与资源快照
             Document document) {}
 
     public BlogServiceImpl(BlogPostMapper blogPostMapper, DocumentService documentService,
@@ -261,12 +266,14 @@ public class BlogServiceImpl implements BlogService {
         String hash = contentFingerprint(request);
         BlogPostDO initial = required(id);
         Document current = documentService.read(initial.getDocumentId(), true);
+        // 事务外先做修订号初判，旧修订直接按 requestId 尝试找回幂等结果，避免无意义重跑资源上传。
         if (current.revision() != request.revision()) {
             return savedRetry(initial, request.revision(), request.requestId(), hash);
         }
         PreparedDocument prepared = prepareContent(initial, current, request, account);
         SavedDraft saved;
         try {
+            // 短事务内持文档写锁二次核对修订与幂等键，并写入新草稿与请求记录。
             saved = transactionTemplate.execute(status -> {
                 boolean apply = documentService.beginWrite(initial.getDocumentId(),
                         request.revision(), request.requestId(), hash);
@@ -289,6 +296,7 @@ public class BlogServiceImpl implements BlogService {
             discardCreated(prepared, account);
             throw failure;
         }
+        // 事务外回收本次已准备但最终未被采纳的新建资源，避免孤儿对象残留。
         discardUnused(saved, prepared, account);
         return project(saved.blog(), saved.document(), true);
     }
@@ -325,6 +333,7 @@ public class BlogServiceImpl implements BlogService {
                 if (!apply) {
                     return new SavedDraft(blogPost, current);
                 }
+                // 计算草稿字段、slug、下载开关与知识库发布配置四类变更；均未变时直接返回不推进修订。
                 String slug = cleanSlug(request.slug());
                 boolean slugChanged = !Objects.equals(blogPost.getSlug(), slug);
                 if (slugChanged) {

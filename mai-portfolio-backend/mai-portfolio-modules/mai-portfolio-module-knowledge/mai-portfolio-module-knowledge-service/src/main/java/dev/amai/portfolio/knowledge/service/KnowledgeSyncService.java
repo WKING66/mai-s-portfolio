@@ -108,18 +108,21 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             @Schema(description = "构建所需字段，撤回和清除任务为空")
             Map<String, Object> projection) {}
 
-    //执行方续租或回报时提供的租约身份。
+    /**
+     * 执行方续租或回报结果时提交的租约身份凭证。
+     * 服务端写入前会核对 changeSeq 与 leaseToken，防止过期执行方覆盖新任务状态。
+     */
     public record Lease(
-            //知识源类型编码
+            // 知识源类型编码
             int sourceType,
 
-            //源记录 ID
+            // 源记录 ID
             long sourceId,
 
-            //领取时的队列变更序号
+            // 领取时的队列变更序号
             long changeSeq,
 
-            //领取时发放的令牌
+            // 领取时发放的租约令牌
             UUID leaseToken) {}
 
     @Schema(description = "执行失败后的状态和重试安排")

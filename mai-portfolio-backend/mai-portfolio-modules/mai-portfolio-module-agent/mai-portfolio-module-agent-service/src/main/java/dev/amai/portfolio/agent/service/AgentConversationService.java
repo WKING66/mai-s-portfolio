@@ -48,39 +48,71 @@ public interface AgentConversationService {
 
     void events(AgentTurn turn, BiConsumer<String, String> output, Runnable keepAlive);
 
+    /**
+     * 按请求号取消轮次后的确认结果。
+     * 未知请求返回 not_found；已绑定但上游暂不可达时返回网站已知状态。
+     */
     record Cancellation(
+            // 取消后的轮次状态编码（如 interrupted、completed 或 not_found）
             String status,
 
+            // 已绑定的上游执行编号，未绑定或未找到时为空
             String executionId) {}
 
+    /**
+     * 提交轮次后通过 SSE accepted 事件立即下发的受理收据。
+     * 供前端记录执行编号，在断流后按执行编号续订或查证结果。
+     */
     record Receipt(
+            // 本轮客户端幂等请求号
             String requestId,
 
+            // 上游分配的执行编号，静态命中或尚未绑定时可能为空
             String executionId,
 
+            // 受理时的轮次状态编码
             String status) {}
 
+    /**
+     * 登录用户历史会话列表中的单条摘要项。
+     */
     record ConversationSummary(
+            // 会话编号（字符串形式避免前端大整数精度丢失）
             String conversationId,
 
+            // 会话标题（默认取首轮提问截断，敏感词命中时回退通用标题）
             String title,
 
+            // 会话创建时间
             OffsetDateTime createdAt,
 
+            // 会话最近活跃时间
             OffsetDateTime updatedAt) {}
 
+    /**
+     * 基于游标倒序分页返回的会话摘要页。
+     */
     record ConversationPage(
+            // 当前页的会话摘要列表
             List<ConversationSummary> items,
 
+            // 下一页游标，已到末尾时为空
             String nextCursor) {}
 
+    /**
+     * 单个会话的完整视图，包含基础元信息与按时间顺序排列的问答轮次。
+     */
     record ConversationDetails(
+            // 会话编号
             String conversationId,
 
+            // 会话标题
             String title,
 
+            // 会话创建时间
             OffsetDateTime createdAt,
 
+            // 会话下未删除的全部问答轮次
             List<TurnView> turns) {}
 
     /**
