@@ -1,11 +1,25 @@
 import type { FormError } from '@nuxt/ui'
-import type { BlogPropertiesInput } from '../../api/blogs'
+import type { Blog, BlogPropertiesInput } from '../../api/blogs'
 import type { KnowledgeDocumentStatus, KnowledgeIndexStatus } from '../../api/knowledgeAdmin'
 import { BLOG_INPUT_LIMITS } from '../../constants/blogs'
 import { canPurgeOnPropertiesSave } from '../knowledge/presentation'
 import { blogSlugIssue } from './slug'
 
 export type BlogProperties = Omit<BlogPropertiesInput, 'revision' | 'requestId'>
+
+/** 草稿响应允许空值，表单和未修改判断统一使用可编辑的字符串。 */
+export function editableBlogProperties(post: Blog | null): BlogProperties {
+  if (!post) {
+    return { title: '', slug: '', summary: '', tagIds: [], allowDownload: true }
+  }
+  return {
+    title: post.title ?? '',
+    slug: post.slug ?? '',
+    summary: post.summary ?? '',
+    tagIds: post.tags.map((tag) => tag.id),
+    allowDownload: post.allowDownload,
+  }
+}
 
 export interface BlogPropertiesSubmissionContext {
   documentStatus?: KnowledgeDocumentStatus | null

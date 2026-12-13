@@ -10,6 +10,7 @@ import { compileScript, parse } from 'vue/compiler-sfc'
 import type { BlogTag, DocumentResource } from '../../../app/api/blogs'
 import { useCanvasDocument } from '../../../app/composables/useCanvasDocument'
 import { ADMIN_PATHS } from '../../../app/constants/admin'
+import { editableBlogProperties } from '../../../app/utils/blog/properties'
 import {
   CANVAS_EDITOR_EXTENSIONS,
   CANVAS_STARTER_KIT,
@@ -42,6 +43,8 @@ function post(id: number, revision: number | null = 1) {
     id,
     revision,
     title: '文章' + id,
+    summary: null,
+    allowDownload: true,
     content: '正文' + id,
     tags: [tag],
     resourcesReady: true,
@@ -67,6 +70,7 @@ function mountEditor(initial: number | null) {
     get: vi.fn(async (id: number) => post(id)),
     tags: vi.fn<() => Promise<BlogTag[]>>().mockResolvedValue([]),
     create: vi.fn(),
+    saveProperties: vi.fn(),
   }
   const upload = vi.fn()
   const error = vi.fn()
@@ -77,6 +81,7 @@ function mountEditor(initial: number | null) {
   const modules: Record<string, unknown> = {
     vue: Vue,
     '../../api/blogs': { useBlogApi: () => api },
+    '../../utils/blog/properties': { editableBlogProperties },
     '../../api/assets': { useAssetApi: () => ({ upload }) },
     '../../composables/useAssetUrlRefresh': { useAssetUrlRefresh: vi.fn() },
     '../../utils/editor/markdown/validationClient': {
@@ -166,6 +171,7 @@ function mountEditor(initial: number | null) {
         editor: Editor
         canvas: ReturnType<typeof useCanvasDocument>
         persistence: CanvasPersistence
+        metadata: CanvasMetadata
         tags: BlogTag[]
         resources: DocumentResource[]
       }
@@ -193,6 +199,9 @@ function mountEditor(initial: number | null) {
           editor,
           canvas,
           persistence,
+          get metadata() {
+            return props.metadata
+          },
           get tags() {
             return props.tags
           },
@@ -342,6 +351,23 @@ it('目录失败保留已有标签，菜单重试按 id 合并', async () => {
   await Vue.nextTick()
   expect(page.active!.tags).toEqual(tags)
   expect(page.active!.editor.getText()).toBe('正文1')
+})
+
+it('无摘要草稿保存属性后仍向工作台提供空字符串，重复保存不再提交', async () => {
+  const page = mountEditor(1)
+  await page.start()
+  const current = page.active!
+  expect(current.metadata.summary).toBe('')
+  page.api.saveProperties.mockResolvedValueOnce({ ...post(1, 2), title: '新标题' })
+  await current.persistence.saveProperties({ ...current.metadata, title: '新标题' })
+  await Vue.nextTick()
+  expect(current.metadata).toMatchObject({ title: '新标题', summary: '' })
+  await current.persistence.saveProperties(current.metadata)
+  expect(page.api.saveProperties).toHaveBeenCalledExactlyOnceWith(
+    1,
+    expect.objectContaining({ revision: 1, title: '新标题', summary: '' }),
+  )
+  expect(current.editor.getText()).toBe('正文1')
 })
 
 it('首建回包替换 URL 后沿用原画布，保留后续输入和 dirty', async () => {

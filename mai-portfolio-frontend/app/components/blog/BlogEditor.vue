@@ -3,6 +3,7 @@ import { markRaw, shallowRef } from 'vue'
 import { useBlogApi, type Blog, type BlogTag, type DocumentResource } from '../../api/blogs'
 import { useAssetApi } from '../../api/assets'
 import { useAssetUrlRefresh } from '../../composables/useAssetUrlRefresh'
+import { editableBlogProperties } from '../../utils/blog/properties'
 import { createCanvasValidator } from '../../utils/editor/markdown/validationClient'
 import {
   createBlogPersistence,
@@ -23,12 +24,8 @@ const feedback = useFeedback()
 const importer = createCanvasValidator()
 const workbench = useTemplateRef('workbench')
 const metadata = ref<CanvasMetadata>({
-  title: '',
-  slug: '',
-  summary: '',
-  allowDownload: true,
+  ...editableBlogProperties(null),
   remoteRightsConfirmed: false,
-  tagIds: [],
 })
 const resources = shallowRef<DocumentResource[]>([])
 const uploaded = shallowRef<DocumentResource[]>([])
@@ -63,14 +60,7 @@ function received(post: Blog, scope: BlogSaveScope) {
     workbench.value?.acceptResources(post.resources)
   }
   if (scope === 'properties' || scope === 'create') {
-    metadata.value = {
-      ...metadata.value,
-      title: post.title ?? '',
-      slug: post.slug ?? '',
-      summary: post.summary,
-      tagIds: post.tags.map((tag) => tag.id),
-      allowDownload: post.allowDownload,
-    }
+    metadata.value = { ...metadata.value, ...editableBlogProperties(post) }
   }
   if (post.previewIssue || !post.resourcesReady) {
     feedback.info(post.previewIssue || '正文已保存，部分资源尚未就绪。')
@@ -160,14 +150,7 @@ async function load() {
     if (disposed || current !== generation) {
       return
     }
-    metadata.value = {
-      title: post?.title ?? '',
-      slug: post?.slug ?? '',
-      summary: post?.summary ?? '',
-      allowDownload: post?.allowDownload ?? true,
-      remoteRightsConfirmed: false,
-      tagIds: post?.tags.map((tag) => tag.id) ?? [],
-    }
+    metadata.value = { ...editableBlogProperties(post), remoteRightsConfirmed: false }
     installSession(post, result.document, current)
     // 标签读取失败不清空正文中的既有标签；保留当前标签并允许重试目录。
     tags.value = post?.tags ?? []
