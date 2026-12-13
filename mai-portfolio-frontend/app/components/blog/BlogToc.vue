@@ -36,6 +36,7 @@ const visibleLinks = computed(() =>
   ),
 )
 const visibleIds = computed(() => new Set(visibleLinks.value.map((link) => link.id)))
+// 当前高亮标题若位于折叠分支下不可见，则向上回退到最近的可见祖先节点，保证目录始终有可见高亮项。
 const selected = computed(() => {
   if (visibleIds.value.has(activeHeadingId.value)) {
     return activeHeadingId.value

@@ -145,6 +145,13 @@ function readSources(data: string): string[] | undefined {
   }
 }
 
+/**
+ * 站内助手 SSE 流式事件联合类型：
+ * - accepted：服务端已受理并绑定执行号（用于后续续订/停止）
+ * - progress / sources：首字前公开阶段与引用来源（可选帧，解析失败不中断流）
+ * - delta：正文增量片段，需严格按 offset 连续拼接
+ * - snapshot / terminal：全量快照与终态事件（流必须以 terminal 结束才算正常闭合）
+ */
 export type ChatEvent =
   | { kind: 'progress'; value: ChatPublicProgress }
   | { kind: 'sources'; value: { sources: string[] } }
@@ -190,6 +197,7 @@ function normalizeSnapshot<T extends ChatSnapshot>(
   } as T
 }
 
+/** 站内助手请求与流式异常，携带 HTTP 状态、业务错误码及后端建议的重试等待毫秒数（Retry-After）。 */
 export class AgentChatError extends Error {
   constructor(
     message: string,
@@ -204,6 +212,7 @@ export class AgentChatError extends Error {
     return this.code
   }
 
+  /** 是否属于可短暂退避重试的流控/繁忙拒绝（仅 429 + 明确繁忙错误码）。 */
   get retryableBusy() {
     return (
       this.status === AGENT_HTTP_STATUS.TOO_MANY_REQUESTS &&
@@ -213,6 +222,7 @@ export class AgentChatError extends Error {
   }
 }
 
+/** 判断异常是否属于服务端明确业务拒绝或确认离线；此类错误应保留气泡与服务端提示，不回滚重发。 */
 export function isDefiniteAgentRejection(failure: unknown): failure is AgentChatError {
   return (
     failure instanceof AgentChatError &&
@@ -222,6 +232,7 @@ export function isDefiniteAgentRejection(failure: unknown): failure is AgentChat
   )
 }
 
+/** 判断会话是否已失效或无权访问（403/404），调用方据此清理本地记忆的会话编号。 */
 export function isAgentConversationUnavailable(failure: unknown): failure is AgentChatError {
   return (
     failure instanceof AgentChatError &&
@@ -239,6 +250,7 @@ function chatRequestError(response: Response, error: { message?: unknown; code?:
   return new AgentChatError(message, response.status, code, retryAfterMs)
 }
 
+/** 校验响应为 SSE 事件流并返回文本流读取器；非 event-stream 直接按连接失败拒绝。 */
 function chatEventReader(response: Response) {
   if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
     throw new AgentChatError('未能连接回答流。', response.status)
@@ -246,6 +258,7 @@ function chatEventReader(response: Response) {
   return response.body.pipeThrough(new TextDecoderStream()).getReader()
 }
 
+/** 解析单个 SSE 事件块；核心帧直接反序列化并规范化快照，可选帧（progress/sources）容错忽略。 */
 function parseChatEvent(block: string): ChatEvent | undefined {
   const lines = block.split(/\r?\n/)
   const kind = lines
@@ -282,6 +295,7 @@ function parseOptionalEvent(kind: string | undefined, data: string): ChatEvent |
   }
 }
 
+/** 创建站内助手 HTTP/SSE 客户端：所有请求携带同源 Cookie，非 GET 请求自动附带 CSRF Token。 */
 export function createAgentChatApi(csrfToken: () => string) {
   async function request(path: string, method = 'GET', body?: unknown, signal?: AbortSignal) {
     const headers = new Headers()
@@ -317,6 +331,7 @@ export function createAgentChatApi(csrfToken: () => string) {
     return envelope.data
   }
 
+  /** 消费提交或续订返回的 SSE 事件流；未收到 terminal 即闭合时抛出 status=0 中断错误。 */
   async function events(
     path: string,
     receive: (event: ChatEvent) => void,
@@ -333,6 +348,7 @@ export function createAgentChatApi(csrfToken: () => string) {
         if (chunk.done) {
           break
         }
+        // 按 SSE 规范以空行（双换行）为边界切分完整事件块，剩余半包留在缓冲区。
         buffered += chunk.value
         let boundary = /\r?\n\r?\n/.exec(buffered)
         while (boundary) {
@@ -347,6 +363,7 @@ export function createAgentChatApi(csrfToken: () => string) {
           boundary = /\r?\n\r?\n/.exec(buffered)
         }
       }
+      // 服务端正常结束必然下发 terminal 事件；提前 EOF 视为断流交由会话层决定恢复或保留。
       if (!terminal) {
         throw new AgentChatError('回答连接已中断。', 0)
       }

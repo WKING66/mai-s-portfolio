@@ -302,6 +302,7 @@ function chooseFiles(event: Event) {
   input.value = ''
 }
 let barObserver: ResizeObserver | undefined
+// 保存当前正文草稿：未就绪或正在解析粘贴时拦截；无实质改动时跳过提示。
 async function saveDraft() {
   if (!ready.value || waitForPaste()) {
     return false
@@ -355,6 +356,7 @@ function workbenchKeydown(event: KeyboardEvent) {
     saveDraft()
   }
 }
+// 在沉浸编辑与阅读预览间切换：离开编辑前导出当前快照并核对文档未在异步导出期间变动，保留原滚动位置与撤销栈。
 async function toggleEditing() {
   if (!ready.value || waitForPaste() || preparingReading.value) {
     return
@@ -398,6 +400,7 @@ async function toggleEditing() {
 function validateMetadata(state: typeof settingsDraft) {
   return validateBlogProperties({ ...state, tagIds: state.tagIds ?? [] }, metadata.value.slug)
 }
+// 提交文章属性表单：仅当保存期间表单未被继续修改时才回填服务端结果并关闭设置抽屉。
 async function applySettings() {
   if (propertiesSaving.value) {
     return
@@ -433,6 +436,7 @@ watch(settingsOpen, (open) => {
     Object.assign(settingsDraft, copyProperties(metadata.value))
   }
 })
+// 外部 metadata 变更时，仅在设置草稿尚未偏离上次基线时同步，避免覆盖用户未保存的表单输入。
 watch(
   metadata,
   (value) => {
@@ -512,6 +516,7 @@ const extensions = CANVAS_EDITOR_EXTENSIONS.map((extension) => {
 })
 const rejection = shallowRef<ImmersiveRejection>()
 let lastRejection = ''
+// Markdown 结构护栏拒绝非法编辑时按原因去重弹出错误提示，并提供跳转定位，不改写原文。
 function rejectEdit(failure: ImmersiveRejection) {
   rejection.value = failure
   if (failure.reason !== lastRejection) {
@@ -821,6 +826,7 @@ function followPage() {
     if (!visibleHeadings.length) {
       return
     }
+    // 按画布顶部偏移二分查找当前最靠下的可见标题，更新目录高亮。
     let low = 0
     let high = visibleHeadings.length - 1
     let current = visibleHeadings[0]!.id
@@ -877,6 +883,7 @@ onBeforeUnmount(() => {
 })
 const leaveOpen = ref(false)
 let resolveLeave: ((allow: boolean) => void) | undefined
+// 路由离开守卫：属性保存或粘贴解析中直接阻止；存在未保存正文或属性改动时弹出确认弹窗并挂起导航。
 function requestLeave(): Promise<boolean> {
   if (propertiesSaving.value) {
     toast.add({ title: '正在保存文章属性，请稍候', color: 'neutral' })
@@ -901,6 +908,7 @@ function finishLeave(allow: boolean) {
   resolveLeave?.(allow)
   resolveLeave = undefined
 }
+// 弹窗选择“保存并离开”：依次保存未保存的属性与正文，两项均落地且无新改动后才放行离开。
 async function saveAndLeave() {
   const pendingLeave = resolveLeave
   if (propertiesDirty.value) {

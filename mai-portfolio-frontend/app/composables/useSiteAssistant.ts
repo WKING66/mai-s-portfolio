@@ -102,6 +102,7 @@ interface ActiveRun {
 const ACCOUNT_CONVERSATION_STATE_KEY = 'site-assistant:account-conversation'
 const WELCOME_PLAYED_STATE_KEY = 'site-assistant:welcome-played'
 
+/** 仅对可重试繁忙错误（429）在最多 2 次且不超出首字截止时间的范围内做带抖动退避等待。 */
 function waitForRetry(runState: ActiveRun, failure: unknown, retries: number): Promise<void> {
   const { signal } = runState.controller
   if (
@@ -231,6 +232,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
+  // 启动或重置首字超时定时器；到期时标记 timedOut 并 abort，交由 runTurn 区分超时回滚与用户主动停止。
   function scheduleFirstTokenTimer(runState: ActiveRun, delayMs: number, deadline: number) {
     clearFirstTokenTimer(runState)
     runState.firstTokenDeadline = deadline
@@ -348,9 +350,11 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
+  // 执行单轮问答流式生命周期：维护首字计时器、异步所有权校验、事件回填与四类收尾路径。
   async function runTurn(runState: ActiveRun, owner: number): Promise<SendTurnOutcome> {
     const { turn, controller: runController } = runState
-    // 超时也会 abort，仍需由本轮结算回滚。只有接收事件时额外检查 signal。
+    // 异步所有权判断：仅当代际一致、仍为当前活动轮次且未被用户主动取消时才允许回写状态。
+    // 超时也会触发 abort，但仍需由本轮结算回滚；只有接收 SSE 事件时额外检查 signal.aborted。
     const ownsRun = () => owner === generation && activeRun === runState && !runState.cancelledByUser
     const alreadyHasVisibleText = hasVisibleBody(turn.text)
     progress.value = {
@@ -437,6 +441,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
           if (!isActiveTurnStatus(turn.status)) {
             break
           }
+          // 偏移量断层说明流丢帧或重排，立即中断并交由断流/查证路径处理。
           if (turn.text.length !== event.value.offset) {
             throw new AgentChatError('回答连接已中断。', 0)
           }
@@ -450,6 +455,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
 
     let failureCause: unknown
     try {
+      // 尚未建立会话时先创建会话并立即落本地记忆，再以该会话编号发起流式提交。
       if (!runState.conversation) {
         const created = await api.create(runController.signal)
         if (!ownsRun()) {
@@ -466,10 +472,12 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       clearFirstTokenTimer(runState)
     }
 
+    // 若等待期间身份切换或被用户主动停止，直接放弃结算，避免旧流污染新会话。
     if (!ownsRun()) {
       return { status: 'interrupted' }
     }
 
+    // 已收到服务端收据但流提前闭合（非首字超时）：单次查证已落库终态，避免把已完成的回答误判为断流。
     if (receivedReceipt && !receivedTerminal && !runState.timedOut) {
       await restoreAfterReceipt(runState, owner)
     }
@@ -565,6 +573,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
+  // 打开指定会话并恢复历史记录；用 generation 与 openSequence 拦截并发切换导致的旧响应回写。
   async function open(id?: string) {
     if (generating.value || clearing.value) {
       return
@@ -838,6 +847,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
+  // 按登录态初始化当前会话：匿名直接恢复本地编号；已登录依次尝试认领访客会话、恢复账号记忆会话、回退最近历史。
   async function initialize() {
     const owner = generation
     const anonymousId = restoreAnonymousConversation()
@@ -953,6 +963,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     onDispose()
   }
 
+  // 登录身份变化时同步递增代际使所有在途异步响应失效，中断旧流并按新身份重新初始化会话。
   watch(
     key,
     () => {
