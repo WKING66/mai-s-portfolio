@@ -406,6 +406,7 @@ class Executions:
         )
 
     def snapshot(self, row: Execution) -> Snapshot:
+        """将持久化执行行组装为对外快照；进行中轮次叠加本实例内存中的最新公开进度。"""
         error = None
         if row.error:
             error = ExecutionError(code=row.error, message="Chat could not finish.", request_id=row.request_id)

@@ -42,12 +42,14 @@ CatalogId = Annotated[int, Path(gt=0)]
 
 @router.get("")
 async def catalog(sessions: DatabaseSessions) -> CatalogView:
+    """读取全部脱敏后的供应商、模型与路由目录总览。"""
     async with sessions() as session:
         return await read_catalog(session)
 
 
 @router.get("/wallets")
 async def wallets(settings: BootstrapSettings, sessions: DatabaseSessions) -> WalletsView:
+    """查询各已配置供应商的余额与钱包状态。"""
     async with sessions() as session:
         return await wallet_reader.read(session, settings)
 
@@ -56,6 +58,7 @@ async def wallets(settings: BootstrapSettings, sessions: DatabaseSessions) -> Wa
 async def add_provider(
     body: ProviderWrite, settings: BootstrapSettings, sessions: DatabaseSessions
 ) -> ProviderView:
+    """新增模型供应商配置并加密存储密钥；参数非法返回 422，标识冲突返回 409。"""
     async with sessions.begin() as session:
         return await save_provider(session, settings, body)
 
@@ -64,18 +67,21 @@ async def add_provider(
 async def update_provider(
     provider_id: CatalogId, body: ProviderWrite, settings: BootstrapSettings, sessions: DatabaseSessions
 ) -> ProviderView:
+    """更新指定供应商配置（省略密钥时保留原密文）；目标不存在返回 404，冲突返回 409。"""
     async with sessions.begin() as session:
         return await save_provider(session, settings, body, provider_id)
 
 
 @router.post("/models", status_code=201)
 async def add_model(body: ModelWrite, sessions: DatabaseSessions) -> ModelView:
+    """在指定供应商下新增模型目录项；供应商不存在返回 404，重名冲突返回 409。"""
     async with sessions.begin() as session:
         return await save_model(session, body)
 
 
 @router.put("/models/{model_id}")
 async def update_model(model_id: CatalogId, body: ModelWrite, sessions: DatabaseSessions) -> ModelView:
+    """更新指定模型配置；目标不存在返回 404，参数非法返回 422。"""
     async with sessions.begin() as session:
         return await save_model(session, body, model_id)
 
@@ -84,6 +90,7 @@ async def update_model(model_id: CatalogId, body: ModelWrite, sessions: Database
 async def test_connection(
     model_id: CatalogId, settings: BootstrapSettings, sessions: DatabaseSessions
 ) -> ModelProbeView:
+    """对指定模型执行一次实时连通性探活并返回脱敏诊断结果；模型不存在返回 404。"""
     async with sessions() as session:
         return await probe_model(session, settings, model_id)
 
@@ -92,24 +99,28 @@ async def test_connection(
 async def replace_route(
     route_type: RouteType, body: RouteWrite, sessions: DatabaseSessions
 ) -> RouteView:
+    """按任务类型整体替换模型候选路由链；包含不存在或类型不匹配的模型时返回 422。"""
     async with sessions.begin() as session:
         return await save_route(session, route_type, body)
 
 
 @router.get("/prompts")
 async def prompts(sessions: DatabaseSessions) -> PromptsView:
+    """列出全部 Prompt 模板及其当前活跃版本摘要。"""
     async with sessions() as session:
         return await list_prompts(session)
 
 
 @router.get("/prompts/{prompt_id}/versions")
 async def versions(prompt_id: CatalogId, sessions: DatabaseSessions) -> VersionsView:
+    """列出指定 Prompt 的全部历史发布版本；Prompt 不存在返回 404。"""
     async with sessions() as session:
         return await list_versions(session, prompt_id)
 
 
 @router.post("/prompts/{prompt_id}/versions", status_code=201)
 async def publish(prompt_id: CatalogId, body: PublishVersion, sessions: DatabaseSessions) -> PromptVersion:
+    """发布指定 Prompt 的新不可变版本；版本冲突返回 409，目标不存在返回 404。"""
     # 提交成功后 FastAPI 才序列化响应，保留本次保存的字段供页面更新版本列表。
     async with sessions(expire_on_commit=False) as session, session.begin():
         return await publish_version(session, prompt_id, body)
@@ -117,5 +128,6 @@ async def publish(prompt_id: CatalogId, body: PublishVersion, sessions: Database
 
 @router.put("/prompts/{prompt_id}/active-version")
 async def activate(prompt_id: CatalogId, body: ActivateVersion, sessions: DatabaseSessions) -> PromptConfig:
+    """将指定 Prompt 的生效版本切换到目标版本号；版本不存在返回 404。"""
     async with sessions(expire_on_commit=False) as session, session.begin():
         return await activate_version(session, prompt_id, body)

@@ -211,6 +211,7 @@ def _prepare_chat_candidates(
     available: list[Candidate], messages: list[BaseMessage],
     max_output_tokens: int | None, use_tool_routing_context: bool,
 ) -> list[tuple[Candidate, ChatParameters, list[BaseMessage]]]:
+    """为每个可用候选校验参数并按上下文窗口裁剪消息；超限候选跳过，其余保留顺序。"""
     eligible: list[tuple[Candidate, ChatParameters, list[BaseMessage]]] = []
     for candidate in available:
         parameters = ChatParameters.model_validate(candidate.config)
@@ -264,6 +265,7 @@ class _ChatAttempt:
     def feed(
         self, chunk: AIMessageChunk, diagnostics: ExecutionDiagnostics, probe: ModelAttemptTiming | None,
     ) -> AIMessageChunk | None:
+        """消化单个上游增量块，区分工具调用、首段正文缓冲与后续直通输出。"""
         content = chunk.text
         visible = bool(content.strip())
         diagnostics.observe(visible)
@@ -295,6 +297,7 @@ class _ChatAttempt:
         return answer
 
     def short_answer_at_eof(self) -> AIMessageChunk | None:
+        """流正常结束时释放短于分流阈值的缓冲正文；已吐字或存在异常终止信号时返回 None。"""
         # 只有正常结束才释放未达分流阈值的正文，保留原始空白。
         if self.emitted or self.finish_signal is not None:
             return None
@@ -326,6 +329,7 @@ class ModelRouting:
         self, candidate: Candidate, parameters: ChatParameters, enable_think: bool | None,
         on_thinking: Callable[[], None] | None,
     ) -> ChatOpenAIWithThinkingProgress:
+        """为当前候选构造禁自动重试（max_retries=0）的流式客户端，并挂载思考阶段回调。"""
         model = ChatOpenAIWithThinkingProgress(
             model=candidate.model_key,
             base_url=candidate.base_url,
@@ -354,9 +358,20 @@ class ModelRouting:
         tools: list[dict[str, Any]] | None = None,
         fold_deepseek_history: bool = False,
     ) -> AsyncGenerator[AIMessageChunk]:
+        """按候选链顺序执行流式对话，并处理重试、冷却与失败降级边界。
+
+        执行规则：
+        - 先过滤冷却中候选，再按上下文窗口裁剪并剔除超限候选；
+        - 每个候选最多尝试 ``MAX_ATTEMPTS`` 次（可重试瞬时错误继续重试，否则冷却并切下一候选）；
+        - 一旦已向调用方输出可见正文（``attempt.emitted``），任何后续异常都不得切换模型，
+          必须将原因收敛为 ``STREAM_INTERRUPTED`` 并抛出 ``MODEL_STREAM_INTERRUPTED``；
+        - 带工具请求遇到能力不兼容仅跳过当前候选而不冷却；全部候选耗尽时按情况抛出
+          ``MODEL_TOOLS_UNAVAILABLE`` 或 ``MODEL_UNAVAILABLE``。
+        """
         active_tools = list(tools) if tools else ([tool] if tool is not None else None)
         use_tool_routing_context = active_tools is not None or fold_deepseek_history
         diagnostics = diagnostics if diagnostics is not None else ExecutionDiagnostics()
+        # 1. 过滤冷却期内的候选，并按模型上下文窗口裁剪消息，剔除装不下的候选。
         available = self.available(candidates)
         if timing is not None:
             timing.log_candidates(
@@ -366,6 +381,7 @@ class ModelRouting:
         eligible = _prepare_chat_candidates(available, messages, max_output_tokens, use_tool_routing_context)
         reason = FinishReason.CONTEXT_LIMIT if available and not eligible else FinishReason.UNAVAILABLE
         tool_rejected = False
+        # 2. 按顺序轮转可用候选；每个候选内最多重试 MAX_ATTEMPTS 次。
         for index, (candidate, parameters, context) in enumerate(eligible):
             model = self._chat_model(candidate, parameters, enable_think, on_thinking)
             next_candidate = 1 if index + 1 < len(eligible) else 0
@@ -409,6 +425,7 @@ class ModelRouting:
                     if model.refused:
                         attempt.finish_signal = FinishReason.UPSTREAM_REJECTED
                     reason = attempt.finish_signal or upstream_finish_reason(error)
+                    # 已向前端吐出可见正文后断流：禁止切候选拼接答案，将超时/不可用收敛为 STREAM_INTERRUPTED。
                     if attempt.emitted:
                         if reason in (FinishReason.FIRST_CHUNK_TIMEOUT, FinishReason.UNAVAILABLE):
                             reason = FinishReason.STREAM_INTERRUPTED
@@ -416,13 +433,16 @@ class ModelRouting:
                         diagnostics.finish_reason = reason
                         self.cool_down(candidate, error)
                         raise ExecutionRejected(503, "MODEL_STREAM_INTERRUPTED", "模型输出已中断。") from error
+                    # 仅工具能力不兼容时标记后跳到下一候选，不冷却该模型（无工具场景仍可用）。
                     if active_tools is not None and rejects_chat_tools(error):
                         tool_rejected = True
                         diagnostics.end(reason, next_candidate)
                         break
+                    # 首字未出且属于可重试瞬时错误时在本候选内继续重试。
                     if attempt_number < MAX_ATTEMPTS and retriable:
                         diagnostics.end(reason, 2)
                         continue
+                    # 耗尽本候选重试次数或遇到不可重试错误：冷却当前候选并转向下一个候选。
                     diagnostics.end(reason, next_candidate)
                     self.cool_down(candidate, error)
                     if stream_error and not next_candidate:
@@ -522,6 +542,7 @@ class ModelRouting:
         before_dispatch: Callable[[], Awaitable[None]] | None = None,
         preprocess_version: str = LEGACY_PREPROCESS_VERSION,
     ) -> list[EmbeddingResult]:
+        """按候选顺序批量生成向量，校验模型名与返回索引顺序；全部候选失败时抛出 EMBEDDING_UNAVAILABLE。"""
         for candidate, space in self.embedding_options(candidates, preprocess_version):
             model = AsyncOpenAI(
                 base_url=candidate.base_url,
