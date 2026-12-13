@@ -120,7 +120,7 @@ async def versions(prompt_id: CatalogId, sessions: DatabaseSessions) -> Versions
 
 @router.post("/prompts/{prompt_id}/versions", status_code=201)
 async def publish(prompt_id: CatalogId, body: PublishVersion, sessions: DatabaseSessions) -> PromptVersion:
-    """发布指定 Prompt 的新不可变版本；版本冲突返回 409，目标不存在返回 404。"""
+    """发布指定 Prompt 的新不可变版本并立即更新生效版本指针；版本冲突返回 409，目标不存在返回 404。"""
     # 提交成功后 FastAPI 才序列化响应，保留本次保存的字段供页面更新版本列表。
     async with sessions(expire_on_commit=False) as session, session.begin():
         return await publish_version(session, prompt_id, body)
@@ -128,6 +128,6 @@ async def publish(prompt_id: CatalogId, body: PublishVersion, sessions: Database
 
 @router.put("/prompts/{prompt_id}/active-version")
 async def activate(prompt_id: CatalogId, body: ActivateVersion, sessions: DatabaseSessions) -> PromptConfig:
-    """将指定 Prompt 的生效版本切换到目标版本号；版本不存在返回 404。"""
+    """按目标版本 ID（version_id）切换指定 Prompt 的生效版本，并校验 expectedActiveVersionId（冲突返回 409，不存在返回 404）。"""
     async with sessions(expire_on_commit=False) as session, session.begin():
         return await activate_version(session, prompt_id, body)

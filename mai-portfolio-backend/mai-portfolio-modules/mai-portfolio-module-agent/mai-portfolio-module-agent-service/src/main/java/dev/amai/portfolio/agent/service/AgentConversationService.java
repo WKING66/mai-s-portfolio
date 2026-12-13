@@ -100,7 +100,7 @@ public interface AgentConversationService {
             String nextCursor) {}
 
     /**
-     * 单个会话的完整视图，包含基础元信息与按时间顺序排列的问答轮次。
+     * 单个会话的详情视图，包含基础元信息与最近最多 100 条未删除轮次（按时间正序返回）。
      */
     record ConversationDetails(
             // 会话编号
@@ -112,7 +112,7 @@ public interface AgentConversationService {
             // 会话创建时间
             OffsetDateTime createdAt,
 
-            // 会话下未删除的全部问答轮次
+            // 会话下最近最多 100 条未删除轮次（按时间正序）
             List<TurnView> turns) {}
 
     /**
@@ -139,7 +139,7 @@ public interface AgentConversationService {
             // 按脚注编号排列的公开文档 Slug 列表
             List<String> sources,
 
-            // 本轮状态编码（pending/accepted/running/completed/failed/interrupted）
+            // 网站持久化轮次状态编码（对应 AgentTurnState：pending/accepted/completed/failed/interrupted，不含上游实时 running）
             String status,
 
             // 失败或中断时面向用户的错误提示，正常完成时为空
@@ -151,7 +151,7 @@ public interface AgentConversationService {
             // 本轮消耗的输出 Token 数，未采集时为空
             Long outputTokens,
 
-            // 用量统计状态编码（1=完整，3=未知）
+            // 用量统计状态编码（0=未结算/进行中，1=完整，2=部分，3=未知）
             Integer usageStatus,
 
             // 回复来源类型（模型/黑名单/FAQ）

@@ -147,10 +147,11 @@ function readSources(data: string): string[] | undefined {
 
 /**
  * 站内助手 SSE 流式事件联合类型：
- * - accepted：服务端已受理并绑定执行号（用于后续续订/停止）
- * - progress / sources：首字前公开阶段与引用来源（可选帧，解析失败不中断流）
+ * - accepted：服务端已受理并下发收据（动态生成绑定 executionId，静态命中 FAQ/黑名单时 executionId 可为 null）
+ * - progress：首字前公开阶段（可选帧，解析失败不中断流）
+ * - sources：引用来源更新，可在正文输出期间下发（可选帧，解析失败不中断流）
  * - delta：正文增量片段，需严格按 offset 连续拼接
- * - snapshot / terminal：全量快照与终态事件（流必须以 terminal 结束才算正常闭合）
+ * - snapshot / terminal：全量快照与终态事件（静态命中直接下发 snapshot 与 terminal；客户端仅校验 EOF 前是否收到过 terminal）
  */
 export type ChatEvent =
   | { kind: 'progress'; value: ChatPublicProgress }
@@ -331,7 +332,7 @@ export function createAgentChatApi(csrfToken: () => string) {
     return envelope.data
   }
 
-  /** 消费提交或续订返回的 SSE 事件流；未收到 terminal 即闭合时抛出 status=0 中断错误。 */
+  /** 消费提交或续订返回的 SSE 事件流；EOF 前未收到过 terminal 事件时抛出 status=0 中断错误。 */
   async function events(
     path: string,
     receive: (event: ChatEvent) => void,

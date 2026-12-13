@@ -195,7 +195,8 @@ class KnowledgeStore:
                     raise StaleSequenceError("Stale knowledge sequence behind current state.")
                 if row.is_active:
                     raise KnowledgeValidationError("Conflicting knowledge state for the same sequence.")
-            # 5. 按动作落地切块数据：构建批量插入并按需激活首建空间；撤回(2)保留最新代际清理更早切块；清除(3)全空间抹除。
+            # 5. 按动作落地切块数据：构建批量插入并按需激活首建空间；撤回(2)保留最新代际清理更早切块；
+            #    清除(3)跨空间停用并清空同一来源 change_seq <= :seq 的本次及更早代际载荷（保留更新代际）。
             if chunks:
                 await connection.execute(text("""
                     INSERT INTO knowledge_chunk

@@ -88,8 +88,8 @@ public class AgentConversationController {
             // 数字人关闭或不可用时向访客展示的离线导览文案
             String offlineText) {}
 
-    @Operation(summary = "创建数字人会话",
-            description = "按当前登录账号或匿名访客 Cookie 创建新会话；匿名访客若尚无身份 Cookie 会自动签发。")
+    @Operation(summary = "创建或复用数字人会话",
+            description = "登录账号创建新会话；匿名访客若已有归属会话则复用原会话，尚无身份 Cookie 时自动签发。")
     @PostMapping("/conversations")
     @AnonymousConversation
     public R<ConversationId> create(HttpServletRequest request, HttpServletResponse response) {
@@ -117,7 +117,7 @@ public class AgentConversationController {
     }
 
     @Operation(summary = "读取会话详情与历史轮次",
-            description = "校验会话归属后返回标题、创建时间及全部问答轮次快照；编号无效或无权访问返回 404。")
+            description = "校验会话归属后返回标题、创建时间及最近最多 100 条未删除轮次（按时间正序）；编号无效或无权访问返回 404。")
     @GetMapping("/conversations/{id}")
     @AnonymousConversation
     public R<AgentConversationService.ConversationDetails> details(
@@ -136,7 +136,7 @@ public class AgentConversationController {
     }
 
     @Operation(summary = "提交单轮问答并订阅 SSE 回答流",
-            description = "按 requestId 幂等受理提问并通过 text/event-stream 推送 accepted/progress/sources/delta/terminal 事件；专用流线程满载或业务拒绝在开流前返回 JSON 错误。")
+            description = "按 requestId 幂等受理提问并通过 text/event-stream 推送 accepted/progress/sources/delta/snapshot/terminal 事件；静态命中（FAQ/黑名单）直接落完成态，accepted 的 executionId 可为空并随后推送 snapshot 与 terminal；专用流线程满载或业务拒绝在开流前返回 JSON 错误。")
     @ApiResponse(responseCode = "503",
             description = "MODEL_UNAVAILABLE 或 AGENT_OFFLINE 表示本轮已失败，可展示离线导览。AGENT_UNAVAILABLE 表示服务暂不可用或受理结果待确认。",
             content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = R.class)))
@@ -153,8 +153,8 @@ public class AgentConversationController {
                 () -> agentConversationService.submit(conversationId, owner.key(), owner.anonymous(), input)));
     }
 
-    @Operation(summary = "按请求号取消尚未输出正文的轮次",
-            description = "供浏览器在尚未收到执行编号时停止本会话发送；数据库不可用时返回 503 AGENT_UNAVAILABLE。")
+    @Operation(summary = "按请求号取消本会话轮次",
+            description = "供浏览器在尚未收到执行编号时按 requestId 取消轮次（不检查正文是否已输出；未绑定直接中断，已绑定尝试通知上游停止）；数据库不可用时返回 503 AGENT_UNAVAILABLE。")
     @PostMapping("/conversations/{id}/turns/{requestId}/cancel")
     @AnonymousConversation
     public R<AgentConversationService.Cancellation> cancel(
@@ -191,7 +191,7 @@ public class AgentConversationController {
     }
 
     @Operation(summary = "停止正在生成的执行",
-            description = "校验归属后通知上游停止生成并落库中断状态，返回当前执行快照。")
+            description = "校验归属后通知上游停止生成并按上游实际返回状态对账落库（已终态保留原终态，不保证结果必为中断），返回当前执行快照。")
     @PostMapping("/executions/{id}/stop")
     @AnonymousConversation
     public R<AgentExecutionSnapshot> stop(@PathVariable String id, HttpServletRequest request) {

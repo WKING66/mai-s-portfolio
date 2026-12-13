@@ -34,7 +34,7 @@ public record AgentExecutionSnapshot(
         // 本次执行消耗的输出 Token 数，未采集时为空
         Long outputTokens,
 
-        // 用量统计状态编码（1=完整，3=未知/未统计）
+        // 用量统计状态编码（0=未结算/进行中，1=完整，2=部分，3=未知）
         Integer usageStatus,
 
         // 活动执行最近一次公开进度，执行终止后省略

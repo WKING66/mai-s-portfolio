@@ -41,14 +41,14 @@ public class AgentSettingsController {
     }
 
     @Operation(summary = "读取数字人站点级设置",
-            description = "返回站内数字人开关、离线导览文案等站点配置，仅站长可访问。")
+            description = "返回站内数字人总开关与全站/个人额度配置，仅站长可访问。")
     @GetMapping("/site")
     public R<AgentSiteSettings> readSite() {
         return R.success(agentSiteSettingsService.read());
     }
 
     @Operation(summary = "更新数字人站点级设置",
-            description = "保存站内数字人总开关与离线导览文案，仅站长可访问。")
+            description = "保存站内数字人总开关与额度配置，通过 expectedUpdatedAt 做乐观并发校验（冲突返回 409），仅站长可访问。")
     @PutMapping("/site")
     public R<AgentSiteSettings> updateSite(@Valid @RequestBody UpdateAgentSiteSettings request) {
         return R.success(agentSiteSettingsService.save(request));
@@ -76,7 +76,7 @@ public class AgentSettingsController {
     }
 
     @Operation(summary = "更新模型供应商配置",
-            description = "按供应商 ID 更新接入地址、启用状态或凭据，目标不存在返回 404。")
+            description = "按供应商 ID 更新接入地址、名称或凭据，并校验 expectedRevision（不匹配返回 409，目标不存在返回 404）。")
     @PutMapping("/catalog/providers/{id}")
     public ResponseEntity<R<?>> updateProvider(@PathVariable long id,
             @RequestBody Map<String, Object> request) {
@@ -91,7 +91,7 @@ public class AgentSettingsController {
     }
 
     @Operation(summary = "更新模型目录项",
-            description = "按模型 ID 更新模型参数、启用状态或权重，目标不存在返回 404。")
+            description = "按模型 ID 更新模型参数与启用状态（候选优先级由路由链顺序决定），并校验 expectedRevision（不匹配返回 409，目标不存在返回 404）。")
     @PutMapping("/catalog/models/{id}")
     public ResponseEntity<R<?>> updateModel(@PathVariable long id,
             @RequestBody Map<String, Object> request) {
@@ -128,7 +128,7 @@ public class AgentSettingsController {
     }
 
     @Operation(summary = "发布 Prompt 新版本",
-            description = "为指定 Prompt 创建新的不可变版本，参数非法返回 422、版本冲突返回 409。")
+            description = "为指定 Prompt 创建新的不可变版本并立即更新生效版本指针，参数非法返回 422、版本冲突返回 409。")
     @PostMapping("/catalog/prompts/{id}/versions")
     public ResponseEntity<R<?>> publishPromptVersion(@PathVariable long id,
             @RequestBody Map<String, Object> request) {
@@ -136,7 +136,7 @@ public class AgentSettingsController {
     }
 
     @Operation(summary = "切换 Prompt 生效版本",
-            description = "将指定 Prompt 的活跃版本切换到目标版本号，目标不存在返回 404。")
+            description = "按目标版本 ID（version_id）切换指定 Prompt 的生效版本，校验 expectedActiveVersionId（不匹配返回 409，目标不存在返回 404）。")
     @PutMapping("/catalog/prompts/{id}/active-version")
     public ResponseEntity<R<?>> activatePromptVersion(@PathVariable long id,
             @RequestBody Map<String, Object> request) {

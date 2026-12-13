@@ -362,9 +362,12 @@ class ModelRouting:
 
         执行规则：
         - 先过滤冷却中候选，再按上下文窗口裁剪并剔除超限候选；
-        - 每个候选最多尝试 ``MAX_ATTEMPTS`` 次（可重试瞬时错误继续重试，否则冷却并切下一候选）；
-        - 一旦已向调用方输出可见正文（``attempt.emitted``），任何后续异常都不得切换模型，
-          必须将原因收敛为 ``STREAM_INTERRUPTED`` 并抛出 ``MODEL_STREAM_INTERRUPTED``；
+        - 每个候选最多执行 ``MAX_ATTEMPTS`` 次（含首次调用；可重试瞬时错误继续重试，否则冷却并切下一候选）；
+        - 一旦已向调用方输出可见正文（``attempt.emitted``），禁止切换候选拼接答案：
+          上游 ``TimeoutError``/``APIError`` 仅将 ``FIRST_CHUNK_TIMEOUT``/``UNAVAILABLE`` 重映射为
+          ``STREAM_INTERRUPTED``（``OUTPUT_LIMIT``/``UPSTREAM_REJECTED`` 原样保留）并抛出
+          ``MODEL_STREAM_INTERRUPTED``；``CancelledError``/``GeneratorExit`` 直接向上抛出；
+          其他未预期异常记录 ``INTERNAL_ERROR`` 后原样抛出；
         - 带工具请求遇到能力不兼容仅跳过当前候选而不冷却；全部候选耗尽时按情况抛出
           ``MODEL_TOOLS_UNAVAILABLE`` 或 ``MODEL_UNAVAILABLE``。
         """
@@ -381,7 +384,7 @@ class ModelRouting:
         eligible = _prepare_chat_candidates(available, messages, max_output_tokens, use_tool_routing_context)
         reason = FinishReason.CONTEXT_LIMIT if available and not eligible else FinishReason.UNAVAILABLE
         tool_rejected = False
-        # 2. 按顺序轮转可用候选；每个候选内最多重试 MAX_ATTEMPTS 次。
+        # 2. 按顺序轮转可用候选；每个候选包含首次调用在内最多执行 MAX_ATTEMPTS 次。
         for index, (candidate, parameters, context) in enumerate(eligible):
             model = self._chat_model(candidate, parameters, enable_think, on_thinking)
             next_candidate = 1 if index + 1 < len(eligible) else 0
