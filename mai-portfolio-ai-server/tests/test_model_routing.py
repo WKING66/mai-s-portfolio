@@ -6,7 +6,8 @@ from uuid import UUID
 
 import httpx
 import pytest
-from langchain_core.messages import HumanMessage
+from chat_provider import chat_sse, search_frames
+from langchain_core.messages import AIMessageChunk, HumanMessage
 from openai import APIError
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import text
@@ -199,6 +200,137 @@ def test_terminal_diagnostics_follow_upstream_outcome(
         assert ("first_body_ms" in attempts[0]) == bool(body.strip())
 
     asyncio.run(check())
+
+
+SEARCH_TOOL = {"type": "function", "function": {"name": "search_knowledge"}}
+
+
+@pytest.mark.parametrize("length", [29, 30])
+def test_tool_frame_at_direct_answer_boundary(length: int) -> None:
+    prefix = " " + "答" * length
+    first, rest, end = search_frames('{"query":"索引"}')
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        return chat_sse(
+            ({"content": prefix[:-1]}, None), ({"content": prefix[-1]}, None),
+            ({**first[0], "content": "尾"}, None), rest, end,
+        )
+
+    async def check() -> None:
+        diagnostics = ExecutionDiagnostics()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            chunks = [chunk async for chunk in ModelRouting(http).stream_chat(
+                [candidate(1, "primary")], [HumanMessage("hello")], tool=SEARCH_TOOL, diagnostics=diagnostics,
+            )]
+        assert diagnostics.finish_reason == FinishReason.COMPLETED
+        if length == 29:
+            assert len(chunks) == 1 and chunks[0].text == ""
+            assert chunks[0].response_metadata == {"finish_reason": "tool_calls"}
+            assert [(call["name"], call["args"]) for call in chunks[0].tool_calls] == [
+                ("search_knowledge", {"query": "索引"}),
+            ]
+        else:
+            # 当前 LangChain 在流尾补一个空结束块，正文已发后原样转发。
+            assert [chunk.text for chunk in chunks] == [prefix, "尾", ""]
+            assert chunks[-1].chunk_position == "last"
+            assert all(not chunk.tool_call_chunks for chunk in chunks)
+
+    asyncio.run(check())
+
+
+def test_short_answer_is_released_after_usage_before_completion() -> None:
+    def respond(_: httpx.Request) -> httpx.Response:
+        return chat_sse(({"content": " 短"}, None), ({"content": "答 "}, "stop"), usage=(20, 3), cached_tokens=8)
+
+    async def check() -> None:
+        diagnostics = ExecutionDiagnostics()
+        reports = []
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            stream = ModelRouting(http).stream_chat(
+                [candidate(1, "primary")], [HumanMessage("hello")], reports.append,
+                tool=SEARCH_TOOL, diagnostics=diagnostics,
+            )
+            assert (await anext(stream)).text == " 短答 "
+            assert len(reports) == 1 and reports[0]["total_tokens"] == 23
+            assert reports[0]["input_token_details"]["cache_read"] == 8
+            assert diagnostics.finish_reason is None
+            assert await anext(stream, None) is None
+            assert diagnostics.finish_reason == FinishReason.COMPLETED
+            assert len(reports) == 1
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("rejection", [({"refusal": "拒绝"}, "stop"), ({}, "content_filter")])
+def test_rejected_tool_is_discarded_before_fallback(rejection: tuple[dict, str]) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["model"] == "primary":
+            return chat_sse(*search_frames('{"query":"索引"}'), rejection, usage=(10, 2), cached_tokens=5)
+        return chat_sse(({"content": "备用"}, "stop"), usage=(20, 4))
+
+    async def check() -> None:
+        diagnostics = ExecutionDiagnostics()
+        reports = []
+        candidates = [candidate(1, "primary"), candidate(2, "backup")]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            chunks = [chunk async for chunk in routing.stream_chat(
+                candidates, [HumanMessage("hello")], reports.append, tool=SEARCH_TOOL, diagnostics=diagnostics,
+            )]
+            assert routing.available(candidates) == candidates
+        assert [chunk.text for chunk in chunks] == ["备用"]
+        assert [usage["total_tokens"] for usage in reports] == [12, 24]
+        assert [model_routing.extract_cached_tokens(usage) for usage in reports] == [5, None]
+        assert [(a.model_id, a.outcome, a.next) for a in diagnostics.attempts] == [
+            (1, FinishReason.UPSTREAM_REJECTED, 1), (2, FinishReason.COMPLETED, 0),
+        ]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "aclose"])
+def test_stopping_stream_closes_upstream_without_settling_attempt(
+    cancel: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="uvicorn.error.chat_timing")
+
+    async def check() -> None:
+        waiting = asyncio.Event()
+        closed = []
+
+        async def upstream(*args, **kwargs):
+            try:
+                yield AIMessageChunk(content="正文")
+                waiting.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.append(True)
+
+        monkeypatch.setattr(model_routing.ChatOpenAIWithThinkingProgress, "astream", upstream)
+        diagnostics = ExecutionDiagnostics()
+        reports = []
+        async with httpx.AsyncClient() as http:
+            stream = ModelRouting(http).stream_chat(
+                [candidate(1, "primary"), candidate(2, "backup")], [HumanMessage("hello")],
+                reports.append, diagnostics=diagnostics, timing=ChatTiming(UUID(int=1), 1),
+            )
+            assert (await anext(stream)).text == "正文"
+            if cancel:
+                pending = asyncio.create_task(anext(stream))
+                await asyncio.wait_for(waiting.wait(), timeout=2)
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            else:
+                await stream.aclose()
+            assert closed == [True] and not reports
+            assert diagnostics.finish_reason is None
+            assert [a.outcome for a in diagnostics.attempts] == [13]
+
+    asyncio.run(check())
+    logs = [message for message in caplog.messages if message.startswith("chat_model_timing ")]
+    assert len(logs) == 1
+    assert ("error_type=CancelledError" if cancel else "error_type=GeneratorExit") in logs[0]
 
 
 def test_done_without_generation_chunks_falls_back() -> None:

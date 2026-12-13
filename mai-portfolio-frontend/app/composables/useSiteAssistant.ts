@@ -102,8 +102,20 @@ interface ActiveRun {
 const ACCOUNT_CONVERSATION_STATE_KEY = 'site-assistant:account-conversation'
 const WELCOME_PLAYED_STATE_KEY = 'site-assistant:welcome-played'
 
-function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
-  signal.throwIfAborted()
+function waitForRetry(runState: ActiveRun, failure: unknown, retries: number): Promise<void> {
+  const { signal } = runState.controller
+  if (
+    !(failure instanceof AgentChatError) ||
+    !failure.retryableBusy ||
+    retries >= 2 ||
+    signal.aborted
+  ) {
+    throw failure
+  }
+  const delayMs = (failure.retryAfterMs ?? 2_000) + Math.random() * 500
+  if (performance.now() + delayMs >= runState.firstTokenDeadline) {
+    throw failure
+  }
   return new Promise((resolve, reject) => {
     const abort = () => {
       clearTimeout(timer)
@@ -288,6 +300,12 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     void api.cancel(conversation, requestId).catch(() => undefined)
   }
 
+  function forgetAccountConversation(id: string | undefined) {
+    if (rememberedAccountConversation.value?.conversationId === id) {
+      rememberedAccountConversation.value = null
+    }
+  }
+
   function failTurn(turn: SavedTurn, failure: AgentChatError) {
     error.value = isOfflineFallbackCode(failure.errorCode) ? '' : failure.message
     turn.status = 'failed'
@@ -298,14 +316,42 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       if (!loggedIn.value) {
         conversationId.value = undefined
         rememberAnonymousConversation()
-      } else if (rememberedAccountConversation.value?.conversationId === conversationId.value) {
-        rememberedAccountConversation.value = null
+      } else {
+        forgetAccountConversation(conversationId.value)
+      }
+    }
+  }
+
+  async function streamWithRetry(
+    runState: ActiveRun,
+    conversation: string,
+    receive: Parameters<typeof api.resume>[1],
+  ) {
+    const { turn, controller } = runState
+    for (let retries = 0; ; retries++) {
+      try {
+        // 前一次提交可能已收到收据，重试时按最新执行编号决定续订还是原样重发。
+        if (turn.executionId) {
+          await api.resume(turn.executionId, receive, controller.signal)
+        } else {
+          await api.submit(
+            conversation,
+            runState.submitBody ?? { requestId: turn.requestId, question: turn.question },
+            receive,
+            controller.signal,
+          )
+        }
+        return
+      } catch (failure) {
+        await waitForRetry(runState, failure, retries)
       }
     }
   }
 
   async function runTurn(runState: ActiveRun, owner: number): Promise<SendTurnOutcome> {
     const { turn, controller: runController } = runState
+    // 超时也会 abort，仍需由本轮结算回滚。只有接收事件时额外检查 signal。
+    const ownsRun = () => owner === generation && activeRun === runState && !runState.cancelledByUser
     const alreadyHasVisibleText = hasVisibleBody(turn.text)
     progress.value = {
       requestId: turn.requestId,
@@ -350,7 +396,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     let receivedReceipt = false
     let receivedTerminal = false
     const receive: Parameters<typeof api.resume>[1] = (event) => {
-      if (receivedTerminal || owner !== generation || activeRun !== runState || runController.signal.aborted) {
+      if (receivedTerminal || !ownsRun() || runController.signal.aborted) {
         return
       }
       switch (event.kind) {
@@ -403,62 +449,31 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
 
     let failureCause: unknown
-    let failed = false
     try {
       if (!runState.conversation) {
         const created = await api.create(runController.signal)
-        if (owner !== generation || activeRun !== runState || runState.cancelledByUser) {
+        if (!ownsRun()) {
           return { status: 'interrupted' }
         }
         conversationId.value = created.conversationId
         runState.conversation = created.conversationId
         remember()
       }
-      const conversation = runState.conversation
-      for (let retries = 0; ; retries++) {
-        try {
-          if (turn.executionId) {
-            await api.resume(turn.executionId, receive, runController.signal)
-          } else {
-            await api.submit(
-              conversation,
-              runState.submitBody ?? { requestId: turn.requestId, question: turn.question },
-              receive,
-              runController.signal,
-            )
-          }
-          break
-        } catch (failure) {
-          if (
-            !(failure instanceof AgentChatError) ||
-            !failure.retryableBusy ||
-            retries >= 2 ||
-            runController.signal.aborted
-          ) {
-            throw failure
-          }
-          const delayMs = (failure.retryAfterMs ?? 2_000) + Math.random() * 500
-          if (performance.now() + delayMs >= runState.firstTokenDeadline) {
-            throw failure
-          }
-          await waitForRetry(delayMs, runController.signal)
-        }
-      }
+      await streamWithRetry(runState, runState.conversation, receive)
     } catch (failure) {
-      failed = true
       failureCause = failure
     } finally {
       clearFirstTokenTimer(runState)
     }
 
-    if (owner !== generation || activeRun !== runState || runState.cancelledByUser) {
+    if (!ownsRun()) {
       return { status: 'interrupted' }
     }
 
     if (receivedReceipt && !receivedTerminal && !runState.timedOut) {
       await restoreAfterReceipt(runState, owner)
     }
-    if (owner !== generation || activeRun !== runState || runState.cancelledByUser) {
+    if (!ownsRun()) {
       return { status: 'interrupted' }
     }
     activeRun = undefined
@@ -479,7 +494,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     // 2. 明确业务拒绝或确认离线：保留气泡和服务端提示，无须回填输入框。
     // 仅在提交阶段未绑定执行编号且容量耗尽（CAPACITY_EXHAUSTED）落败时静默取消原请求号，
     // 避免误停 CHAT_STREAM_BUSY 对应的仍在运行执行。
-    if (failed && !runState.timedOut && isDefiniteAgentRejection(failureCause)) {
+    if (!runState.timedOut && isDefiniteAgentRejection(failureCause)) {
       if (
         runState.fromSend &&
         !turn.executionId &&
@@ -772,6 +787,57 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
+  async function restoreAnonymous(owner: number, anonymousId: string | undefined) {
+    rememberedAccountConversation.value = null
+    if (!anonymousId) {
+      return
+    }
+    try {
+      await open(anonymousId)
+    } catch (failure) {
+      if (!isAgentConversationUnavailable(failure)) {
+        throw failure
+      }
+      if (owner !== generation) {
+        return
+      }
+      // 仅迁移前的 UUID 在 404 时通过既有访客 Cookie 找回。
+      if (
+        failure.status === AGENT_HTTP_STATUS.NOT_FOUND &&
+        /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(anonymousId)
+      ) {
+        const restored = await api.create()
+        if (owner === generation) {
+          await open(restored.conversationId)
+        }
+        return
+      }
+      rememberAnonymousConversation()
+    }
+  }
+
+  async function restoreRememberedAccountConversation(owner: number) {
+    // 同一登录身份优先恢复刚才选中的会话，不可用时再读最近历史。
+    const saved = rememberedAccountConversation.value
+    const rememberedId = saved?.accountKey === key.value ? saved.conversationId : undefined
+    if (!rememberedId) {
+      rememberedAccountConversation.value = null
+      return false
+    }
+    try {
+      await open(rememberedId)
+      return true
+    } catch (failure) {
+      if (!isAgentConversationUnavailable(failure)) {
+        throw failure
+      }
+      if (owner === generation) {
+        forgetAccountConversation(rememberedId)
+      }
+      return false
+    }
+  }
+
   async function initialize() {
     const owner = generation
     const anonymousId = restoreAnonymousConversation()
@@ -780,79 +846,32 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
     restoring.value = true
     try {
-      if (loggedIn.value) {
-        // 即使本地编号丢失，服务端仍可通过 HttpOnly 访客 Cookie 认领。
-        const claimed = await api.claim()
-        if (owner !== generation) {
-          return
-        }
-        if (claimed.conversationId) {
-          await open(claimed.conversationId)
-          if (owner === generation) {
-            rememberAnonymousConversation()
-          }
-          return
-        }
-        rememberAnonymousConversation()
-      } else {
-        // 匿名访问时清理可能残留的账号会话记忆，避免跨登录身份串用。
-        if (rememberedAccountConversation.value) {
-          rememberedAccountConversation.value = null
-        }
-        if (anonymousId) {
-          try {
-            await open(anonymousId)
-            return
-          } catch (failure) {
-            if (!isAgentConversationUnavailable(failure)) {
-              throw failure
-            }
-            if (owner !== generation) {
-              return
-            }
-            if (
-              failure.status === AGENT_HTTP_STATUS.NOT_FOUND &&
-              /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(anonymousId)
-            ) {
-              // 历史迁移会话通过既有访客 Cookie 找回。
-              const restored = await api.create()
-              if (owner === generation) {
-                await open(restored.conversationId)
-              }
-              return
-            }
-            rememberAnonymousConversation()
-          }
-        }
+      if (!loggedIn.value) {
+        await restoreAnonymous(owner, anonymousId)
+        return
       }
-      if (loggedIn.value && owner === generation) {
-        // 同一登录身份跨公开页跳转或重载时优先恢复刚才选中的会话。
-        const saved = rememberedAccountConversation.value
-        const rememberedId = saved?.accountKey === key.value ? saved.conversationId : undefined
-        if (saved && !rememberedId) {
-          rememberedAccountConversation.value = null
+
+      // 即使本地编号丢失，服务端仍可通过 HttpOnly 访客 Cookie 认领。
+      const claimed = await api.claim()
+      if (owner !== generation) {
+        return
+      }
+      if (claimed.conversationId) {
+        await open(claimed.conversationId)
+        if (owner === generation) {
+          rememberAnonymousConversation()
         }
-        if (rememberedId) {
-          try {
-            await open(rememberedId)
-            return
-          } catch (failure) {
-            if (!isAgentConversationUnavailable(failure)) {
-              throw failure
-            }
-            if (owner !== generation) {
-              return
-            }
-            if (rememberedAccountConversation.value?.conversationId === rememberedId) {
-              rememberedAccountConversation.value = null
-            }
-          }
-        }
-        await loadHistory()
-        const latestConversation = histories.value[0]
-        if (owner === generation && latestConversation) {
-          await open(latestConversation.conversationId)
-        }
+        return
+      }
+      rememberAnonymousConversation()
+      const restored = await restoreRememberedAccountConversation(owner)
+      if (owner !== generation || restored) {
+        return
+      }
+      await loadHistory()
+      const latestConversation = histories.value[0]
+      if (owner === generation && latestConversation) {
+        await open(latestConversation.conversationId)
       }
     } catch (failure) {
       if (owner === generation) {

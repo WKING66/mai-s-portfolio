@@ -71,6 +71,63 @@ function setup(initial: Blog | null = post()) {
   return { api, accepted, session: createBlogPersistence(api, initial, accepted) }
 }
 describe('正文与文章属性独立保存（受控 API，不冒充真实联调）', () => {
+  it('属性结果未知时原样重放，再用确认后的修订号单独提交显式 false', async () => {
+    const { api, session } = setup()
+    const form = { ...snapshot().metadata, slug: 'test', title: '修改', tagIds: [] }
+    api.saveProperties
+      .mockRejectedValueOnce(new Error('断线'))
+      .mockResolvedValueOnce({ ...post(8), title: form.title })
+      .mockResolvedValueOnce({ ...post(9), title: form.title })
+    await expect(session.saveProperties(form)).rejects.toThrow('断线')
+    const original = structuredClone(api.saveProperties.mock.calls[0]!)
+    await session.saveProperties({ ...form, aiIndexEnabled: false })
+    expect(api.saveProperties).toHaveBeenCalledTimes(3)
+    expect(original[1]).toMatchObject({ revision: 1, requestId: expect.any(String) })
+    expect(api.saveProperties.mock.calls[1]).toStrictEqual(original)
+    const [id, next] = api.saveProperties.mock.calls[2]!
+    expect(id).toBe(7)
+    expect(next).toStrictEqual({
+      ...original[1],
+      revision: 8,
+      requestId: expect.any(String),
+      aiIndexEnabled: false,
+    })
+    expect(next.requestId).not.toBe(original[1].requestId)
+    expect(session.post.value?.revision).toBe(9)
+  })
+  it('仅调换标签顺序不写入，修改标题后按表单顺序提交并以同一身份重试', async () => {
+    const tags = [1, 2].map((id) => ({
+      id,
+      name: String(id),
+      slug: String(id),
+      kind: 'TOPIC' as const,
+    }))
+    const { api, session } = setup({ ...post(), tags })
+    const form = { ...snapshot().metadata, title: '标题', slug: 'test', tagIds: [2, 1] }
+    await session.saveProperties(form)
+    expect(api.saveProperties).not.toHaveBeenCalled()
+    form.title = '修改'
+    api.saveProperties.mockRejectedValueOnce(new Error('断线'))
+    await expect(session.saveProperties(form)).rejects.toThrow('断线')
+    await session.saveProperties(form)
+    expect(api.saveProperties).toHaveBeenCalledTimes(2)
+    expect(api.saveProperties.mock.calls[0]![1].tagIds).toEqual([2, 1])
+    expect(api.saveProperties.mock.calls[1]).toStrictEqual(api.saveProperties.mock.calls[0])
+  })
+  it('属性首建只提交基础属性和空正文', async () => {
+    const { api, session } = setup(null)
+    await session.saveProperties({ ...snapshot().metadata, title: '草稿', aiIndexEnabled: false })
+    expect(api.create).toHaveBeenCalledExactlyOnceWith({
+      title: '草稿',
+      summary: '',
+      slug: '',
+      tagIds: [3],
+      allowDownload: true,
+      content: '',
+      remoteRightsConfirmed: false,
+      requestId: expect.any(String),
+    })
+  })
   it('资源未就绪时，同一正文仍可明确重试，不被无改动短路吞掉', async () => {
     const { api, session } = setup({ ...post(), resourcesReady: false })
     const value = snapshot('正文')
@@ -267,7 +324,9 @@ describe('正文与文章属性独立保存（受控 API，不冒充真实联调
     const { api, session } = setup()
     api.transition.mockRejectedValueOnce(new ApiRequestError('断线', 502, null))
 
-    await expect(session.transition('unpublish', { purgeVectorPayload: true })).rejects.toThrow('断线')
+    await expect(session.transition('unpublish', { purgeVectorPayload: true })).rejects.toThrow(
+      '断线',
+    )
     await expect(session.transition('unpublish', { purgeVectorPayload: false })).rejects.toThrow(
       '上次状态操作尚未确认',
     )

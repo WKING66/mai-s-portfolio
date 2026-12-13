@@ -8,6 +8,7 @@ import type {
   useBlogApi,
 } from '../../../api/blogs'
 import { ApiRequestError } from '../../../api/request'
+import { editableBlogProperties, sameBlogProperties } from '../../blog/properties'
 import { blogSlugIssue } from '../../blog/slug'
 import { BLOG_INPUT_LIMITS } from '../../../constants/blogs'
 import type { CanvasMetadata, CanvasSaveSnapshot } from './types'
@@ -223,16 +224,11 @@ export function createBlogPersistence(
           if (await confirmPending(fingerprint)) {
             return
           }
-          if (post.value) {
-            const current = post.value
+          const current = post.value
+          if (current) {
             if (
               !hasKnowledgeOptions &&
-              properties.title === (current.title ?? '') &&
-              properties.summary === current.summary &&
-              properties.slug === (current.slug ?? '') &&
-              properties.allowDownload === current.allowDownload &&
-              JSON.stringify([...properties.tagIds].sort()) ===
-                JSON.stringify(current.tags.map((tag) => tag.id).sort())
+              sameBlogProperties(properties, editableBlogProperties(current))
             ) {
               return
             }
