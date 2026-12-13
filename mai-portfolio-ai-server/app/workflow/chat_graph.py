@@ -743,6 +743,7 @@ class ConfiguredChat:
         if not tasks:
             return ToolExecutionResults(tools_unavailable=True)
 
+        # 汇总各并发工具结果：取消异常向上透传，单工具失败仅将对应结果降级为 unavailable。
         outputs = await asyncio.gather(*tasks, return_exceptions=True)
         retrieval: RetrievalResult | None = None
         profile: PortfolioToolResult | None = None
@@ -773,6 +774,11 @@ class ConfiguredChat:
         self, state: ChatState, *, on_progress: Callable[[Progress], None] | None = None,
         timing: ChatTiming | None = None,
     ) -> AsyncGenerator[str]:
+        """执行单轮对话（第一拍直出或规划工具 -> 并发工具 -> 第二拍生成），并流式重写脚注引用。
+
+        正常完成时兑现引用流尾缓冲并汇总用量；中断或异常时只保留已输出正文，
+        若全程无可见正文则清空 ``final_text`` 与 ``sources``。
+        """
         def thinking() -> None:
             if on_progress is not None:
                 on_progress(Progress.stage("thinking"))

@@ -18,6 +18,7 @@ import dev.amai.portfolio.common.R;
 import dev.amai.portfolio.system.api.AnonymousConversation;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
+import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
@@ -69,17 +70,26 @@ public class AgentConversationController {
         this.chatTimingEnabled = chatTimingEnabled;
     }
 
+    @Operation(summary = "查询数字人访客入口状态",
+            description = "返回站内数字人总开关状态与已发布的离线导览文案。")
     @GetMapping("/status")
     public R<AgentStatus> status() {
         return R.success(new AgentStatus(agentConversationService.enabled(), agentConversationService.offlineText()));
     }
 
-    /** 访客入口开关和已发布的离线导览文案。 */
+    /**
+     * 访客入口状态快照。
+     * 用于前端判断是否开放站内数字人交互及展示离线引导文案。
+     */
     public record AgentStatus(
+            // 站内数字人当前是否启用
             boolean enabled,
 
+            // 数字人关闭或不可用时向访客展示的离线导览文案
             String offlineText) {}
 
+    @Operation(summary = "创建或复用数字人会话",
+            description = "登录账号创建新会话；匿名访客若已有归属会话则复用原会话，尚无身份 Cookie 时自动签发。")
     @PostMapping("/conversations")
     @AnonymousConversation
     public R<ConversationId> create(HttpServletRequest request, HttpServletResponse response) {
@@ -87,6 +97,8 @@ public class AgentConversationController {
         return R.success(new ConversationId(agentConversationService.create(owner.key(), owner.anonymous())));
     }
 
+    @Operation(summary = "分页查询登录账号会话列表",
+            description = "仅登录用户可用，按游标倒序返回当前账号的历史会话摘要。")
     @GetMapping("/conversations")
     @SaCheckLogin
     public R<AgentConversationService.ConversationPage> list(
@@ -94,6 +106,8 @@ public class AgentConversationController {
         return R.success(agentConversationService.list(agentConversationOwnerResolver.accountOwner(), cursor == null ? null : positiveId(cursor)));
     }
 
+    @Operation(summary = "认领匿名访客会话",
+            description = "登录用户认领当前浏览器匿名 Cookie 关联的会话并归入账号历史；无待认领会话时返回空 ID。")
     @PostMapping("/conversations/claim")
     @SaCheckLogin
     public R<ConversationId> claimAnonymous(HttpServletRequest request) {
@@ -102,6 +116,8 @@ public class AgentConversationController {
         return R.success(new ConversationId(id));
     }
 
+    @Operation(summary = "读取会话详情与历史轮次",
+            description = "校验会话归属后返回标题、创建时间及最近最多 100 条未删除轮次（按时间正序）；编号无效或无权访问返回 404。")
     @GetMapping("/conversations/{id}")
     @AnonymousConversation
     public R<AgentConversationService.ConversationDetails> details(
@@ -109,6 +125,8 @@ public class AgentConversationController {
         return R.success(agentConversationService.details(positiveId(id), agentConversationOwnerResolver.resolve(request, null).key()));
     }
 
+    @Operation(summary = "清空会话聊天内容",
+            description = "清空指定会话的历史轮次但保留会话记录；若会话存在进行中的生成轮次则返回 409。")
     @PostMapping("/conversations/{id}/clear")
     @AnonymousConversation
     public R<AgentConversationService.ConversationDetails> clear(
@@ -117,6 +135,8 @@ public class AgentConversationController {
         return R.success(agentConversationService.clear(positiveId(id), owner.key()));
     }
 
+    @Operation(summary = "提交单轮问答并订阅 SSE 回答流",
+            description = "按 requestId 幂等受理提问并通过 text/event-stream 推送 accepted/progress/sources/delta/snapshot/terminal 事件；静态命中（FAQ/黑名单）直接落完成态，accepted 的 executionId 可为空并随后推送 snapshot 与 terminal；专用流线程满载或业务拒绝在开流前返回 JSON 错误。")
     @ApiResponse(responseCode = "503",
             description = "MODEL_UNAVAILABLE 或 AGENT_OFFLINE 表示本轮已失败，可展示离线导览。AGENT_UNAVAILABLE 表示服务暂不可用或受理结果待确认。",
             content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = R.class)))
@@ -133,7 +153,8 @@ public class AgentConversationController {
                 () -> agentConversationService.submit(conversationId, owner.key(), owner.anonymous(), input)));
     }
 
-    /** 通过原请求号停止本会话的发送，供浏览器尚未收到执行编号时使用。 */
+    @Operation(summary = "按请求号取消本会话轮次",
+            description = "供浏览器在尚未收到执行编号时按 requestId 取消轮次（不检查正文是否已输出；未绑定直接中断，已绑定尝试通知上游停止）；数据库不可用时返回 503 AGENT_UNAVAILABLE。")
     @PostMapping("/conversations/{id}/turns/{requestId}/cancel")
     @AnonymousConversation
     public R<AgentConversationService.Cancellation> cancel(
@@ -148,6 +169,8 @@ public class AgentConversationController {
         }
     }
 
+    @Operation(summary = "查询单次执行快照",
+            description = "校验归属后返回指定执行编号的当前状态、已生成正文、引用来源与错误信息。")
     @GetMapping("/executions/{id}")
     @AnonymousConversation
     public R<AgentExecutionSnapshot> snapshot(@PathVariable String id, HttpServletRequest request) {
@@ -155,6 +178,8 @@ public class AgentConversationController {
         return R.success(agentConversationService.snapshot(turn));
     }
 
+    @Operation(summary = "续订执行 SSE 事件流",
+            description = "校验归属后以 text/event-stream 续订指定执行；已落库终态直接重放 terminal，进行中则转发实时增量。")
     @GetMapping(value = "/executions/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     @AnonymousConversation
     public StreamingResponseBody events(@PathVariable String id, HttpServletRequest request,
@@ -165,6 +190,8 @@ public class AgentConversationController {
         return output -> stream(output, response, false, requestStart, () -> turn);
     }
 
+    @Operation(summary = "停止正在生成的执行",
+            description = "校验归属后通知上游停止生成并按上游实际返回状态对账落库（已终态保留原终态，不保证结果必为中断），返回当前执行快照。")
     @PostMapping("/executions/{id}/stop")
     @AnonymousConversation
     public R<AgentExecutionSnapshot> stop(@PathVariable String id, HttpServletRequest request) {

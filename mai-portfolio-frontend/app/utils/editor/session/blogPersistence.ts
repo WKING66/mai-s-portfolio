@@ -43,6 +43,7 @@ export function createBlogPersistence(
   let pendingAction:
     { action: Action; id: number; body: BlogRevisionInput; fingerprint: string } | undefined
   let queue: Promise<unknown> = Promise.resolve()
+  // 串行化正文、属性与状态迁移请求，确保修订号顺序推进；未解除 409 冲突前拒绝后续写入。
   function serial<T>(task: () => Promise<T>): Promise<T> {
     const result = queue.then(async () => {
       if (conflicted.value) {
@@ -65,6 +66,8 @@ export function createBlogPersistence(
     post.value = value
     accepted(value, scope)
   }
+  // 区分 409 版本冲突（进入冲突保护并回查服务端最新快照）与普通 4xx 业务拒绝（清空待重放请求以允许修正重提）；
+  // 网络异常或 5xx 保留 pending/pendingAction，供下次操作按原 requestId 幂等查证。
   async function failed(cause: unknown): Promise<never> {
     if (
       cause instanceof ApiRequestError &&
@@ -105,6 +108,8 @@ export function createBlogPersistence(
     accept(value, request.kind)
     pending = undefined
   }
+  // 发起新写入前先确认上次未决请求：存在未决状态迁移时阻断普通写入，存在未决普通写入时先按原 requestId 重放；
+  // 若重放内容与本次指纹一致则直接复用结果，避免重复提交。
   async function confirmPending(fingerprint: string) {
     if (pendingAction) {
       throw new Error('上次发布状态尚未确认，请先重试该状态操作；本地输入已保留。')
@@ -162,9 +167,11 @@ export function createBlogPersistence(
           }
           const fingerprint = JSON.stringify(['content', content])
           try {
+            // 先幂等查证上次未决写入，确认后再读取最新 post 与 revision。
             if (await confirmPending(fingerprint)) {
               return
             }
+            // 已有文章且正文未变化、资源也已就绪时直接短路，不产生无效修订。
             if (post.value) {
               if (post.value.content === content.content && post.value.resourcesReady) {
                 return 'unchanged'
@@ -207,6 +214,7 @@ export function createBlogPersistence(
       const knowledge = knowledgeOptions(metadata)
       const hasKnowledgeOptions = Object.keys(knowledge).length > 0
       return serial(async () => {
+        // 先校验基础属性（slug、标题与摘要长度），不合法直接拒绝不触发网络请求。
         const issue =
           properties.slug !== (post.value?.slug ?? '') ? blogSlugIssue(properties.slug) : ''
         if (issue) {
@@ -221,11 +229,13 @@ export function createBlogPersistence(
         const payloadProperties = { ...properties, ...knowledge }
         const fingerprint = JSON.stringify(['properties', payloadProperties])
         try {
+          // 必须先幂等查证上次未决写入，待 post 与 revision 更新后再决定是否发起本次保存。
           if (await confirmPending(fingerprint)) {
             return
           }
           const current = post.value
           if (current) {
+            // 仅当无显式知识库配置且基础属性完全未变时短路跳过；带显式知识配置项时必须透传服务端。
             if (
               !hasKnowledgeOptions &&
               sameBlogProperties(properties, editableBlogProperties(current))
@@ -243,6 +253,7 @@ export function createBlogPersistence(
               },
             }
           } else {
+            // 尚未创建草稿时先存属性，以空正文建草稿。
             pending = {
               kind: 'create',
               fingerprint,
@@ -262,9 +273,11 @@ export function createBlogPersistence(
     },
     transition(action: Action, options?: BlogTransitionOptions) {
       return serial(async () => {
+        // 状态迁移前要求已有持久化草稿且无未确认的普通写入。
         if (!post.value || pending) {
           throw new Error('请先完成草稿保存，再操作发布状态。')
         }
+        // 仅下架动作透传向量清理开关，并与动作名一起参与未决操作指纹比对。
         const actionExtras: Pick<BlogRevisionInput, 'purgeVectorPayload'> = {}
         if (action === 'unpublish' && options?.purgeVectorPayload === true) {
           actionExtras.purgeVectorPayload = true
@@ -276,6 +289,7 @@ export function createBlogPersistence(
         ) {
           throw new Error('上次状态操作尚未确认，请先重试该操作。')
         }
+        // 复用未决 pendingAction 的原 requestId 幂等重试，避免重复触发状态流转。
         pendingAction ??= {
           action,
           id: post.value.id,

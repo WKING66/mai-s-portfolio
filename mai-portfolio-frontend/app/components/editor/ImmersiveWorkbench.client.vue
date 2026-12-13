@@ -302,6 +302,7 @@ function chooseFiles(event: Event) {
   input.value = ''
 }
 let barObserver: ResizeObserver | undefined
+// 保存当前正文草稿：未就绪或正在解析粘贴时拦截；无实质改动时跳过提示。
 async function saveDraft() {
   if (!ready.value || waitForPaste()) {
     return false
@@ -313,6 +314,7 @@ async function saveDraft() {
   if (!dirty.value) {
     return true
   }
+  // 发起正文保存：服务端判定无实质改动时静默返回，否则按结果与保存期间的新脏状态给出提示。
   const success = await canvas.saved.save()
   if (success && canvas.saved.outcome.value === 'unchanged') {
     return true
@@ -355,6 +357,7 @@ function workbenchKeydown(event: KeyboardEvent) {
     saveDraft()
   }
 }
+// 在沉浸编辑与阅读预览间切换：离开编辑前导出当前快照并核对文档未在异步导出期间变动，保留原滚动位置与撤销栈。
 async function toggleEditing() {
   if (!ready.value || waitForPaste() || preparingReading.value) {
     return
@@ -365,6 +368,7 @@ async function toggleEditing() {
       // 只在用户离开编辑时导出当前草稿；不保存服务器，也不销毁编辑器的撤销记录。
       const currentEditor = editor.value
       const document = currentEditor?.state.doc
+      // 导出完成后复核编辑器实例仍存活且文档未在异步期间被改写，避免用过期快照进入预览。
       const markdown = await canvas.exportMarkdown()
       if (!currentEditor || currentEditor.isDestroyed || currentEditor !== editor.value) {
         return
@@ -372,6 +376,7 @@ async function toggleEditing() {
       if (currentEditor.state.doc !== document) {
         throw new Error('准备预览期间正文又有修改，请再次点击完成编辑以预览最新内容。')
       }
+      // 冻结编辑态并记录当前滚动偏移，随后切至只读预览并将画布滚回顶部。
       readingMarkdown.value = markdown
       editingScrollTop = canvasPane.value?.scrollTop ?? 0
       tocOpen.value = false
@@ -389,6 +394,7 @@ async function toggleEditing() {
       preparingReading.value = false
     }
   } else {
+    // 返回编辑态并恢复离开预览前保存的画布滚动位置。
     isEditing.value = true
     editor.value?.setEditable(true, false)
     await nextTick()
@@ -398,6 +404,7 @@ async function toggleEditing() {
 function validateMetadata(state: typeof settingsDraft) {
   return validateBlogProperties({ ...state, tagIds: state.tagIds ?? [] }, metadata.value.slug)
 }
+// 提交文章属性表单：仅当保存期间表单未被继续修改时才回填服务端结果并关闭设置抽屉。
 async function applySettings() {
   if (propertiesSaving.value) {
     return
@@ -406,12 +413,14 @@ async function applySettings() {
     settingsOpen.value = false
     return
   }
+  // 冻结本次提交快照，避免异步保存期间表单继续输入污染提交载荷。
   const submitted = copyProperties(settingsDraft)
   propertiesSaving.value = true
   propertiesError.value = ''
   try {
     await props.persistence.saveProperties(submitted)
     await nextTick()
+    // 仅当保存期间用户未继续改动表单时，才用服务端回填结果同步并关闭抽屉。
     if (sameProperties(settingsDraft, submitted)) {
       Object.assign(settingsDraft, copyProperties(metadata.value))
       settingsOpen.value = false
@@ -433,6 +442,7 @@ watch(settingsOpen, (open) => {
     Object.assign(settingsDraft, copyProperties(metadata.value))
   }
 })
+// 外部 metadata 变更时，仅在设置草稿尚未偏离上次基线时同步，避免覆盖用户未保存的表单输入。
 watch(
   metadata,
   (value) => {
@@ -512,6 +522,7 @@ const extensions = CANVAS_EDITOR_EXTENSIONS.map((extension) => {
 })
 const rejection = shallowRef<ImmersiveRejection>()
 let lastRejection = ''
+// Markdown 结构护栏拒绝非法编辑时按原因去重弹出错误提示，并提供跳转定位，不改写原文。
 function rejectEdit(failure: ImmersiveRejection) {
   rejection.value = failure
   if (failure.reason !== lastRejection) {
@@ -821,6 +832,7 @@ function followPage() {
     if (!visibleHeadings.length) {
       return
     }
+    // 按画布顶部偏移二分查找当前最靠下的可见标题，更新目录高亮。
     let low = 0
     let high = visibleHeadings.length - 1
     let current = visibleHeadings[0]!.id
@@ -877,7 +889,9 @@ onBeforeUnmount(() => {
 })
 const leaveOpen = ref(false)
 let resolveLeave: ((allow: boolean) => void) | undefined
+// 路由离开守卫：属性保存或粘贴解析中直接阻止；存在未保存正文或属性改动时弹出确认弹窗并挂起导航。
 function requestLeave(): Promise<boolean> {
+  // 1. 属性保存或粘贴解析进行中直接拦截，防止半途丢失异步状态。
   if (propertiesSaving.value) {
     toast.add({ title: '正在保存文章属性，请稍候', color: 'neutral' })
     return Promise.resolve(false)
@@ -885,6 +899,7 @@ function requestLeave(): Promise<boolean> {
   if (waitForPaste()) {
     return Promise.resolve(false)
   }
+  // 2. 正文与属性均无未保存改动时直接放行；已有待确认弹窗时拒绝重复打开。
   if (!dirty.value && !propertiesDirty.value) {
     return Promise.resolve(true)
   }
@@ -901,6 +916,7 @@ function finishLeave(allow: boolean) {
   resolveLeave?.(allow)
   resolveLeave = undefined
 }
+// 弹窗选择“保存并离开”：依次保存未保存的属性与正文，两项均落地且无新改动后才放行离开。
 async function saveAndLeave() {
   const pendingLeave = resolveLeave
   if (propertiesDirty.value) {

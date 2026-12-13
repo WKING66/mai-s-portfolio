@@ -122,6 +122,8 @@ function applyBodySizes() {
     }
   }
 }
+// 仅对超长文章（>=20000 字符）且浏览器支持 content-visibility 时启用章节高度观测，
+// 用于为离屏章节回填稳定 contain-intrinsic-size，宽度变化时清空旧高度缓存重新测量。
 function observeBody(element: HTMLElement, measured: (height: number) => void) {
   if (
     (!props.showToc && !props.progressive) ||

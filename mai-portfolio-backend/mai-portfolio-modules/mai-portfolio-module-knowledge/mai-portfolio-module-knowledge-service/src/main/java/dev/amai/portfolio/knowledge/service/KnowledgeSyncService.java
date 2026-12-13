@@ -108,18 +108,21 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
             @Schema(description = "构建所需字段，撤回和清除任务为空")
             Map<String, Object> projection) {}
 
-    //执行方续租或回报时提供的租约身份。
+    /**
+     * 执行方续租或回报结果时提交的租约身份凭证。
+     * 服务端写入前会核对 changeSeq 与 leaseToken，防止过期执行方覆盖新任务状态。
+     */
     public record Lease(
-            //知识源类型编码
+            // 知识源类型编码
             int sourceType,
 
-            //源记录 ID
+            // 源记录 ID
             long sourceId,
 
-            //领取时的队列变更序号
+            // 领取时的队列变更序号
             long changeSeq,
 
-            //领取时发放的令牌
+            // 领取时发放的租约令牌
             UUID leaseToken) {}
 
     @Schema(description = "执行失败后的状态和重试安排")
@@ -599,6 +602,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<RebuildVersion> rebuildVersions() {
+        // 1. 同一只读快照内筛出当前具备索引资格的文档 ID 并按升序稳定排列。
         List<Long> documentIds = knowledgeSource.sourceIds();
         if (documentIds.isEmpty()) {
             return List.of();
@@ -611,6 +615,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         if (indexableIds.isEmpty()) {
             return List.of();
         }
+        // 2. 批量查询这些文档在同步队列中的最新 BUILD 变更序号。
         int sourceType = knowledgeSource.sourceType().code();
         List<KnowledgeSyncQueueDO> queueRows = knowledgeQueueMapper.selectList(
                 Wrappers.<KnowledgeSyncQueueDO>lambdaQuery()
@@ -622,6 +627,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         for (KnowledgeSyncQueueDO queueRow : queueRows) {
             changeSeqById.put(queueRow.getSourceId(), queueRow.getChangeSeq());
         }
+        // 3. 逐项装配重建清单；若任一可索引文档尚未入队则直接拒绝，防止离线重建遗漏历史文档。
         List<RebuildVersion> versions = new ArrayList<>(indexableIds.size());
         for (long sourceId : indexableIds) {
             Long changeSeq = changeSeqById.get(sourceId);

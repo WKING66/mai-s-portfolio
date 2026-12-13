@@ -98,12 +98,14 @@ public class AssetServiceImpl implements AssetService {
         if (file.getSize() > limit) {
             throw invalid(AssetMessageConstants.FILE_TOO_LARGE);
         }
+        // 最多读取 limit + 1 字节，既避免大文件撑爆内存，又能识别伪造的声明长度。
         byte[] bytes;
         try (var input = file.getInputStream()) {
             bytes = input.readNBytes(limit + 1);
         } catch (IOException failure) {
             throw invalid(AssetMessageConstants.UPLOAD_INVALID);
         }
+        // 对实际读出的字节流二次判空与判超限，确保后续存储与校验只面对合法载荷。
         if (bytes.length == 0) {
             throw invalid(AssetMessageConstants.FILE_EMPTY);
         }
