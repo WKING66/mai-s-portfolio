@@ -116,7 +116,7 @@ export interface BlogCard {
   id: number
   slug: string | null
   title: string | null
-  summary: string
+  summary: string | null
   status: 'DRAFT' | 'PUBLISHED'
   revision: number | null
   contentId: number

@@ -5,6 +5,7 @@ import { createBlogPersistence } from '../../utils/editor/session/blogPersistenc
 import type { CanvasMetadata } from '../../utils/editor/session/types'
 import {
   buildBlogPropertiesSubmission,
+  editableBlogProperties,
   sameBlogProperties,
   validateBlogProperties,
   type BlogProperties,
@@ -30,11 +31,7 @@ const loading = ref(true)
 const error = ref('')
 
 const fields = reactive<CanvasMetadata & BlogProperties>({
-  title: '',
-  slug: '',
-  summary: '',
-  tagIds: [],
-  allowDownload: true,
+  ...editableBlogProperties(null),
   remoteRightsConfirmed: false,
   visibilityLevel: undefined,
   aiIndexEnabled: undefined,
@@ -83,13 +80,7 @@ function accept() {
   if (!post) {
     return
   }
-  Object.assign(fields, {
-    title: post.title ?? '',
-    slug: post.slug ?? '',
-    summary: post.summary,
-    tagIds: post.tags.map((tag) => tag.id),
-    allowDownload: post.allowDownload,
-  })
+  Object.assign(fields, editableBlogProperties(post))
   applyKnowledgeSnapshot(knowledgeDoc.value)
   baseline.value = snapshotFields()
 }

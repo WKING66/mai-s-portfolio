@@ -8,6 +8,7 @@ import type {
   useBlogApi,
 } from '../../../api/blogs'
 import { ApiRequestError } from '../../../api/request'
+import { editableBlogProperties, sameBlogProperties } from '../../blog/properties'
 import { blogSlugIssue } from '../../blog/slug'
 import { BLOG_INPUT_LIMITS } from '../../../constants/blogs'
 import type { CanvasMetadata, CanvasSaveSnapshot } from './types'
@@ -124,17 +125,6 @@ export function createBlogPersistence(
       tagIds: Array.from(metadata.tagIds ?? []),
     }
   }
-  function sameBaseProperties(properties: ReturnType<typeof fields>, current: Blog) {
-    // 标签顺序不影响等价判断，指纹和请求仍保留表单原顺序。
-    return (
-      properties.title === (current.title ?? '') &&
-      properties.summary === current.summary &&
-      properties.slug === (current.slug ?? '') &&
-      properties.allowDownload === current.allowDownload &&
-      JSON.stringify([...properties.tagIds].sort()) ===
-        JSON.stringify(current.tags.map((tag) => tag.id).sort())
-    )
-  }
   function knowledgeOptions(metadata: CanvasMetadata) {
     const options: Pick<
       BlogPropertiesInput,
@@ -236,7 +226,10 @@ export function createBlogPersistence(
           }
           const current = post.value
           if (current) {
-            if (!hasKnowledgeOptions && sameBaseProperties(properties, current)) {
+            if (
+              !hasKnowledgeOptions &&
+              sameBlogProperties(properties, editableBlogProperties(current))
+            ) {
               return
             }
             pending = {
