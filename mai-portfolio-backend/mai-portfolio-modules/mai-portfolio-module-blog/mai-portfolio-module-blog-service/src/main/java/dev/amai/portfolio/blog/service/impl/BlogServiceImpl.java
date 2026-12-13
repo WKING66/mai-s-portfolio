@@ -521,6 +521,7 @@ public class BlogServiceImpl implements BlogService {
     private SavedDraft persistNew(BlogRequest request, DocumentDraft draft,
             int origin, Long importTaskId, String sourceSha256) {
         try {
+            // 1. 单事务内原子创建文档、博客主行，并在导入路径同步标记导入任务成功。
             SavedDraft saved = transactionTemplate.execute(status -> {
                 var document = documentService.create(draft.editor(), origin, draft);
                 var blog = new BlogPostDO();
@@ -537,9 +538,11 @@ public class BlogServiceImpl implements BlogService {
                 }
                 return new SavedDraft(blog, document);
             });
+            // 2. 事务提交后回收未被正式草稿引用的临时上传资源。
             discardUnused(saved, draft.prepared(), draft.editor());
             return saved;
         } catch (DuplicateKeyException failure) {
+            // 3. 唯一键冲突先清理本次新建资源；非导入请求优先按 requestId 核对哈希做幂等找回，否则再判 slug 占用。
             discardCreated(draft.prepared(), draft.editor());
             if (importTaskId == null) {
                 var creation = documentService.findCreation(draft.editor(), draft.requestId());

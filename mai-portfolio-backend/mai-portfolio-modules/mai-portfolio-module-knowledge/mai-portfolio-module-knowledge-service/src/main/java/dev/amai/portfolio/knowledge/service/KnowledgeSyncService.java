@@ -602,6 +602,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
      */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<RebuildVersion> rebuildVersions() {
+        // 1. 同一只读快照内筛出当前具备索引资格的文档 ID 并按升序稳定排列。
         List<Long> documentIds = knowledgeSource.sourceIds();
         if (documentIds.isEmpty()) {
             return List.of();
@@ -614,6 +615,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         if (indexableIds.isEmpty()) {
             return List.of();
         }
+        // 2. 批量查询这些文档在同步队列中的最新 BUILD 变更序号。
         int sourceType = knowledgeSource.sourceType().code();
         List<KnowledgeSyncQueueDO> queueRows = knowledgeQueueMapper.selectList(
                 Wrappers.<KnowledgeSyncQueueDO>lambdaQuery()
@@ -625,6 +627,7 @@ public class KnowledgeSyncService implements KnowledgeSyncRegistrar {
         for (KnowledgeSyncQueueDO queueRow : queueRows) {
             changeSeqById.put(queueRow.getSourceId(), queueRow.getChangeSeq());
         }
+        // 3. 逐项装配重建清单；若任一可索引文档尚未入队则直接拒绝，防止离线重建遗漏历史文档。
         List<RebuildVersion> versions = new ArrayList<>(indexableIds.size());
         for (long sourceId : indexableIds) {
             Long changeSeq = changeSeqById.get(sourceId);

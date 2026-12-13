@@ -124,28 +124,40 @@ public interface AgentConversationService {
      *                链接能否访问取决于文档当前的公开状态。
      */
     record TurnView(
+            // 本轮客户端幂等请求号
             String requestId,
 
+            // 上游分配的执行编号，静态命中或未绑定时为空
             String executionId,
 
+            // 本轮展示用用户提问（含独立摘录格式化文本）
             String question,
 
+            // 助手已生成的回答正文
             String text,
 
+            // 按脚注编号排列的公开文档 Slug 列表
             List<String> sources,
 
+            // 本轮状态编码（pending/accepted/running/completed/failed/interrupted）
             String status,
 
+            // 失败或中断时面向用户的错误提示，正常完成时为空
             String errorMes,
 
+            // 本轮消耗的输入 Token 数，未采集时为空
             Long inputTokens,
 
+            // 本轮消耗的输出 Token 数，未采集时为空
             Long outputTokens,
 
+            // 用量统计状态编码（1=完整，3=未知）
             Integer usageStatus,
 
+            // 回复来源类型（模型/黑名单/FAQ）
             AgentResponseKind responseKind,
 
+            // 失败轮次的公开错误码，旧记录可能为空
             @Schema(nullable = true, description = "失败轮次的公开错误码，旧记录可能为空")
             String errorCode) {}
 }

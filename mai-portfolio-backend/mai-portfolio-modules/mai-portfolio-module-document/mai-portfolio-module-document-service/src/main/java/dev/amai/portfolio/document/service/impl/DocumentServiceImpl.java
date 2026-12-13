@@ -350,6 +350,7 @@ public class DocumentServiceImpl implements DocumentService {
     }
 
     private void saveResources(long contentId, List<DocumentResource> resources) {
+        // 读取当前内容已有资源并按 key 建索引，逐项比对拆出新增、变更与需删除三组。
         var old = documentResourceMapper.selectList(Wrappers.<DocumentResourceDO>lambdaQuery()
                         .eq(DocumentResourceDO::getContentId, contentId)).stream()
                 .collect(Collectors.toMap(DocumentResourceDO::getKey, value -> value));
@@ -382,6 +383,7 @@ public class DocumentServiceImpl implements DocumentService {
     }
 
     private void saveTags(long contentId, List<TagData> tags) {
+        // 按 tagId 对比当前草稿已有标签，拆出新增、更新与剩余待删除记录后批量落库。
         var old = documentContentTagMapper.selectList(Wrappers.<DocumentContentTagDO>lambdaQuery()
                         .eq(DocumentContentTagDO::getContentId, contentId)).stream()
                 .collect(Collectors.toMap(DocumentContentTagDO::getTagId, value -> value));
@@ -435,11 +437,13 @@ public class DocumentServiceImpl implements DocumentService {
 
     private boolean changePublication(long id, DocumentPublishStatus status, DocumentPublicationOptions options,
                                       boolean promoteDraft) {
+        // 1. 持文档行锁校验存在，并在需要时提升草稿或校验正式正文已存在。
         DocumentDO documentIdentity = locked(id);
         if (documentIdentity == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "文档不存在");
         }
         preparePublication(id, status, promoteDraft);
+        // 2. 合并发布状态、可见性与 AI 索引开关；确有变化时更新主行并通知公开站点目录刷新。
         int published = status == null ? documentIdentity.getPublishStatus() : status.code();
         int visibility = ObjectUtil.defaultIfNull(options.visibilityLevel(), documentIdentity::getVisibilityLevel);
         boolean enabled = ObjectUtil.defaultIfNull(options.aiIndexEnabled(), documentIdentity::getAiIndexEnabled);
@@ -453,6 +457,7 @@ public class DocumentServiceImpl implements DocumentService {
                     .set(DocumentDO::getAiIndexEnabled, enabled));
             events.publishEvent(new PublicSiteCatalogChanged());
         }
+        // 3. 同步登记知识库索引/撤回/清除队列任务，供异步工作器推进向量状态。
         return registerPublication(id, options, changed);
     }
 
