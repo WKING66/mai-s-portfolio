@@ -15,11 +15,13 @@ _MATH_OPEN = re.compile(r"^(\$\$|\\\[)")
 
 def _math_block(state: StateBlock, start: int, end: int, silent: bool) -> bool:
     """让块级公式在段落、列表和引用中由 Markdown 解析器识别。"""
+    # 仅识别 $$ 或 \[ 开头的非缩进代码块（缩进 >=4 交由 CommonMark 代码块规则处理）。
     first = state.src[state.bMarks[start] + state.tShift[start]:state.eMarks[start]]
     opener = _MATH_OPEN.match(first)
     if opener is None or state.sCount[start] - state.blkIndent >= 4:
         return False
     closing = "$$" if opener[0] == "$$" else r"\]"
+    # 向后扫描配对的未转义闭合标记；若中途退出当前块级缩进边界则放弃匹配。
     for line in range(start, end):
         if not state.isEmpty(line) and state.sCount[line] < state.blkIndent:
             break
@@ -27,6 +29,7 @@ def _math_block(state: StateBlock, start: int, end: int, silent: bool) -> bool:
             state.bMarks[line] + state.tShift[line]:state.eMarks[line]
         ]
         if value.rstrip().endswith(closing) and not value.rstrip().endswith("\\" + closing):
+            # silent 模式仅用于探查中断段落，非 silent 时正式压入 math_block token 并推进解析行号。
             if not silent:
                 token = state.push("math_block", "math", 0)
                 token.map = [start, line + 1]
@@ -202,12 +205,14 @@ def markdown_chunks(markdown: str, title: str = "") -> Iterator[str]:
     pending: list[str] = []
     overlap = ""
     for current_prefix, prose, value in _blocks(markdown, title):
+        # 章节路径变化时强制结算当前切块并清空重叠，避免跨章节混拼上下文。
         if pending and current_prefix != prefix:
             yield prefix + "\n\n".join(pending)
             pending.clear()
             overlap = ""
         prefix = current_prefix
         size = len(prefix) + sum(len(text) + 2 for text in pending)
+        # 追加当前块会超出目标字数时先结算；仅散文段落在空间允许时携带尾部重叠衔接语义。
         if pending and size + len(value) > TARGET:
             yield prefix + "\n\n".join(pending)
             pending.clear()

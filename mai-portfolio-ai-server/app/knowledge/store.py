@@ -139,6 +139,7 @@ class KnowledgeStore:
         expected_key: bytes | None = None,
     ) -> int:
         """原子推进空间内水位。离线构建只可写非活跃空间，增量任务须匹配读取的指针。"""
+        # 1. 构建动作（action=1）入口先校验向量空间存在且切块序号从 0 严格连续。
         count = len(chunks or [])
         if action == 1 and (space is None or not chunks or any(
             item.chunk.ordinal != ordinal for ordinal, item in enumerate(chunks)
@@ -146,6 +147,7 @@ class KnowledgeStore:
             raise KnowledgeValidationError("Invalid knowledge chunk manifest.")
 
         async with self.engine.begin() as connection:
+            # 2. 锁定全局空间指针并核对写入边界：离线构建禁止写活跃空间，增量任务须与读取时的活跃空间一致。
             pointer = await self._pointer(connection, lock=True)
             active_key = pointer.space_key
             space_key = space.space_key if space is not None else active_key or _EMPTY_SPACE_KEY
@@ -163,6 +165,7 @@ class KnowledgeStore:
                 if legacy_seq is not None and legacy_seq >= source.change_seq:
                     raise StaleSequenceError("Stale knowledge sequence behind a withdrawal.")
 
+            # 3. 仅当新 change_seq 严格大于当前水位时推进来源状态行。
             advanced = await connection.scalar(text("""
                 INSERT INTO knowledge_source_state
                     (space_key, source_type, source_id, change_seq, is_active, chunk_count)
@@ -174,6 +177,7 @@ class KnowledgeStore:
                 RETURNING change_seq
             """), {**params, "active": action == 1, "count": count})
 
+            # 4. 水位未推进时处理并发重试与冲突：同序号且载荷一致按幂等返回，落后序号或状态冲突显式报错。
             if advanced is None:
                 if chunks:
                     committed = await self._committed_count(
@@ -191,6 +195,7 @@ class KnowledgeStore:
                     raise StaleSequenceError("Stale knowledge sequence behind current state.")
                 if row.is_active:
                     raise KnowledgeValidationError("Conflicting knowledge state for the same sequence.")
+            # 5. 按动作落地切块数据：构建批量插入并按需激活首建空间；撤回(2)保留最新代际清理更早切块；清除(3)全空间抹除。
             if chunks:
                 await connection.execute(text("""
                     INSERT INTO knowledge_chunk
@@ -293,6 +298,7 @@ class KnowledgeStore:
         """在每批清理前锁定指针并拒绝清理活跃空间，每批最多删除 500 个切块。"""
         deleted = 0
         while True:
+            # 每批使用独立短事务重锁指针，防止清理期间该空间被并发切流为活跃空间。
             async with self.engine.begin() as connection:
                 pointer = await self._pointer(connection, lock=True)
                 if pointer.space_key == space_key:
@@ -307,6 +313,7 @@ class KnowledgeStore:
                     SELECT count(*) FROM removed
                 """), params)
                 deleted += count or 0
+                # 所有切块删除完毕后一并清理该空间的来源水位行并结束循环。
                 if count == 0:
                     await connection.execute(text(
                         "DELETE FROM knowledge_source_state WHERE space_key = :space_key"
