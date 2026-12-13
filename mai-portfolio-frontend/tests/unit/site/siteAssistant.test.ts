@@ -130,6 +130,48 @@ const cleared = {
 }
 
 describe('离线导览与断流查证', () => {
+  it('查证期间停止并重发，迟到的已保存终态不能改写旧气泡或解锁新轮', async () => {
+    const chat = setup()
+    await chat.bootstrap()
+    const lookup = Promise.withResolvers<Awaited<ReturnType<ChatApi['read']>>>()
+    const reading = Promise.withResolvers<undefined>()
+    const secondStream = Promise.withResolvers<undefined>()
+    api.read.mockImplementationOnce(() => {
+      reading.resolve(undefined)
+      return lookup.promise
+    })
+    api.submit
+      .mockImplementationOnce(async (_id, body, receive) => {
+        receive({
+          kind: 'accepted',
+          value: { requestId: body.requestId, executionId: null, status: 'completed' },
+        })
+      })
+      .mockImplementationOnce(async (_id, body, receive) => {
+        receive({ kind: 'delta', value: { offset: 0, text: '新正文' } })
+        await secondStream.promise
+        receive({
+          kind: 'terminal',
+          value: { ...oldTurn, requestId: body.requestId, text: '新正文完成' },
+        })
+      })
+
+    const first = chat.send('第一问')
+    await reading.promise
+    const requestId = chat.latest.value!.requestId
+    await chat.stop()
+    const second = chat.send('第二问')
+    lookup.resolve({ turns: [{ ...oldTurn, requestId, text: '迟到的答复' }] })
+    expect(await first).toEqual({ status: 'interrupted' })
+    expect(chat.turns.value[0]).toMatchObject({ status: 'interrupted', text: '' })
+    expect(chat.latest.value).toMatchObject({ question: '第二问', text: '新正文' })
+    expect(chat.generating.value).toBe(true)
+    expect(chat.canStop.value).toBe(true)
+    secondStream.resolve(undefined)
+    expect(await second).toEqual({ status: 'completed' })
+    expect(chat.latest.value?.text).toBe('新正文完成')
+  })
+
   const offlineCodes = ['AGENT_OFFLINE', 'MODEL_UNAVAILABLE']
 
   it.each(offlineCodes)('提交 %s 后保留用户气泡和离线码', async (code) => {
@@ -623,6 +665,44 @@ describe('带引用的提问', () => {
 })
 
 describe('站点聊天会话恢复', () => {
+  it('同一身份连续打开会话，逆序返回时只展示并记住最后选择', async () => {
+    const chat = setup()
+    await chat.bootstrap()
+    const earlier = Promise.withResolvers<Awaited<ReturnType<ChatApi['read']>>>()
+    api.read.mockReturnValueOnce(earlier.promise).mockResolvedValueOnce({
+      turns: [{ ...oldTurn, text: '最后选择' }],
+    })
+    const first = chat.open('11')
+    await chat.open('12')
+    expect(chat.restoring.value).toBe(false)
+    earlier.resolve({ turns: [oldTurn] })
+    await first
+    expect(chat.conversationId.value).toBe('12')
+    expect(chat.latest.value?.text).toBe('最后选择')
+    expect(values.get(ANONYMOUS_CONVERSATION_KEY)).toBe('12')
+  })
+
+  it('无执行号的待确认历史直接标为中断，解锁界面且不轮询', async () => {
+    vi.useFakeTimers()
+    values.set(ANONYMOUS_CONVERSATION_KEY, '12')
+    api.read.mockResolvedValueOnce({
+      turns: [{ ...oldTurn, status: 'pending', executionId: null, text: '' }],
+    })
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.latest.value).toMatchObject({
+      status: 'interrupted',
+      errorMes: '上次回答未完成，请重新发送。',
+    })
+    expect(chat.generating.value).toBe(false)
+    expect(chat.canClearContent.value).toBe(true)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(api.read).toHaveBeenCalledTimes(1)
+    expect(api.resume).not.toHaveBeenCalled()
+    expect(api.execution).not.toHaveBeenCalled()
+    expect(api.submit).not.toHaveBeenCalled()
+  })
+
   it('发送与完整流结束后只存匿名 ID', async () => {
     api.submit.mockImplementation(async (_id, body, receive) => {
       receive({
@@ -853,6 +933,24 @@ describe('站点聊天会话恢复', () => {
 })
 
 describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
+  it('退避加抖动恰好触达首字截止时间时立即结算，不再发送', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const chat = setup()
+    await chat.bootstrap()
+    const response = Promise.withResolvers<undefined>()
+    api.submit.mockReturnValueOnce(response.promise)
+    const sending = chat.send('繁忙')
+    await vi.advanceTimersByTimeAsync(7_750)
+    response.reject(new AgentChatError('繁忙', 429, 'CAPACITY_EXHAUSTED', 2_000))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(chat.generating.value).toBe(false)
+    expect(await sending).toEqual({ status: 'failed' })
+    expect(chat.error.value).toBe('繁忙')
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(api.submit).toHaveBeenCalledTimes(1)
+  })
+
   it('等待 Retry-After 后用原请求号重试', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     vi.spyOn(Math, 'random').mockReturnValue(0)
@@ -1117,6 +1215,43 @@ describe('聊天短时繁忙与取消（ATDD #2 & #3）', () => {
 })
 
 describe('方案 A（10s/20s）首字超时与首字后断流（ATDD #4 & #5）', () => {
+  it('表情占两个 UTF-16 单元，正确偏移可追加，错位时只保留已对齐的正文', async () => {
+    const chat = setup()
+    await chat.bootstrap()
+    api.submit.mockImplementationOnce(async (_id, _body, receive) => {
+      receive({ kind: 'delta', value: { offset: 0, text: '😀' } })
+      receive({ kind: 'delta', value: { offset: 2, text: '好' } })
+      receive({ kind: 'delta', value: { offset: 2, text: '错位' } })
+      receive({ kind: 'terminal', value: oldTurn })
+    })
+    expect(await chat.send('偏移校验')).toEqual({ status: 'interrupted' })
+    expect(chat.latest.value).toMatchObject({
+      text: '😀好',
+      errorMes: ASSISTANT_STREAM_INTERRUPTED_MESSAGE,
+    })
+  })
+
+  it('重复 thinking 只记一次，首字期限仍为本轮起点后 20 秒', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const chat = setup()
+    await chat.bootstrap()
+    const stage = { kind: 'thinking', label: '正在思考问题' } as const
+    api.submit.mockImplementationOnce(async (_id, _body, receive, signal) => {
+      receive({ kind: 'progress', value: stage })
+      await new Promise<void>((_, reject) => {
+        setTimeout(() => receive({ kind: 'progress', value: stage }), 8_000)
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    })
+    const sending = chat.send('重复进度')
+    await vi.advanceTimersByTimeAsync(19_999)
+    expect(chat.progress.value?.stages).toEqual([stage])
+    expect(chat.generating.value).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await sending).toEqual({ status: 'rolled_back', reason: 'timeout' })
+    expect(chat.turns.value).toEqual([])
+  })
+
   it('门禁 1（ATDD #4）：无 thinking/tool 进度且无可见正文，10s 干净超时中止、撤回气泡并提示超时', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
     const chat = setup()

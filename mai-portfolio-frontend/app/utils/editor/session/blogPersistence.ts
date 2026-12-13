@@ -124,6 +124,17 @@ export function createBlogPersistence(
       tagIds: Array.from(metadata.tagIds ?? []),
     }
   }
+  function sameBaseProperties(properties: ReturnType<typeof fields>, current: Blog) {
+    // 标签顺序不影响等价判断，指纹和请求仍保留表单原顺序。
+    return (
+      properties.title === (current.title ?? '') &&
+      properties.summary === current.summary &&
+      properties.slug === (current.slug ?? '') &&
+      properties.allowDownload === current.allowDownload &&
+      JSON.stringify([...properties.tagIds].sort()) ===
+        JSON.stringify(current.tags.map((tag) => tag.id).sort())
+    )
+  }
   function knowledgeOptions(metadata: CanvasMetadata) {
     const options: Pick<
       BlogPropertiesInput,
@@ -223,17 +234,9 @@ export function createBlogPersistence(
           if (await confirmPending(fingerprint)) {
             return
           }
-          if (post.value) {
-            const current = post.value
-            if (
-              !hasKnowledgeOptions &&
-              properties.title === (current.title ?? '') &&
-              properties.summary === current.summary &&
-              properties.slug === (current.slug ?? '') &&
-              properties.allowDownload === current.allowDownload &&
-              JSON.stringify([...properties.tagIds].sort()) ===
-                JSON.stringify(current.tags.map((tag) => tag.id).sort())
-            ) {
+          const current = post.value
+          if (current) {
+            if (!hasKnowledgeOptions && sameBaseProperties(properties, current)) {
               return
             }
             pending = {
