@@ -51,8 +51,12 @@ def verify(java, ai):
         raise ValueError("model routes")
     space = protected(java["SITE_GUIDE_AI_BASE_URL"], "/internal/v1/knowledge/vector-space",
                       java["SITE_GUIDE_AI_TOKEN"])
-    if (not space["ragEnabled"] or space["status"] != "AVAILABLE"
-            or space["activeSpace"]["spaceKey"] != space["configuredSpace"]["spaceKey"]
+    if not space["ragEnabled"] or space["status"] != "AVAILABLE":
+        raise ValueError("vector space")
+    # 用 API 返回的指纹确认当前索引与配置匹配，避免放行无法检索的部署。
+    active_fp = space["activeSpace"]["fingerprint"]
+    configured_fp = space["configuredSpace"]["fingerprint"]
+    if (not isinstance(active_fp, str) or not active_fp or active_fp != configured_fp
             or space["retrievableDocuments"] < 1):
         raise ValueError("vector space")
     origin, token = ai["JAVA_BACKEND_BASE_URL"], ai["AI_SERVER_TOKEN"]
