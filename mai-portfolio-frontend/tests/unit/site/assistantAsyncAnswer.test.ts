@@ -317,6 +317,39 @@ describe('HomeAssistant 异步回答真实 loader、纯文本回退与按钮刷�
     app.unmount()
   })
 
+  it('取消跟随分支：followInitial 为 false 时异步回答挂载完成不调用 scrollTo', async () => {
+    let resolveChunk!: (mod: { [Symbol.toStringTag]: 'Module'; default: Vue.Component }) => void
+    const loadAnswerModule = vi.fn(
+      () =>
+        new Promise<{ [Symbol.toStringTag]: 'Module'; default: Vue.Component }>((resolve) => {
+          resolveChunk = resolve
+        }),
+    )
+
+    const { app, root, vm, logElement } = mountAssistantAnswer({
+      loadAnswerModule,
+      turnText: '用户已上滑查看历史时的回答',
+      followInitial: false,
+    })
+
+    resolveChunk({
+      [Symbol.toStringTag]: 'Module',
+      default: Vue.defineComponent({
+        name: 'LoadedAssistantTurnAnswerNoFollow',
+        props: { text: { type: String, default: '' } },
+        setup(props) {
+          return () => Vue.h('div', { class: 'assistant-rich-loaded' }, props.text)
+        },
+      }),
+    })
+    await flushAsyncMount()
+
+    expect(vm.answerRendererFailed.value).toBe(false)
+    expect(findNodes(root, (node) => node.props.class === 'assistant-rich-loaded')).toHaveLength(1)
+    expect(logElement.scrollTo).not.toHaveBeenCalled()
+    app.unmount()
+  })
+
   it('失败分支：真实 loader reject 驱动模板切入纯文本安全回退，点击「刷新页面恢复」按钮触发页面重载', async () => {
     const loadAnswerModule = vi.fn(() => Promise.reject(new Error('ChunkLoadError')))
     const payload = '纯文本回答 <script>alert(1)</script>'
