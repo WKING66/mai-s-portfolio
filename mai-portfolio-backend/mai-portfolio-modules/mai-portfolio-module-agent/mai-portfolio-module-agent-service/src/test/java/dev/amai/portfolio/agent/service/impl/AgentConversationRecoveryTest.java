@@ -51,6 +51,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.redisson.client.RedisException;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -86,6 +87,27 @@ class AgentConversationRecoveryTest {
         when(transactionTemplate.execute(any())).thenAnswer(invocation ->
                 invocation.<TransactionCallback<Object>>getArgument(0)
                         .doInTransaction(new SimpleTransactionStatus()));
+    }
+
+    @Test
+    void failedAdmissionCommitReturnsUnconfirmedWithoutSubmittingToAi() {
+        givenOwnedConversation(1L, "account:7");
+        when(agentTurnMapper.insertPending(any())).thenReturn(1);
+        when(redisRateLimiter.acquireSlidingWindow(
+                eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong()))
+                .thenReturn(RedisRateLimiter.SlidingWindowResult.ALLOWED);
+        doAnswer(invocation -> {
+            invocation.<TransactionCallback<Object>>getArgument(0)
+                    .doInTransaction(new SimpleTransactionStatus());
+            throw new TransactionSystemException("Commit connection lost");
+        }).when(transactionTemplate).execute(any());
+
+        ApiException failure = assertThrows(ApiException.class, () -> agentConversationService.submit(
+                1L, "account:7", false, new SubmitRequest("request", "问题", null, null)));
+
+        assertEquals(ApiErrorCode.AGENT_UNAVAILABLE, failure.code());
+        verify(agentTurnMapper).insertPending(any());
+        verify(agentAiClient, never()).submit(any(), any());
     }
 
     @Test

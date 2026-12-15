@@ -40,7 +40,8 @@ class QuotaStartup implements ApplicationRunner {
         try {
             if (production) {
                 jdbc.queryForObject("SELECT version FROM flyway_schema_history "
-                        + "WHERE success AND version::text ~ '^[0-9]+$' AND version::int >= 16 LIMIT 1", String.class);
+                        + "WHERE success AND (CASE WHEN version ~ '^[0-9]+$' THEN version::int END) >= 16 LIMIT 1",
+                        String.class);
                 if (!redis.getRedisNodes(RedisNodes.SINGLE).pingAll(500, TimeUnit.MILLISECONDS)) {
                     throw new IllegalStateException("REDIS_STARTUP_UNAVAILABLE");
                 }

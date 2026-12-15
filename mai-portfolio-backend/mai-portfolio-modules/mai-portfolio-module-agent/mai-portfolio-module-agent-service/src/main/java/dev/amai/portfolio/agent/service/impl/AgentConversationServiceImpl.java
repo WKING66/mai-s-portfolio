@@ -59,7 +59,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClientException;
 
@@ -247,7 +247,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         try {
             return transactionTemplate.execute(transaction ->
                     storeSubmission(conversation, owner, anonymous, input, quote, settings, ownsSubmission));
-        } catch (DataAccessException | CannotCreateTransactionException error) {
+        } catch (DataAccessException | TransactionException error) {
             // 事务未确认时保留原请求号供调用方查回，避免新号重复受理。
             throw pendingSubmission();
         }
@@ -718,11 +718,8 @@ public class AgentConversationServiceImpl implements AgentConversationService {
     }
 
     private static String publicFailureCode(String code) {
-        // 保留允许对外展示的中断错误；其他供应商错误仍用站点统一失败码。
-        if ("MODEL_STREAM_INTERRUPTED".equals(code) || MODEL_UNAVAILABLE.equals(code)) {
-            return code;
-        }
-        return EXECUTION_FAILED;
+        // V24 只允许网站失败码。流中断的具体语义保存在提示文案中。
+        return MODEL_UNAVAILABLE.equals(code) ? MODEL_UNAVAILABLE : EXECUTION_FAILED;
     }
 
     private AgentExecutionSnapshot saveTerminal(AgentTurn turn, AgentExecutionSnapshot snapshot,
@@ -732,7 +729,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             int usageStatus = snapshot.usageStatus() == null || snapshot.usageStatus() == 0
                     ? 3 : snapshot.usageStatus();
             boolean textExpired = EXECUTION_TEXT_EXPIRED.equals(errorCode);
-            String errorMes = terminalMessage(errorCode);
+            String errorMes = terminalMessage(errorCode, snapshot.error());
             List<String> sources = textExpired ? List.of() : snapshot.sources();
             if (agentTurnMapper.saveTerminal(
                     turn.getRequestId(), Long.valueOf(snapshot.executionId()), snapshot.text(), sources, terminal,
@@ -743,15 +740,17 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         });
     }
 
-    private static String terminalMessage(String code) {
+    private static String terminalMessage(String code, AgentExecutionSnapshot.ExecutionError upstreamError) {
         if (code == null) {
             return null;
         }
-        return switch (code) {
-            case EXECUTION_TEXT_EXPIRED -> "原回答已无法恢复。";
-            case "MODEL_STREAM_INTERRUPTED" -> "模型输出已中断。";
-            default -> UNAVAILABLE;
-        };
+        if (EXECUTION_TEXT_EXPIRED.equals(code)) {
+            return "原回答已无法恢复。";
+        }
+        if (upstreamError != null && "MODEL_STREAM_INTERRUPTED".equals(upstreamError.code())) {
+            return "模型输出已中断。";
+        }
+        return UNAVAILABLE;
     }
 
     private AgentExecutionSnapshot persisted(AgentTurn turn) {
