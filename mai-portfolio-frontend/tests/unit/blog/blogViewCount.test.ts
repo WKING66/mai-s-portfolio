@@ -18,15 +18,13 @@ function readComponent(path: string) {
 
 const page = readComponent('pages/blog/[slug].vue')
 const pageScript = transpileModule(
-  page.scriptSetup!.content
-    .replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, '')
+  page
+    .scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, '')
     .replaceAll('import.meta.client', 'isClient'),
   { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
 ).outputText
 
-async function openArticle(
-  { slug = 'a', isClient = true, initialError = false } = {},
-) {
+async function openArticle({ slug = 'a', isClient = true, initialError = false } = {}) {
   const route = reactive({ params: { slug } })
   const article = (slug: string) => ({ data: { slug, viewCount: 0 } })
   const data = shallowRef(article(slug))
@@ -54,6 +52,7 @@ async function openArticle(
       cancelAnimationFrame: vi.fn(),
       computeReadingProgress: vi.fn(() => 0),
       estimateReadingMinutes: vi.fn(() => 1),
+      shouldUseJsReadingProgress: vi.fn(() => false),
       useRoute: () => route,
       usePublicBlogArticle: async () => ({ data, error, refresh }),
       useSiteProfile: async () => ({ data: shallowRef(null), error: ref(null), refresh: vi.fn() }),
@@ -75,17 +74,20 @@ async function openArticle(
 
 describe('博客浏览量', () => {
   it('以同源 POST 请求一次，返回计数或空值', async () => {
-    const fetch = vi.fn()
+    const fetch = vi
+      .fn()
       .mockResolvedValueOnce({ code: 'OK', data: 4 })
       .mockResolvedValueOnce({ code: 'OK', data: null })
     vi.stubGlobal('$fetch', fetch)
 
     await expect(reportBlogView('文章/示例')).resolves.toBe(4)
     await expect(reportBlogView('文章/示例')).resolves.toBeNull()
-    expect(fetch.mock.calls).toEqual(Array.from({ length: 2 }, () => [
-      '/api/v1/blogs/by-slug/%E6%96%87%E7%AB%A0%2F%E7%A4%BA%E4%BE%8B/views',
-      { method: 'POST', credentials: 'same-origin', retry: 0, timeout: DEFAULT_API_TIMEOUT_MS },
-    ]))
+    expect(fetch.mock.calls).toEqual(
+      Array.from({ length: 2 }, () => [
+        '/api/v1/blogs/by-slug/%E6%96%87%E7%AB%A0%2F%E7%A4%BA%E4%BE%8B/views',
+        { method: 'POST', credentials: 'same-origin', retry: 0, timeout: DEFAULT_API_TIMEOUT_MS },
+      ]),
+    )
   })
 
   it('仅在客户端对已经成功读取的当前文章上报，续签不重复上报', async () => {
@@ -106,9 +108,12 @@ describe('博客浏览量', () => {
   it('切换文章时等待匹配的正文，忽略旧请求并允许回访重新上报', async () => {
     const { route, refresh, data, report, state } = await openArticle({ initialError: true })
     let resolveOld: (count: number) => void = () => {}
-    report.mockImplementationOnce(() => new Promise((resolve) => {
-      resolveOld = resolve
-    }))
+    report.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOld = resolve
+        }),
+    )
     await refresh()
     expect(report.mock.calls).toEqual([['a']])
 
@@ -149,21 +154,26 @@ describe('博客浏览量', () => {
     expect(errors).toEqual([])
     const Vue = await import('vue')
     const render = new Function('Vue', code)(Vue)
-    const html = (viewCount?: number | null) => renderToString(createSSRApp({
-      setup: () => ({
-        titleId: 'blog',
-        title: '文章',
-        authorName: null,
-        authorInitial: '',
-        readingMinutes: null,
-        viewCount,
-        shareable: false,
-        summary: null,
-        publishedAt: null,
-        updatedAt: null,
-      }),
-      render,
-    }).component('UButton', { render: () => null }).component('NuxtLink', { render: () => null }))
+    const html = (viewCount?: number | null) =>
+      renderToString(
+        createSSRApp({
+          setup: () => ({
+            titleId: 'blog',
+            title: '文章',
+            authorName: null,
+            authorInitial: '',
+            readingMinutes: null,
+            viewCount,
+            shareable: false,
+            summary: null,
+            publishedAt: null,
+            updatedAt: null,
+          }),
+          render,
+        })
+          .component('UButton', { render: () => null })
+          .component('NuxtLink', { render: () => null }),
+      )
     await expect(html(0)).resolves.toContain('0 次浏览')
     await expect(html(null)).resolves.not.toContain('次浏览')
     await expect(html()).resolves.not.toContain('article-intro-footer')

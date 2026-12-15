@@ -85,7 +85,9 @@ let layoutObserver: ResizeObserver | undefined,
   updateFrameId = 0,
   navigationRevision = 0,
   isNavigationPinned = false,
+  isSmoothScrolling = false,
   isDisposed = false
+let smoothScrollTimerId: ReturnType<typeof setTimeout> | undefined
 let arePositionsDirty = true,
   isTopologyDirty = true,
   geometryRevision = 0,
@@ -106,18 +108,43 @@ function scrollOffset() {
 function viewportTop() {
   return props.scrollRoot?.getBoundingClientRect().top ?? 0
 }
+function clearSmoothScrollLock() {
+  isSmoothScrolling = false
+  clearTimeout(smoothScrollTimerId)
+  smoothScrollTimerId = undefined
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('scrollend', finishSmoothScroll)
+  }
+}
+function finishSmoothScroll() {
+  if (!isSmoothScrolling) {
+    return
+  }
+  clearSmoothScrollLock()
+  if (isNavigationPinned && arePositionsDirty) {
+    schedule()
+  }
+}
 function scrollToHeading(element: HTMLElement) {
   if (props.scrollRoot) {
+    clearSmoothScrollLock()
     const margin = parseFloat(getComputedStyle(element).scrollMarginTop) || 0
     props.scrollRoot.scrollTo({
       top: scrollOffset() + element.getBoundingClientRect().top - viewportTop() - margin,
       behavior: 'instant',
     })
-  } else {
-    // 公开阅读页点击目录采用平滑定位，减少动态效果偏好下保持 instant。
-    const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
-    element.scrollIntoView({ block: 'start', inline: 'nearest', behavior })
+    return
   }
+  // 公开阅读页点击目录采用平滑定位，减少动态效果偏好下保持 instant；
+  // 平滑滚动期间暂缓 instant 尺寸校正，待滚动结束后再按需补正。
+  const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+  clearSmoothScrollLock()
+  if (behavior === 'smooth') {
+    isSmoothScrolling = true
+    window.addEventListener('scrollend', finishSmoothScroll, { once: true })
+    smoothScrollTimerId = setTimeout(finishSmoothScroll, 800)
+  }
+  element.scrollIntoView({ block: 'start', inline: 'nearest', behavior })
 }
 function clearFlash() {
   headingAnimation?.cancel()
@@ -185,17 +212,50 @@ function click(id: string) {
     void router.push({ hash })
   }
 }
-function resolveActiveHeadingId(boundaryIndex: number) {
+function isScrollAtBottom() {
   const scrollContainer = props.scrollRoot ?? document.scrollingElement
-  const hasOverflow =
-    Boolean(scrollContainer) && scrollContainer!.scrollHeight > scrollContainer!.clientHeight
-  const reachedBottom =
-    hasOverflow &&
-    scrollOffset() + scrollContainer!.clientHeight >= scrollContainer!.scrollHeight - 2
-  if (reachedBottom && headingPositions.length > 0) {
+  const offset = scrollOffset()
+  if (!scrollContainer || offset <= 0) {
+    return false
+  }
+  const { scrollHeight, clientHeight } = scrollContainer
+  return scrollHeight > clientHeight && offset + clientHeight >= scrollHeight - 2
+}
+function resolveActiveHeadingId(boundaryIndex: number) {
+  // 仅发生正向滚动后才应用触底容差，避免仅溢出 1–2px 的短文在顶部（scrollTop === 0）即误亮末章。
+  if (headingPositions.length > 0 && isScrollAtBottom()) {
     return headingPositions.at(-1)!.id
   }
   return headingPositions[Math.max(0, boundaryIndex - 1)]?.id || ''
+}
+function computePinnedHeadingTop(element: HTMLElement, scrollRoot: Element) {
+  const margin = parseFloat(getComputedStyle(element).scrollMarginTop) || 0
+  const target = scrollOffset() + element.getBoundingClientRect().top - viewportTop() - margin
+  return Math.max(0, Math.min(target, scrollRoot.scrollHeight - scrollRoot.clientHeight))
+}
+function activePinnedElement() {
+  const element = heading(activeHeadingId.value)
+  if (!element || element.closest('[data-reading-folded="true"]')) {
+    return null
+  }
+  return element
+}
+function applyPinnedScroll(element: HTMLElement, scrollRoot: Element) {
+  const top = computePinnedHeadingTop(element, scrollRoot)
+  if (Math.abs(top - scrollOffset()) > 1) {
+    ;(props.scrollRoot ?? window).scrollTo({ top, behavior: 'instant' })
+  }
+}
+function stabilizePinnedHeading() {
+  if (isSmoothScrolling || !arePositionsDirty) {
+    return
+  }
+  arePositionsDirty = false
+  const element = activePinnedElement()
+  const scrollRoot = props.scrollRoot ?? document.scrollingElement
+  if (element && scrollRoot) {
+    applyPinnedScroll(element, scrollRoot)
+  }
 }
 // 3. 每帧至多更新一次高亮；几何缓存失效时只测量二分查找所需标题。
 function update() {
@@ -204,26 +264,9 @@ function update() {
     return
   }
   if (isNavigationPinned) {
-    // 跳过的正文首次参与布局可能改变文档高度。只在尺寸失效时稳定明确点击的锚点，
+    // 跳过的正文首次参与布局可能改变文档高度。只在尺寸失效且平滑定位结束后稳定明确点击的锚点，
     // 不在每次 scroll 上调整位置；任何手动阅读操作立即解除锁定。
-    if (arePositionsDirty) {
-      arePositionsDirty = false
-      const element = heading(activeHeadingId.value),
-        scrollRoot = props.scrollRoot ?? document.scrollingElement
-      if (element && scrollRoot && !element.closest('[data-reading-folded="true"]')) {
-        const margin = parseFloat(getComputedStyle(element).scrollMarginTop) || 0
-        const top = Math.max(
-          0,
-          Math.min(
-            scrollOffset() + element.getBoundingClientRect().top - viewportTop() - margin,
-            scrollRoot.scrollHeight - scrollRoot.clientHeight,
-          ),
-        )
-        if (Math.abs(top - scrollOffset()) > 1) {
-          ;(props.scrollRoot ?? window).scrollTo({ top, behavior: 'instant' })
-        }
-      }
-    }
+    stabilizePinnedHeading()
     return
   }
   if (arePositionsDirty) {
@@ -282,6 +325,7 @@ function manual() {
   }
   navigationRevision++
   isNavigationPinned = false
+  clearSmoothScrollLock()
   schedule()
 }
 // 4. 内容或挂载根变化才更新观察目标，渐进准备期间不查询隐藏正文。
@@ -343,6 +387,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   isDisposed = true
   navigationRevision++
+  clearSmoothScrollLock()
   clearFlash()
   layoutObserver?.disconnect()
   cancelAnimationFrame(updateFrameId)

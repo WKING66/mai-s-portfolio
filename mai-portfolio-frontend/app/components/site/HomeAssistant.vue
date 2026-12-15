@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent } from 'vue'
+import { defineAsyncComponent, shallowRef } from 'vue'
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
 import AssistantTurnQuestion from './AssistantTurnQuestion.vue'
 import { isOfflineFallbackCode } from '../../api/agentChat'
@@ -47,8 +47,38 @@ const props = withDefaults(
 )
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
 const nuxtApp = useNuxtApp()
-// 异步加载回答 Markdown 渲染器，未打开抽屉或无回答时不把 Marked/DOMPurify/htmlparser2 拉入全站首屏。
-const AssistantTurnAnswer = defineAsyncComponent(() => import('./AssistantTurnAnswer.vue'))
+// 异步加载回答 Markdown 渲染器，未打开抽屉或无回答时不把 Marked/DOMPurify/htmlparser2 拉入全站首屏；
+// 分包失效或瞬时网络失败时降级为纯文本可读回退并提供一键重试。
+const answerRendererFailed = ref(false)
+const answerRendererRetryCount = ref(0)
+function createAnswerRenderer() {
+  return defineAsyncComponent({
+    loader: async () => {
+      const module = await import('./AssistantTurnAnswer.vue')
+      answerRendererFailed.value = false
+      return module
+    },
+    onError(_error, _retry, fail) {
+      answerRendererFailed.value = true
+      fail()
+    },
+  })
+}
+const AssistantTurnAnswer = shallowRef(createAnswerRenderer())
+function retryAnswerRenderer() {
+  answerRendererFailed.value = false
+  answerRendererRetryCount.value++
+  AssistantTurnAnswer.value = createAnswerRenderer()
+}
+function onAnswerMounted() {
+  if (drawerOpen.value && follow.value) {
+    void nextTick(() => {
+      if (drawerOpen.value && follow.value) {
+        jumpToLatest()
+      }
+    })
+  }
+}
 
 function collectCachedPublicBlogTitles(): Record<string, string> {
   const titles = createCitationTitleMap()
@@ -673,8 +703,10 @@ onBeforeUnmount(() => {
                 :finished-stages="finishedProgress.get(turn)"
                 :status="turn.status"
               />
-              <AssistantTurnAnswer
-                v-if="drawerOpen"
+              <component
+                :is="AssistantTurnAnswer"
+                v-if="drawerOpen && !answerRendererFailed"
+                :key="answerRendererRetryCount"
                 :text="turn.text"
                 :sources="turn.sources ?? []"
                 :titles="citationTitles"
@@ -686,8 +718,18 @@ onBeforeUnmount(() => {
                     hasVisibleBody(turn.text),
                   )
                 "
+                @vue:mounted="onAnswerMounted"
                 @navigate="close"
               />
+              <div v-else-if="drawerOpen && answerRendererFailed" class="assistant-answer-fallback">
+                <p v-if="hasVisibleBody(turn.text)" class="assistant-answer-plain">
+                  {{ turn.text }}
+                </p>
+                <div class="assistant-answer-fallback-bar" role="status">
+                  <span>回答渲染组件加载失败，已按纯文本展示。</span>
+                  <button type="button" @click="retryAnswerRenderer">重试加载</button>
+                </div>
+              </div>
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
                 {{
                   turn.errorMes ||
@@ -1194,6 +1236,36 @@ onBeforeUnmount(() => {
   .assistant-log {
     padding: 20px;
   }
+}
+.assistant-answer-fallback {
+  display: grid;
+  gap: 10px;
+}
+.assistant-answer-plain {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+}
+.assistant-answer-fallback-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--site-muted);
+}
+.assistant-answer-fallback-bar button {
+  padding: 3px 10px;
+  border: 1px solid var(--site-line);
+  border-radius: 999px;
+  color: var(--site-accent);
+  font-weight: 600;
+}
+.assistant-answer-fallback-bar button:hover,
+.assistant-answer-fallback-bar button:focus-visible {
+  border-color: var(--site-accent);
+  background: var(--site-bg-accented);
 }
 @media (prefers-reduced-motion: reduce) {
   *,

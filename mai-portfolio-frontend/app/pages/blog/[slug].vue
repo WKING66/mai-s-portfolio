@@ -9,7 +9,11 @@ import {
 import { useSiteProfile } from '../../api/profile'
 import { useAssetUrlRefresh } from '../../composables/useAssetUrlRefresh'
 import BlogArticle from '../../components/blog/BlogArticle.vue'
-import { computeReadingProgress, estimateReadingMinutes } from '../../utils/blog/readingProgress'
+import {
+  computeReadingProgress,
+  estimateReadingMinutes,
+  shouldUseJsReadingProgress,
+} from '../../utils/blog/readingProgress'
 import {
   createBlogArticleStructuredData,
   extractPlainTextExcerpt,
@@ -95,15 +99,17 @@ const isPublishedArticle = computed(
 const readingMinutes = computed(() =>
   blogPost.value?.content ? estimateReadingMinutes(blogPost.value.content) : null,
 )
-// 顶部 2px 阅读进度条状态；支持原生 scroll-timeline 时由 CSS 驱动，其余环境与减少动态效果下由滚动监听兜底。
+// 顶部 2px 阅读进度条状态；支持原生 scroll-timeline 且非减少动态效果时交由 CSS 驱动，仅在需要兜底时挂载 JS 监听。
 const readingMain = useTemplateRef<HTMLElement>('readingMain')
 const readingProgress = ref(0)
-const readingProgressStyle = computed(() => ({
-  transform: `scaleX(${readingProgress.value})`,
-}))
+const useJsReadingProgress = ref(false)
+const readingProgressStyle = computed(() =>
+  useJsReadingProgress.value ? { transform: `scaleX(${readingProgress.value})` } : undefined,
+)
 if (import.meta.client) {
   let progressFrameId = 0
   let progressResizeObserver: ResizeObserver | undefined
+  let motionQuery: MediaQueryList | undefined
   const syncReadingProgress = () => {
     progressFrameId = 0
     if (!blogPost.value || blogError.value) {
@@ -118,11 +124,24 @@ if (import.meta.client) {
     )
   }
   const scheduleReadingProgress = () => {
-    if (!progressFrameId) {
+    if (useJsReadingProgress.value && !progressFrameId) {
       progressFrameId = requestAnimationFrame(syncReadingProgress)
     }
   }
-  onMounted(() => {
+  const stopJsProgressTracking = () => {
+    useJsReadingProgress.value = false
+    cancelAnimationFrame(progressFrameId)
+    progressFrameId = 0
+    progressResizeObserver?.disconnect()
+    progressResizeObserver = undefined
+    window.removeEventListener('scroll', scheduleReadingProgress)
+    window.removeEventListener('resize', scheduleReadingProgress)
+  }
+  const startJsProgressTracking = () => {
+    if (useJsReadingProgress.value) {
+      return
+    }
+    useJsReadingProgress.value = true
     window.addEventListener('scroll', scheduleReadingProgress, { passive: true })
     window.addEventListener('resize', scheduleReadingProgress, { passive: true })
     if (typeof ResizeObserver !== 'undefined' && readingMain.value) {
@@ -130,20 +149,39 @@ if (import.meta.client) {
       progressResizeObserver.observe(readingMain.value)
     }
     scheduleReadingProgress()
+  }
+  const syncProgressMode = () => {
+    const supportsTimeline =
+      typeof CSS !== 'undefined' &&
+      typeof CSS.supports === 'function' &&
+      CSS.supports('animation-timeline', 'scroll()')
+    const reducedMotion = Boolean(motionQuery?.matches)
+    if (shouldUseJsReadingProgress(supportsTimeline, reducedMotion)) {
+      startJsProgressTracking()
+    } else {
+      stopJsProgressTracking()
+    }
+  }
+  onMounted(() => {
+    if (typeof window.matchMedia === 'function') {
+      motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+      motionQuery.addEventListener('change', syncProgressMode)
+    }
+    syncProgressMode()
   })
   watch(
     [articleSlug, () => blogPost.value?.contentId],
     () => {
       readingProgress.value = 0
-      nextTick(scheduleReadingProgress)
+      if (useJsReadingProgress.value) {
+        nextTick(scheduleReadingProgress)
+      }
     },
     { flush: 'post' },
   )
   onBeforeUnmount(() => {
-    cancelAnimationFrame(progressFrameId)
-    progressResizeObserver?.disconnect()
-    window.removeEventListener('scroll', scheduleReadingProgress)
-    window.removeEventListener('resize', scheduleReadingProgress)
+    motionQuery?.removeEventListener('change', syncProgressMode)
+    stopJsProgressTracking()
   })
 }
 const { siteOrigin } = usePortfolioSeo({

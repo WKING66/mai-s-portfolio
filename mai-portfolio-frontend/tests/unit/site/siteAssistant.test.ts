@@ -1786,6 +1786,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
       {
         computed,
         ref,
+        shallowRef: (value: unknown) => ({ value }),
         watch,
         nextTick,
         defineAsyncComponent: vi.fn(),

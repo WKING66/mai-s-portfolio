@@ -1,4 +1,15 @@
 /**
+ * 判断当前浏览器是否需要启用 JS 阅读进度兜底监听。
+ * 支持原生 CSS animation-timeline: scroll() 且未开启减少动态效果时交由合成器驱动，避免多余主线程工作。
+ */
+export function shouldUseJsReadingProgress(
+  supportsScrollTimeline: boolean,
+  prefersReducedMotion: boolean,
+): boolean {
+  return prefersReducedMotion || !supportsScrollTimeline
+}
+
+/**
  * 计算文章页顶部阅读进度条的归一化比例（0 至 1）。
  * 当文档高度未超出视口时返回 0，避免除以 0 或短文初始即满格。
  */
