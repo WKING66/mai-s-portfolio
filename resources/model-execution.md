@@ -39,7 +39,7 @@ flowchart TD
 
 首个供应商块有 5 秒候选预算。接收首块后，供应商实际块（包括仅思考的块）刷新 30 秒续块窗口，SSE 心跳不参与。取得运行槽并提交运行状态后开启 180 秒单调总期限，覆盖工具往返、派发等待与后续模型。到期结束当前供应商流，先关闭上游、刷存已接收尾段与用量，再保存唯一失败终态。Java SSE 读等待为 45 秒，控制请求的 8 秒预算独立。
 
-超时在两端均保留 `MODEL_STREAM_INTERRUPTED`。有已提交的正文时，Python 保存 `STREAM_INTERRUPTED`（4）。零正文兼容原表约束，执行列记录 `UNSPECIFIED`（0），仍在途的模型尝试记录 4。Java 保存 Python 已确认的正文、来源与用量，并按同一错误码重放终态。客户端断开只关闭订阅，主动停止使用独立接口。
+Python 在超时时返回 `MODEL_STREAM_INTERRUPTED`。有已提交的正文时，Python 保存 `STREAM_INTERRUPTED`（4）。零正文兼容原表约束，执行列记录 `UNSPECIFIED`（0），仍在途的模型尝试记录 4。Java 保存 Python 已确认的正文、来源与用量，按 V24 约束写入网站失败码 `EXECUTION_FAILED`，并在实时 SSE 与终态重放中显示“模型输出已中断。”。客户端断开只关闭订阅，主动停止使用独立接口。
 
 `ConfiguredChat.stream` 过滤引用，`record_usage` 累计实际报告的输入输出 token，缺报标记未知，缓存观测只统计报告过的拍次。`Executions.flush_body` 提交片段，`finish_owned` 在仍持有执行权时保存终态、用量和诊断。正常但空正文按失败处理。`events` 从数据库快照向订阅者发送变化。[AgentConversationServiceImpl.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-agent/mai-portfolio-module-agent-service/src/main/java/dev/amai/portfolio/agent/service/impl/AgentConversationServiceImpl.java) 的 `reconcile` 和 `saveTerminal` 将正文、来源、状态、错误及用量写到 `agent_turn` 后才回传终态。用量缺失不能当成消耗为零，也不改变按轮计数的配额。
 

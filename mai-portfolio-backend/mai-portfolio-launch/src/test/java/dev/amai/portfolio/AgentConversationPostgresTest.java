@@ -356,6 +356,63 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
                 .andExpect(jsonPath("$.data.turns[0].sources[0]").value("used-source"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"部分回答", ""})
+    void streamInterruptedPersistsAndReplaysFailureWithoutBlockingNextTurn(String answer) throws Exception {
+        Conversation conversation = createConversation();
+        String requestId = UUID.randomUUID().toString();
+        String executionId = conversation.id();
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted(executionId, "accepted"));
+        assertAccepted(conversation, requestId);
+
+        AgentExecutionSnapshot upstream = new AgentExecutionSnapshot(
+                requestId, executionId, "failed", answer, List.of(),
+                new AgentExecutionSnapshot.ExecutionError("MODEL_STREAM_INTERRUPTED", "模型输出已中断。", requestId),
+                13L, answer.isEmpty() ? 0L : 5L, 2, null, null);
+        String payload = jsonMapper.writeValueAsString(upstream);
+        when(agentAiClient.snapshot(payload)).thenReturn(upstream);
+        doAnswer(invocation -> {
+            BiConsumer<String, String> receive = invocation.getArgument(1);
+            receive.accept("terminal", payload);
+            return null;
+        }).when(agentAiClient).events(eq(executionId), any(), any());
+
+        String streamed = executionEvents(conversation, executionId);
+        assertThat(streamed).contains("event: terminal", "\"code\":\"EXECUTION_FAILED\"", "模型输出已中断。");
+        assertThat(jdbc.queryForMap("""
+                SELECT status, answer, error_code, error_mes, input_tokens, output_tokens, usage_status
+                FROM agent_turn WHERE request_id = ?
+                """, requestId)).containsEntry("status", 4)
+                .containsEntry("answer", answer)
+                .containsEntry("error_code", "EXECUTION_FAILED")
+                .containsEntry("error_mes", "模型输出已中断。")
+                .containsEntry("input_tokens", upstream.inputTokens())
+                .containsEntry("output_tokens", upstream.outputTokens())
+                .containsEntry("usage_status", 2);
+
+        String replayed = executionEvents(conversation, executionId);
+        assertThat(replayed).contains("event: snapshot", "event: terminal");
+        assertThat(replayed.substring(replayed.indexOf("event: terminal")))
+                .isEqualTo(streamed.substring(streamed.indexOf("event: terminal")));
+        // 受理与首次续订各连接一次 Python，已落库的终态重放直接从 PostgreSQL 返回。
+        verify(agentAiClient, times(2)).events(eq(executionId), any(), any());
+
+        String nextId = Long.toString(Long.parseLong(executionId) + 1_000_000);
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted(nextId, "accepted"));
+        String nextRequest = UUID.randomUUID().toString();
+        assertAccepted(conversation, nextRequest);
+        assertThat(jdbc.queryForObject("SELECT execution_id FROM agent_turn WHERE request_id = ?",
+                Long.class, nextRequest)).isEqualTo(Long.parseLong(nextId));
+    }
+
+    private String executionEvents(Conversation conversation, String executionId) throws Exception {
+        MvcResult started = mvc.perform(get(API_PATH + "/executions/{id}/events", executionId)
+                        .cookie(conversation.cookie()))
+                .andExpect(request().asyncStarted()).andReturn();
+        return mvc.perform(asyncDispatch(started)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+    }
+
     @Test
     void boundCancelCanBeRetriedWhenUpstreamStopIsUnconfirmed() throws Exception {
         Conversation conversation = createConversation();

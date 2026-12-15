@@ -4,17 +4,24 @@ import java.net.URI;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.core.env.Environment;
 import org.springframework.util.StringUtils;
 
 /** 在创建 Bean 前检查最终部署配置，拒绝把未明确选择的环境启动为开发服务。 */
 final class ProductionStartup {
+    private static final String DRUID_PREFIX = "spring.datasource.druid.";
+    private static final String ALLOWED_ORIGINS = "portfolio.security.allowed-origins";
+    private static final String CONNECTION_PROPERTIES = DRUID_PREFIX + "connection-properties";
+    private static final Pattern JDBC_OPTIONS = Pattern.compile("(?:^|;)\\s*options\\s*=\\s*([^;]*)");
+
     private static final List<String> REQUIRED = List.of(
             "spring.datasource.druid.username", "spring.datasource.druid.password",
             "spring.data.redis.password", "portfolio.redis.key-prefix",
             "portfolio.media.oss.bucket-name", "portfolio.media.oss.access-key-id",
             "portfolio.media.oss.access-key-secret", "portfolio.security.rsa-private-key",
-            "portfolio.security.allowed-origins", "site-guide.ai-server-token");
+            "site-guide.ai-server-token");
 
     private ProductionStartup() {
     }
@@ -39,6 +46,7 @@ final class ProductionStartup {
         validateDatabase(environment);
         validateUrl(environment, "portfolio.media.oss.endpoint", true);
         validateUrl(environment, "site-guide.ai-base-url", false);
+        validateAllowedOrigins(environment);
         if (required(environment, "site-guide.ai-server-token").length() < 32) {
             throw invalid("site-guide.ai-server-token");
         }
@@ -65,7 +73,7 @@ final class ProductionStartup {
     }
 
     private static void validatePool(Environment environment) {
-        String prefix = "spring.datasource.druid.";
+        String prefix = DRUID_PREFIX;
         int max = positiveProperty(environment, prefix + "max-active", 32);
         numericProperty(environment, prefix + "initial-size", 0, max);
         numericProperty(environment, prefix + "min-idle", 0, max);
@@ -75,6 +83,32 @@ final class ProductionStartup {
         positiveProperty(environment, prefix + "transaction-query-timeout", 10);
         numericProperty(environment, prefix + "connect-timeout", 1000, 10000);
         numericProperty(environment, prefix + "socket-timeout", 1000, 15000);
+        validateSqlTimeouts(environment);
+    }
+
+    private static void validateSqlTimeouts(Environment environment) {
+        String lockKey = "JAVA_DB_LOCK_TIMEOUT_MS";
+        String statementKey = "JAVA_DB_STATEMENT_TIMEOUT_MS";
+        int lockTimeout = numericValue(environment.getProperty(lockKey, "750"), lockKey, 1, 5000);
+        int statementTimeout = numericValue(environment.getProperty(statementKey, "3000"), statementKey, 1, 10000);
+
+        // 核对实际传给 pgJDBC 的选项，避免独立覆盖连接属性时把已校验的短预算清零。
+        Matcher entries = JDBC_OPTIONS.matcher(required(environment, CONNECTION_PROPERTIES));
+        if (!entries.find()) {
+            throw invalid(CONNECTION_PROPERTIES);
+        }
+        String options = entries.group(1);
+        if (entries.find() || !hasTimeout(options, "lock_timeout", lockTimeout)
+                || !hasTimeout(options, "statement_timeout", statementTimeout)) {
+            throw invalid(CONNECTION_PROPERTIES);
+        }
+    }
+
+    private static boolean hasTimeout(String options, String setting, int expectedMillis) {
+        Pattern assignment = Pattern.compile("(?<!\\S)(?:-c\\s*|--)" + setting + "=(\\S+)",
+                Pattern.CASE_INSENSITIVE);
+        Matcher matches = assignment.matcher(options);
+        return matches.find() && (expectedMillis + "ms").equals(matches.group(1)) && !matches.find();
     }
 
     private static int positiveProperty(Environment environment, String key, int maximum) {
@@ -82,8 +116,12 @@ final class ProductionStartup {
     }
 
     private static int numericProperty(Environment environment, String key, int minimum, int maximum) {
+        return numericValue(required(environment, key), key, minimum, maximum);
+    }
+
+    private static int numericValue(String raw, String key, int minimum, int maximum) {
         try {
-            int value = Integer.parseInt(required(environment, key));
+            int value = Integer.parseInt(raw);
             if (value >= minimum && value <= maximum) {
                 return value;
             }
@@ -93,17 +131,38 @@ final class ProductionStartup {
         throw invalid(key);
     }
 
-    private static void validateUrl(Environment environment, String key, boolean httpsOnly) {
-        try {
-            URI uri = URI.create(required(environment, key));
-            if (acceptedScheme(uri.getScheme(), httpsOnly) && uri.getHost() != null && uri.getUserInfo() == null
-                    && uri.getQuery() == null && uri.getFragment() == null) {
-                return;
+    private static void validateAllowedOrigins(Environment environment) {
+        // Origin 只表示 HTTPS 的协议、主机与可选端口，路径或尾斜杠会使精确来源匹配失效。
+        for (String entry : required(environment, ALLOWED_ORIGINS).split(",", -1)) {
+            URI origin = parseUri(entry.strip(), ALLOWED_ORIGINS);
+            if (!isNetworkUri(origin, true) || !origin.getRawPath().isEmpty() || !hasOriginPort(origin)) {
+                throw invalid(ALLOWED_ORIGINS);
             }
-        } catch (IllegalArgumentException error) {
-            // 不附上原异常，URI 中可能误填凭据。
         }
-        throw invalid(key);
+    }
+
+    private static boolean hasOriginPort(URI origin) {
+        return !origin.getRawAuthority().endsWith(":") && origin.getPort() <= 65535;
+    }
+
+    private static void validateUrl(Environment environment, String key, boolean httpsOnly) {
+        if (!isNetworkUri(parseUri(required(environment, key), key), httpsOnly)) {
+            throw invalid(key);
+        }
+    }
+
+    private static boolean isNetworkUri(URI uri, boolean httpsOnly) {
+        return acceptedScheme(uri.getScheme(), httpsOnly) && uri.getHost() != null && uri.getUserInfo() == null
+                && uri.getQuery() == null && uri.getFragment() == null;
+    }
+
+    private static URI parseUri(String raw, String key) {
+        try {
+            return URI.create(raw);
+        } catch (IllegalArgumentException error) {
+            // URI 可能误填凭据，启动异常只报告配置键。
+            throw invalid(key);
+        }
     }
 
     private static boolean acceptedScheme(String scheme, boolean httpsOnly) {

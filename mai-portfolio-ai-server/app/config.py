@@ -73,7 +73,7 @@ class Settings(BaseSettings):
         if explicit_environment == "prod":
             # 生产必须由调用环境提供配置，防止误读开发机的 secrets 文件和默认地址。
             return init_settings, env_settings
-        if explicit_environment is None and dotenv_settings().get("ai_environment") == "prod":
+        if not explicit_environment and dotenv_settings().get("ai_environment") == "prod":
             raise SettingsError("Production AI environment must be selected explicitly.")
         # 仅 Java 地址的空值具有停用含义，其余配置保留原先的空值回退行为。
         for source in (env_settings, dotenv_settings):

@@ -37,6 +37,8 @@ class BackgroundHealth:
             self.knowledge_started = True
 
     def require_ready(self) -> None:
+        if self.closing:
+            raise ExecutionRejected(503, "SHUTTING_DOWN", "Service is shutting down.")
         for name in self.required:
             task = self.tasks.get(name)
             # 直接读 Task，避免 done callback 尚未调度时短暂返回就绪。
@@ -44,8 +46,6 @@ class BackgroundHealth:
                 raise ExecutionRejected(503, "BACKGROUND_UNAVAILABLE", name)
         if KNOWLEDGE_TASK in self.required and not self.knowledge_started:
             raise ExecutionRejected(503, "BACKGROUND_STARTING", KNOWLEDGE_TASK)
-        if self.closing:
-            raise ExecutionRejected(503, "SHUTTING_DOWN", "Service is shutting down.")
 
     async def stop(self) -> None:
         self.closing = True

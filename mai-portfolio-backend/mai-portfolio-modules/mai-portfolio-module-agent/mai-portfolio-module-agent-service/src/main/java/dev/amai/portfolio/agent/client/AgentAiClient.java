@@ -108,7 +108,7 @@ public class AgentAiClient implements AutoCloseable {
         HttpClient settingsHttpClient = HttpClient.newBuilder().connectTimeout(SETTINGS_CONNECT_TIMEOUT).build();
         this.settingsClient = createSettingsClient(baseUrl, token, settingsHttpClient, SETTINGS_READ_TIMEOUT);
         this.modelProbeClient = createSettingsClient(baseUrl, token, settingsHttpClient, MODEL_PROBE_READ_TIMEOUT);
-        this.configured = !token.isBlank();
+        this.configured = !baseUrl.isBlank() && !token.isBlank();
         this.jsonMapper = jsonMapper;
     }
 

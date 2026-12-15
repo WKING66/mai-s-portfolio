@@ -21,7 +21,7 @@
 
 ## 生产启动和内网健康检查
 
-生产进程须显式设置 `SPRING_PROFILES_ACTIVE=prod`，只启用该 profile。设置 `PORTFOLIO_PRODUCTION=true` 可让生产启动环境同时拒绝误选 `dev`。向进程注入实际的站点库、Redis 凭据和键前缀、HTTPS 管理来源、RSA 私钥 URI、`MEDIA_STORAGE=oss`、OSS endpoint/bucket/凭据及 `SITE_GUIDE_AI_BASE_URL`、`SITE_GUIDE_AI_TOKEN`。启动时同步验证数据库迁移已达到 V16、Redis 可达及额度恢复成功。RSA 公钥由部署方从同一私钥导出并配置给 Nuxt，切流前用实际站点验证登录。
+生产进程须显式设置 `SPRING_PROFILES_ACTIVE=prod`，只启用该 profile。设置 `PORTFOLIO_PRODUCTION=true` 可让生产启动环境同时拒绝误选 `dev`。向进程注入实际的站点库、Redis 凭据和键前缀、HTTPS 管理来源（逗号分隔，每项仅含协议、主机和可选端口）、RSA 私钥 URI、`MEDIA_STORAGE=oss`、OSS endpoint/bucket/凭据及 `SITE_GUIDE_AI_BASE_URL`、`SITE_GUIDE_AI_TOKEN`。启动时同步验证数据库迁移已达到 V16、Redis 可达及额度恢复成功。RSA 公钥由部署方从同一私钥导出并配置给 Nuxt，切流前用实际站点验证登录。
 
 | 本机检查 | 就绪条件 |
 | --- | --- |
@@ -32,7 +32,7 @@
 
 这四个探针从服务所在主机或网络访问，部署时禁止从公网反代。Java 就绪查询不消耗额度、不修改 Redis 窗口。切流前用调用方进程实际令牌分别检查 Java → AI 的目录及向量状态、AI → Java 的站点目录，随后验证真实模型、同步及引用链路。
 
-Java 的 2C4G 首轮实验值为 Druid 初始/最小/最大连接数 1/1/8，取连接 1 秒，校验 2 秒，查询/事务内查询 3 秒。pgJDBC 建连 2 秒、socket 读取 6 秒，业务连接的 PostgreSQL 锁/语句限时分别为 750/3000 毫秒。可通过 `JAVA_DB_INITIAL_SIZE`、`JAVA_DB_MIN_IDLE`、`JAVA_DB_MAX_ACTIVE`、`JAVA_DB_MAX_WAIT_MS`、`JAVA_DB_VALIDATION_TIMEOUT_SECONDS`、`JAVA_DB_QUERY_TIMEOUT_SECONDS`、`JAVA_DB_TRANSACTION_TIMEOUT_SECONDS`、`JAVA_DB_CONNECT_TIMEOUT_MS`、`JAVA_DB_SOCKET_TIMEOUT_MS`、`JAVA_DB_LOCK_TIMEOUT_MS`、`JAVA_DB_STATEMENT_TIMEOUT_MS` 调整。Flyway 和主机备份各使用独立连接。以上参数需用部署环境负载确定。
+Java 的 2C4G 首轮实验值为 Druid 初始/最小/最大连接数 1/1/8，取连接 1 秒，校验 2 秒，查询/事务内查询 3 秒。pgJDBC 建连 2 秒、socket 读取 6 秒，业务连接的 PostgreSQL 锁/语句限时分别为 750/3000 毫秒。可通过 `JAVA_DB_INITIAL_SIZE`、`JAVA_DB_MIN_IDLE`、`JAVA_DB_MAX_ACTIVE`、`JAVA_DB_MAX_WAIT_MS`、`JAVA_DB_VALIDATION_TIMEOUT_SECONDS`、`JAVA_DB_QUERY_TIMEOUT_SECONDS`、`JAVA_DB_TRANSACTION_TIMEOUT_SECONDS`、`JAVA_DB_CONNECT_TIMEOUT_MS`、`JAVA_DB_SOCKET_TIMEOUT_MS`、`JAVA_DB_LOCK_TIMEOUT_MS`、`JAVA_DB_STATEMENT_TIMEOUT_MS` 调整。生产启动会核对锁等待（1–5000 ms）与语句（1–10000 ms）的配置范围，并检查驱动连接属性确实使用对应值。Flyway 和主机备份各使用独立连接。以上参数需用部署环境负载确定。
 
 ## 配置中心
 
