@@ -1,6 +1,6 @@
 <script setup lang="ts">
+import { defineAsyncComponent } from 'vue'
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
-import AssistantTurnAnswer from './AssistantTurnAnswer.vue'
 import AssistantTurnQuestion from './AssistantTurnQuestion.vue'
 import { isOfflineFallbackCode } from '../../api/agentChat'
 import { useAssistantCitations } from '../../composables/useAssistantCitations'
@@ -47,6 +47,8 @@ const props = withDefaults(
 )
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
 const nuxtApp = useNuxtApp()
+// 异步加载回答 Markdown 渲染器，未打开抽屉或无回答时不把 Marked/DOMPurify/htmlparser2 拉入全站首屏。
+const AssistantTurnAnswer = defineAsyncComponent(() => import('./AssistantTurnAnswer.vue'))
 
 function collectCachedPublicBlogTitles(): Record<string, string> {
   const titles = createCitationTitleMap()
@@ -672,6 +674,7 @@ onBeforeUnmount(() => {
                 :status="turn.status"
               />
               <AssistantTurnAnswer
+                v-if="drawerOpen"
                 :text="turn.text"
                 :sources="turn.sources ?? []"
                 :titles="citationTitles"

@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import { bundledLanguages } from 'shiki/langs'
-import { CODE_LANGUAGES, codeLanguageOptions, resolveCodeLanguage } from '../../../app/utils/markdown/code/codeLanguages'
+import { bundledLanguages, bundledLanguagesInfo } from 'shiki/langs'
+import {
+  CODE_LANGUAGES,
+  codeLanguageOptions,
+  resolveCodeLanguage,
+} from '../../../app/utils/markdown/code/codeLanguages'
+import { SHIKI_LANGUAGE_METADATA } from '../../../app/utils/markdown/code/shikiLanguageMetadata'
 import { highlightCode } from '../../../app/utils/markdown/code/codeHighlight'
 import { textContent } from 'comark/utils'
 
@@ -35,6 +40,14 @@ describe('阅读与编辑共享完整语言目录及按需高亮', () => {
     expect(resolveCodeLanguage('unknown-language')).toBe('text')
     expect(codeLanguageOptions('unknown-language').at(-1)?.value).toBe('unknown-language')
     expect(new Set(CODE_LANGUAGES.map((item) => item.value)).size).toBe(CODE_LANGUAGES.length)
+  })
+  it('主线程纯元数据清单与 shiki/langs bundledLanguagesInfo 完全等价', () => {
+    const expected = bundledLanguagesInfo.map((language) => ({
+      id: language.id,
+      name: language.name,
+      ...(language.aliases?.length ? { aliases: [...language.aliases] } : {}),
+    }))
+    expect(SHIKI_LANGUAGE_METADATA).toEqual(expected)
   })
   it.each([
     ['go', 'package main\nfunc main() {}'],

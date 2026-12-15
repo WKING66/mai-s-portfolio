@@ -217,19 +217,24 @@
   display: block;
   font-size: 0.875rem;
   line-height: 1.5;
-  padding-block: 0.3rem;
-  padding-right: 0.4rem;
-  border-radius: 0.3rem;
+  padding-block: 0.45rem;
+  padding-right: 0.5rem;
+  border-radius: 0 0.375rem 0.375rem 0;
   color: var(--ui-text-muted);
   overflow-wrap: anywhere;
+  transition:
+    color 0.2s ease,
+    box-shadow 0.2s ease,
+    background-color 0.2s ease;
 }
 .blog-toc-link:hover {
-  color: var(--ui-text);
+  color: var(--site-accent);
   background: var(--ui-bg-elevated);
 }
 .blog-toc-link[aria-current] {
-  color: var(--ui-primary);
-  background: color-mix(in srgb, var(--ui-primary) 8%, transparent);
+  color: var(--site-accent);
+  box-shadow: inset 2px 0 var(--site-accent);
+  background: linear-gradient(90deg, var(--site-bg-accented), transparent);
   font-weight: 600;
 }
 .blog-toc-row {
@@ -481,8 +486,9 @@
 
 @media (min-width: 1200px) {
   .blog-reading-layout.blog-reading-toc-right {
-    grid-template-columns: minmax(0, 1fr) var(--blog-toc-width, 14rem);
-    column-gap: 4rem;
+    grid-template-columns: minmax(0, var(--site-reading-width)) var(--blog-toc-width, 13.5rem);
+    justify-content: space-between;
+    column-gap: 3.5rem;
   }
   .blog-reading-toc-right > .blog-renderer,
   .blog-reading-toc-right > .blog-reading-title {
@@ -503,31 +509,55 @@
 /* 编辑画布和只读阅读共用同一套文章排版。 */
 
 .blog-article {
-  max-width: 72.5rem;
+  max-width: 68.75rem;
   width: 100%;
   margin-inline: auto;
 }
 .blog-article > :where(.blog-reader) {
-  margin-top: 3rem;
+  margin-top: 2.5rem;
 }
 .blog-article :where(.blog-renderer) {
   font-size: 1.125rem;
+  line-height: 2.08;
+  letter-spacing: 0.016em;
+}
+/* 段落与引用单独收束至 38em，保持长文舒展可读；代码块保留正文 760px 全宽以减少横向折行。 */
+.blog-article :where(.blog-renderer p, .blog-renderer blockquote) {
+  max-width: 38em;
+}
+.blog-article :where(.blog-renderer p) {
+  color: color-mix(in srgb, var(--site-text) 89%, var(--site-muted));
+}
+.blog-article :where(.blog-renderer blockquote) {
+  border-left: 3px solid var(--site-accent);
+  border-radius: 0 10px 10px 0;
+  padding: 1.125rem 1.5rem;
+  background: color-mix(in srgb, var(--site-cite) 5%, var(--site-surface));
+}
+.blog-article :where(.blog-code pre) {
+  font-size: 0.875rem;
   line-height: 1.9;
+  overflow-x: auto;
+  tab-size: 4;
 }
 .blog-article :where(.blog-renderer :is(h1, h2, h3, h4)) {
   font-family: var(--site-editorial-font);
-  font-weight: 400;
-  letter-spacing: normal;
+  font-weight: 500;
+  letter-spacing: -0.01em;
 }
 @media (max-width: 600px) {
   .blog-article {
     --blog-reading-start-gap: 0.25rem;
   }
   .blog-article > :where(.blog-reader) {
-    margin-top: 3rem;
+    margin-top: 2rem;
   }
   .blog-article :where(.blog-renderer) {
     font-size: 1rem;
-    line-height: 1.85;
+    line-height: 1.9;
+    letter-spacing: 0.01em;
+  }
+  .blog-article :where(.blog-code pre) {
+    font-size: 0.8125rem;
   }
 }

@@ -1788,6 +1788,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         ref,
         watch,
         nextTick,
+        defineAsyncComponent: vi.fn(),
         defineProps: () => ({ name: '阿霾' }),
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
         useNuxtApp: () => ({ payload: {}, static: {} }),

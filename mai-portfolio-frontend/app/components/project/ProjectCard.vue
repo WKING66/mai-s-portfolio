@@ -3,7 +3,12 @@ import { ref, watch } from 'vue'
 import type { PublicProject } from '../../api/projects'
 import { PROJECT_LINK_LABELS, PROJECT_MESSAGES } from '../../constants/projects'
 
-const props = defineProps<{ project: PublicProject; motion?: boolean; compactOnMobile?: boolean }>()
+const props = defineProps<{
+  project: PublicProject
+  motion?: boolean
+  compactOnMobile?: boolean
+  homeCard?: boolean
+}>()
 const expanded = ref(false)
 const detailsId = useId()
 const hasImageFailed = ref(false)
@@ -20,7 +25,12 @@ watch(
   <UiSurfaceCard
     :motion="motion"
     class="project-card flex self-start flex-col"
-    :class="{ 'project-card-compact': compactOnMobile, 'is-expanded': expanded }"
+    :class="{
+      'project-card-compact': compactOnMobile,
+      'project-card-home': homeCard,
+      'project-card-home-no-cover': homeCard && (!project.cover || hasImageFailed),
+      'is-expanded': expanded,
+    }"
     data-project-card
     data-assistant-source-type="project"
     :data-assistant-source-title="project.title || undefined"
@@ -165,8 +175,97 @@ watch(
 .project-live:hover {
   background: var(--site-primary-hover);
 }
+/* 首页代表作复用态：2% 暖色纸面底、有图 22% 缩略区、无图/加载失败移除整列并用 2px 绿色短线点缀标题。 */
+.project-card-home {
+  width: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 26px;
+  padding: 18px;
+  border-radius: 16px;
+  border: 1px solid var(--site-line);
+  background: color-mix(in srgb, var(--site-cite) 2%, var(--site-surface));
+  box-shadow:
+    var(--site-shadow),
+    inset 0 1px var(--site-surface);
+  transition:
+    border-color 0.2s ease,
+    transform 0.2s ease;
+}
+.project-card-home:hover {
+  border-color: var(--site-accent);
+  transform: translateY(-2px);
+}
+.project-card-home .project-cover {
+  flex: 0 0 22%;
+  width: 22%;
+  aspect-ratio: 16 / 10;
+  border: 0;
+  border-radius: 9px;
+  background: var(--site-bg-elevated);
+}
+.project-card-home .project-content {
+  padding: 0;
+}
+.project-card-home .project-overview h3 {
+  font-size: 21px;
+  line-height: 1.4;
+}
+.project-card-home .project-summary {
+  font-size: 15px;
+  line-height: 1.75;
+}
+.project-card-home-no-cover {
+  padding: 26px 28px;
+}
+.project-card-home-no-cover .project-overview h3 {
+  border-left: 2px solid var(--site-accent);
+  padding-left: 13px;
+}
+.project-card-home .project-tag {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  border-radius: 5px;
+  background: var(--site-bg-muted);
+}
 @media (max-width: 700px) {
-  .project-card-compact {
+  .project-card-home {
+    display: block;
+    padding: 18px;
+    border: 1px solid var(--site-line);
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--site-cite) 2%, var(--site-surface));
+    box-shadow:
+      var(--site-shadow),
+      inset 0 1px var(--site-surface);
+  }
+  .project-card-home-no-cover {
+    padding: 20px 18px;
+  }
+  .project-card-home .project-cover {
+    position: static;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 10;
+    margin-bottom: 14px;
+    border: 0;
+    border-radius: 9px;
+  }
+  .project-card-home:has(.project-cover) .project-overview {
+    padding-inline-end: 0;
+    min-height: 0;
+  }
+  .project-card-home .project-overview h3 {
+    font-size: 18px;
+  }
+  .project-card-home .project-summary {
+    font-size: 14px;
+  }
+}
+@media (max-width: 700px) {
+  .project-card-compact:not(.project-card-home) {
     position: relative;
     min-height: 0;
     border: 0;

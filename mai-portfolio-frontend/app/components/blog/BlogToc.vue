@@ -114,7 +114,9 @@ function scrollToHeading(element: HTMLElement) {
       behavior: 'instant',
     })
   } else {
-    element.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' })
+    // 公开阅读页点击目录采用平滑定位，减少动态效果偏好下保持 instant。
+    const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+    element.scrollIntoView({ block: 'start', inline: 'nearest', behavior })
   }
 }
 function clearFlash() {
@@ -183,6 +185,18 @@ function click(id: string) {
     void router.push({ hash })
   }
 }
+function resolveActiveHeadingId(boundaryIndex: number) {
+  const scrollContainer = props.scrollRoot ?? document.scrollingElement
+  const hasOverflow =
+    Boolean(scrollContainer) && scrollContainer!.scrollHeight > scrollContainer!.clientHeight
+  const reachedBottom =
+    hasOverflow &&
+    scrollOffset() + scrollContainer!.clientHeight >= scrollContainer!.scrollHeight - 2
+  if (reachedBottom && headingPositions.length > 0) {
+    return headingPositions.at(-1)!.id
+  }
+  return headingPositions[Math.max(0, boundaryIndex - 1)]?.id || ''
+}
 // 3. 每帧至多更新一次高亮；几何缓存失效时只测量二分查找所需标题。
 function update() {
   updateFrameId = 0
@@ -247,7 +261,8 @@ function update() {
       high = middle
     }
   }
-  const id = headingPositions[Math.max(0, low - 1)]?.id || ''
+  // 短末章滚动触底时直接高亮最后一节，避免末章标题尚未越过顶部阈值导致高亮停留在上一节。
+  const id = resolveActiveHeadingId(low)
   if (activeHeadingId.value !== id) {
     activeHeadingId.value = id
   }

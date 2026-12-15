@@ -990,6 +990,7 @@ describe('HomeAssistant 选区手柄刷新与独立 quote/source 提交', () => 
         ref,
         watch,
         nextTick,
+        defineAsyncComponent: vi.fn(),
         defineProps: () => ({ name: '站长' }),
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
         useNuxtApp: () => ({ payload: {}, static: {} }),

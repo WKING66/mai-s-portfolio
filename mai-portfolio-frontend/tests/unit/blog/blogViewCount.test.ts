@@ -20,7 +20,7 @@ const page = readComponent('pages/blog/[slug].vue')
 const pageScript = transpileModule(
   page.scriptSetup!.content
     .replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, '')
-    .replace('import.meta.client', 'isClient'),
+    .replaceAll('import.meta.client', 'isClient'),
   { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
 ).outputText
 
@@ -44,8 +44,16 @@ async function openArticle(
       ref,
       computed,
       watch,
+      nextTick,
       triggerRef,
+      useTemplateRef: () => ({ value: null }),
+      onMounted: vi.fn(),
+      onBeforeUnmount: vi.fn(),
       onScopeDispose: vi.fn(),
+      requestAnimationFrame: vi.fn(),
+      cancelAnimationFrame: vi.fn(),
+      computeReadingProgress: vi.fn(() => 0),
+      estimateReadingMinutes: vi.fn(() => 1),
       useRoute: () => route,
       usePublicBlogArticle: async () => ({ data, error, refresh }),
       useSiteProfile: async () => ({ data: shallowRef(null), error: ref(null), refresh: vi.fn() }),
@@ -143,8 +151,16 @@ describe('博客浏览量', () => {
     const render = new Function('Vue', code)(Vue)
     const html = (viewCount?: number | null) => renderToString(createSSRApp({
       setup: () => ({
-        titleId: 'blog', title: '文章', authorName: null, viewCount, shareable: false,
-        summary: null, publishedAt: null, updatedAt: null,
+        titleId: 'blog',
+        title: '文章',
+        authorName: null,
+        authorInitial: '',
+        readingMinutes: null,
+        viewCount,
+        shareable: false,
+        summary: null,
+        publishedAt: null,
+        updatedAt: null,
       }),
       render,
     }).component('UButton', { render: () => null }).component('NuxtLink', { render: () => null }))
