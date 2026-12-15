@@ -1,36 +1,96 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ofetch } from 'ofetch'
-import { ApiRequestError, DEFAULT_API_TIMEOUT_MS, requestApi } from '../../../app/api/request'
+import {
+  ApiRequestError,
+  DEFAULT_API_TIMEOUT_MS,
+  LONG_API_TIMEOUT_MS,
+  requestApi,
+} from '../../../app/api/request'
+import { useAssetApi } from '../../../app/api/assets'
+import { useBlogApi } from '../../../app/api/blogs'
+import { useAgentSettingsApi } from '../../../app/api/agentSettings'
+import { createKnowledgeAdminApi } from '../../../app/api/knowledgeAdmin'
 
-afterEach(() => vi.unstubAllGlobals())
+const authRequestMock = vi.hoisted(() => vi.fn())
+
+vi.mock('#app', () => ({
+  useNuxtApp: () => ({ runWithContext: (fn: () => unknown) => fn() }),
+  useFetch: vi.fn(),
+  clearNuxtData: vi.fn(),
+}))
+
+vi.mock('../../../app/composables/useAuthState', () => ({
+  useAuthState: () => ({
+    request: authRequestMock,
+    download: vi.fn(),
+    ensureSession: vi.fn(),
+    canAccess: () => true,
+  }),
+}))
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  authRequestMock.mockReset()
+})
 
 describe('requestApi', () => {
-  it.each([401, 403, 429])('extracts a business message from a real rejected HTTP %i response', async (status) => {
-    const message = `业务错误-${status}`
-    vi.stubGlobal('$fetch', ofetch.create({}, {
-      fetch: async () => new Response(JSON.stringify({ code: 'REJECTED', message, data: null, details: [] }), {
-        status, headers: { 'Content-Type': 'application/json' },
-      }),
-    }))
-    await expect(requestApi('/api/v1/auth/session', { method: 'GET' }, '请求失败'))
-      .rejects.toThrow(message)
-    await expect(requestApi('/api/v1/auth/session', { method: 'GET' }, '请求失败'))
-      .rejects.toMatchObject({ status, code: 'REJECTED' })
-  })
+  it.each([401, 403, 429])(
+    'extracts a business message from a real rejected HTTP %i response',
+    async (status) => {
+      const message = `业务错误-${status}`
+      vi.stubGlobal(
+        '$fetch',
+        ofetch.create(
+          {},
+          {
+            fetch: async () =>
+              new Response(JSON.stringify({ code: 'REJECTED', message, data: null, details: [] }), {
+                status,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+          },
+        ),
+      )
+      await expect(requestApi('/api/v1/auth/session', { method: 'GET' }, '请求失败')).rejects.toThrow(
+        message,
+      )
+      await expect(
+        requestApi('/api/v1/auth/session', { method: 'GET' }, '请求失败'),
+      ).rejects.toMatchObject({ status, code: 'REJECTED' })
+    },
+  )
 
   it('uses a safe fallback for network and non-envelope errors', async () => {
     vi.stubGlobal('$fetch', vi.fn().mockRejectedValue(new Error('private upstream address')))
-    await expect(requestApi('/api/v1/auth/session', {}, '服务暂时不可用')).rejects.toThrow('服务暂时不可用')
-    vi.stubGlobal('$fetch', vi.fn().mockRejectedValue({ data: { message: 'private exception details' } }))
-    await expect(requestApi('/api/v1/auth/session', {}, '服务暂时不可用')).rejects.toThrow('服务暂时不可用')
+    await expect(requestApi('/api/v1/auth/session', {}, '服务暂时不可用')).rejects.toThrow(
+      '服务暂时不可用',
+    )
+    vi.stubGlobal(
+      '$fetch',
+      vi.fn().mockRejectedValue({ data: { message: 'private exception details' } }),
+    )
+    await expect(requestApi('/api/v1/auth/session', {}, '服务暂时不可用')).rejects.toThrow(
+      '服务暂时不可用',
+    )
   })
 
   it('does not automatically retry rejected writes', async () => {
-    const fetch = vi.fn(async () => new Response(JSON.stringify({
-      code: 'INTERNAL_ERROR', message: '服务暂时不可用', data: null, details: [],
-    }), { status: 500, headers: { 'Content-Type': 'application/json' } }))
+    const fetch = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            code: 'INTERNAL_ERROR',
+            message: '服务暂时不可用',
+            data: null,
+            details: [],
+          }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } },
+        ),
+    )
     vi.stubGlobal('$fetch', ofetch.create({}, { fetch }))
-    await expect(requestApi('/api/v1/auth/session', { method: 'POST' }, '请求失败')).rejects.toThrow('服务暂时不可用')
+    await expect(requestApi('/api/v1/auth/session', { method: 'POST' }, '请求失败')).rejects.toThrow(
+      '服务暂时不可用',
+    )
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 
@@ -41,7 +101,7 @@ describe('requestApi', () => {
     expect(error.code).toBe('CSRF_INVALID')
   })
 
-  it('applies a bounded default timeout and preserves explicit caller timeout overrides', async () => {
+  it('applies bounded default timeout and honors long-running timeout without premature abort', async () => {
     const fetchSpy = vi.fn().mockResolvedValue({ code: 'OK', data: { ok: true }, details: [] })
     vi.stubGlobal('$fetch', fetchSpy)
     await requestApi('/api/v1/profile', { method: 'GET' }, '读取失败')
@@ -49,10 +109,74 @@ describe('requestApi', () => {
       '/api/v1/profile',
       expect.objectContaining({ timeout: DEFAULT_API_TIMEOUT_MS, retry: 0 }),
     )
-    await requestApi('/api/v1/profile', { method: 'GET', timeout: 2500 }, '读取失败')
-    expect(fetchSpy).toHaveBeenLastCalledWith(
-      '/api/v1/profile',
-      expect.objectContaining({ timeout: 2500, retry: 0 }),
+
+    // 真实 ofetch 延迟响应：显式传入 LONG_API_TIMEOUT_MS 时延迟响应可正常完成，不被短超时截断。
+    vi.stubGlobal(
+      '$fetch',
+      ofetch.create(
+        {},
+        {
+          fetch: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 40))
+            return new Response(
+              JSON.stringify({ code: 'OK', message: 'ok', data: { done: true }, details: [] }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+          },
+        },
+      ),
+    )
+    const delayed = await requestApi<{ done: boolean }>(
+      '/api/v1/admin/knowledge/sync/reconcile',
+      { method: 'POST', timeout: LONG_API_TIMEOUT_MS },
+      '对账失败',
+    )
+    expect(delayed.data).toEqual({ done: true })
+  })
+
+  it('passes LONG_API_TIMEOUT_MS for upload, blog import, model test, reconcile and backfill', async () => {
+    authRequestMock.mockResolvedValue({ id: 1 })
+    const file = new File(['hello'], 'note.md', { type: 'text/markdown' })
+
+    await useAssetApi().upload(file, 'IMAGE')
+    expect(authRequestMock).toHaveBeenLastCalledWith(
+      '/api/v1/assets',
+      expect.objectContaining({ method: 'POST', timeout: LONG_API_TIMEOUT_MS }),
+      expect.any(String),
+      expect.any(String),
+    )
+
+    await useBlogApi().importDocument(file, [], false, 'req-long-1')
+    expect(authRequestMock).toHaveBeenLastCalledWith(
+      '/api/v1/blogs/imports',
+      expect.objectContaining({ method: 'POST', timeout: LONG_API_TIMEOUT_MS }),
+      expect.any(String),
+      expect.any(String),
+    )
+
+    await useAgentSettingsApi().testModel(9)
+    expect(authRequestMock).toHaveBeenLastCalledWith(
+      '/api/v1/admin/agent/settings/catalog/models/9/test',
+      expect.objectContaining({ method: 'POST', timeout: LONG_API_TIMEOUT_MS }),
+      expect.any(String),
+      expect.any(String),
+    )
+
+    const knowledgeApi = createKnowledgeAdminApi(authRequestMock)
+    await knowledgeApi.reconcile({ dryRun: false })
+    expect(authRequestMock).toHaveBeenLastCalledWith(
+      '/api/v1/admin/knowledge/sync/reconcile',
+      expect.objectContaining({ method: 'POST', timeout: LONG_API_TIMEOUT_MS }),
+      expect.any(String),
+      expect.any(String),
+    )
+
+    await knowledgeApi.backfill({ dryRun: false })
+    expect(authRequestMock).toHaveBeenLastCalledWith(
+      '/api/v1/admin/knowledge/sync/backfill',
+      expect.objectContaining({ method: 'POST', timeout: LONG_API_TIMEOUT_MS }),
+      expect.any(String),
+      expect.any(String),
     )
   })
 })

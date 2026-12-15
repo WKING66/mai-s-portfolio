@@ -1,4 +1,10 @@
-import { describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
+import { computed, createSSRApp, defineComponent, h, reactive, ref, watch } from 'vue'
+import { compileTemplate, parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createHead, renderSSRHead } from 'unhead/server'
 import {
   createBlogArticleStructuredData,
@@ -17,9 +23,11 @@ import {
   getSiteOrigin,
   getWebsiteEntityId,
   isValidPublicBlogSlug,
+  SEO_INDEX,
   SEO_NOINDEX_FOLLOW,
+  SEO_SITE_URL_UNCONFIGURED,
 } from '../../../shared/utils/seo'
-import { fetchAllPublicBlogs } from '../../../server/utils/publicContent'
+import { fetchAllPublicBlogs, PUBLIC_BLOG_PAGE_SIZE } from '../../../server/utils/publicContent'
 import {
   HOME_ABOUT,
   HOME_INTRO,
@@ -36,11 +44,193 @@ const profile = {
   email: 'contact@example.test',
 }
 
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.resetModules()
+})
+
+function makePublishedBlog(index: number) {
+  return {
+    slug: `post-${index}`,
+    title: `文章 ${index}`,
+    summary: `摘要 ${index}`,
+    status: 'PUBLISHED' as const,
+    stage: 'PUBLISHED' as const,
+  }
+}
+
+async function runNitroRouteHandler(
+  routePath: string,
+  runtimeConfig: { backendUrl: string; public: { siteUrl: string } },
+  fetchMock: ReturnType<typeof vi.fn>,
+) {
+  let statusCode = 200
+  const headers: Record<string, string | number> = {}
+  vi.stubGlobal('defineEventHandler', (handler: (event: unknown) => unknown) => handler)
+  vi.stubGlobal('useRuntimeConfig', () => runtimeConfig)
+  vi.stubGlobal('setResponseStatus', (_event: unknown, code: number) => {
+    statusCode = code
+  })
+  vi.stubGlobal('setHeader', (_event: unknown, name: string, value: string | number) => {
+    headers[name] = value
+  })
+  vi.stubGlobal('$fetch', fetchMock)
+
+  const routeSource = readFileSync(new URL(routePath, import.meta.url), 'utf8')
+  const stripped = routeSource
+    .replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\r?\n/gm, '')
+    .replace('export default ', 'const handler = ')
+  const transpiled = transpileModule(stripped, {
+    compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 },
+  }).outputText
+
+  const handler = runInNewContext(`(function () { ${transpiled}; return handler; })()`, {
+    defineEventHandler: (fn: (event: unknown) => unknown) => fn,
+    useRuntimeConfig: () => runtimeConfig,
+    setResponseStatus: (_event: unknown, code: number) => {
+      statusCode = code
+    },
+    setHeader: (_event: unknown, name: string, value: string | number) => {
+      headers[name] = value
+    },
+    createSitemapXml,
+    createLlmsText,
+    getSafeSiteOrigin,
+    SEO_SITE_URL_UNCONFIGURED,
+    fetchAllPublicBlogs: (url: string) => fetchAllPublicBlogs(url, fetchMock),
+    fetchPublicProfile: async (url: string) => {
+      const res = (await fetchMock(`${url}/api/v1/profile`, { retry: 0 })) as {
+        code: string
+        data: unknown
+      }
+      if (!res || res.code !== 'OK' || !res.data) {
+        throw new Error('Invalid profile')
+      }
+      return res.data
+    },
+    fetchPublicFeaturedProjects: async (url: string) => {
+      const res = (await fetchMock(`${url}/api/v1/projects`, {
+        query: { view: 'PUBLIC', page: 1, size: 6 },
+        retry: 0,
+      })) as { code: string; data: { view: string; items: unknown[] } }
+      if (!res || res.code !== 'OK' || res.data?.view !== 'PUBLIC') {
+        throw new Error('Invalid projects')
+      }
+      return res.data.items
+    },
+  }) as (event: unknown) => Promise<unknown>
+
+  const body = await handler({})
+  return { statusCode, headers, body }
+}
+
+async function renderBlogListPageSsr(query: Record<string, string>, total = 25) {
+  const sfc = parse(
+    readFileSync(new URL('../../../app/pages/blog/index.vue', import.meta.url), 'utf8'),
+  ).descriptor
+  const pageScript = transpileModule(
+    sfc.scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\r?\n/gm, ''),
+    { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
+  ).outputText
+
+  const seoCaptured: Record<string, unknown> = {}
+  const route = reactive({ query })
+  const items = Array.from({ length: 12 }, (_, idx) => ({
+    id: idx + 1,
+    slug: `post-${idx + 1}`,
+    title: `测试文章 ${idx + 1}`,
+    summary: `文章摘要 ${idx + 1}`,
+    publishedAt: '2026-11-01T08:00:00Z',
+    viewCount: 10 + idx,
+  }))
+  const data = ref({
+    code: 'OK',
+    data: { view: 'PUBLIC', page: Number(query.page ?? 1), size: 12, total, items },
+  })
+
+  const setupResult = (await runInNewContext(
+    `(async () => { ${pageScript}; return {
+      keyword, searchDraft, currentPage, search, resetSearch,
+      blogListResponse, blogListError, status, refreshBlogPosts,
+      items, isLoading, articleCount, displayDate, totalPages, pageHref,
+      BLOG_FIRST_PAGE, BLOG_PUBLIC_PAGE_SIZE,
+    }; })()`,
+    {
+      ref,
+      computed,
+      watch,
+      useRoute: () => route,
+      useRouter: () => ({ replace: vi.fn() }),
+      useFetch: async () => ({
+        data,
+        error: ref(null),
+        status: ref('success'),
+        refresh: vi.fn(),
+      }),
+      useBlogDate: () => (value: string) => value.slice(0, 10),
+      usePortfolioSeo: (opts: {
+        title: () => string
+        description: () => string
+        canonicalPath: () => string | undefined
+        robots?: () => string | undefined
+        available: () => boolean
+      }) => {
+        const canonicalPath = opts.canonicalPath()
+        seoCaptured.title = opts.title()
+        seoCaptured.canonical = canonicalPath ? getCanonicalUrl(siteOrigin, canonicalPath) : undefined
+        seoCaptured.robots = opts.robots?.() ?? (opts.available() ? SEO_INDEX : 'noindex,nofollow')
+        return { siteOrigin }
+      },
+      BLOG_PATH: '/api/v1/blogs',
+      BLOG_FIRST_PAGE: 1,
+      BLOG_MAX_PAGE_NUMBER: 1000,
+      BLOG_PUBLIC_PAGE_SIZE: 12,
+      BLOG_PUBLIC_CACHE_PREFIX: 'blog:public:',
+      BLOG_VIEW: { PUBLIC: 'PUBLIC', MANAGE: 'MANAGE' },
+      getBlogListCanonicalPath,
+      SEO_NOINDEX_FOLLOW,
+      URLSearchParams,
+    },
+  )) as Record<string, unknown>
+
+  const { code, errors } = compileTemplate({
+    source: sfc.template!.content,
+    filename: 'blog-index.vue',
+    id: 'blog-index-ssr',
+    compilerOptions: { mode: 'function' },
+  })
+  expect(errors).toEqual([])
+  const Vue = await import('vue')
+  const render = new Function('Vue', code)(Vue)
+  const app = createSSRApp({
+    setup: () => setupResult,
+    render,
+  })
+    .component(
+      'NuxtLink',
+      defineComponent({
+        props: { to: { type: String, default: undefined }, rel: { type: String, default: undefined } },
+        setup(props, { slots }) {
+          return () => h('a', { href: props.to, rel: props.rel }, slots.default?.())
+        },
+      }),
+    )
+    .component('UInput', { render: () => h('input') })
+    .component('UButton', { render: () => h('button') })
+    .component('UAlert', { render: () => null })
+    .component('UIcon', { render: () => null })
+    .component('UPagination', { render: () => h('div', { class: 'pagination-stub' }) })
+
+  const html = await renderToString(app)
+  return { html, seo: seoCaptured }
+}
+
 describe('portfolio SEO & GEO', () => {
   it('leaves the public origin unset and disables discovery before deployment', () => {
     expect(getSiteOrigin('')).toBe('')
     expect(getSafeSiteOrigin('')).toBe('')
     expect(getSafeSiteOrigin('https://user:secret@portfolio.test')).toBe('')
+    expect(getSafeSiteOrigin('https://portfolio.test/blog/..')).toBe('')
     expect(getCanonicalUrl('', '/')).toBeUndefined()
     expect(createProfileStructuredData('', profile)).toBeNull()
     expect(createSitemapXml('')).toBeNull()
@@ -54,6 +244,9 @@ describe('portfolio SEO & GEO', () => {
     'portfolio.test',
     'https://user:secret@portfolio.test',
     'https://portfolio.test/path',
+    'https://portfolio.test/blog/..',
+    'https://portfolio.test/a/../',
+    'https://portfolio.test/.',
     'https://portfolio.test/?query=1',
     'https://portfolio.test/#fragment',
     'https://portfolio.test/?',
@@ -84,10 +277,40 @@ describe('portfolio SEO & GEO', () => {
     )
     expect(SEO_NOINDEX_FOLLOW).toBe('noindex,follow')
     expect(getBlogArticleCanonicalPath('spring-boot-notes')).toBe('/blog/spring-boot-notes')
-    expect(getBlogArticleCanonicalPath('中文 笔记')).toBe('/blog/%E4%B8%AD%E6%96%87%20%E7%AC%94%E8%AE%B0')
+    expect(getBlogArticleCanonicalPath('中文 笔记')).toBe(
+      '/blog/%E4%B8%AD%E6%96%87%20%E7%AC%94%E8%AE%B0',
+    )
     expect(getBlogArticleCanonicalPath('../secret')).toBeUndefined()
     expect(isValidPublicBlogSlug('a/b')).toBe(false)
     expect(isValidPublicBlogSlug('slug?x=1')).toBe(false)
+  })
+
+  it('renders crawlable hrefs, canonical and robots consistently for blog page 1, page 2 and keyword search SSR', async () => {
+    const page1 = await renderBlogListPageSsr({}, 25)
+    expect(page1.seo).toEqual({
+      title: '博客笔记',
+      canonical: siteOrigin + '/blog',
+      robots: SEO_INDEX,
+    })
+    expect(page1.html).toContain('href="/blog?page=2"')
+    expect(page1.html).not.toContain('rel="prev"')
+
+    const page2 = await renderBlogListPageSsr({ page: '2' }, 25)
+    expect(page2.seo).toEqual({
+      title: '博客笔记 · 第 2 页',
+      canonical: siteOrigin + '/blog?page=2',
+      robots: SEO_INDEX,
+    })
+    expect(page2.html).toContain('href="/blog"')
+    expect(page2.html).toContain('href="/blog?page=3"')
+
+    const searchPage = await renderBlogListPageSsr({ keyword: 'spring' }, 25)
+    expect(searchPage.seo).toEqual({
+      title: '搜索：spring · 博客笔记',
+      canonical: undefined,
+      robots: SEO_NOINDEX_FOLLOW,
+    })
+    expect(searchPage.html).toContain('href="/blog?keyword=spring&amp;page=2"')
   })
 
   it.each(['https://evil.test', '//evil.test', '/\\evil.test', '/\n/evil.test'])(
@@ -124,7 +347,7 @@ describe('portfolio SEO & GEO', () => {
     })
     expect(JSON.stringify(structuredData)).not.toContain(profile.email)
     const withoutGithub = createProfileStructuredData(siteOrigin, { ...profile, githubUrl: null })
-    expect((withoutGithub!['@graph'][2] as Record<string, unknown>)).not.toHaveProperty('sameAs')
+    expect(withoutGithub!['@graph'][2] as Record<string, unknown>).not.toHaveProperty('sameAs')
     expect(createProfileStructuredData(siteOrigin, null)).toBeNull()
   })
 
@@ -227,7 +450,6 @@ describe('portfolio SEO & GEO', () => {
       ],
     })
 
-    // 非公开文章或缺失时间不编造字段
     expect(
       createBlogArticleStructuredData(siteOrigin, {
         slug: 'draft-only',
@@ -244,12 +466,17 @@ describe('portfolio SEO & GEO', () => {
     expect(minimal?.['@graph'][0]).not.toHaveProperty('dateModified')
   })
 
-  it('extracts first visible plain-text paragraph while skipping code blocks and math formulas', () => {
+  it('extracts first visible plain-text paragraph while skipping indented code, 4-backtick fences and math formulas', () => {
     const markdown = [
       '# 标题不应作为首段',
+      '    const indentedCode = "skip indented 4 spaces"',
+      '\tconst tabIndented = "skip tab"',
+      '````markdown',
       '```ts',
-      'const secret = "skip code"',
+      'const nestedFence = "should stay inside 4-backtick fence"',
       '```',
+      'still inside 4-backtick fence',
+      '````',
       '$$',
       'E = mc^2',
       '$$',
@@ -261,8 +488,7 @@ describe('portfolio SEO & GEO', () => {
     ].join('\n')
     const excerpt = extractPlainTextExcerpt(markdown)
     expect(excerpt).toBe('这是第一段包含 和 以及 链接 的可见正文。')
-    expect(excerpt).not.toContain('skip code')
-    expect(excerpt).not.toContain('mc^2')
+    expect(excerpt).not.toMatch(/indentedCode|tabIndented|nestedFence|still inside|mc\^2/)
   })
 
   it('generates sitemap XML with deduplicated encoded public blog slugs and omits fabricated dates', () => {
@@ -289,19 +515,67 @@ describe('portfolio SEO & GEO', () => {
     expect(createSitemapXml('https://a&b.test')).toContain('https://a&amp;b.test/')
   })
 
-  it('paginates anonymous PUBLIC blogs for sitemap/llms and rejects drafts, view mismatch or upstream errors', async () => {
-    const fetchMock = vi.fn()
+  it('paginates complete anonymous PUBLIC blogs and rejects incomplete pages, total drift or view mismatch', async () => {
+    const page1Items = Array.from({ length: PUBLIC_BLOG_PAGE_SIZE }, (_, i) =>
+      i === 1
+        ? { slug: 'draft-leak', title: '草稿', summary: '', status: 'DRAFT' as const, stage: 'DRAFT' as const }
+        : makePublishedBlog(i + 1),
+    )
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        code: 'OK',
+        data: { view: 'PUBLIC', page: 1, size: PUBLIC_BLOG_PAGE_SIZE, total: 13, items: page1Items },
+      })
+      .mockResolvedValueOnce({
+        code: 'OK',
+        data: {
+          view: 'PUBLIC',
+          page: 2,
+          size: PUBLIC_BLOG_PAGE_SIZE,
+          total: 13,
+          items: [makePublishedBlog(13)],
+        },
+      })
+
+    const articles = await fetchAllPublicBlogs('http://127.0.0.1:9333/', fetchMock)
+    expect(articles).toHaveLength(12)
+    expect(articles.map((item) => item.slug)).not.toContain('draft-leak')
+    expect(articles[articles.length - 1]?.slug).toBe('post-13')
+
+    // 验证匿名请求：不附带任何 Cookie / Authorization 头
+    for (const call of fetchMock.mock.calls) {
+      const options = call[1] as Record<string, unknown>
+      expect(options).not.toHaveProperty('headers')
+      expect(options).not.toHaveProperty('credentials')
+    }
+
+    // 中间页条数不足（残缺分页）直接抛错
+    const incompleteMidPage = vi.fn().mockResolvedValueOnce({
+      code: 'OK',
+      data: {
+        view: 'PUBLIC',
+        page: 1,
+        size: PUBLIC_BLOG_PAGE_SIZE,
+        total: 13,
+        items: [makePublishedBlog(1)],
+      },
+    })
+    await expect(fetchAllPublicBlogs('http://127.0.0.1:9333', incompleteMidPage)).rejects.toThrow(
+      'Incomplete intermediate blog page',
+    )
+
+    // 跨页 total 漂移直接抛错
+    const driftingTotal = vi
+      .fn()
       .mockResolvedValueOnce({
         code: 'OK',
         data: {
           view: 'PUBLIC',
           page: 1,
-          size: 12,
+          size: PUBLIC_BLOG_PAGE_SIZE,
           total: 13,
-          items: [
-            { slug: 'post-1', title: '文章 1', summary: '摘要 1', status: 'PUBLISHED', stage: 'PUBLISHED' },
-            { slug: 'draft-leak', title: '草稿', summary: '', status: 'DRAFT', stage: 'DRAFT' },
-          ],
+          items: Array.from({ length: PUBLIC_BLOG_PAGE_SIZE }, (_, i) => makePublishedBlog(i + 1)),
         },
       })
       .mockResolvedValueOnce({
@@ -309,36 +583,78 @@ describe('portfolio SEO & GEO', () => {
         data: {
           view: 'PUBLIC',
           page: 2,
-          size: 12,
-          total: 13,
-          items: [
-            { slug: 'post-2', title: '文章 2', summary: '摘要 2', status: 'PUBLISHED', stage: 'PUBLISHED' },
-          ],
+          size: PUBLIC_BLOG_PAGE_SIZE,
+          total: 14,
+          items: [makePublishedBlog(13), makePublishedBlog(14)],
         },
       })
-
-    const articles = await fetchAllPublicBlogs('http://127.0.0.1:9333/', fetchMock)
-    expect(articles.map((item) => item.slug)).toEqual(['post-1', 'post-2'])
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
-      'http://127.0.0.1:9333/api/v1/blogs',
-      expect.objectContaining({ query: { view: 'PUBLIC', page: 1, size: 12 }, retry: 0 }),
-    )
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      'http://127.0.0.1:9333/api/v1/blogs',
-      expect.objectContaining({ query: { view: 'PUBLIC', page: 2, size: 12 }, retry: 0 }),
+    await expect(fetchAllPublicBlogs('http://127.0.0.1:9333', driftingTotal)).rejects.toThrow(
+      'Public blog total changed during pagination',
     )
 
-    // 视图不符（MANAGE）或分页异常时抛出错误，由路由返回可重试 503 拒绝吐残缺地图
+    // 末页未补齐 expectedTotal 直接抛错
+    const shortLastPage = vi
+      .fn()
+      .mockResolvedValueOnce({
+        code: 'OK',
+        data: {
+          view: 'PUBLIC',
+          page: 1,
+          size: PUBLIC_BLOG_PAGE_SIZE,
+          total: 14,
+          items: Array.from({ length: PUBLIC_BLOG_PAGE_SIZE }, (_, i) => makePublishedBlog(i + 1)),
+        },
+      })
+      .mockResolvedValueOnce({
+        code: 'OK',
+        data: {
+          view: 'PUBLIC',
+          page: 2,
+          size: PUBLIC_BLOG_PAGE_SIZE,
+          total: 14,
+          items: [makePublishedBlog(13)],
+        },
+      })
+    await expect(fetchAllPublicBlogs('http://127.0.0.1:9333', shortLastPage)).rejects.toThrow(
+      'Final blog page did not match expected total',
+    )
+
+    // 视图不符（MANAGE）或上游失败直接抛错
     const wrongViewFetch = vi.fn().mockResolvedValue({
       code: 'OK',
-      data: { view: 'MANAGE', page: 1, size: 12, total: 1, items: [] },
+      data: { view: 'MANAGE', page: 1, size: PUBLIC_BLOG_PAGE_SIZE, total: 1, items: [] },
     })
     await expect(fetchAllPublicBlogs('http://127.0.0.1:9333', wrongViewFetch)).rejects.toThrow()
+  })
 
-    const upstreamFailFetch = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'))
-    await expect(fetchAllPublicBlogs('http://127.0.0.1:9333', upstreamFailFetch)).rejects.toThrow()
+  it('returns retryable 503 on production /sitemap.xml and /llms.txt routes when pagination is incomplete or upstream fails', async () => {
+    const incompleteFetch = vi.fn().mockResolvedValue({
+      code: 'OK',
+      data: {
+        view: 'PUBLIC',
+        page: 1,
+        size: PUBLIC_BLOG_PAGE_SIZE,
+        total: 13,
+        items: [makePublishedBlog(1)],
+      },
+    })
+    const sitemapRes = await runNitroRouteHandler(
+      '../../../server/routes/sitemap.xml.ts',
+      { backendUrl: 'http://127.0.0.1:9333', public: { siteUrl: siteOrigin } },
+      incompleteFetch,
+    )
+    expect(sitemapRes.statusCode).toBe(503)
+    expect(sitemapRes.headers['Retry-After']).toBe(60)
+    expect(String(sitemapRes.body)).not.toContain('127.0.0.1')
+
+    const llmsRes = await runNitroRouteHandler(
+      '../../../server/routes/llms.txt.ts',
+      { backendUrl: 'http://127.0.0.1:9333', public: { siteUrl: siteOrigin } },
+      vi.fn().mockRejectedValue(new Error('ECONNREFUSED 127.0.0.1:9333')),
+    )
+    expect(llmsRes.statusCode).toBe(503)
+    expect(llmsRes.headers['Retry-After']).toBe(60)
+    expect(String(llmsRes.body)).not.toContain('127.0.0.1')
   })
 
   it('builds /llms.txt with only anonymous PUBLIC profile, projects and published articles', () => {
@@ -358,7 +674,9 @@ describe('portfolio SEO & GEO', () => {
     })
     expect(llms).toContain('# 测试作者')
     expect(llms).toContain('> 公开定位')
-    expect(llms).toContain(`[Mai Portfolio](https://github.com/test-author/mai-portfolio): 全栈作品集与知识库系统`)
+    expect(llms).toContain(
+      `[Mai Portfolio](https://github.com/test-author/mai-portfolio): 全栈作品集与知识库系统`,
+    )
     expect(llms).toContain(`[RAG 架构笔记](${siteOrigin}/blog/rag-guide): 混合检索实践`)
     expect(llms).not.toContain('private-draft')
     expect(llms).not.toContain('私有草稿')

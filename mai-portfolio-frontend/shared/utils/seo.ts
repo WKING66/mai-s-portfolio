@@ -18,6 +18,10 @@ export function getSiteOrigin(siteUrl: string): string {
   if (!siteUrlValue) {
     return ''
   }
+  // 先校验原始输入只包含 http(s)://authority 与可选尾斜杠，防止 new URL 对 /blog/.. 等路径归一化绕过。
+  if (!/^https?:\/\/[^/?#@\s]+\/?$/i.test(siteUrlValue)) {
+    throw new Error(SITE_ORIGIN_ERROR)
+  }
   let url: URL
   try {
     url = new URL(siteUrlValue)
@@ -26,9 +30,7 @@ export function getSiteOrigin(siteUrl: string): string {
     throw new Error(SITE_ORIGIN_ERROR)
   }
   if (
-    !/^https?:\/\//i.test(siteUrlValue) ||
     !['http:', 'https:'].includes(url.protocol) ||
-    siteUrlValue.includes('@') ||
     url.username ||
     url.password ||
     url.pathname !== '/' ||
@@ -278,20 +280,31 @@ function isSkippableMarkdownLine(trimmed: string): boolean {
 }
 
 interface MarkdownScanState {
-  fenceMarker: string
+  fenceChar: '' | '`' | '~'
+  fenceLength: number
   inMathBlock: boolean
 }
 
-function advanceBlockMarker(trimmed: string, state: MarkdownScanState): boolean {
-  if (state.fenceMarker) {
-    if (trimmed.startsWith(state.fenceMarker)) {
-      state.fenceMarker = ''
+function isClosingFence(rawLine: string, state: MarkdownScanState): boolean {
+  if (!state.fenceChar) {
+    return false
+  }
+  const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rawLine)
+  return Boolean(match && match[1]![0] === state.fenceChar && match[1]!.length >= state.fenceLength)
+}
+
+function advanceBlockMarker(rawLine: string, trimmed: string, state: MarkdownScanState): boolean {
+  if (state.fenceChar) {
+    if (isClosingFence(rawLine, state)) {
+      state.fenceChar = ''
+      state.fenceLength = 0
     }
     return true
   }
-  const fenceMatch = /^(```+|~~~+)/.exec(trimmed)
+  const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(rawLine)
   if (fenceMatch) {
-    state.fenceMarker = fenceMatch[1]!.slice(0, 3)
+    state.fenceChar = fenceMatch[1]![0] as '`' | '~'
+    state.fenceLength = fenceMatch[1]!.length
     return true
   }
   if (trimmed.startsWith('$$')) {
@@ -303,9 +316,13 @@ function advanceBlockMarker(trimmed: string, state: MarkdownScanState): boolean 
   return state.inMathBlock
 }
 
+function isIndentedCodeLine(rawLine: string, hasParagraph: boolean): boolean {
+  return !hasParagraph && /^(?: {4}|\t)/.test(rawLine)
+}
+
 /**
  * 文章无摘要时从正文提取首段可见纯文本作为分享描述兜底：
- * 跳过围栏代码块、块级公式、标题与纯图片行，清理行内代码/公式与 Markdown 语法标记。
+ * 跳过缩进代码块、任意长度围栏代码块、块级公式、标题与纯图片行，清理行内代码/公式与 Markdown 语法标记。
  */
 export function extractPlainTextExcerpt(
   markdown: string,
@@ -314,12 +331,17 @@ export function extractPlainTextExcerpt(
   if (!markdown.trim()) {
     return ''
   }
-  const state: MarkdownScanState = { fenceMarker: '', inMathBlock: false }
+  const state: MarkdownScanState = { fenceChar: '', fenceLength: 0, inMathBlock: false }
   const paragraphLines: string[] = []
 
   for (const rawLine of markdown.replace(/\r\n?/g, '\n').split('\n')) {
     const trimmed = rawLine.trim()
-    if (advanceBlockMarker(trimmed, state) || !trimmed || isSkippableMarkdownLine(trimmed)) {
+    const shouldSkip =
+      advanceBlockMarker(rawLine, trimmed, state) ||
+      !trimmed ||
+      isIndentedCodeLine(rawLine, paragraphLines.length > 0) ||
+      isSkippableMarkdownLine(trimmed)
+    if (shouldSkip) {
       if (paragraphLines.length) {
         break
       }

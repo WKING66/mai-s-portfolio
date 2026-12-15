@@ -1,6 +1,6 @@
 import { isValidPublicBlogSlug } from '../../shared/utils/seo'
 
-const PUBLIC_BLOG_PAGE_SIZE = 12
+export const PUBLIC_BLOG_PAGE_SIZE = 12
 const MAX_PUBLIC_BLOG_PAGES = 500
 export const SERVER_PUBLIC_FETCH_TIMEOUT_MS = 3_000
 export const HEALTH_READY_TIMEOUT_MS = 2_000
@@ -63,6 +63,7 @@ export function normalizeBackendUrl(backendUrl: string): string {
 function assertValidPublicBlogPage(
   response: ApiEnvelope<ServerPublicBlogPage> | null | undefined,
   expectedPage: number,
+  expectedTotal: number | null,
 ): ServerPublicBlogPage {
   if (!response || response.code !== 'OK' || !response.data) {
     throw new Error('Invalid blog page envelope')
@@ -71,15 +72,32 @@ function assertValidPublicBlogPage(
   const validShape =
     pageData.view === 'PUBLIC' &&
     pageData.page === expectedPage &&
-    Number.isSafeInteger(pageData.size) &&
-    pageData.size > 0 &&
+    pageData.size === PUBLIC_BLOG_PAGE_SIZE &&
     Number.isSafeInteger(pageData.total) &&
     pageData.total >= 0 &&
     Array.isArray(pageData.items)
   if (!validShape) {
     throw new Error('Unexpected blog page view or pagination metadata')
   }
+  if (expectedTotal !== null && pageData.total !== expectedTotal) {
+    throw new Error('Public blog total changed during pagination')
+  }
   return pageData
+}
+
+function assertCompletePageCount(
+  pageData: ServerPublicBlogPage,
+  page: number,
+  totalPages: number,
+  seenRawCount: number,
+): void {
+  const isLastPage = page === totalPages
+  if (!isLastPage && pageData.items.length !== PUBLIC_BLOG_PAGE_SIZE) {
+    throw new Error('Incomplete intermediate blog page')
+  }
+  if (isLastPage && seenRawCount + pageData.items.length !== pageData.total) {
+    throw new Error('Final blog page did not match expected total')
+  }
 }
 
 function isPublishedPublicBlogItem(item: ServerPublicBlogItem): boolean {
@@ -89,7 +107,8 @@ function isPublishedPublicBlogItem(item: ServerPublicBlogItem): boolean {
 
 /**
  * 匿名翻页拉取全部公开文章（强制 `view=PUBLIC`、无凭据、不走 AI 目录接口）。
- * 任何上游失败、视图不符或分页异常直接抛出，由调用方返回可重试 503，避免吐出残缺结果。
+ * 严格核对固定页大小、跨页 `total` 一致性与每页完整条数；任何上游失败或残缺分页直接抛出，
+ * 确保 `/sitemap.xml` 与 `/llms.txt` 返回可重试 503 而绝不以 200 发布残缺结果。
  */
 export async function fetchAllPublicBlogs(
   backendUrl: string,
@@ -100,6 +119,7 @@ export async function fetchAllPublicBlogs(
   const collected: ServerPublicBlogItem[] = []
   let page = 1
   let expectedTotal: number | null = null
+  let seenRawCount = 0
 
   while (page <= MAX_PUBLIC_BLOG_PAGES) {
     const response = await fetchImpl<ApiEnvelope<ServerPublicBlogPage>>(`${baseUrl}/api/v1/blogs`, {
@@ -107,20 +127,20 @@ export async function fetchAllPublicBlogs(
       timeout: timeoutMs,
       retry: 0,
     })
-    const pageData = assertValidPublicBlogPage(response, page)
-    if (expectedTotal === null) {
-      expectedTotal = pageData.total
-    }
-    const totalPages = Math.ceil(pageData.total / pageData.size)
+    const pageData = assertValidPublicBlogPage(response, page, expectedTotal)
+    expectedTotal = pageData.total
+    const totalPages = Math.ceil(pageData.total / PUBLIC_BLOG_PAGE_SIZE)
     if (totalPages > MAX_PUBLIC_BLOG_PAGES) {
       throw new Error('Public blog pagination exceeded safety cap')
     }
     if (totalPages === 0) {
+      if (pageData.items.length !== 0) {
+        throw new Error('Non-empty items returned for zero total')
+      }
       return []
     }
-    if (pageData.items.length === 0) {
-      throw new Error('Empty page encountered before pagination completed')
-    }
+    assertCompletePageCount(pageData, page, totalPages, seenRawCount)
+    seenRawCount += pageData.items.length
     collected.push(...pageData.items.filter(isPublishedPublicBlogItem))
     if (page >= totalPages) {
       return collected
@@ -130,7 +150,7 @@ export async function fetchAllPublicBlogs(
   throw new Error('Public blog pagination did not terminate within safety cap')
 }
 
-/** 匿名读取公开资料；用于 `/llms.txt` 身份说明与就绪检查。 */
+/** 匿名读取公开资料；用于 `/llms.txt` 身份说明。 */
 export async function fetchPublicProfile(
   backendUrl: string,
   fetchImpl: ServerFetchLike = $fetch,
