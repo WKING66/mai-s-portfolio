@@ -42,7 +42,7 @@ server {
         if (!-f /run/mai-state/live) { return 503; }
         limit_req zone=public_health burst=3 nodelay;
         auth_request /_ready;
-        # try_files ? auth_request ????????????????????????
+        # 在内网探针鉴权通过后返回固定响应，避免公开上游内容和静态文件缓存行为。
         root /srv/public;
         try_files /health-probe-no-file @healthy;
     }
@@ -82,6 +82,7 @@ server {
         proxy_set_header Host ${SITE_HOST};
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header Connection "";
         proxy_buffering off;
         proxy_cache off;

@@ -44,7 +44,7 @@ def java_data(origin, path, token):
 def verify(java, ai):
     catalog = protected(java["SITE_GUIDE_AI_BASE_URL"], "/internal/v1/settings/catalog",
                         java["SITE_GUIDE_AI_TOKEN"])
-    # RouteType ? HTTP ????1 ? CHAT_REPLY?2 ? EMBEDDING?
+    # 按接口枚举值核对有效路由，确保聊天（1）和向量化（2）均有模型。
     if not {1, 2} <= {
         route["type"] for route in catalog["routes"] if route["modelIds"]
     }:

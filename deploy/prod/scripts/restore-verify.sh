@@ -16,7 +16,8 @@ printf '%s\n%s\n' "$SITE_DB_NAME" "$AI_DB_NAME" | cmp -s - "$pair/databases" ||
 # 非生产 PostgreSQL 实例，没有网络、生产凭据或生产数据卷。
 sandbox=$(docker run -d --rm --network none --memory 512m \
     --tmpfs /var/lib/postgresql/data:size=768m -e POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:pg16)
-trap 'docker stop "$sandbox" >/dev/null' EXIT
+trap 'docker stop "$sandbox" >/dev/null 2>&1 || true' EXIT
+trap 'exit 1' HUP INT TERM
 deadline=$((SECONDS + 45))
 until docker exec "$sandbox" pg_isready -h 127.0.0.1 -U postgres >/dev/null; do
     (( SECONDS < deadline )) || die "Restore sandbox did not initialize."

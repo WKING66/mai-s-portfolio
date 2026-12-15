@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 [[ $# == 0 || ($# == 1 && $1 == --dry-run) ]] || die "Usage: host-health-alert.sh [--dry-run]"
-load_config
+# 巡检依赖实际容器与状态文件，证书或候选配置失效时仍能采集硬指标。
+project_label=label=com.docker.compose.project=mai-portfolio-prod
 mkdir -p state
 alerts=()
 
@@ -15,21 +16,28 @@ if awk 'NR>1 && $5+0>80 {red=1} END {exit !red}' <<< "$inodes"; then alerts+=(IN
 # 查近期 OOM 事件及当前容器累计重启计数。维护窗口内停机属于预期。
 window_end=$(date +%s)
 oom=$(docker events --since "$((window_end - 600))" --until "$window_end" \
-    --filter type=container --filter event=oom --filter label=com.docker.compose.project=mai-portfolio-prod \
+    --filter type=container --filter event=oom --filter "$project_label" \
     --format '{{.Action}}') || die "Docker event query failed."
 [[ -z $oom ]] || alerts+=(CONTAINER_OOM)
-ids=$(compose ps -a -q)
+ids=$(docker ps -aq --filter "$project_label")
 for id in $ids; do
     state=$(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' "$id")
     [[ $state != true* ]] || alerts+=(CONTAINER_OOM)
     [[ ${state##* } == 0 ]] || alerts+=(CONTAINER_RESTART)
 done
 if [[ -f state/gateway/live ]]; then
-    for service in spring ai web; do
+    for service in spring web; do
         if ! probe_ready "$service" >/dev/null 2>&1; then
             alerts+=("READINESS_${service^^}")
         fi
     done
+    # 从运行中的 AI 容器读取实际令牌。容器缺失或探针失败均记为不就绪。
+    if ! ai_id=$(docker ps -q --filter "$project_label" \
+        --filter label=com.docker.compose.service=ai) ||
+        [[ -z $ai_id ]] ||
+        ! docker exec "$ai_id" python -c "$(cat scripts/probe.py)" ai >/dev/null 2>&1; then
+        alerts+=(READINESS_AI)
+    fi
 fi
 
 if [[ ! -f state/daily-backup ]] ||
