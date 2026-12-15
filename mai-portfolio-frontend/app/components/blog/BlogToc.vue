@@ -108,12 +108,23 @@ function scrollOffset() {
 function viewportTop() {
   return props.scrollRoot?.getBoundingClientRect().top ?? 0
 }
+const SMOOTH_SCROLL_IDLE_MS = 180
+function armSmoothScrollIdleTimer() {
+  clearTimeout(smoothScrollTimerId)
+  smoothScrollTimerId = setTimeout(finishSmoothScroll, SMOOTH_SCROLL_IDLE_MS)
+}
+function onSmoothScrollActivity() {
+  if (isSmoothScrolling) {
+    armSmoothScrollIdleTimer()
+  }
+}
 function clearSmoothScrollLock() {
   isSmoothScrolling = false
   clearTimeout(smoothScrollTimerId)
   smoothScrollTimerId = undefined
   if (typeof window !== 'undefined') {
     window.removeEventListener('scrollend', finishSmoothScroll)
+    window.removeEventListener('scroll', onSmoothScrollActivity)
   }
 }
 function finishSmoothScroll() {
@@ -136,13 +147,14 @@ function scrollToHeading(element: HTMLElement) {
     return
   }
   // 公开阅读页点击目录采用平滑定位，减少动态效果偏好下保持 instant；
-  // 平滑滚动期间暂缓 instant 尺寸校正，待滚动结束后再按需补正。
+  // 平滑滚动期间通过 scrollend 与滚动空闲防抖护航，持续滚动超过 800ms 也不提前以 instant 打断。
   const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
   clearSmoothScrollLock()
   if (behavior === 'smooth') {
     isSmoothScrolling = true
     window.addEventListener('scrollend', finishSmoothScroll, { once: true })
-    smoothScrollTimerId = setTimeout(finishSmoothScroll, 800)
+    window.addEventListener('scroll', onSmoothScrollActivity, { passive: true })
+    armSmoothScrollIdleTimer()
   }
   element.scrollIntoView({ block: 'start', inline: 'nearest', behavior })
 }

@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
-import { computed, nextTick, ref, shallowRef, watch } from 'vue'
-import { parse } from 'vue/compiler-sfc'
+import { computed, createSSRApp, defineComponent, h, nextTick, ref, watch } from 'vue'
+import { compileTemplate, parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
 import { describe, expect, it, vi } from 'vitest'
 import { createCitationTitleMap, hasVisibleBody } from '../../../app/utils/site/assistantCitations'
 
@@ -17,8 +18,8 @@ const assistantScript = transpileModule(
   { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
 ).outputText
 
-describe('HomeAssistant 异步回答分包回退与挂载跟随', () => {
-  it('分包加载失败进入纯文本回退状态，点击重试可重建异步组件并恢复；挂载完成且抽屉跟随开启时补滚到底部', async () => {
+describe('HomeAssistant 异步回答分包回退、刷新恢复与挂载跟随', () => {
+  it('异步加载成功渲染富文本，失败降级纯文本插值并经刷新页面恢复；挂载完成且跟随开启时补滚到底部', async () => {
     let lastAsyncOptions:
       | {
           loader: () => Promise<unknown>
@@ -27,8 +28,15 @@ describe('HomeAssistant 异步回答分包回退与挂载跟随', () => {
       | undefined
     const defineAsyncComponentMock = vi.fn((options) => {
       lastAsyncOptions = options
-      return { __asyncStub: true, id: defineAsyncComponentMock.mock.calls.length }
+      return defineComponent({
+        name: 'AssistantTurnAnswer',
+        props: { text: { type: String, default: '' } },
+        setup(props) {
+          return () => h('div', { class: 'rich-answer-rendered' }, props.text)
+        },
+      })
     })
+    const reload = vi.fn()
     const logElement = {
       scrollTop: 0,
       scrollHeight: 960,
@@ -40,11 +48,10 @@ describe('HomeAssistant 异步回答分包回退与挂载跟随', () => {
 
     const vm = runInNewContext(
       assistantScript +
-        '\n;({ answerRendererFailed, answerRendererRetryCount, retryAnswerRenderer, onAnswerMounted, follow, drawerOpen })',
+        '\n;({ AssistantTurnAnswer, answerRendererFailed, reloadAnswerRenderer, onAnswerMounted, follow, drawerOpen })',
       {
         computed,
         ref,
-        shallowRef,
         watch,
         nextTick,
         defineAsyncComponent: defineAsyncComponentMock,
@@ -66,6 +73,7 @@ describe('HomeAssistant 异步回答分包回退与挂载跟随', () => {
         window: {
           innerWidth: 1280,
           innerHeight: 800,
+          location: { reload },
           getSelection: () => null,
           addEventListener: vi.fn(),
           removeEventListener: vi.fn(),
@@ -125,34 +133,74 @@ describe('HomeAssistant 异步回答分包回退与挂载跟随', () => {
         resolveSelectionViewport: () => ({ width: 1280, height: 800 }),
       },
     ) as {
+      AssistantTurnAnswer: ReturnType<typeof defineComponent>
       answerRendererFailed: { value: boolean }
-      answerRendererRetryCount: { value: number }
-      retryAnswerRenderer: () => void
+      reloadAnswerRenderer: () => void
       onAnswerMounted: () => void
       follow: { value: boolean }
       drawerOpen: { value: boolean }
     }
 
-    // 1. 模拟异步分包加载失败：进入可读纯文本回退。
+    // 1. 验证真实模板在正常加载与失败降级两种状态下的渲染结果。
+    const answerBlockMatch = assistantDescriptor.template!.content.match(
+      /<AssistantTurnAnswer[\s\S]*?<\/div>\s*<\/div>/,
+    )
+    expect(answerBlockMatch).not.toBeNull()
+    const { code, errors } = compileTemplate({
+      source: `<div>${answerBlockMatch![0]}</div>`,
+      filename: 'HomeAssistant.vue',
+      id: 'assistant-async-fallback',
+      compilerOptions: { mode: 'function' },
+    })
+    expect(errors).toEqual([])
+    const Vue = await import('vue')
+    const renderBlock = new Function('Vue', code)(Vue)
+    const renderAnswer = (failed: boolean, text: string) =>
+      renderToString(
+        createSSRApp({
+          components: { AssistantTurnAnswer: vm.AssistantTurnAnswer },
+          setup: () => ({
+            drawerOpen: true,
+            answerRendererFailed: failed,
+            turn: { requestId: 'r1', text, sources: [], status: 'completed' },
+            citationTitles: {},
+            progress: undefined,
+            isActiveTurnStatus: () => false,
+            hasVisibleBody,
+            onAnswerMounted: vm.onAnswerMounted,
+            close: () => {},
+            reloadAnswerRenderer: vm.reloadAnswerRenderer,
+          }),
+          render: renderBlock,
+        }),
+      )
+
+    const richHtml = await renderAnswer(false, '**加粗回答**')
+    expect(richHtml).toContain('rich-answer-rendered')
+    expect(richHtml).toContain('**加粗回答**')
+
+    // 2. 模拟异步分包加载失败：进入纯文本可读回退，文本插值自动转义 HTML 并展示整页刷新入口。
     const fail = vi.fn()
     lastAsyncOptions?.onError?.(new Error('ChunkLoadError'), vi.fn(), fail)
     expect(fail).toHaveBeenCalledOnce()
     expect(vm.answerRendererFailed.value).toBe(true)
 
-    // 2. 点击重试加载：复位失败态、递增 key 并重新创建异步组件定义。
-    vm.retryAnswerRenderer()
-    expect(vm.answerRendererFailed.value).toBe(false)
-    expect(vm.answerRendererRetryCount.value).toBe(1)
-    expect(defineAsyncComponentMock).toHaveBeenCalledTimes(2)
+    const fallbackHtml = await renderAnswer(true, '纯文本回答 <script>alert(1)</script>')
+    expect(fallbackHtml).toContain('assistant-answer-plain')
+    expect(fallbackHtml).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
+    expect(fallbackHtml).toContain('刷新页面恢复')
 
-    // 3. 异步回答挂载后，若抽屉开启且处于跟随模式则补滚到底部。
+    // 3. 点击恢复按钮：触发整页重载以重新拉取最新清单与分包。
+    vm.reloadAnswerRenderer()
+    expect(reload).toHaveBeenCalledOnce()
+
+    // 4. 异步回答挂载后，若抽屉开启且处于跟随模式则补滚到底部；取消跟随时不再强行拉回。
     vm.follow.value = true
     vm.drawerOpen.value = true
     vm.onAnswerMounted()
     await nextTick()
     expect(logElement.scrollTo).toHaveBeenCalledWith({ top: logElement.scrollHeight })
 
-    // 4. 取消跟随时不再强行拉回底部。
     logElement.scrollTo.mockClear()
     vm.follow.value = false
     vm.onAnswerMounted()

@@ -107,8 +107,8 @@ function mountBlogToc({
       cancelAnimationFrame: () => {
         queuedFrame = undefined
       },
-      setTimeout,
-      clearTimeout,
+      setTimeout: (...args: Parameters<typeof setTimeout>) => setTimeout(...args),
+      clearTimeout: (...args: Parameters<typeof clearTimeout>) => clearTimeout(...args),
       matchMedia: () => ({ matches: reducedMotion }),
       getComputedStyle: () => ({ scrollMarginTop: '96px' }),
       ResizeObserver: class {
@@ -215,6 +215,43 @@ describe('BlogToc 触底高亮与平滑定位回归', () => {
       expect.objectContaining({ behavior: 'instant' }),
     )
     toc.unmount()
+  })
+
+  it('长距离平滑滚动超过 800ms 且持续触发 scroll 时不提前打断，滚动停止后再执行延迟补正', async () => {
+    vi.useFakeTimers()
+    try {
+      const toc = mountBlogToc({ scrollHeight: 4000, clientHeight: 800, scrollY: 0 })
+      await vi.advanceTimersByTimeAsync(0)
+      toc.flush()
+
+      await toc.vm.navigate('sec-2')
+      expect(toc.scrollIntoView).toHaveBeenCalledWith({
+        block: 'start',
+        inline: 'nearest',
+        behavior: 'smooth',
+      })
+
+      // 模拟平滑滚动持续 1200ms（每 100ms 产生一次 scroll 事件），期间发生尺寸变化也不得触发 instant 补正。
+      toc.triggerResize()
+      toc.flush()
+      for (let elapsed = 100; elapsed <= 1200; elapsed += 100) {
+        vi.advanceTimersByTime(100)
+        toc.emitWindow('scroll')
+        toc.flush()
+        expect(toc.windowScrollTo).not.toHaveBeenCalled()
+      }
+
+      // 滚动彻底停止超过空闲阈值（180ms）后，才释放保护并执行一次延迟 instant 补正。
+      vi.advanceTimersByTime(200)
+      toc.flush()
+      expect(toc.windowScrollTo).toHaveBeenCalledTimes(1)
+      expect(toc.windowScrollTo).toHaveBeenCalledWith(
+        expect.objectContaining({ behavior: 'instant' }),
+      )
+      toc.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('编辑器内部滚动与 reduced-motion 保持 instant 定位', async () => {

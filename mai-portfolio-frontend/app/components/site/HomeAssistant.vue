@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, shallowRef } from 'vue'
+import { defineAsyncComponent } from 'vue'
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
 import AssistantTurnQuestion from './AssistantTurnQuestion.vue'
 import { isOfflineFallbackCode } from '../../api/agentChat'
@@ -48,27 +48,21 @@ const props = withDefaults(
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
 const nuxtApp = useNuxtApp()
 // 异步加载回答 Markdown 渲染器，未打开抽屉或无回答时不把 Marked/DOMPurify/htmlparser2 拉入全站首屏；
-// 分包失效或瞬时网络失败时降级为纯文本可读回退并提供一键重试。
+// 静态 ESM 分包失败可能命中浏览器失败缓存或发版后旧 hash 404，降级纯文本展示并引导整页刷新恢复。
 const answerRendererFailed = ref(false)
-const answerRendererRetryCount = ref(0)
-function createAnswerRenderer() {
-  return defineAsyncComponent({
-    loader: async () => {
-      const module = await import('./AssistantTurnAnswer.vue')
-      answerRendererFailed.value = false
-      return module
-    },
-    onError(_error, _retry, fail) {
-      answerRendererFailed.value = true
-      fail()
-    },
-  })
-}
-const AssistantTurnAnswer = shallowRef(createAnswerRenderer())
-function retryAnswerRenderer() {
-  answerRendererFailed.value = false
-  answerRendererRetryCount.value++
-  AssistantTurnAnswer.value = createAnswerRenderer()
+const AssistantTurnAnswer = defineAsyncComponent({
+  loader: async () => {
+    const module = await import('./AssistantTurnAnswer.vue')
+    answerRendererFailed.value = false
+    return module
+  },
+  onError(_error, _retry, fail) {
+    answerRendererFailed.value = true
+    fail()
+  },
+})
+function reloadAnswerRenderer() {
+  window.location.reload()
 }
 function onAnswerMounted() {
   if (drawerOpen.value && follow.value) {
@@ -703,10 +697,8 @@ onBeforeUnmount(() => {
                 :finished-stages="finishedProgress.get(turn)"
                 :status="turn.status"
               />
-              <component
-                :is="AssistantTurnAnswer"
+              <AssistantTurnAnswer
                 v-if="drawerOpen && !answerRendererFailed"
-                :key="answerRendererRetryCount"
                 :text="turn.text"
                 :sources="turn.sources ?? []"
                 :titles="citationTitles"
@@ -726,8 +718,8 @@ onBeforeUnmount(() => {
                   {{ turn.text }}
                 </p>
                 <div class="assistant-answer-fallback-bar" role="status">
-                  <span>回答渲染组件加载失败，已按纯文本展示。</span>
-                  <button type="button" @click="retryAnswerRenderer">重试加载</button>
+                  <span>富文本渲染加载失败，已切换为纯文本展示。</span>
+                  <button type="button" @click="reloadAnswerRenderer">刷新页面恢复</button>
                 </div>
               </div>
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
