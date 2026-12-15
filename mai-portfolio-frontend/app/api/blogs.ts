@@ -225,15 +225,22 @@ export function useBlogApi() {
     invalidateBlogPublicCache(nuxtApp)
   }
   async function create(body: BlogInput) {
+    // 正文含多张外链图片时后端会同步抓取并转存资产，超出默认短超时，需使用长超时避免前端提前中断。
     const blogPost = await request<Blog>(BLOG_PATH, {
       method: 'POST',
       body,
+      timeout: LONG_API_TIMEOUT_MS,
     })
     invalidate()
     return blogPost
   }
   async function saveContent(id: number, body: BlogContentInput) {
-    const post = await request<Blog>(BLOG_PATH + '/' + id, { method: 'PATCH', body })
+    // 正文保存同样可能触发多张外链图片同步抓取与上传，沿用长超时以匹配后端处理预算。
+    const post = await request<Blog>(BLOG_PATH + '/' + id, {
+      method: 'PATCH',
+      body,
+      timeout: LONG_API_TIMEOUT_MS,
+    })
     invalidate()
     return post
   }

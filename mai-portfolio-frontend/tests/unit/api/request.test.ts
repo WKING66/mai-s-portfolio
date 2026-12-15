@@ -179,4 +179,49 @@ describe('requestApi', () => {
       expect.any(String),
     )
   })
+
+  it('passes LONG_API_TIMEOUT_MS for blog create and saveContent', async () => {
+    authRequestMock.mockResolvedValue({ id: 42 })
+    const blogApi = useBlogApi()
+
+    const createBody = {
+      requestId: 'req-create-1',
+      tagIds: [1],
+      slug: 'remote-images-post',
+      title: '含外链图片的文章',
+      summary: '摘要',
+      content: '![图](https://example.com/a.png)',
+      allowDownload: true,
+      remoteRightsConfirmed: true,
+    }
+    await blogApi.create(createBody)
+    expect(authRequestMock).toHaveBeenLastCalledWith(
+      '/api/v1/blogs',
+      expect.objectContaining({
+        method: 'POST',
+        body: createBody,
+        timeout: LONG_API_TIMEOUT_MS,
+      }),
+      expect.any(String),
+      expect.any(String),
+    )
+
+    const saveBody = {
+      revision: 2,
+      requestId: 'req-save-1',
+      content: '![图](https://example.com/b.png)',
+      remoteRightsConfirmed: true,
+    }
+    await blogApi.saveContent(42, saveBody)
+    expect(authRequestMock).toHaveBeenLastCalledWith(
+      '/api/v1/blogs/42',
+      expect.objectContaining({
+        method: 'PATCH',
+        body: saveBody,
+        timeout: LONG_API_TIMEOUT_MS,
+      }),
+      expect.any(String),
+      expect.any(String),
+    )
+  })
 })
