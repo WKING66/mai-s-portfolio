@@ -6,6 +6,7 @@ withDefaults(
   defineProps<{
     title: string
     summary?: string | null
+    authorName?: string | null
     publishedAt?: string | null
     viewCount?: number | null
     updatedAt?: string | null
@@ -18,6 +19,7 @@ withDefaults(
   {
     resources: () => [],
     summary: undefined,
+    authorName: undefined,
     publishedAt: undefined,
     viewCount: undefined,
     updatedAt: undefined,
@@ -33,6 +35,7 @@ defineEmits<{ share: [] }>()
     <BlogArticleIntro
       :title="title"
       :summary="summary"
+      :author-name="authorName"
       :published-at="publishedAt"
       :view-count="viewCount"
       :updated-at="updatedAt"

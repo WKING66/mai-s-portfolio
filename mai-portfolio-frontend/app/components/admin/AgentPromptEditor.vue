@@ -218,16 +218,19 @@ onBeforeUnmount(() => {
         <pre
           class="max-h-80 min-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted p-4 font-sans text-sm leading-7"
           >{{ preview?.content ?? '暂无内容' }}</pre>
-        <div class="flex items-center justify-between gap-3">
-          <span class="text-xs text-muted">{{
-            preview ? new Date(preview.createdAt).toLocaleString('zh-CN') : ''
-          }}</span
-          ><UButton
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="space-y-0.5 text-xs text-muted">
+            <p v-if="preview">{{ new Date(preview.createdAt).toLocaleString('zh-CN') }}</p>
+            <p>
+              当前生效：{{ active ? `v${active.versionNo}` : '暂无' }} · 切换后下一轮生效
+            </p>
+          </div>
+          <UButton
             variant="outline"
             icon="i-lucide-history"
             :disabled="pending || !preview || preview.id === current.activeVersionId"
             @click="change(false)"
-            >使用此版本</UButton
+            >{{ preview ? `将 v${preview.versionNo} 设为生效版本` : '设为生效版本' }}</UButton
           >
         </div>
       </div>

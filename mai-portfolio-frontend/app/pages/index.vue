@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { HOME_INTRO, HOME_ABOUT } from '../constants/home'
+import { resolveProfileHeadline, resolveProfileIntro } from '../constants/home'
 import { BLOG_PATH, type BlogPage } from '../api/blogs'
 import { BLOG_HOME_ARTICLE_COUNT, BLOG_PUBLIC_CACHE_PREFIX, BLOG_VIEW } from '../constants/blogs'
 import type { ApiResponse } from '../api/types'
+import { publicFetchTimeoutMs } from '../api/request'
 import { useSiteProfile } from '../api/profile'
 import { SITE_MESSAGES } from '../constants/messages'
 import { usePublicProjects } from '../api/projects'
@@ -18,6 +19,8 @@ const [profileRequest, projectsRequest, articlesRequest] = await Promise.all([
   useFetch<ApiResponse<BlogPage>>(BLOG_PATH, {
     key: BLOG_PUBLIC_CACHE_PREFIX + 'home',
     query: { view: BLOG_VIEW.PUBLIC, page: 1, size: BLOG_HOME_ARTICLE_COUNT },
+    timeout: publicFetchTimeoutMs(),
+    retry: 0,
   }),
 ])
 const { data: profileResponse, error: profileError } = profileRequest
@@ -30,11 +33,15 @@ const featuredProjectPage = computed(() => projectListResponse.value?.data)
 useReadErrorFeedback(() => profileError.value, SITE_MESSAGES.profileLoadFailed)
 useReadErrorFeedback(() => projectsError.value, PROJECT_MESSAGES.loadFailed)
 
-// 3. SEO 与结构化数据只消费当前公开资料，部署域名仍由共用 SEO 能力校验。
+// 3. SEO 与结构化数据只消费当前公开资料，优先读取后台 headline/intro，空值时再回退默认文案。
+const profileHeadline = computed(() => resolveProfileHeadline(siteProfile.value))
+const profileIntro = computed(() => resolveProfileIntro(siteProfile.value))
 const { siteOrigin } = usePortfolioSeo({
   title: () =>
-    siteProfile.value ? siteProfile.value.displayName + ' · ' + HOME_INTRO : SEO_SITE_NAME,
-  description: () => HOME_INTRO,
+    siteProfile.value
+      ? siteProfile.value.displayName + ' · ' + profileHeadline.value
+      : SEO_SITE_NAME,
+  description: () => profileHeadline.value,
   canonicalPath: '/',
   available: () => !profileError.value && Boolean(siteProfile.value),
 })
@@ -43,7 +50,7 @@ useHead(() => {
     siteOrigin,
     profileError.value || !siteProfile.value
       ? null
-      : { ...siteProfile.value, headline: HOME_INTRO, intro: HOME_ABOUT },
+      : { ...siteProfile.value, headline: profileHeadline.value, intro: profileIntro.value },
   )
   return {
     script: structuredData
@@ -147,7 +154,7 @@ const displayDate = useBlogDate()
               <span class="home-note-number">{{ String(index + 1).padStart(2, '0') }}</span>
               <div class="home-note-copy">
                 <h3>{{ article.title }}</h3>
-                <p>{{ article.summary }}</p>
+                <p v-if="article.summary">{{ article.summary }}</p>
               </div>
               <time v-if="article.publishedAt" :datetime="article.publishedAt">{{
                 displayDate(article.publishedAt)
@@ -162,7 +169,7 @@ const displayDate = useBlogDate()
         <div>
           <p class="home-label">03 / A LITTLE ABOUT ME</p>
           <h2 id="learning-title">技术之外，也是普通学生。</h2>
-          <p class="home-description">{{ HOME_ABOUT }}</p>
+          <p class="home-description">{{ profileIntro }}</p>
           <div v-if="siteProfile.techStack.length" class="home-tags">
             <span v-for="tag in siteProfile.techStack" :key="tag.slug">{{ tag.name }}</span>
           </div>

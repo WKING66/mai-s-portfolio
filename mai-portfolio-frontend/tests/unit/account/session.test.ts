@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_API_TIMEOUT_MS } from '../../../app/api/request'
 import { getSession, login } from '../../../app/api/session'
 
 afterEach(() => vi.unstubAllGlobals())
@@ -10,7 +11,7 @@ describe('login', () => {
     vi.stubGlobal('$fetch', fetchMock)
     expect(await getSession()).toEqual(data)
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/auth/session', {
-      method: 'GET', credentials: 'same-origin', retry: 0,
+      method: 'GET', credentials: 'same-origin', retry: 0, timeout: DEFAULT_API_TIMEOUT_MS,
     })
   })
 

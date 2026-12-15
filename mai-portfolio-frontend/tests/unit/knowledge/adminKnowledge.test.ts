@@ -447,7 +447,9 @@ describe('知识与索引管理状态协调', () => {
       revision: 2,
       requestId: expect.stringMatching(/^[a-f0-9-]{36}$/),
     })
-    expect(feedback.success).toHaveBeenLastCalledWith('草稿已发布。')
+    expect(feedback.success).toHaveBeenLastCalledWith(
+      '当前版本已公开；AI 向量索引仍在后台更新，稍后可在列表核对索引状态。',
+    )
     expect(api.overview).toHaveBeenCalledTimes(1)
     expect(api.documents).toHaveBeenCalledTimes(1)
 

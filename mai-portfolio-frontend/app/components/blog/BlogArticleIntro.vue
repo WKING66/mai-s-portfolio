@@ -3,6 +3,7 @@ withDefaults(
   defineProps<{
     title: string
     summary?: string | null
+    authorName?: string | null
     publishedAt?: string | null
     viewCount?: number | null
     updatedAt?: string | null
@@ -10,6 +11,7 @@ withDefaults(
   }>(),
   {
     summary: undefined,
+    authorName: undefined,
     publishedAt: undefined,
     viewCount: undefined,
     updatedAt: undefined,
@@ -27,8 +29,17 @@ const displayDate = useBlogDate()
       <h1 :id="titleId">{{ title }}</h1>
       <p v-if="summary" class="article-summary">{{ summary }}</p>
     </div>
-    <div v-if="publishedAt || viewCount != null || updatedAt || shareable" class="article-intro-footer">
+    <div
+      v-if="authorName || publishedAt || viewCount != null || updatedAt || shareable"
+      class="article-intro-footer"
+    >
       <dl class="article-metadata">
+        <div v-if="authorName">
+          <dt>作者</dt>
+          <dd>
+            <NuxtLink to="/#about" class="article-author-link">{{ authorName }}</NuxtLink>
+          </dd>
+        </div>
         <div v-if="publishedAt">
           <dt>发布</dt>
           <dd>
@@ -99,6 +110,15 @@ const displayDate = useBlogDate()
   margin-bottom: 0.5rem;
   font-size: 0.75rem;
   color: var(--site-muted);
+}
+.article-author-link {
+  color: inherit;
+  text-decoration: none;
+}
+.article-author-link:hover,
+.article-author-link:focus-visible {
+  color: var(--site-accent);
+  text-decoration: underline;
 }
 @media (max-width: 600px) {
   .article-intro {

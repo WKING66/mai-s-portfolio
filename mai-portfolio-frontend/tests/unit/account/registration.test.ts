@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_API_TIMEOUT_MS } from '../../../app/api/request'
 import { register, validateRegistrationInput, type RegisterRequest, type RegistrationVo } from '../../../app/api/registration'
 import { REGISTRATION_MESSAGES } from '../../../app/constants/registration'
 import { LOGIN_MESSAGES } from '../../../app/constants/messages'
@@ -80,7 +81,7 @@ describe('registration API', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     // 请求必须遵循实际公开注册合同，而非仅跟随前端常量漂移。
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/auth/register', {
-      method: 'POST', credentials: 'same-origin', retry: 0,
+      method: 'POST', credentials: 'same-origin', retry: 0, timeout: DEFAULT_API_TIMEOUT_MS,
       body: { username: 'visitor-01', encryptedPassword: expect.any(String) },
     })
     expect(Object.keys(submittedBody!)).toEqual(['username', 'encryptedPassword'])

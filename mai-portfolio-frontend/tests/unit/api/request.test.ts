@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ofetch } from 'ofetch'
-import { ApiRequestError, requestApi } from '../../../app/api/request'
+import { ApiRequestError, DEFAULT_API_TIMEOUT_MS, requestApi } from '../../../app/api/request'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -39,5 +39,20 @@ describe('requestApi', () => {
     expect(error).toBeInstanceOf(Error)
     expect(error.status).toBe(403)
     expect(error.code).toBe('CSRF_INVALID')
+  })
+
+  it('applies a bounded default timeout and preserves explicit caller timeout overrides', async () => {
+    const fetchSpy = vi.fn().mockResolvedValue({ code: 'OK', data: { ok: true }, details: [] })
+    vi.stubGlobal('$fetch', fetchSpy)
+    await requestApi('/api/v1/profile', { method: 'GET' }, '读取失败')
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/v1/profile',
+      expect.objectContaining({ timeout: DEFAULT_API_TIMEOUT_MS, retry: 0 }),
+    )
+    await requestApi('/api/v1/profile', { method: 'GET', timeout: 2500 }, '读取失败')
+    expect(fetchSpy).toHaveBeenLastCalledWith(
+      '/api/v1/profile',
+      expect.objectContaining({ timeout: 2500, retry: 0 }),
+    )
   })
 })

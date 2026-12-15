@@ -5,6 +5,7 @@ import { usePortfolioStore } from '../stores/portfolio'
 import { useManagementStore } from '../stores/management'
 import { assetUrlsFresh } from '../utils/assets/urls'
 import type { ApiResponse } from './types'
+import { publicFetchTimeoutMs } from './request'
 import { useAuthState } from '../composables/useAuthState'
 import { AUTH_ACCESS } from '../constants/auth'
 import { PROFILE_PATHS, PROFILE_MESSAGES, PROFILE_PUBLIC_DATA_KEY } from '../constants/profile'
@@ -30,6 +31,8 @@ export function useSiteProfile() {
   const profileRevision = portfolioStore.profileRevision
   const response = useFetch<ApiResponse<SiteProfileResponse>>(PROFILE_PATHS.api, {
     key: PROFILE_PUBLIC_DATA_KEY,
+    timeout: publicFetchTimeoutMs(),
+    retry: 0,
     getCachedData: (key, nuxtApp) => {
       const cachedProfile =
         portfolioStore.profile ?? nuxtApp.payload.data[key] ?? nuxtApp.static.data[key]

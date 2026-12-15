@@ -6,6 +6,7 @@ import { compileTemplate, parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { reportBlogView } from '../../../app/api/blogs'
+import { DEFAULT_API_TIMEOUT_MS } from '../../../app/api/request'
 
 vi.mock('#app', () => ({}))
 
@@ -47,13 +48,18 @@ async function openArticle(
       onScopeDispose: vi.fn(),
       useRoute: () => route,
       usePublicBlogArticle: async () => ({ data, error, refresh }),
+      useSiteProfile: async () => ({ data: shallowRef(null), error: ref(null), refresh: vi.fn() }),
       toPublicBlogVisibilityError: () => null,
       reportBlogView: report,
       useFeedback: () => feedback,
       useBlogApi: vi.fn(),
       useReadErrorFeedback: vi.fn(),
       useAssetUrlRefresh: vi.fn(),
-      usePortfolioSeo: vi.fn(),
+      usePortfolioSeo: vi.fn(() => ({ siteOrigin: '' })),
+      useHead: vi.fn(),
+      createBlogArticleStructuredData: vi.fn(() => null),
+      extractPlainTextExcerpt: vi.fn(() => ''),
+      getBlogArticleCanonicalPath: vi.fn((value: string) => '/blog/' + value),
     },
   )
   return { route, data, error, refresh, report, feedback, state }
@@ -70,7 +76,7 @@ describe('博客浏览量', () => {
     await expect(reportBlogView('文章/示例')).resolves.toBeNull()
     expect(fetch.mock.calls).toEqual(Array.from({ length: 2 }, () => [
       '/api/v1/blogs/by-slug/%E6%96%87%E7%AB%A0%2F%E7%A4%BA%E4%BE%8B/views',
-      { method: 'POST', credentials: 'same-origin', retry: 0 },
+      { method: 'POST', credentials: 'same-origin', retry: 0, timeout: DEFAULT_API_TIMEOUT_MS },
     ]))
   })
 
@@ -137,11 +143,11 @@ describe('博客浏览量', () => {
     const render = new Function('Vue', code)(Vue)
     const html = (viewCount?: number | null) => renderToString(createSSRApp({
       setup: () => ({
-        titleId: 'blog', title: '文章', viewCount, shareable: false,
+        titleId: 'blog', title: '文章', authorName: null, viewCount, shareable: false,
         summary: null, publishedAt: null, updatedAt: null,
       }),
       render,
-    }).component('UButton', { render: () => null }))
+    }).component('UButton', { render: () => null }).component('NuxtLink', { render: () => null }))
     await expect(html(0)).resolves.toContain('0 次浏览')
     await expect(html(null)).resolves.not.toContain('次浏览')
     await expect(html()).resolves.not.toContain('article-intro-footer')
