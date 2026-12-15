@@ -1,4 +1,7 @@
 # TLS 在同机 Nginx 终止，应用只监听回环地址，不能被公网绕过。
+site-guide:
+  ai-base-url: ${SITE_GUIDE_AI_BASE_URL:}
+
 server:
   address: 127.0.0.1
   forward-headers-strategy: native
@@ -55,7 +58,7 @@ portfolio:
     max-payload-length: ${API_LOG_MAX_PAYLOAD_LENGTH:2048}
     additional-sensitive-fields: []
   media:
-    storage: ${MEDIA_STORAGE:local}
+    storage: ${MEDIA_STORAGE:}
     local-directory: ${MEDIA_LOCAL_DIRECTORY:.local-media}
     oss:
       endpoint: ${OSS_ENDPOINT:}

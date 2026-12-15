@@ -105,6 +105,7 @@ public final class RedisLuaScripts {
     /**
      * ARGV 为历史窗口毫秒数、是否允许初始化，以及数据库中的“事件编号、受理时间”对。
      * 保留原有 Redis 登记和较长的已有历史。初始化被禁止且标记缺失时返回 0。
+     * 调用方持有 PostgreSQL 全局事务锁，窗口重建完成之前其它 MODEL 轮次不能提交。
      */
     public static final String SLIDING_WINDOW_RESTORE = SLIDING_WINDOW_CONTEXT + """
             if not retained then

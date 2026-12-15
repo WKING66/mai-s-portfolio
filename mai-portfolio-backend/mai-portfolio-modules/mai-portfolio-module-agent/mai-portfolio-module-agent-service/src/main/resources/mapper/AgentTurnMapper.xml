@@ -20,6 +20,11 @@
         JOIN agent_conversation conversation ON conversation.id = turn.conversation_id
         WHERE conversation.owner_key = #{owner} AND turn.quota_at &gt; #{cutoff}
     </select>
+    <select id="countModelQuotaSince" resultType="long">
+        SELECT count(*)
+        FROM agent_turn
+        WHERE quota_at &gt; #{cutoff} AND response_kind = #{responseKind}
+    </select>
     <insert id="insertPending">
         INSERT INTO agent_turn (request_id, conversation_id, question, answer, status, accept_before, quota_at)
         VALUES (#{turn.requestId}, #{turn.conversationId}, #{turn.question},

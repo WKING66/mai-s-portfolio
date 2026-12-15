@@ -1,5 +1,6 @@
 """知识空间指针、来源水位与切块载荷的 PostgreSQL 事务边界。"""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import cast
@@ -13,6 +14,7 @@ from app.knowledge.client import SourceVersion
 from app.knowledge.projection import Chunk, KnowledgeValidationError
 from app.knowledge.search import HYBRID_RETRIEVAL, lexical_terms
 from app.provider.embedding import EmbeddingResult, EmbeddingSpace
+from app.storage.database import database_connection
 
 
 class StaleSequenceError(Exception):
@@ -87,7 +89,7 @@ class KnowledgeStore:
 
     async def pointer(self) -> SpacePointer:
         """读取当前指针，未完成首次同步时返回无空间的指针。"""
-        async with self.engine.connect() as connection:
+        async with database_connection(self.engine, "knowledge_pointer") as connection:
             return await self._pointer(connection)
 
     @staticmethod
@@ -109,7 +111,7 @@ class KnowledgeStore:
         self, source: SourceVersion, space_key: bytes, chunks: list[Chunk],
     ) -> int | None:
         """核对同空间同序号已提交正文，回执重试可跳过向量调用。"""
-        async with self.engine.connect() as connection:
+        async with database_connection(self.engine, "knowledge_committed_count") as connection:
             return await self._committed_count(connection, source, space_key, chunks)
 
     @staticmethod
@@ -146,7 +148,7 @@ class KnowledgeStore:
         )):
             raise KnowledgeValidationError("Invalid knowledge chunk manifest.")
 
-        async with self.engine.begin() as connection:
+        async with database_connection(self.engine, "knowledge_apply", write=True, seconds=8) as connection:
             # 2. 锁定全局空间指针并核对写入边界：离线构建禁止写活跃空间，增量任务须与读取时的活跃空间一致。
             pointer = await self._pointer(connection, lock=True)
             active_key = pointer.space_key
@@ -236,7 +238,7 @@ class KnowledgeStore:
     async def release(self, confirmed: SourceVersion, space_key: bytes) -> None:
         """Java 确认 BUILD 后，清理其空间仍活动的来源的早期代际。"""
         params = _source_params(confirmed, space_key)
-        async with self.engine.begin() as connection:
+        async with database_connection(self.engine, "knowledge_release", write=True, seconds=8) as connection:
             active = await connection.scalar(text(f"""
                 SELECT is_active FROM knowledge_source_state WHERE {_SCOPE} FOR UPDATE
             """), params)
@@ -245,7 +247,7 @@ class KnowledgeStore:
 
     async def indexed_snapshot(self) -> tuple[SpacePointer, list[tuple[bytes, SourceVersion]]]:
         """在同一数据库快照中读取指针和已入库代际，供管理端统计。"""
-        async with self.engine.connect() as connection:
+        async with database_connection(self.engine, "knowledge_inventory") as connection:
             await connection.execution_options(isolation_level="REPEATABLE READ")
             pointer = await self._pointer(connection)
             rows = (await connection.execute(text("""
@@ -264,10 +266,14 @@ class KnowledgeStore:
         self, space: EmbeddingSpace, current_versions: Callable[[], Awaitable[list[SourceVersion]]],
     ) -> None:
         """在单个事务内确认目标覆盖 Java 当前版本且载荷完整，再更新指针。"""
-        async with self.engine.begin() as connection:
+        async with database_connection(self.engine, "knowledge_cutover", write=True, seconds=8) as connection:
             await self._pointer(connection, lock=True)
             # 确认版本期间，新领任务不能在旧空间提交；已发布的改动由切换后的同步处理。
-            versions = await current_versions()
+            try:
+                async with asyncio.timeout(3):
+                    versions = await current_versions()
+            except TimeoutError:
+                raise ExecutionRejected(503, "KNOWLEDGE_UNAVAILABLE", "Source verification timed out.") from None
             rows = (await connection.execute(text("""
                 SELECT state.source_type, state.source_id, state.change_seq
                 FROM knowledge_source_state state
@@ -300,7 +306,7 @@ class KnowledgeStore:
         deleted = 0
         while True:
             # 每批使用独立短事务重锁指针，防止清理期间该空间被并发切流为活跃空间。
-            async with self.engine.begin() as connection:
+            async with database_connection(self.engine, "knowledge_purge", write=True, seconds=8) as connection:
                 pointer = await self._pointer(connection, lock=True)
                 if pointer.space_key == space_key:
                     raise ExecutionRejected(409, "KNOWLEDGE_SPACE_ACTIVE", "Cannot purge the active knowledge space.")
@@ -326,7 +332,7 @@ class KnowledgeStore:
     ) -> list[Evidence]:
         """并行排名后用 RRF 合并向量与词法候选，返回尚未经授权的证据。"""
         patterns, bigrams = lexical_terms(question)
-        async with self.engine.connect() as connection:
+        async with database_connection(self.engine, "knowledge_retrieve", seconds=2) as connection:
             rows = (await connection.execute(HYBRID_RETRIEVAL, {
                 "space_key": query.space_key, "dimensions": query.dimensions,
                 "vector": query.vector.to_text(), "max_distance": max_distance,

@@ -9,6 +9,8 @@ import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
 @ConfigurationPropertiesScan
 public class PortfolioApplication {
     public static void main(String[] args) {
-        SpringApplication.run(PortfolioApplication.class, args);
+        SpringApplication application = new SpringApplication(PortfolioApplication.class);
+        application.addInitializers(context -> ProductionStartup.validate(context.getEnvironment()));
+        application.run(args);
     }
 }

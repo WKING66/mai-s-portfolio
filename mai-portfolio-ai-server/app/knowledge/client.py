@@ -148,9 +148,11 @@ class KnowledgeClient:
 
         HTTPX 保留传输异常和 HTTP 状态异常，信封或载荷不符合契约时抛出校验异常。
         """
-        response = await self.http.post(
-            self.base_url + path, json=body, headers=self.headers, timeout=timeout,
-        )
+        # HTTPX 的读超时针对两段网络数据之间，外层期限限制慢速响应占用工作器。
+        async with asyncio.timeout(timeout.read):
+            response = await self.http.post(
+                self.base_url + path, json=body, headers=self.headers, timeout=timeout,
+            )
         response.raise_for_status()
         envelope = _KnowledgeResponse.model_validate_json(response.content)
         return model.model_validate(envelope.data)

@@ -362,7 +362,7 @@ def test_done_without_generation_chunks_falls_back() -> None:
 
 
 def test_first_chunk_timeout_and_retry_are_recorded_before_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(model_routing, "MODEL_RESPONSE_TIMEOUT", 0.05)
+    monkeypatch.setattr(model_routing, "MODEL_RESPONSE_TIMEOUT", 0.5)
     retry_calls = 0
 
     async def respond(request: httpx.Request) -> httpx.Response:
@@ -372,7 +372,7 @@ def test_first_chunk_timeout_and_retry_are_recorded_before_fallback(monkeypatch:
             retry_calls += 1
             if retry_calls == 1:
                 return httpx.Response(429)
-            await asyncio.sleep(1)
+            await asyncio.Event().wait()
             pytest.fail("first upstream chunk should time out")
         return httpx.Response(
             200, content=stream_data(model, "answer", "stop") + b"data: [DONE]\n\n",
@@ -392,6 +392,43 @@ def test_first_chunk_timeout_and_retry_are_recorded_before_fallback(monkeypatch:
             (FinishReason.CAPACITY_LIMIT, 2), (FinishReason.FIRST_CHUNK_TIMEOUT, 1),
             (FinishReason.COMPLETED, 0),
         ]
+
+    asyncio.run(check())
+
+
+def test_reasoning_only_idle_timeout_closes_upstream_without_fallback() -> None:
+    async def check() -> None:
+        closed = asyncio.Event()
+        asked: list[str] = []
+        diagnostics = ExecutionDiagnostics()
+
+        class ReasoningStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield (
+                    b'data: {"id":"r1","object":"chat.completion.chunk","created":1,"model":"primary",'
+                    b'"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"thinking"}}]}\n\n'
+                )
+                await asyncio.Event().wait()
+
+            async def aclose(self) -> None:
+                closed.set()
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            asked.append(json.loads(request.content)["model"])
+            return httpx.Response(200, stream=ReasoningStream(), headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            with pytest.raises(ExecutionRejected) as rejected:
+                async for _ in ModelRouting(http, stream_idle_seconds=0.1).stream_chat(
+                    [candidate(1, "primary"), candidate(2, "backup")],
+                    [HumanMessage("hello")],
+                    diagnostics=diagnostics,
+                ):
+                    pytest.fail("Reasoning must not be emitted as answer text.")
+        assert rejected.value.code == "MODEL_STREAM_INTERRUPTED"
+        assert closed.is_set()
+        assert asked == ["primary"]
+        assert diagnostics.finish_reason == FinishReason.STREAM_INTERRUPTED
 
     asyncio.run(check())
 
