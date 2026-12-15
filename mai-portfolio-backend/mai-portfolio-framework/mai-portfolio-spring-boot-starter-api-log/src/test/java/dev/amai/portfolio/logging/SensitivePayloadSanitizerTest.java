@@ -12,7 +12,7 @@ class SensitivePayloadSanitizerTest {
     private final SensitivePayloadSanitizer sensitivePayloadSanitizer =
             new SensitivePayloadSanitizer(
                     JsonMapper.builder().build(),
-                    new ApiLogProperties(true, 2048, List.of("customSecret")));
+                    new ApiLogProperties(true, 2048, List.of("customSecret"), true));
 
     @Test
     void redactsNestedBuiltInAndConfiguredFieldsWithoutChangingOriginal() {
@@ -86,7 +86,7 @@ class SensitivePayloadSanitizerTest {
     void capsLongPayloads() {
         SensitivePayloadSanitizer limitedPayloadSanitizer =
                 new SensitivePayloadSanitizer(
-                        JsonMapper.builder().build(), new ApiLogProperties(true, 256, List.of()));
+                        JsonMapper.builder().build(), new ApiLogProperties(true, 256, List.of(), true));
         assertThat(limitedPayloadSanitizer.sanitize("note", "x".repeat(1000)))
                 .hasSizeLessThan(300)
                 .endsWith("...[truncated]");

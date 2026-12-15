@@ -177,26 +177,26 @@ class ChatState(TypedDict):
 
 
 def bounded_history(entries: list[HistoryEntry]) -> list[BaseMessage]:
-    """保留最近三轮，助手正文去除展示脚注后再按单条和总字符预算截断。"""
-    turns: list[list[HistoryEntry]] = []
+    """独立截断每条消息，再按整轮保留最近三轮、最多 3000 字符。"""
+    turns: list[tuple[HumanMessage, AIMessage]] = []
+    question: HumanMessage | None = None
     for entry in entries:
-        if not turns or entry.role == "user":
-            turns.append([])
-        turns[-1].append(entry)
+        if entry.role == "user":
+            question = HumanMessage(entry.text[:600])
+        elif question is not None:
+            # 先去掉展示脚注，再按固定上限截断，避免后续轮次改写已保留的正文。
+            answer = AIMessage(CitationProtocol.strip_for_history(entry.text)[:900])
+            turns.append((question, answer))
+            question = None
+
     selected: list[BaseMessage] = []
     remaining = 3000
-    for turn in reversed(turns[-3:]):
-        if not remaining:
+    for question, answer in reversed(turns[-3:]):
+        cost = len(question.text) + len(answer.text)
+        if cost > remaining:
             break
-        current: list[BaseMessage] = []
-        for entry in turn:
-            limit = min(remaining, 600 if entry.role == "user" else 900)
-            if not limit:
-                break
-            text = (entry.text if entry.role == "user" else CitationProtocol.strip_for_history(entry.text))[:limit]
-            remaining -= len(text)
-            current.append(HumanMessage(text) if entry.role == "user" else AIMessage(text))
-        selected[0:0] = current
+        selected[0:0] = [question, answer]
+        remaining -= cost
     return selected
 
 

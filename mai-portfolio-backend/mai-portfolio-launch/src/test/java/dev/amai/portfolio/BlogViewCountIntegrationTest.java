@@ -3,7 +3,10 @@ package dev.amai.portfolio;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -15,17 +18,25 @@ import dev.amai.portfolio.blog.entity.request.BlogContentRequest;
 import dev.amai.portfolio.blog.entity.request.BlogRequest;
 import dev.amai.portfolio.blog.entity.request.BlogRevisionRequest;
 import dev.amai.portfolio.blog.entity.vo.BlogVo;
+import dev.amai.portfolio.document.enums.ImportTaskStatus;
 import dev.amai.portfolio.redis.define.cache.RedisKeys;
 import dev.amai.portfolio.security.password.PasswordHasher;
+import dev.amai.portfolio.storage.ObjectStorage;
+import dev.amai.portfolio.storage.StoredObjectAccessUrl;
 import dev.amai.portfolio.system.api.AuthConstants;
 import dev.amai.portfolio.system.enums.AccountStatus;
 import dev.amai.portfolio.system.enums.AccountType;
 import jakarta.servlet.http.Cookie;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.sql.DriverManager;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import javax.imageio.ImageIO;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
@@ -44,11 +55,13 @@ import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.RedisServerCommands;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.scheduling.annotation.ScheduledAnnotationBeanPostProcessor;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.ResultActions;
@@ -77,6 +90,8 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     private static final String BLOGS = "/api/v1/blogs";
     private static final String ARTICLE = BLOGS + "/by-slug/{slug}";
     private static final String PREFIX = "mai-portfolio:blog-view-test:" + UUID.randomUUID();
+    private static final String INTERRUPTED_REQUEST = UUID.randomUUID().toString();
+    private static final String SUCCEEDED_REQUEST = UUID.randomUUID().toString();
     private static final String VISITOR_IP = "2001:db8::1";
     private static final String PASSWORD = "local-blog-view-test-password";
     private static SaTokenTestState previousSaTokenState;
@@ -89,6 +104,7 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     @Autowired private RedisConnectionFactory redisConnectionFactory;
     @Autowired private RedisKeys redisKeys;
     @Autowired private PasswordHasher passwordHasher;
+    @MockitoSpyBean private ObjectStorage storage;
 
     @DynamicPropertySource
     static void isolatedDependencies(DynamicPropertyRegistry registry) {
@@ -102,8 +118,78 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     }
 
     @BeforeAll
-    static void rememberSaTokenState() {
+    static void prepareBeforeStartup() throws Exception {
         previousSaTokenState = SaTokenTestState.capture();
+        String url = System.getenv("BLOG_VIEW_TEST_JDBC_URL");
+        String password = System.getenv("BLOG_VIEW_TEST_JDBC_PASSWORD");
+        // 先用正式迁移创建表和历史记录，再让 Spring 启动，验证扫尾的生命周期绑定。
+        Flyway.configure().dataSource(url, "postgres", password).locations("classpath:db/postgresql")
+                .load().migrate();
+        try (var connection = DriverManager.getConnection(url, "postgres", password);
+                var statement = connection.prepareStatement("""
+                        INSERT INTO document_import_task
+                            (request_id, status, source_format, issues_json, created_at, updated_at, finished_at)
+                        VALUES (?, ?, 0, NULL, now(), now(), NULL),
+                               (?, ?, 0, '[]'::jsonb, now(), now(), TIMESTAMP '2025-01-02 03:04:05')
+                        """)) {
+            statement.setString(1, INTERRUPTED_REQUEST);
+            statement.setInt(2, ImportTaskStatus.PROCESSING.code());
+            statement.setString(3, SUCCEEDED_REQUEST);
+            statement.setInt(4, ImportTaskStatus.SUCCEEDED.code());
+            statement.executeUpdate();
+        }
+    }
+
+    @Test
+    void startupInterruptsOnlyUnfinishedImports() {
+        assertThat(jdbc.queryForMap("""
+                SELECT status::integer AS status, issues_json->>'code' AS code, issues_json->>'message' AS reason,
+                       finished_at IS NOT NULL AS finished
+                FROM document_import_task WHERE request_id = ?
+                """, INTERRUPTED_REQUEST))
+                .containsEntry("status", ImportTaskStatus.INTERRUPTED.code())
+                .containsEntry("code", "IMPORT_INTERRUPTED")
+                .containsEntry("reason", "服务重启导致同步导入中断，请检查导入记录后重新提交")
+                .containsEntry("finished", true);
+        assertThat(jdbc.queryForMap("""
+                SELECT status::integer AS status, issues_json::text AS issues,
+                       finished_at = TIMESTAMP '2025-01-02 03:04:05' AS original_finish
+                FROM document_import_task WHERE request_id = ?
+                """, SUCCEEDED_REQUEST))
+                .containsEntry("status", ImportTaskStatus.SUCCEEDED.code())
+                .containsEntry("issues", "[]")
+                .containsEntry("original_finish", true);
+    }
+
+    @Test
+    void avatarQuotaFollowsTheAccountAndLeavesOwnerArticleUploadsAvailable() throws Exception {
+        // 本地存储处理真实文件写入，仅以测试地址替代依赖外部 OSS 的签名结果。
+        var signed = new StoredObjectAccessUrl("https://oss.example/fixture", Instant.now().plusSeconds(60));
+        doReturn(signed).when(storage).accessUrl(anyString());
+        doReturn(signed).when(storage).downloadUrl(anyString(), anyString());
+        Session reader = createReader();
+        Session secondReader = createReader();
+        Session owner = login("owner");
+        ByteArrayOutputStream png = new ByteArrayOutputStream();
+        ImageIO.write(new BufferedImage(2, 2, BufferedImage.TYPE_INT_RGB), "png", png);
+        var file = new MockMultipartFile("file", "fixture.png", "image/png", png.toByteArray());
+
+        for (int attempt = 0; attempt < 5; attempt++) {
+            upload(reader, file, "AVATAR").andExpect(status().isOk());
+        }
+        upload(reader, file, "AVATAR").andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.code").value("RATE_LIMITED"));
+        upload(secondReader, file, "AVATAR").andExpect(status().isOk());
+        upload(reader, file, "IMAGE").andExpect(status().isForbidden());
+        for (int attempt = 0; attempt < 6; attempt++) {
+            upload(owner, file, "IMAGE").andExpect(status().isOk());
+            upload(owner, file, "ATTACHMENT").andExpect(status().isOk());
+        }
+    }
+
+    private ResultActions upload(Session session, MockMultipartFile file, String usage) throws Exception {
+        return mvc.perform(multipart("/api/v1/assets").file(file).param("usage", usage).secure(true)
+                .cookie(session.cookie()).header(AuthConstants.CSRF_HEADER_NAME, session.csrf()));
     }
 
     @AfterAll
@@ -164,13 +250,7 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     void countsAnonymousAndDistinctAccountsAtOneIpWithoutRenewingOrChangingArticleState() throws Exception {
         Session owner = login("owner");
         BlogVo blog = transition(create(owner), "publish", 1, owner);
-        String normalName = "reader-" + UUID.randomUUID().toString().substring(0, 8);
-        jdbc.update("""
-                INSERT INTO user_account (username, password_hash, type, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, now(), now())
-                """, normalName, passwordHasher.encode(PASSWORD), AccountType.NORMAL.code(),
-                AccountStatus.ENABLED.code());
-        Session reader = login(normalName);
+        Session reader = createReader();
         Map<String, Object> before = jdbc.queryForMap("""
                 SELECT b.updated_at, d.revision FROM blog_post b JOIN document d ON d.id = b.document_id
                 WHERE b.id = ?
@@ -315,6 +395,16 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     private MockHttpServletRequestBuilder ownerWrite(MockHttpServletRequestBuilder request, Session owner, Object body) {
         return request.secure(true).cookie(owner.cookie()).header(AuthConstants.CSRF_HEADER_NAME, owner.csrf())
                 .contentType("application/json").content(json.writeValueAsString(body));
+    }
+
+    private Session createReader() throws Exception {
+        String normalName = "reader-" + UUID.randomUUID().toString().substring(0, 8);
+        jdbc.update("""
+                INSERT INTO user_account (username, password_hash, type, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, now(), now())
+                """, normalName, passwordHasher.encode(PASSWORD), AccountType.NORMAL.code(),
+                AccountStatus.ENABLED.code());
+        return login(normalName);
     }
 
     private Session login(String username) throws Exception {

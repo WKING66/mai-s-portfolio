@@ -45,6 +45,8 @@ erDiagram
 
 ## 3. 导入
 
+Java 单实例在 Flyway 完成后、Web 容器接收请求前，由 `DocumentImportStartupRecovery` 执行一次条件更新。上一个进程留下的 `PROCESSING` 记录会转为 `INTERRUPTED`，记录结束时间和 `IMPORT_INTERRUPTED` 原因，并在日志中汇总数量。导入文件只在原同步请求期间可用，因此启动时只更新状态。已有终态保持原结果，管理端可据导入记录决定是否重新提交。
+
 ```mermaid
 sequenceDiagram
     participant UI as 调用端
