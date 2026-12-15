@@ -10,16 +10,19 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import event, func, text, update
+from pydantic import SecretStr
+from sqlalchemy import delete, event, func, text, update
 from sqlalchemy.engine import make_url
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from test_postgres import ScriptedChat
 
 from app.config import Settings
+from app.contracts.execution_diagnostics import FinishReason
 from app.contracts.wire import ExecutionRejected
 from app.knowledge.client import Claims, KnowledgeClient
 from app.main import create_app
+from app.provider.model_routing import Candidate, ModelRouting
 from app.service import execution
 from app.service.execution import (
     Execution,
@@ -464,8 +467,8 @@ def test_startup_retry_readiness_recovers_and_keeps_knowledge_worker(
                     finally:
                         event.remove(engine.sync_engine, "before_cursor_execute", slow_readiness)
                     async with engine.connect() as connection:
-                        assert await connection.scalar(text("SHOW lock_timeout")) == "0"
-                        assert await connection.scalar(text("SHOW statement_timeout")) == "0"
+                        assert await connection.scalar(text("SHOW lock_timeout")) == "750ms"
+                        assert await connection.scalar(text("SHOW statement_timeout")) == "3s"
                     assert (await client.get(ready)).status_code == 200
 
                     claimed.clear()
@@ -484,6 +487,101 @@ def test_startup_retry_readiness_recovers_and_keeps_knowledge_worker(
                     await asyncio.gather(start, return_exceptions=True)
                 elif not start.cancelled() and start.exception() is None:
                     await lifespan.__aexit__(None, None, None)
+
+    asyncio.run(check(), loop_factory=LOOP_FACTORY)
+
+
+def test_pool_saturation_leaves_liveness_available_and_readiness_recovers() -> None:
+    async def check() -> None:
+        app = create_app(settings(db_pool_size=1, db_max_overflow=0))
+        async with app.router.lifespan_context(app), client_for(app) as client:
+            engine = app.state.sessions.kw["bind"]
+            async with engine.connect():
+                started = asyncio.get_running_loop().time()
+                ready = await client.get("/internal/v1/health/ready")
+                assert ready.status_code == 503
+                assert asyncio.get_running_loop().time() - started < 2
+                assert (await client.get("/internal/v1/health/live")).status_code == 200
+            assert (await client.get("/internal/v1/health/ready")).status_code == 200
+
+    asyncio.run(check(), loop_factory=LOOP_FACTORY)
+
+
+def test_knowledge_authentication_exit_marks_only_readiness_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def rejected(_: KnowledgeClient, _worker_id: str) -> Claims:
+        response = httpx.Response(401, request=httpx.Request("POST", "http://test/claims"))
+        response.raise_for_status()
+        pytest.fail("Expected the Java claim to reject authentication.")
+
+    monkeypatch.setattr(KnowledgeClient, "claim", rejected)
+
+    async def check() -> None:
+        app = create_app(settings(knowledge_sync_enabled=True))
+        async with app.router.lifespan_context(app), client_for(app) as client:
+            task = app.state.background_health.tasks["knowledge-worker"]
+            await asyncio.wait({task}, timeout=2)
+            assert task.done()
+            assert (await client.get("/internal/v1/health/live")).status_code == 200
+            ready = await client.get("/internal/v1/health/ready")
+            assert ready.status_code == 503
+            assert ready.json()["code"] == "BACKGROUND_UNAVAILABLE"
+
+    asyncio.run(check(), loop_factory=LOOP_FACTORY)
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_reasoning_only_deadline_persists_stream_interrupted(idle: bool) -> None:
+    async def check() -> None:
+        assert TEST_DATABASE
+        closed = asyncio.Event()
+        calls = []
+
+        class ReasoningStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                try:
+                    while True:
+                        yield (
+                            b'data: {"id":"r1","object":"chat.completion.chunk","created":1,"model":"fixture",'
+                            b'"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"thinking"}}]}\n\n'
+                        )
+                        await asyncio.sleep(5 if idle else 0.04)
+                finally:
+                    closed.set()
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            calls.append(request.url)
+            return httpx.Response(200, stream=ReasoningStream(), headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            engine = create_database(TEST_DATABASE, SCHEMA)
+            sessions = Sessions(engine, class_=AsyncSession)
+
+            async def configured(_: AsyncSession) -> tuple[ConfiguredChat, str]:
+                candidate = Candidate(1, 0, 0, "fixture", "https://example.test/v1", SecretStr("fixture"), {})
+                route = ModelRouting(http, stream_idle_seconds=0.15 if idle else 1.5)
+                return ConfiguredChat(route, [candidate]), "persona"
+
+            executions = Executions(sessions, configured, concurrency=1, queue_limit=0,
+                                    stream_total_seconds=1.5 if idle else 0.3)
+            submitted = request()
+            try:
+                accepted = await executions.submit(submitted)
+                async def settled() -> bool:
+                    return not executions.tasks
+                await wait_until(settled)
+                async with sessions() as session:
+                    row = await session.get(Execution, int(accepted.execution_id))
+                    assert row is not None
+                    assert row.status == ExecutionCode.FAILED and row.error == "MODEL_STREAM_INTERRUPTED"
+                    assert row.finish_reason == FinishReason.UNSPECIFIED
+                    assert row.text == "" and not row.is_body_committed
+                    assert row.attempts is not None and row.attempts[-1]["outcome"] == FinishReason.STREAM_INTERRUPTED
+                assert closed.is_set() and len(calls) == 1
+            finally:
+                await executions.close()
+                async with sessions.begin() as session:
+                    await session.exec(delete(Execution).where(col(Execution.request_id) == submitted.request_id))
+                await engine.dispose()
 
     asyncio.run(check(), loop_factory=LOOP_FACTORY)
 

@@ -15,6 +15,8 @@ import org.redisson.client.codec.StringCodec;
 
 /** Redis 原子限流的唯一执行入口；不持有进程内计数，不查询数据库。 */
 public class RedisRateLimiter {
+    private static final long SLIDING_COMMAND_NANOS = TimeUnit.SECONDS.toNanos(1);
+
     private final RedissonClient redissonClient;
     private final RedisKeys redisKeys;
 
@@ -52,7 +54,12 @@ public class RedisRateLimiter {
 
     /** 在同一滚动窗口内重复使用事件编号时，返回原许可且不延长该事件的有效期。 */
     public SlidingWindowResult acquireSlidingWindow(String subject, String eventId, Duration window, int limit) {
-        Long result = executeSlidingWindow(RedisLuaScripts.SLIDING_WINDOW_ACQUIRE, subject,
+        return acquireSlidingWindow(subject, eventId, window, limit, System.nanoTime() + SLIDING_COMMAND_NANOS);
+    }
+
+    public SlidingWindowResult acquireSlidingWindow(String subject, String eventId, Duration window, int limit,
+            long deadlineNanos) {
+        Long result = executeSlidingWindow(RedisLuaScripts.SLIDING_WINDOW_ACQUIRE, subject, deadlineNanos,
                 eventId, window.toMillis(), limit);
         if (Long.valueOf(1).equals(result)) {
             return SlidingWindowResult.ALLOWED;
@@ -69,8 +76,13 @@ public class RedisRateLimiter {
         throw new RedisException("Redis 返回了未知的滚动窗口状态");
     }
 
-    /** 以毫秒时间戳补齐历史，已登记的事件保留原时间。仅在受理已经停止时才允许初始化。 */
+    /** 以毫秒时间戳补齐历史，已登记的事件保留原时间。初始化必须由调用方与新轮次落库串行化。 */
     public boolean restoreSlidingWindow(String subject, Duration window, Map<String, Long> history, boolean initialize) {
+        return restoreSlidingWindow(subject, window, history, initialize, System.nanoTime() + SLIDING_COMMAND_NANOS);
+    }
+
+    public boolean restoreSlidingWindow(String subject, Duration window, Map<String, Long> history, boolean initialize,
+            long deadlineNanos) {
         Object[] arguments = new Object[2 + history.size() * 2];
         arguments[0] = window.toMillis();
         arguments[1] = initialize ? 1 : 0;
@@ -80,16 +92,20 @@ public class RedisRateLimiter {
             arguments[index++] = event.getValue();
         }
         return Long.valueOf(1).equals(executeSlidingWindow(
-                RedisLuaScripts.SLIDING_WINDOW_RESTORE, subject, arguments));
+                RedisLuaScripts.SLIDING_WINDOW_RESTORE, subject, deadlineNanos, arguments));
     }
 
-    private Long executeSlidingWindow(String script, String subject, Object... arguments) {
+    private Long executeSlidingWindow(String script, String subject, long deadlineNanos, Object... arguments) {
+        long remaining = Math.min(SLIDING_COMMAND_NANOS, deadlineNanos - System.nanoTime());
+        if (remaining <= 0) {
+            throw new RedisException("Redis 滚动窗口已超过控制预算");
+        }
         String key = redisKeys.rateLimit("sliding", subject);
         try {
             // 调用方可能持有数据库事务锁。命令超时后由相同事件编号安全重试。
             return redissonClient.getScript(StringCodec.INSTANCE)
                     .<Long>evalAsync(RScript.Mode.READ_WRITE, script, RScript.ReturnType.LONG, List.of(key), arguments)
-                    .get(1, TimeUnit.SECONDS);
+                    .get(remaining, TimeUnit.NANOSECONDS);
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             throw new RedisException("等待 Redis 滚动窗口时被中断", error);

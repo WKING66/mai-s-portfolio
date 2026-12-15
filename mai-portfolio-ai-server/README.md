@@ -34,14 +34,30 @@ uv run --frozen python -m app.keygen
 ```sh
 uv run --frozen alembic upgrade head
 uv run --frozen alembic current
-uv run --frozen python -m uvicorn app.main:app_factory --factory --host 127.0.0.1 --port 9344
+AI_ENVIRONMENT=dev uv run --frozen python -m uvicorn app.main:app_factory --factory --host 127.0.0.1 --port 9344
 ```
 
-[app_factory](app/main.py) 由 Uvicorn 调用，端口由命令指定。Windows 若 psycopg 提示不支持 Proactor，用以下命令替换最后一行，在 Python 3.12 先设置事件循环策略。
+[app_factory](app/main.py) 由 Uvicorn 调用，端口由命令指定，启动模式须显式设置。Windows 若 psycopg 提示不支持 Proactor，用以下命令替换最后一行，在 Python 3.12 先设置事件循环策略。
 
 ```powershell
+$env:AI_ENVIRONMENT = "dev"
 uv run --frozen python -c "import asyncio,uvicorn; asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy()); uvicorn.run('app.main:app_factory', factory=True, host='127.0.0.1', port=9344, loop='asyncio')"
 ```
+
+## 生产配置与探针
+
+显式设置 `AI_ENVIRONMENT=prod`，通过进程环境注入 `DATABASE_URL`、`AI_DB_SCHEMA`、`AI_SERVER_TOKEN`、`CONFIG_ENCRYPTION_KEY`、`JAVA_BACKEND_BASE_URL`，并同时开启 `KNOWLEDGE_SYNC_ENABLED` 和 `KNOWLEDGE_RAG_ENABLED`。生产不加载本地 secrets 文件。旧变量 `AI_DATABASE_URL` 可以继续使用，同时提供两个 URL 时必须一致。迁移至少到 0016，生产启动真实调用 AI 库的 `public.vector` 距离与 `public.similarity`，检查空间指针和活动提示词，并解密所有活动 Chat 和 Embedding 候选。首次空库在维护模式完成初始化后重启。
+
+`/internal/v1/health/live` 只查进程响应，`/internal/v1/health/ready` 在 2 秒预算内借用业务池检查数据库、配置及后台任务。工作器异常退出或连续故障返回 503，瞬态故障恢复后自动重新就绪。站间令牌被 Java 拒绝时，知识工作器结束，修复配置后重启。发布前另验带实际令牌的双向接口。
+
+| 参数 | 2C4G 初始值 |
+| --- | --- |
+| `AI_DB_POOL_SIZE` / `AI_DB_MAX_OVERFLOW` | 6 / 2 |
+| `AI_DB_POOL_TIMEOUT_SECONDS` / `AI_DB_CONNECT_TIMEOUT_SECONDS` | 1 / 2 |
+| `AI_DB_LOCK_TIMEOUT_MS` / `AI_DB_STATEMENT_TIMEOUT_MS` | 750 / 3000 |
+| `AI_STREAM_IDLE_SECONDS` / `AI_STREAM_TOTAL_SECONDS` | 30 / 180 |
+
+池启用 pre-ping。执行控制事务 5 秒（锁 750 ms、语句 2 秒），RAG 读 2 秒，知识批写事务 8 秒（语句 5 秒）。续块预算仅由真实供应商数据刷新，整轮预算覆盖工具回合。详见[执行终态与断流排障](../resources/model-execution.md)。
 
 ## 逐层定位
 

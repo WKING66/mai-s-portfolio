@@ -18,7 +18,7 @@ from app.chat_timing import ChatTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics
 from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
-from app.contracts.wire import ExecutionRejected
+from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded
 from app.knowledge.client import KnowledgeClient, SiteCatalog
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence, log_stage
 from app.provider.model_routing import (
@@ -770,6 +770,19 @@ class ConfiguredChat:
         projects = _merge_project_results(project_results) if project_results else None
         return ToolExecutionResults(retrieval=retrieval, profile=profile, projects=projects)
 
+    async def next_turn_chunk(self, chunks: AsyncGenerator[str]) -> str | None:
+        # 覆盖目录读取、工具回合、候选切换和等待派发。退出 timeout 后才把数据交给落库方。
+        if self.diagnostics.stream_expired():
+            raise StreamDeadlineExceeded("total")
+        budget = asyncio.timeout_at(self.diagnostics.stream_deadline)
+        try:
+            async with budget:
+                return await anext(chunks, None)
+        except TimeoutError:
+            if budget.expired():
+                raise StreamDeadlineExceeded("total") from None
+            raise
+
     async def stream(
         self, state: ChatState, *, on_progress: Callable[[Progress], None] | None = None,
         timing: ChatTiming | None = None,
@@ -794,7 +807,7 @@ class ConfiguredChat:
         has_body = False
         try:
             async with aclosing(self._stream_turn(state, citations, thinking, on_progress, timing)) as chunks:
-                async for chunk in chunks:
+                while (chunk := await self.next_turn_chunk(chunks)) is not None:
                     if output := citations.feed(chunk):
                         has_body = has_body or CitationProtocol.has_visible_body(output)
                         yield output

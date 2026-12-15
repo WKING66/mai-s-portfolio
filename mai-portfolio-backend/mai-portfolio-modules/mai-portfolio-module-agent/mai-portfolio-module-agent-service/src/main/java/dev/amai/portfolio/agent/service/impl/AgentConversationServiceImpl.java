@@ -59,6 +59,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClientException;
 
@@ -232,13 +233,23 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 : input.quote().replace("\r\n", "\n").replace('\r', '\n');
         var ownsSubmission = new AtomicBoolean(false);
         try {
-            StoredSubmission submission = transactionTemplate.execute(transaction ->
-                    storeSubmission(conversation, owner, anonymous, input, quote, settings, ownsSubmission));
+            StoredSubmission submission = admit(conversation, owner, anonymous, input, quote, settings, ownsSubmission);
             return sendStoredSubmission(submission, input, quote, deadline);
         } finally {
             if (ownsSubmission.get()) {
                 submissionsInFlight.remove(input.requestId());
             }
+        }
+    }
+
+    private StoredSubmission admit(Long conversation, String owner, boolean anonymous, SubmitRequest input,
+            String quote, AgentSiteSettings settings, AtomicBoolean ownsSubmission) {
+        try {
+            return transactionTemplate.execute(transaction ->
+                    storeSubmission(conversation, owner, anonymous, input, quote, settings, ownsSubmission));
+        } catch (DataAccessException | CannotCreateTransactionException error) {
+            // 事务未确认时保留原请求号供调用方查回，避免新号重复受理。
+            throw pendingSubmission();
         }
     }
 
@@ -262,16 +273,13 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         }
         checkPersonalQuota(owner, anonymous, settings, quotaAt);
         AgentProtectionSnapshot.Match match = agentProtectionService.match(input.question(), quote);
-        AgentTurn turn = newTurn(requestId, conversation, storedQuestion, quotaAt, match);
-        int inserted;
         // 未命中静态护栏时先占用内存提交锁并校验全局额度，再落 PENDING 行；命中黑名单/FAQ 直接落终态。
         if (match == null) {
             reserveSubmission(requestId, ownsSubmission);
-            agentGlobalQuota.requirePermit(requestId, settings);
-            inserted = agentTurnMapper.insertPending(turn);
-        } else {
-            inserted = agentTurnMapper.insertStatic(turn);
+            quotaAt = agentGlobalQuota.requirePermit(requestId);
         }
+        AgentTurn turn = newTurn(requestId, conversation, storedQuestion, quotaAt, match);
+        int inserted = match == null ? agentTurnMapper.insertPending(turn) : agentTurnMapper.insertStatic(turn);
         // requestId 冲突（inserted == 0）时按幂等语义读回原记录，并校验会话与问题一致。
         if (inserted == 0) {
             return new StoredSubmission(matching(
@@ -703,10 +711,18 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                     ? saveTerminal(turn, snapshot, AgentTurnState.FAILED, EXECUTION_TEXT_EXPIRED)
                     : saveTerminal(turn, snapshot, AgentTurnState.COMPLETED, null);
             case "failed" -> saveTerminal(turn, snapshot, AgentTurnState.FAILED,
-                    MODEL_UNAVAILABLE.equals(code) ? MODEL_UNAVAILABLE : EXECUTION_FAILED);
+                    publicFailureCode(code));
             case "interrupted" -> saveTerminal(turn, snapshot, AgentTurnState.INTERRUPTED, null);
             default -> snapshot;
         };
+    }
+
+    private static String publicFailureCode(String code) {
+        // 保留允许对外展示的中断错误；其他供应商错误仍用站点统一失败码。
+        if ("MODEL_STREAM_INTERRUPTED".equals(code) || MODEL_UNAVAILABLE.equals(code)) {
+            return code;
+        }
+        return EXECUTION_FAILED;
     }
 
     private AgentExecutionSnapshot saveTerminal(AgentTurn turn, AgentExecutionSnapshot snapshot,
@@ -716,7 +732,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             int usageStatus = snapshot.usageStatus() == null || snapshot.usageStatus() == 0
                     ? 3 : snapshot.usageStatus();
             boolean textExpired = EXECUTION_TEXT_EXPIRED.equals(errorCode);
-            String errorMes = textExpired ? "原回答已无法恢复。" : errorCode != null ? UNAVAILABLE : null;
+            String errorMes = terminalMessage(errorCode);
             List<String> sources = textExpired ? List.of() : snapshot.sources();
             if (agentTurnMapper.saveTerminal(
                     turn.getRequestId(), Long.valueOf(snapshot.executionId()), snapshot.text(), sources, terminal,
@@ -725,6 +741,17 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             }
             return persisted(agentTurnMapper.byRequestId(turn.getRequestId()));
         });
+    }
+
+    private static String terminalMessage(String code) {
+        if (code == null) {
+            return null;
+        }
+        return switch (code) {
+            case EXECUTION_TEXT_EXPIRED -> "原回答已无法恢复。";
+            case "MODEL_STREAM_INTERRUPTED" -> "模型输出已中断。";
+            default -> UNAVAILABLE;
+        };
     }
 
     private AgentExecutionSnapshot persisted(AgentTurn turn) {

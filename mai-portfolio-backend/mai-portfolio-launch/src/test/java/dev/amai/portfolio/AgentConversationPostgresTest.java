@@ -26,9 +26,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import dev.amai.portfolio.agent.client.AgentAiClient;
-import dev.amai.portfolio.agent.component.AgentGlobalQuota;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
 import dev.amai.portfolio.agent.entity.AgentTurn;
+import dev.amai.portfolio.agent.enums.AgentResponseKind;
 import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
 import dev.amai.portfolio.agent.service.AgentProtectionService;
 import dev.amai.portfolio.agent.service.AgentProtectionService.AliasInput;
@@ -36,6 +36,7 @@ import dev.amai.portfolio.agent.service.AgentProtectionService.BlockInput;
 import dev.amai.portfolio.agent.service.AgentProtectionService.TemplateInput;
 import dev.amai.portfolio.agent.service.AgentProtectionService.TemplateKind;
 import dev.amai.portfolio.agent.service.AgentSiteSettingsService;
+import dev.amai.portfolio.redis.define.cache.RedisKeys;
 import dev.amai.portfolio.security.password.PasswordHasher;
 import dev.amai.portfolio.system.api.AuthConstants;
 import dev.amai.portfolio.system.enums.AccountStatus;
@@ -82,6 +83,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClientException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -126,9 +128,6 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
 
     @Autowired
     private AgentTurnMapper agentTurnMapper;
-
-    @Autowired
-    private AgentGlobalQuota agentGlobalQuota;
 
     @Autowired
     private AgentSiteSettingsService agentSiteSettingsService;
@@ -182,6 +181,78 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
                 new AgentExecutionSnapshot(null, invocation.getArgument(0), "running", "", List.of(), null));
         when(agentAiClient.json(any())).thenAnswer(invocation ->
                 jsonMapper.writeValueAsString(invocation.<Object>getArgument(0)));
+    }
+
+    @Test
+    void readyDoesNotRecreateWindowAndNextModelSubmissionRestoresIt(@Autowired RedissonClient redis,
+            @Autowired RedisKeys keys) throws Exception {
+        String window = keys.rateLimit("sliding", "site-guide:chat");
+        redis.getKeys().delete(window);
+
+        mvc.perform(get("/health/ready")).andExpect(status().isOk());
+        assertThat(redis.getKeys().countExists(window)).isZero();
+
+        Conversation conversation = createConversation();
+        doReturn(new AgentAiClient.Accepted(conversation.id(), "accepted"))
+                .when(agentAiClient).submit(any(), any());
+        assertAccepted(conversation, UUID.randomUUID().toString());
+        assertThat(redis.getKeys().countExists(window)).isEqualTo(1);
+    }
+
+    @Test
+    void readinessUsesBoundedBusinessQuery(@Autowired TransactionTemplate transactions) throws Exception {
+        assertThat(jdbc.queryForObject("SHOW lock_timeout", String.class)).isEqualTo("750ms");
+        assertThat(jdbc.queryForObject("SHOW statement_timeout", String.class)).isEqualTo("3s");
+        transactions.executeWithoutResult(tx -> {
+            jdbc.execute("LOCK TABLE site_config IN ACCESS EXCLUSIVE MODE");
+            try {
+                mvc.perform(get("/health/live")).andExpect(status().isOk());
+                mvc.perform(get("/health/ready")).andExpect(status().isServiceUnavailable())
+                        .andExpect(jsonPath("$.reason").value("DATABASE_UNAVAILABLE"));
+            } catch (Exception error) {
+                throw new AssertionError(error);
+            }
+        });
+        mvc.perform(get("/health/ready")).andExpect(status().isOk());
+    }
+
+    @Test
+    void twoOwnersCompeteForLastSeatAfterWindowLoss(@Autowired RedissonClient redis,
+            @Autowired RedisKeys keys) throws Exception {
+        Conversation first = createConversation();
+        Conversation second = createConversation();
+        int previousLimit = agentSiteSettingsService.read().globalRequestLimit();
+        Integer admitted = jdbc.queryForObject("""
+                SELECT count(*) FROM agent_turn WHERE response_kind = ?
+                AND quota_at > clock_timestamp() - make_interval(hours => ?)
+                """, Integer.class, AgentResponseKind.MODEL.getCode(), agentSiteSettingsService.read().globalWindowHours());
+        assertThat(admitted).isNotNull();
+        int limit = admitted + 1;
+        jdbc.update("UPDATE site_config SET global_request_limit = ?", limit);
+        String requestA = UUID.randomUUID().toString();
+        String requestB = UUID.randomUUID().toString();
+        redis.getKeys().delete(keys.rateLimit("sliding", "site-guide:chat"));
+        when(agentAiClient.submit(any(), any())).thenAnswer(invocation ->
+                new AgentAiClient.Accepted("9121", "accepted"));
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            Future<Integer> statusA = pool.submit(() -> raceStatus(start, first, requestA));
+            Future<Integer> statusB = pool.submit(() -> raceStatus(start, second, requestB));
+            start.countDown();
+            assertThat(List.of(statusA.get(10, TimeUnit.SECONDS), statusB.get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(200, 429);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM agent_turn WHERE request_id IN (?,?)",
+                    Integer.class, requestA, requestB)).isEqualTo(1);
+        } finally {
+            jdbc.update("UPDATE site_config SET global_request_limit = ?", previousLimit);
+        }
+    }
+
+    private int raceStatus(CountDownLatch start, Conversation conversation, String requestId) throws Exception {
+        if (!start.await(3, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Concurrent test did not start.");
+        }
+        return mvc.perform(asyncDispatch(submit(conversation, requestId))).andReturn().getResponse().getStatus();
     }
 
     @Test
@@ -482,7 +553,6 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
         int requestLimit = agentSiteSettingsService.read().globalRequestLimit();
         int visitorLimit = agentSiteSettingsService.read().visitorDailyTurnLimit();
         try {
-            agentGlobalQuota.requirePermit(UUID.randomUUID().toString(), agentSiteSettingsService.read());
             jdbc.update("UPDATE site_config SET global_request_limit = 1, visitor_daily_turn_limit = 3");
             Conversation conversation = createConversation();
             String model = UUID.randomUUID().toString();

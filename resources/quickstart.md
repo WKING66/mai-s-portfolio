@@ -44,12 +44,13 @@ openssl pkey -in auth.pem -pubout -outform DER -out public.der
 
 ```powershell
 cd mai-portfolio-backend
+$env:SPRING_PROFILES_ACTIVE = "dev"
 .\mvnw.cmd -v
 .\mvnw.cmd -pl mai-portfolio-launch -am clean package -DskipTests
 java -jar .\mai-portfolio-launch\target\mai-portfolio-launch-0.1.0-SNAPSHOT.jar
 ```
 
-Linux/macOS 用 `sh mvnw` 或已安装的 `mvn`，路径分隔符换为 `/`。也可导入 [pom.xml](../mai-portfolio-backend/pom.xml) 运行 [PortfolioApplication.java](../mai-portfolio-backend/mai-portfolio-launch/src/main/java/dev/amai/portfolio/PortfolioApplication.java)。默认 dev，Flyway 随启动执行。新终端执行 `Invoke-RestMethod http://127.0.0.1:9333/api/v1/profile` 应得到站点资料。失败先看启动日志中的迁移、Redis 和初始化错误。
+Linux/macOS 用 `sh mvnw` 或已安装的 `mvn`，路径分隔符换为 `/`。也可导入 [pom.xml](../mai-portfolio-backend/pom.xml) 运行 [PortfolioApplication.java](../mai-portfolio-backend/mai-portfolio-launch/src/main/java/dev/amai/portfolio/PortfolioApplication.java)。启动入口要求显式选定 `dev` 或 `prod`。Flyway 随启动执行。新终端执行 `Invoke-RestMethod http://127.0.0.1:9333/api/v1/profile` 应得到站点资料。失败先看启动日志中的迁移、Redis 和初始化错误。
 
 ## 4. 启动前端并验收
 

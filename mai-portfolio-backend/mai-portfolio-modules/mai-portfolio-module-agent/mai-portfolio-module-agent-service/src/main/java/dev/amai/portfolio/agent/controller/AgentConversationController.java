@@ -232,7 +232,7 @@ public class AgentConversationController {
             }
             agentConversationService.events(turn, writeEvent, writer::keepAlive);
         } catch (AgentEventWriter.Disconnected ignored) {
-            // 断线只结束订阅，定时任务会补存执行终态。
+            // 断线结束本次订阅并关闭上游 SSE 响应。执行继续由 AI 托管，终态可通过续订或补存找回。
             disconnected = true;
         } finally {
             if (timing != null) {
