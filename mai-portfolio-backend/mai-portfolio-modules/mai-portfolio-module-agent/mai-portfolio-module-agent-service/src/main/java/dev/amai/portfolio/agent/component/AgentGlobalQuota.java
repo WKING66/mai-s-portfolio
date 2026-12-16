@@ -46,7 +46,7 @@ public class AgentGlobalQuota {
             }
         } catch (DataAccessException | RedisException error) {
             // 额度恢复失败不阻止网站启动。Redis 缺少当前窗口标记时仍拒绝新轮次。
-            log.warn("启动时未能恢复站点对话额度，全站窗口缺失时暂停新轮次受理",
+            log.warn("启动时未能恢复站点对话额度，全站窗口缺失时暂停新轮次受理,error:{}",
                     error.getClass().getSimpleName());
         }
     }
