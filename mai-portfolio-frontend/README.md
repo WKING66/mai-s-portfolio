@@ -21,7 +21,10 @@ pnpm lint:fix nuxt.config.ts
 pnpm format nuxt.config.ts package.json
 pnpm format .
 pnpm format:check
+node scripts/generate-shiki-languages.mjs
 ```
+
+`node scripts/generate-shiki-languages.mjs` 在升级 `shiki` 后用于重新生成 `app/utils/markdown/code/shikiLanguageMetadata.ts` 纯语言元数据清单。
 
 `lint` 默认检查整个前端，也接受文件路径做定向检查。`format` 必须指定目标路径：
 日常传入本批文件，全部整改完成后使用 `.`。`format:check` 检查所有前端自有源码。

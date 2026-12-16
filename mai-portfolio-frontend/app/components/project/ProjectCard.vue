@@ -231,40 +231,7 @@ watch(
   background: var(--site-bg-muted);
 }
 @media (max-width: 700px) {
-  .project-card-home {
-    display: block;
-    padding: 18px;
-    border: 1px solid var(--site-line);
-    border-radius: 16px;
-    background: color-mix(in srgb, var(--site-cite) 2%, var(--site-surface));
-    box-shadow:
-      var(--site-shadow),
-      inset 0 1px var(--site-surface);
-  }
-  .project-card-home-no-cover {
-    padding: 20px 18px;
-  }
-  .project-card-home .project-cover {
-    position: static;
-    width: 100%;
-    height: auto;
-    aspect-ratio: 16 / 10;
-    margin-bottom: 14px;
-    border: 0;
-    border-radius: 9px;
-  }
-  .project-card-home:has(.project-cover) .project-overview {
-    padding-inline-end: 0;
-    min-height: 0;
-  }
-  .project-card-home .project-overview h3 {
-    font-size: 18px;
-  }
-  .project-card-home .project-summary {
-    font-size: 14px;
-  }
-}
-@media (max-width: 700px) {
+  /* 非首页紧凑列表卡片：左细线分隔、右上角 86x82 绝对定位缩略图；首页卡片保留独立全宽 16:10 封面样式。 */
   .project-card-compact:not(.project-card-home) {
     position: relative;
     min-height: 0;
@@ -279,19 +246,19 @@ watch(
       border-color 180ms ease,
       background-color 180ms ease;
   }
-  .project-card-compact:is(:focus-within, .is-expanded) {
+  .project-card-compact:not(.project-card-home):is(:focus-within, .is-expanded) {
     border-inline-start-color: var(--site-accent);
     background: color-mix(in srgb, var(--site-accent) 5%, var(--site-bg));
   }
-  .project-card-compact .project-content {
+  .project-card-compact:not(.project-card-home) .project-content {
     padding: 0;
     min-width: 0;
   }
-  .project-card-compact:has(.project-cover) .project-overview {
+  .project-card-compact:not(.project-card-home):has(.project-cover) .project-overview {
     padding-inline-end: 102px;
     min-height: 86px;
   }
-  .project-card-compact .project-cover {
+  .project-card-compact:not(.project-card-home) .project-cover {
     position: absolute;
     inset-block-start: 20px;
     inset-inline-end: 12px;
@@ -303,14 +270,16 @@ watch(
     border-radius: 8px;
     overflow: hidden;
   }
-  .project-card-compact .project-cover img {
+  .project-card-compact:not(.project-card-home) .project-cover img {
     transition: transform 220ms ease;
   }
-  .project-card-compact .project-overview > p:first-child:not(.project-summary) {
+  .project-card-compact:not(.project-card-home)
+    .project-overview
+    > p:first-child:not(.project-summary) {
     margin-bottom: 6px;
     font-size: 10px;
   }
-  .project-card-compact .project-overview h3 {
+  .project-card-compact:not(.project-card-home) .project-overview h3 {
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
@@ -320,7 +289,7 @@ watch(
     line-height: 1.5;
     transition: color 180ms ease;
   }
-  .project-card-compact .project-summary {
+  .project-card-compact:not(.project-card-home) .project-summary {
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
@@ -328,6 +297,12 @@ watch(
     font-size: 13px;
     line-height: 1.75;
     margin-bottom: 0;
+  }
+  /* 简介收起时只占两行；详情打开后恢复完整文字。 */
+  .project-card-compact:not(.project-card-home).is-expanded .project-summary,
+  .project-card-compact:not(.project-card-home).is-expanded .project-overview h3 {
+    display: block;
+    -webkit-line-clamp: unset;
   }
   .project-card-compact .project-quick-tags {
     display: flex;
@@ -398,23 +373,50 @@ watch(
     border-top: 1px solid var(--site-line);
     padding-top: 12px;
   }
-  /* 简介收起时只占两行；详情打开后恢复完整文字。 */
-  .project-card-compact.is-expanded .project-summary,
-  .project-card-compact.is-expanded .project-overview h3 {
+  /* 首页代表作移动端：保持全宽 16:10 静态封面与独立卡片容器，不继承紧凑列表的绝对定位封面与右内边距。 */
+  .project-card-home {
     display: block;
-    -webkit-line-clamp: unset;
+    padding: 18px;
+    border: 1px solid var(--site-line);
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--site-cite) 2%, var(--site-surface));
+    box-shadow:
+      var(--site-shadow),
+      inset 0 1px var(--site-surface);
+  }
+  .project-card-home-no-cover {
+    padding: 20px 18px;
+  }
+  .project-card-home .project-cover {
+    position: static;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 10;
+    margin-bottom: 14px;
+    border: 0;
+    border-radius: 9px;
+  }
+  .project-card-home:has(.project-cover) .project-overview {
+    padding-inline-end: 0;
+    min-height: 0;
+  }
+  .project-card-home .project-overview h3 {
+    font-size: 18px;
+  }
+  .project-card-home .project-summary {
+    font-size: 14px;
   }
 }
 @media (max-width: 700px) and (hover: hover) and (pointer: fine) {
-  .project-card-compact:hover {
+  .project-card-compact:not(.project-card-home):hover {
     border-inline-start-color: var(--site-accent);
     background: color-mix(in srgb, var(--site-accent) 5%, var(--site-bg));
     transform: none;
   }
-  .project-card-compact:hover .project-overview h3 {
+  .project-card-compact:not(.project-card-home):hover .project-overview h3 {
     color: var(--site-accent);
   }
-  .project-card-compact:hover .project-cover img {
+  .project-card-compact:not(.project-card-home):hover .project-cover img {
     transform: scale(1.04);
   }
 }
