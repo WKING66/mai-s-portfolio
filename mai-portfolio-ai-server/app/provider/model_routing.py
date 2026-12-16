@@ -26,7 +26,7 @@ from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt
 from app.chat_timing import SAFE_PROVIDER_CODES, ChatTiming, ModelAttemptTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
 from app.contracts.model_catalog import ChatParameters, EmbeddingParameters
-from app.contracts.wire import ExecutionRejected
+from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded
 from app.provider.embedding import (
     LEGACY_PREPROCESS_VERSION,
     EmbeddingResult,
@@ -37,6 +37,7 @@ from app.provider.embedding import (
 logger = logging.getLogger(__name__)
 SAFE_EMBEDDING_ERROR_CODES = SAFE_PROVIDER_CODES | {"invalid_request_error", "invalid_value"}
 MODEL_RESPONSE_TIMEOUT = 5
+STREAM_IDLE_SECONDS = 30
 CONTEXT_TOKENS = 32_768
 MODEL_FAILURE_COOLDOWN = 60
 MODEL_FREE_QUOTA_COOLDOWN = 300
@@ -130,6 +131,7 @@ def _merge_observed_cache(usage: UsageMetadata | None, observed_cached: int | No
 class ChatOpenAIWithThinkingProgress(ChatOpenAI):
     _on_thinking: Callable[[], None] | None = PrivateAttr(default=None)
     _timing: ModelAttemptTiming | None = PrivateAttr(default=None)
+    _on_provider_frame: Callable[[], None] | None = PrivateAttr(default=None)
     _refused: bool = PrivateAttr(default=False)
 
     @property
@@ -143,13 +145,21 @@ class ChatOpenAIWithThinkingProgress(ChatOpenAI):
     def track_thinking(self, callback: Callable[[], None] | None) -> None:
         self._on_thinking = callback
 
+    def track_provider_frame(self, callback: Callable[[], None] | None) -> None:
+        self._on_provider_frame = callback
+
+    def note_provider_frame(self) -> None:
+        if self._on_provider_frame is not None:
+            self._on_provider_frame()
+        if self._timing is not None:
+            self._timing.mark_frame()
+
     def _convert_chunk_to_generation_chunk(
         self, chunk: dict[str, Any], default_chunk_class: type,
         base_generation_info: dict[str, Any] | None,
     ) -> ChatGenerationChunk | None:
         # LangChain 会丢弃兼容接口的非标准思考字段。在转换前只观察是否出现，后续事件不携带原文。
-        if self._timing is not None:
-            self._timing.mark_frame()
+        self.note_provider_frame()
         choices = chunk.get("choices") or []
         delta = (choices[0].get("delta") or {}) if choices else {}
         if delta.get("refusal"):
@@ -179,6 +189,11 @@ class ChatOpenAIWithThinkingProgress(ChatOpenAI):
                         {**generation.message.usage_metadata, "input_token_details": details},
                     )
         return generation
+
+
+def record_chat_error(probe: ModelAttemptTiming | None, error: BaseException) -> None:
+    if probe is not None:
+        probe.mark_error(error)
 
 
 def upstream_finish_reason(error: TimeoutError | APIError) -> FinishReason:
@@ -309,8 +324,9 @@ class _ChatAttempt:
 
 
 class ModelRouting:
-    def __init__(self, http: AsyncClient) -> None:
+    def __init__(self, http: AsyncClient, *, stream_idle_seconds: float = STREAM_IDLE_SECONDS) -> None:
         self.http = http
+        self.stream_idle_seconds = stream_idle_seconds
         self.retry_at: dict[tuple[int, int, int], float] = {}
 
     def available(self, candidates: list[Candidate]) -> list[Candidate]:
@@ -345,6 +361,54 @@ class ModelRouting:
         model.track_thinking(on_thinking)
         return model
 
+    async def next_chat_chunk(
+        self, stream: AsyncGenerator[AIMessageChunk], model: ChatOpenAIWithThinkingProgress,
+    ) -> AIMessageChunk | None:
+        loop = asyncio.get_running_loop()
+        budget = asyncio.timeout(self.stream_idle_seconds)
+        # SDK 可能过滤思考帧及空增量。只有真实供应商帧能延后空闲时钟，浏览器 SSE 与此无关。
+        model.track_provider_frame(lambda: budget.reschedule(loop.time() + self.stream_idle_seconds))
+        try:
+            async with budget:
+                return await anext(stream, None)
+        except TimeoutError:
+            if budget.expired():
+                raise StreamDeadlineExceeded("idle") from None
+            raise
+        finally:
+            model.track_provider_frame(None)
+
+    async def read_chat_attempt(
+        self, stream: AsyncGenerator[AIMessageChunk], model: ChatOpenAIWithThinkingProgress,
+        attempt: _ChatAttempt, diagnostics: ExecutionDiagnostics, probe: ModelAttemptTiming | None,
+    ) -> AsyncGenerator[AIMessageChunk]:
+        async with aclosing(stream):
+            chunk = await _first_chat_chunk(stream)
+            if probe is not None and chunk is not None:
+                probe.first_chunk_ms = probe.chat.elapsed_ms()
+            while chunk is not None:
+                output = attempt.feed(chunk, diagnostics, probe)
+                if output is not None:
+                    yield output
+                chunk = await self.next_chat_chunk(stream, model)
+
+    @staticmethod
+    def record_stream_timeout(
+        attempt: _ChatAttempt, diagnostics: ExecutionDiagnostics,
+        report_usage: Callable[[UsageMetadata | None], None] | None,
+    ) -> None:
+        diagnostics.end(FinishReason.STREAM_INTERRUPTED)
+        diagnostics.finish_reason = FinishReason.STREAM_INTERRUPTED
+        if report_usage is not None:
+            report_usage(_merge_observed_cache(attempt.usage, attempt.observed_cached))
+
+    def report_usage_at_total_deadline(
+        self, error: BaseException, attempt: _ChatAttempt, diagnostics: ExecutionDiagnostics,
+        report_usage: Callable[[UsageMetadata | None], None] | None,
+    ) -> None:
+        if isinstance(error, asyncio.CancelledError) and diagnostics.stream_expired():
+            self.record_stream_timeout(attempt, diagnostics, report_usage)
+
     async def stream_chat(
         self, candidates: list[Candidate], messages: list[BaseMessage],
         report_usage: Callable[[UsageMetadata | None], None] | None = None,
@@ -373,7 +437,7 @@ class ModelRouting:
         """
         active_tools = list(tools) if tools else ([tool] if tool is not None else None)
         use_tool_routing_context = active_tools is not None or fold_deepseek_history
-        diagnostics = diagnostics if diagnostics is not None else ExecutionDiagnostics()
+        diagnostics = diagnostics or ExecutionDiagnostics()
         # 1. 过滤冷却期内的候选，并按模型上下文窗口裁剪消息，剔除装不下的候选。
         available = self.available(candidates)
         if timing is not None:
@@ -403,15 +467,13 @@ class ModelRouting:
                         context, max_completion_tokens=parameters.max_output_tokens, stream_usage=True,
                         **tool_options,
                     ))
-                    async with aclosing(stream):
-                        chunk = await _first_chat_chunk(stream)
-                        if probe is not None and chunk is not None:
-                            probe.first_chunk_ms = probe.chat.elapsed_ms()
-                        while chunk is not None:
-                            output = attempt.feed(chunk, diagnostics, probe)
-                            if output is not None:
-                                yield output
-                            chunk = await anext(stream, None)
+                    async with aclosing(self.read_chat_attempt(stream, model, attempt, diagnostics, probe)) as chunks:
+                        async for chunk in chunks:
+                            yield chunk
+                except StreamDeadlineExceeded as error:
+                    self.record_stream_timeout(attempt, diagnostics, report_usage)
+                    record_chat_error(probe, error)
+                    raise
                 except (TimeoutError, APIError) as error:
                     if probe is not None:
                         probe.mark_error(error)
@@ -453,9 +515,9 @@ class ModelRouting:
                         raise
                     break
                 except (asyncio.CancelledError, GeneratorExit) as error:
-                    # 停止方保存的快照保留仍在途的尝试，不伪造上游结果。
-                    if probe is not None:
-                        probe.mark_error(error)
+                    # 整轮预算在图迭代边界终止读取；仍上报本次已收到的用量，等待外层确认超时来源。
+                    self.report_usage_at_total_deadline(error, attempt, diagnostics, report_usage)
+                    record_chat_error(probe, error)
                     raise
                 except Exception as error:
                     if probe is not None:

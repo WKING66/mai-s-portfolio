@@ -30,7 +30,7 @@ public class KnowledgeVectorClient {
                 .requestFactory(requestFactory)
                 .defaultHeaders(headers -> headers.setBearerAuth(token))
                 .build();
-        configured = !token.isBlank();
+        configured = !baseUrl.isBlank() && !token.isBlank();
     }
 
     /** 读取活动空间及实际文档计数，例如指纹变化时返回 CONFIGURATION_CHANGED。 */
@@ -41,6 +41,7 @@ public class KnowledgeVectorClient {
                         .retrieve()
                         .body(VectorOverview.class);
                 if (vectorOverview != null && vectorOverview.status() != null && vectorOverview.storedSpaces() != null) {
+                    // 保留 AI 返回的降级状态，由运维据此区分空间未配置、不可用或需重建。
                     return vectorOverview;
                 }
             } catch (RestClientException failure) {

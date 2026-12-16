@@ -163,13 +163,13 @@ class AgentAiClientTransportTest {
                     long start = System.nanoTime();
                     assertThrows(RestClientException.class,
                             () -> client.events("32", (name, text) -> {}, () -> {}));
-                    assertElapsed(start, 30, 38);
+                    assertElapsed(start, 45, 53);
                 });
 
                 long start = System.nanoTime();
                 assertThrows(RestClientException.class, () -> client.submit(submission(), CONTROL_BUDGET));
                 assertElapsed(start, 7, 11);
-                idleStream.get(40, TimeUnit.SECONDS);
+                idleStream.get(55, TimeUnit.SECONDS);
                 longStream.get(82, TimeUnit.SECONDS);
             } finally {
                 releaseSilentStream.countDown();

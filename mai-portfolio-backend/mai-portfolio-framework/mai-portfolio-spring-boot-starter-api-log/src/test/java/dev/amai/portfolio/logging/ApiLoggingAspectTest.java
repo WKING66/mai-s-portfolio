@@ -21,7 +21,7 @@ import org.springframework.web.servlet.HandlerMapping;
 import tools.jackson.databind.json.JsonMapper;
 
 class ApiLoggingAspectTest {
-    private final ApiLogProperties apiLogProperties = new ApiLogProperties(true, 2048, List.of());
+    private final ApiLogProperties apiLogProperties = new ApiLogProperties(true, 2048, List.of(), true);
     private final SensitivePayloadSanitizer sensitivePayloadSanitizer =
             new SensitivePayloadSanitizer(JsonMapper.builder().build(), apiLogProperties);
 
@@ -37,7 +37,7 @@ class ApiLoggingAspectTest {
         when(invocation.proceed()).thenReturn(expectedResult);
         ApiLoggingAspect apiLoggingAspect =
                 new ApiLoggingAspect(
-                        sensitivePayloadSanitizer, new ApiLogProperties(false, 2048, List.of()));
+                        sensitivePayloadSanitizer, new ApiLogProperties(false, 2048, List.of(), true));
 
         assertThat(apiLoggingAspect.logControllerCall(invocation)).isSameAs(expectedResult);
         verify(invocation, times(1)).proceed();

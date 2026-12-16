@@ -26,4 +26,11 @@
             updated_at = timezone('UTC', now()), finished_at = timezone('UTC', now())
         WHERE id = #{id} AND status = #{processingStatus}
     </update>
+    <!-- 单实例启动时尚未接流，所有仍在处理的记录均来自上一次进程。 -->
+    <update id="interruptProcessing">
+        UPDATE document_import_task SET status = #{interruptedStatus},
+            issues_json = jsonb_build_object('code', 'IMPORT_INTERRUPTED', 'message', #{reason}),
+            updated_at = timezone('UTC', now()), finished_at = timezone('UTC', now())
+        WHERE status = #{processingStatus}
+    </update>
 </mapper>

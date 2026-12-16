@@ -98,7 +98,10 @@ def test_citations_follow_kept_public_sources_and_reuse_slugs_for_chunks() -> No
     messages, sources = chat_messages({
         "execution_id": 1,
         "question": "站长如何做数据库设计？",
-        "history": [HistoryEntry(role="assistant", text="上一轮答案 [9]")],
+        "history": [
+            HistoryEntry(role="user", text="上一轮问题"),
+            HistoryEntry(role="assistant", text="上一轮答案 [9]"),
+        ],
         "persona": "",
     }, [
         verified(10, 0, "裁" * 6000, "cut-by-budget"),
@@ -127,7 +130,10 @@ def test_citations_follow_kept_public_sources_and_reuse_slugs_for_chunks() -> No
     assert "禁止编造 slug 或输出 [1]、[2] 等引用编号" in system_prompt
     assert "cut-by-budget" not in system_prompt + human_prompt
     assert all("slug" not in row for row in rows)
-    assert messages[1].text == "上一轮答案 "
+    assert [(message.type, message.text) for message in messages[1:-1]] == [
+        ("human", "上一轮问题"),
+        ("ai", "上一轮答案 "),
+    ]
 
 
 def test_align_citations_keeps_adjacent_and_multidigit_footnotes() -> None:

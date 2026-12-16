@@ -25,6 +25,7 @@ import org.springframework.web.method.annotation.HandlerMethodValidationExceptio
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 @RestControllerAdvice
@@ -120,8 +121,9 @@ public class GlobalExceptionHandler {
                                 List.of()));
     }
 
-    @ExceptionHandler(NoResourceFoundException.class)
-    ResponseEntity<R<Void>> handleUnknownRoute(NoResourceFoundException exception) {
+    /** 静态资源映射关闭时由 MVC 直接报告无匹配路由，仍使用统一的 404 响应。 */
+    @ExceptionHandler({NoHandlerFoundException.class, NoResourceFoundException.class})
+    ResponseEntity<R<Void>> handleUnknownRoute() {
         return ResponseEntity.status(HttpStatus.NOT_FOUND)
                 .body(
                         R.failure(
@@ -175,7 +177,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     ResponseEntity<R<Void>> handleUnexpected(Exception exception) {
         // 完整堆栈只写服务端日志；响应不暴露 SQL、路径或第三方服务的内部细节。
-        LOG.error("Unexpected API error", exception);
+        LOG.error("Unexpected API error errorType={}", exception.getClass().getSimpleName(), exception);
         return ResponseEntity.internalServerError()
                 .body(
                         R.failure(

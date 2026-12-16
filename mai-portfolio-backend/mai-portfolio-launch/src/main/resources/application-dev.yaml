@@ -9,9 +9,10 @@ spring:
       url: jdbc:postgresql://${PSQL_HOST:127.0.0.1}:${PSQL_PORT:5432}/portfolio_dev
       username: ${PSQL_USERNAME:postgres}
       password: ${PSQL_PASSWORD:123456}
-      initial-size: 0
-      min-idle: 1
-      max-active: 5
+      # 开发默认延迟连接，保留业务 SQL 短预算，方便本地验证依赖故障。
+      initial-size: ${JAVA_DB_INITIAL_SIZE:0}
+      min-idle: ${JAVA_DB_MIN_IDLE:1}
+      max-active: ${JAVA_DB_MAX_ACTIVE:5}
       stat-view-servlet:
         enabled: false
   data:

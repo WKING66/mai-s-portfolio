@@ -34,6 +34,7 @@ services:
         format: raw
     # 单 worker 的 4c4g 并发压测基线。
     environment:
+      AI_ENVIRONMENT: "test"
       EXECUTION_CONCURRENCY: "20"
       EXECUTION_QUEUE_LIMIT: "10"
     cap_drop: [ALL]

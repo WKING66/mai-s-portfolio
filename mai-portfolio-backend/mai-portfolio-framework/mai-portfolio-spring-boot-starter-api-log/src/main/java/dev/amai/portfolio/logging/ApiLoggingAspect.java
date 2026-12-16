@@ -50,6 +50,33 @@ public class ApiLoggingAspect {
                         ? pattern
                         : invocation.getSignature().getName();
         String method = request.getMethod();
+        logRequest(invocation, method, route);
+        long startedAtNanos = System.nanoTime();
+        try {
+            Object result = invocation.proceed();
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos);
+            if (apiLogProperties.payloadEnabled()) {
+                LOG.info("API response method={} route={} elapsedMs={} result={}", method, route,
+                        elapsedMillis, sensitivePayloadSanitizer.sanitize("result", result));
+            } else {
+                LOG.info("API response method={} route={} elapsedMs={}", method, route, elapsedMillis);
+            }
+            return result;
+        } catch (Throwable failure) {
+            // 异常消息可能回显业务数据。只记录类型，并由统一异常处理器投影响应。
+            LOG.warn("API failed method={} route={} elapsedMs={} errorType={}", method, route,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos),
+                    failure.getClass().getSimpleName());
+            throw failure;
+        }
+    }
+
+    private void logRequest(ProceedingJoinPoint invocation, String method, String route) {
+        // 生产只记录方法和路由模板，避免读取或序列化任何业务入参。
+        if (!apiLogProperties.payloadEnabled()) {
+            LOG.info("API request method={} route={}", method, route);
+            return;
+        }
         MethodSignature signature = (MethodSignature) invocation.getSignature();
         Map<String, String> arguments = new LinkedHashMap<>();
         String[] parameterNames = signature.getParameterNames();
@@ -64,27 +91,5 @@ public class ApiLoggingAspect {
                     sensitivePayloadSanitizer.sanitize(parameterName, argumentValues[index]));
         }
         LOG.info("API request method={} route={} args={}", method, route, arguments);
-        // 3. 请求日志之后开始计时，保持原有耗时边界；只调用一次目标方法。
-        long startedAtNanos = System.nanoTime();
-        try {
-            Object result = invocation.proceed();
-            // 4. 成功时脱敏结果；此 try 同时覆盖目标方法及响应日志，失败仍按原异常抛出。
-            LOG.info(
-                    "API response method={} route={} elapsedMs={} result={}",
-                    method,
-                    route,
-                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos),
-                    sensitivePayloadSanitizer.sanitize("result", result));
-            return result;
-        } catch (Throwable failure) {
-            // 错误消息可能含凭据或原始请求内容；这里只记录异常类别，由统一异常处理器决定响应。
-            LOG.warn(
-                    "API failed method={} route={} elapsedMs={} errorType={}",
-                    method,
-                    route,
-                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos),
-                    failure.getClass().getSimpleName());
-            throw failure;
-        }
     }
 }

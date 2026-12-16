@@ -26,6 +26,7 @@ from app.provider.embedding import (
     InvalidEmbedding,
 )
 from app.provider.model_routing import Candidate, ModelRouting
+from app.service.background import KNOWLEDGE_TASK, BackgroundHealth
 
 logger = logging.getLogger(__name__)
 CLAIM_BACKOFF_LIMIT = 30.0
@@ -43,6 +44,10 @@ class LeaseLost(Exception):
 
 class LeaseRenewFailed(Exception):
     """续租被拒绝，或剩余租期已不足以安全重试。"""
+
+
+class KnowledgeAuthenticationFailed(Exception):
+    """站间凭据已被拒绝，继续领取前需要修复配置并重启。"""
 
 
 class KnowledgeWorker:
@@ -67,32 +72,49 @@ class KnowledgeWorker:
         self.poll_seconds = poll_seconds
         self.worker_id = f"ai-{uuid4().hex}"
 
-    async def run(self) -> None:
+    async def run(self, health: BackgroundHealth | None = None) -> None:
         """持续领取并处理单条任务，空轮询时参考 Java 返回的下次到期时间。
 
         Java 拒绝服务令牌时停止轮询，其他轮询异常等待后重试。任务取消向调用方传播。
         """
+        failures = 0
         while True:
-            delay = self.poll_seconds
             try:
                 batch = await self.client.claim(self.worker_id)
+                if health is not None:
+                    health.report(KNOWLEDGE_TASK, True)
                 if batch.claims:
                     await self.handle(batch.claims[0])
+                    failures = 0
                     continue
-                if batch.next_due_at is not None:
-                    remaining = (batch.next_due_at - datetime.now(UTC)).total_seconds()
-                    if remaining > 0:
-                        # 新任务可能更早入队，限制等待时长，同时兼容较长的配置间隔。
-                        delay = min(remaining, max(self.poll_seconds, CLAIM_BACKOFF_LIMIT))
+                failures = 0
+                delay = self.next_poll_delay(batch.next_due_at)
             except httpx.HTTPStatusError as error:
                 status = error.response.status_code
                 if status in (401, 403):
                     logger.error("knowledge_sync_auth_failed status=%s", status)
-                    return
+                    raise KnowledgeAuthenticationFailed from None
                 logger.warning("knowledge_sync_poll_failed status=%s", status)
-            except Exception as error:  # noqa: BLE001 - 单次轮询异常可重试
+                failures += 1
+                delay = self.poll_failure(health, failures)
+            except Exception as error:  # noqa: BLE001 - 瞬态轮询故障交给下一次领取恢复
                 logger.warning("knowledge_sync_poll_failed type=%s", type(error).__name__)
+                failures += 1
+                delay = self.poll_failure(health, failures)
             await asyncio.sleep(delay)
+
+    def next_poll_delay(self, due: datetime | None) -> float:
+        if due is not None:
+            remaining = (due - datetime.now(UTC)).total_seconds()
+            if remaining > 0:
+                # 新任务可能提前入队，不能一直睡到 Java 上次返回的到期时间。
+                return min(remaining, max(self.poll_seconds, CLAIM_BACKOFF_LIMIT))
+        return self.poll_seconds
+
+    def poll_failure(self, health: BackgroundHealth | None, failures: int) -> float:
+        if health is not None:
+            health.report(KNOWLEDGE_TASK, False)
+        return max(self.poll_seconds, min(CLAIM_BACKOFF_LIMIT, 2 ** min(failures - 1, 5)))
 
     async def handle(self, claim: Claim) -> None:
         """处理一条已领取的租约，完成本地入库后回执，返回 None。

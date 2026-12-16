@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 
 class FinishReason(IntEnum):
+    UNSPECIFIED = 0
     COMPLETED = 1
     FIRST_CHUNK_TIMEOUT = 2
     EMPTY_BODY = 3
@@ -61,6 +62,7 @@ class ExecutionDiagnostics:
         self.dispatch_allowed = Event()
         self.dispatch_allowed.set()
         self.dispatch_deadline: float | None = None
+        self.stream_deadline: float | None = None
         self.finish_reason: FinishReason | None = None
         self.attempts: list[Attempt] = []
         self._started_at = 0.0
@@ -72,6 +74,14 @@ class ExecutionDiagnostics:
         await self.dispatch_allowed.wait()
         if self.dispatch_deadline is not None and get_running_loop().time() >= self.dispatch_deadline:
             raise CancelledError
+
+    def interrupt_stream(self) -> None:
+        self.finish_reason = FinishReason.STREAM_INTERRUPTED
+        if self.attempts and self.attempts[-1].outcome == 13:
+            self.end(FinishReason.STREAM_INTERRUPTED)
+
+    def stream_expired(self) -> bool:
+        return self.stream_deadline is not None and get_running_loop().time() >= self.stream_deadline
 
     def start(self, model_id: int, revision: int) -> None:
         previous_n = self.attempts[-1].n if self.attempts else 0

@@ -44,18 +44,23 @@ openssl pkey -in auth.pem -pubout -outform DER -out public.der
 
 ```powershell
 cd mai-portfolio-backend
+$env:SPRING_PROFILES_ACTIVE = "dev"
 .\mvnw.cmd -v
 .\mvnw.cmd -pl mai-portfolio-launch -am clean package -DskipTests
 java -jar .\mai-portfolio-launch\target\mai-portfolio-launch-0.1.0-SNAPSHOT.jar
 ```
 
-Linux/macOS 用 `sh mvnw` 或已安装的 `mvn`，路径分隔符换为 `/`。也可导入 [pom.xml](../mai-portfolio-backend/pom.xml) 运行 [PortfolioApplication.java](../mai-portfolio-backend/mai-portfolio-launch/src/main/java/dev/amai/portfolio/PortfolioApplication.java)。默认 dev，Flyway 随启动执行。新终端执行 `Invoke-RestMethod http://127.0.0.1:9333/api/v1/profile` 应得到站点资料。失败先看启动日志中的迁移、Redis 和初始化错误。
+Linux/macOS 用 `sh mvnw` 或已安装的 `mvn`，路径分隔符换为 `/`。也可导入 [pom.xml](../mai-portfolio-backend/pom.xml) 运行 [PortfolioApplication.java](../mai-portfolio-backend/mai-portfolio-launch/src/main/java/dev/amai/portfolio/PortfolioApplication.java)。启动入口要求显式选定 `dev` 或 `prod`。Flyway 随启动执行。新终端执行 `Invoke-RestMethod http://127.0.0.1:9333/api/v1/profile` 应得到站点资料。失败先看启动日志中的迁移、Redis 和初始化错误。
 
 ## 4. 启动前端并验收
 
 按[前端 README](../mai-portfolio-frontend/README.md) 配置公钥与代理，进入 `mai-portfolio-frontend` 执行 `pnpm install --frozen-lockfile` 和 `pnpm dev`。从 3000 的登录页以 `owner` 登录，检查 `GET /api/v1/auth/session` 返回站长身份。新建纯文本草稿、发布后在匿名窗口打开，确认读到正式正文。再按[助手联调](site-guide-ai-local.md)验证一轮对话。仅出现登录页不能证明数据库或模型可用。
 
 ## 接口速查
+
+后端 `prod` profile 关闭 Springdoc 文档路由、Knife4j UI 和默认静态资源映射。带 `@ApiLog` 的入口只记录 HTTP 方法、路由模板、耗时和异常类型，生产日志的异常格式也省略可能回显请求数据的异常消息与堆栈。开发环境仍可使用本地 API 文档和脱敏载荷日志。
+
+`POST /api/v1/assets` 在会话鉴权后按用途分流。头像使用登录账号 ID 作为 Redis 固定窗口的键，首次提交起 10 分钟内最多受理 5 次，后续返回 HTTP 429 和 `RATE_LIMITED`。文章插图和附件继续走 OWNER 授权和文件校验流程。
 
 前端开发地址：<http://127.0.0.1:3000>，通用登录页：<http://127.0.0.1:3000/login>，普通用户注册页：<http://127.0.0.1:3000/register>。后端本地 Knife4j 可视化文档：<http://127.0.0.1:9333/doc.html>，原始 OpenAPI 数据：<http://127.0.0.1:9333/v3/api-docs>。普通用户和站长共用会话接口，只有有效 OWNER 能访问管理页面和接口；公开阅读不要求登录。正式部署前需同时关闭或保护 Knife4j 页面与 OpenAPI 数据端点。
 

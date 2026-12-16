@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from httpx import AsyncClient, MockTransport, Request, Response
@@ -11,6 +11,7 @@ from app.config import Settings
 from app.contracts.model_catalog import ModelProvider
 from app.provider import wallet_reader
 from app.provider.wallet_reader import WalletReader
+from app.storage.database import Sessions
 
 
 def provider(identifier: int, wallet: str | None = None, *, supported: bool = True) -> ModelProvider:
@@ -25,12 +26,14 @@ def provider(identifier: int, wallet: str | None = None, *, supported: bool = Tr
     )
 
 
-def provider_session(*providers: ModelProvider) -> AsyncSession:
+def provider_session(*providers: ModelProvider) -> Sessions:
     session = Mock(spec=AsyncSession)
     result = Mock()
     result.all.return_value = providers
     session.exec.return_value = result
-    return session
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+    return Mock(return_value=session)
 
 
 def wallet_settings() -> Settings:

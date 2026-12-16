@@ -34,16 +34,34 @@ uv run --frozen python -m app.keygen
 ```sh
 uv run --frozen alembic upgrade head
 uv run --frozen alembic current
-uv run --frozen python -m uvicorn app.main:app_factory --factory --host 127.0.0.1 --port 9344
+AI_ENVIRONMENT=dev uv run --frozen python -m uvicorn app.main:app_factory --factory --host 127.0.0.1 --port 9344
 ```
 
-[app_factory](app/main.py) 由 Uvicorn 调用，端口由命令指定。Windows 若 psycopg 提示不支持 Proactor，用以下命令替换最后一行，在 Python 3.12 先设置事件循环策略。
+[app_factory](app/main.py) 由 Uvicorn 调用，端口由命令指定，启动模式须显式设置。Windows 若 psycopg 提示不支持 Proactor，用以下命令替换最后一行，在 Python 3.12 先设置事件循环策略。
 
 ```powershell
+$env:AI_ENVIRONMENT = "dev"
 uv run --frozen python -c "import asyncio,uvicorn; asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy()); uvicorn.run('app.main:app_factory', factory=True, host='127.0.0.1', port=9344, loop='asyncio')"
 ```
 
+## 生产配置与探针
+
+显式设置 `AI_ENVIRONMENT=prod`，通过进程环境注入 `DATABASE_URL`、`AI_DB_SCHEMA`、`AI_SERVER_TOKEN`、`CONFIG_ENCRYPTION_KEY`、`JAVA_BACKEND_BASE_URL`，并同时开启 `KNOWLEDGE_SYNC_ENABLED` 和 `KNOWLEDGE_RAG_ENABLED`。生产不加载本地 secrets 文件。旧变量 `AI_DATABASE_URL` 可以继续使用，同时提供两个 URL 时必须一致。迁移至少到 0016，生产启动真实调用 AI 库的 `public.vector` 距离与 `public.similarity`，检查空间指针和活动提示词，并解密所有活动 Chat 和 Embedding 候选。首次空库在维护模式完成初始化后重启。
+
+`/internal/v1/health/live` 只查进程响应，`/internal/v1/health/ready` 在 2 秒预算内借用业务池检查数据库、配置及后台任务。工作器异常退出或连续故障返回 503，瞬态故障恢复后自动重新就绪。站间令牌被 Java 拒绝时，知识工作器结束，修复配置后重启。发布前另验带实际令牌的双向接口。
+
+| 参数 | 2C4G 初始值 |
+| --- | --- |
+| `AI_DB_POOL_SIZE` / `AI_DB_MAX_OVERFLOW` | 6 / 2 |
+| `AI_DB_POOL_TIMEOUT_SECONDS` / `AI_DB_CONNECT_TIMEOUT_SECONDS` | 1 / 2 |
+| `AI_DB_LOCK_TIMEOUT_MS` / `AI_DB_STATEMENT_TIMEOUT_MS` | 750 / 3000 |
+| `AI_STREAM_IDLE_SECONDS` / `AI_STREAM_TOTAL_SECONDS` | 30 / 180 |
+
+池启用 pre-ping。执行控制事务 5 秒（锁 750 ms、语句 2 秒），RAG 读 2 秒，知识批写事务 8 秒（语句 5 秒）。续块预算仅由真实供应商数据刷新，整轮预算覆盖工具回合。详见[执行终态与断流排障](../resources/model-execution.md)。
+
 ## 逐层定位
+
+`app/workflow/chat_graph.py` 在组装模型请求时只把完整的用户问答对带入历史。用户消息固定截至 600 字符，助手消息去掉展示脚注后固定截至 900 字符。历史窗口最多留最近 3 轮、共 3000 字符，超预算时整轮移出最旧问答，以保持仍在窗口内的消息字节稳定。工具结果只追加到当前轮的第二拍用户消息，划词摘录仍作为当前用户消息的 JSON 上下文。缓存使用情况继续从 `chat_kv_cache` 和 `chat_timing` 日志观察。
 
 1. 打开 <http://127.0.0.1:9344/internal/v1/health/live> 看 `live`，再访问 [ready](http://127.0.0.1:9344/internal/v1/health/ready) 看 `ready`。[就绪检查](app/service/health.py) 读执行、路由和 Persona，不调用供应商。连接失败核对库名、端口和 schema。迁移报 vector 或 pg_trgm 缺失时在 **AI 库** 检查 `SELECT extname FROM pg_extension;` 和 public 下的扩展权限。
 2. 按[站点联调](../resources/site-guide-ai-local.md)启动 Java 和 Nuxt。Spring 用 Bearer 访问 `/internal/v1/executions` 及配置，Python 反向访问 Java 的 `/internal/v1/mcp` 和知识接口。健康通过但内部鉴权失败时，检查两端令牌是否相同、地址方向及进程环境覆盖，更新后重启双方。Redis 连接和额度恢复在 Java 侧排查。
