@@ -105,6 +105,7 @@ services:
       CONFIG_ENCRYPTION_KEY: "${CONFIG_ENCRYPTION_KEY:?CONFIG_ENCRYPTION_KEY required}"
       DATABASE_URL: "postgresql://${AI_DB_USER:?AI_DB_USER required}:${AI_DB_PASSWORD:?AI_DB_PASSWORD required}@postgres:5432/${AI_DB_NAME:?AI_DB_NAME required}"
       JAVA_BACKEND_BASE_URL: http://spring:9333
+      AI_ENVIRONMENT: "prod"
       KNOWLEDGE_SYNC_ENABLED: "true"
       KNOWLEDGE_RAG_ENABLED: "true"
   web:
