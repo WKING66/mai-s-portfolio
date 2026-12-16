@@ -1,0 +1,103 @@
+# 只记录规范化路径及响应元数据。错误日志可能包含原始请求行。
+log_format mai_public '$remote_addr [$time_local] $request_method $uri $status $body_bytes_sent $request_time';
+limit_req_zone $binary_remote_addr zone=public_health:1m rate=6r/m;
+server {
+    listen 80 default_server;
+    access_log /dev/stdout mai_public;
+    error_log /dev/null;
+    return 308 https://${SITE_HOST}$request_uri;
+}
+server {
+    listen 443 ssl default_server;
+    server_name ${SITE_HOST};
+    ssl_certificate /run/mai-tls/cert.pem;
+    ssl_certificate_key /run/mai-tls/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    access_log /dev/stdout mai_public;
+    error_log /dev/null;
+    client_max_body_size 128m;
+
+    gzip on;
+    gzip_vary on;
+    gzip_types text/css text/plain text/javascript application/javascript application/json application/xml image/svg+xml;
+    resolver 127.0.0.11 valid=5s ipv6=off;
+    set $spring http://spring:9333;
+    set $web http://web:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host ${SITE_HOST};
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Real-IP $remote_addr;
+
+    location ^~ /internal { return 404; }
+    location ^~ /health/ { return 404; }
+
+    # 只有切流标记存在且内网探针返回 2xx 才输出固定成功体。
+    location = /healthz {
+        default_type application/json;
+        error_page 401 403 429 500 502 503 504 = @unavailable;
+        if ($request_method != GET) { return 503; }
+        if (!-f /run/mai-state/live) { return 503; }
+        limit_req zone=public_health burst=3 nodelay;
+        auth_request /_ready;
+        # 在内网探针鉴权通过后返回固定响应，避免公开上游内容和静态文件缓存行为。
+        root /srv/public;
+        try_files /health-probe-no-file @healthy;
+    }
+    location = /_ready {
+        internal;
+        proxy_pass $web/health/ready;
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 3s;
+    }
+    location @healthy {
+        default_type application/json;
+        add_header Cache-Control no-store always;
+        return 200 '{"status":"ok"}';
+    }
+    location @unavailable {
+        default_type application/json;
+        add_header Cache-Control no-store always;
+        return 503 '{"status":"unavailable"}';
+    }
+
+    error_page 503 /maintenance.html;
+    location = /maintenance.html {
+        internal;
+        root /srv/public;
+        add_header Retry-After 300 always;
+        add_header Cache-Control no-store always;
+    }
+    location ^~ /api/agent/v1/ {
+        if (!-f /run/mai-state/live) { return 503; }
+        proxy_pass $spring;
+        # 两条 SSE 路径共用此入口，实时发送事件，避免压缩和缓冲延迟。
+        gzip off;
+        proxy_set_header Accept-Encoding "";
+        proxy_set_header Host ${SITE_HOST};
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
+    }
+    location ^~ /api/_nuxt_icon/ {
+        if (!-f /run/mai-state/live) { return 503; }
+        proxy_pass $web;
+    }
+    location /api/ {
+        if (!-f /run/mai-state/live) { return 503; }
+        proxy_pass $spring;
+    }
+    location / {
+        if (!-f /run/mai-state/live) { return 503; }
+        proxy_pass $web;
+    }
+}

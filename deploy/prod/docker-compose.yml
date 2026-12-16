@@ -1,0 +1,139 @@
+# 固定项目名隔离生产资产。仅网关发布公网端口。
+name: mai-portfolio-prod
+x-runtime: &runtime
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+x-app: &app
+  <<: *runtime
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  depends_on:
+    validate: {condition: service_completed_successfully}
+services:
+  # 对直接 compose up 也施加值校验，避免绕过发版入口时回落到开发配置。
+  validate:
+    image: python:3.12-slim
+    network_mode: none
+    user: "10001:10001"
+    entrypoint: [python, /checks/config.py, container]
+    environment:
+      RELEASE: "${RELEASE:?RELEASE required}"
+      PG_ADMIN_PASSWORD: "${PG_ADMIN_PASSWORD:?PG_ADMIN_PASSWORD required}"
+      SITE_DB_NAME: "${SITE_DB_NAME:?SITE_DB_NAME required}"
+      SITE_DB_USER: "${SITE_DB_USER:?SITE_DB_USER required}"
+      SITE_DB_PASSWORD: "${SITE_DB_PASSWORD:?SITE_DB_PASSWORD required}"
+      AI_DB_NAME: "${AI_DB_NAME:?AI_DB_NAME required}"
+      AI_DB_USER: "${AI_DB_USER:?AI_DB_USER required}"
+      AI_DB_PASSWORD: "${AI_DB_PASSWORD:?AI_DB_PASSWORD required}"
+      AI_DB_SCHEMA: "${AI_DB_SCHEMA:?AI_DB_SCHEMA required}"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD required}"
+      SPRING_PROFILES_ACTIVE: "${SPRING_PROFILES_ACTIVE:?SPRING_PROFILES_ACTIVE required}"
+      MEDIA_STORAGE: "${MEDIA_STORAGE:?MEDIA_STORAGE required}"
+      OSS_ENDPOINT: "${OSS_ENDPOINT:?OSS_ENDPOINT required}"
+      OSS_BUCKET_NAME: "${OSS_BUCKET_NAME:?OSS_BUCKET_NAME required}"
+      OSS_KEY_PREFIX: "${OSS_KEY_PREFIX:?OSS_KEY_PREFIX required}"
+      OSS_ACCESS_KEY_ID: "${OSS_ACCESS_KEY_ID:?OSS_ACCESS_KEY_ID required}"
+      OSS_ACCESS_KEY_SECRET: "${OSS_ACCESS_KEY_SECRET:?OSS_ACCESS_KEY_SECRET required}"
+      AI_SERVER_TOKEN: "${AI_SERVER_TOKEN:?AI_SERVER_TOKEN required}"
+      SITE_GUIDE_AI_TOKEN: "${SITE_GUIDE_AI_TOKEN:?SITE_GUIDE_AI_TOKEN required}"
+      CONFIG_ENCRYPTION_KEY: "${CONFIG_ENCRYPTION_KEY:?CONFIG_ENCRYPTION_KEY required}"
+      NUXT_PUBLIC_SITE_URL: "${NUXT_PUBLIC_SITE_URL:?NUXT_PUBLIC_SITE_URL required}"
+      ADMIN_ALLOWED_ORIGINS: "${ADMIN_ALLOWED_ORIGINS:?ADMIN_ALLOWED_ORIGINS required}"
+    volumes:
+      - ./scripts/config.py:/checks/config.py:ro
+      - "${AUTH_RSA_PRIVATE_KEY_PATH:?AUTH_RSA_PRIVATE_KEY_PATH required}:/checks/private.pem:ro"
+      - "${AUTH_RSA_PUBLIC_KEY_PATH:?AUTH_RSA_PUBLIC_KEY_PATH required}:/checks/public.pem:ro"
+  postgres:
+    <<: *runtime
+    image: pgvector/pgvector:pg16
+    mem_limit: 512m
+    command: [postgres, -c, shared_buffers=96MB, -c, max_connections=45]
+    environment:
+      POSTGRES_PASSWORD: "${PG_ADMIN_PASSWORD:?PG_ADMIN_PASSWORD required}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+  redis:
+    <<: *runtime
+    image: redis:7-alpine
+    mem_limit: 160m
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD required}"
+    # 将密码交给配置文件，避免落入 redis-server 命令行。
+    command: [sh, -ec, 'umask 077; printf "requirepass %s\nmaxmemory 96mb\nmaxmemory-policy noeviction\nappendonly yes\n" "$$REDIS_PASSWORD" > /tmp/mai-redis.conf; exec docker-entrypoint.sh redis-server /tmp/mai-redis.conf']
+    user: redis
+    volumes:
+      - redis-data:/data
+  spring:
+    <<: *app
+    image: "mai-portfolio-prod-spring:${RELEASE:?RELEASE required}"
+    mem_limit: 1050m
+    environment:
+      SPRING_PROFILES_ACTIVE: "${SPRING_PROFILES_ACTIVE:?SPRING_PROFILES_ACTIVE required}"
+      MEDIA_STORAGE: "${MEDIA_STORAGE:?MEDIA_STORAGE required}"
+      OSS_ENDPOINT: "${OSS_ENDPOINT:?OSS_ENDPOINT required}"
+      OSS_BUCKET_NAME: "${OSS_BUCKET_NAME:?OSS_BUCKET_NAME required}"
+      OSS_KEY_PREFIX: "${OSS_KEY_PREFIX:?OSS_KEY_PREFIX required}"
+      OSS_ACCESS_KEY_ID: "${OSS_ACCESS_KEY_ID:?OSS_ACCESS_KEY_ID required}"
+      OSS_ACCESS_KEY_SECRET: "${OSS_ACCESS_KEY_SECRET:?OSS_ACCESS_KEY_SECRET required}"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD required}"
+      ADMIN_ALLOWED_ORIGINS: "${ADMIN_ALLOWED_ORIGINS:?ADMIN_ALLOWED_ORIGINS required}"
+      SITE_GUIDE_AI_TOKEN: "${SITE_GUIDE_AI_TOKEN:?SITE_GUIDE_AI_TOKEN required}"
+      SERVER_ADDRESS: 0.0.0.0
+      # 本网络仅应用与网关，网关覆盖客户端转发头。
+      SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES: '172\.(1[6-9]|2[0-9]|3[01])\..*|192\.168\..*|10\..*'
+      SPRING_DATASOURCE_DRUID_URL: "jdbc:postgresql://postgres:5432/${SITE_DB_NAME:?SITE_DB_NAME required}"
+      SPRING_DATASOURCE_DRUID_USERNAME: "${SITE_DB_USER:?SITE_DB_USER required}"
+      SPRING_DATASOURCE_DRUID_PASSWORD: "${SITE_DB_PASSWORD:?SITE_DB_PASSWORD required}"
+      REDIS_HOST: redis
+      SITE_GUIDE_AI_BASE_URL: http://ai:9344
+      AUTH_RSA_PRIVATE_KEY_LOCATION: file:/run/mai-auth/private.pem
+      API_LOG_ENABLED: "false"
+      LOG_FILE: /tmp/mai-portfolio.log
+      LOG_TOTAL_SIZE_CAP: 30MB
+    volumes:
+      - "${AUTH_RSA_PRIVATE_KEY_PATH:?AUTH_RSA_PRIVATE_KEY_PATH required}:/run/mai-auth/private.pem:ro"
+  ai:
+    <<: *app
+    image: "mai-portfolio-prod-ai:${RELEASE:?RELEASE required}"
+    mem_limit: 640m
+    command: [python, -m, uvicorn, app.main:app_factory, --factory, --host, 0.0.0.0, --port, "9344"]
+    environment:
+      AI_DB_SCHEMA: "${AI_DB_SCHEMA:?AI_DB_SCHEMA required}"
+      AI_SERVER_TOKEN: "${AI_SERVER_TOKEN:?AI_SERVER_TOKEN required}"
+      CONFIG_ENCRYPTION_KEY: "${CONFIG_ENCRYPTION_KEY:?CONFIG_ENCRYPTION_KEY required}"
+      DATABASE_URL: "postgresql://${AI_DB_USER:?AI_DB_USER required}:${AI_DB_PASSWORD:?AI_DB_PASSWORD required}@postgres:5432/${AI_DB_NAME:?AI_DB_NAME required}"
+      JAVA_BACKEND_BASE_URL: http://spring:9333
+      AI_ENVIRONMENT: "prod"
+      KNOWLEDGE_SYNC_ENABLED: "true"
+      KNOWLEDGE_RAG_ENABLED: "true"
+  web:
+    <<: *app
+    image: "mai-portfolio-prod-web:${RELEASE:?RELEASE required}"
+    mem_limit: 480m
+    environment:
+      NUXT_PUBLIC_SITE_URL: "${NUXT_PUBLIC_SITE_URL:?NUXT_PUBLIC_SITE_URL required}"
+      HOST: 0.0.0.0
+      NODE_OPTIONS: --max-old-space-size=320
+      NUXT_BACKEND_URL: http://spring:9333
+      NUXT_PUBLIC_AUTH_RSA_PUBLIC_KEY: "${NUXT_PUBLIC_AUTH_RSA_PUBLIC_KEY:?Derive public key with production launcher}"
+  nginx:
+    <<: *runtime
+    image: nginx:1.28-alpine
+    mem_limit: 80m
+    ports: ["80:80", "443:443"]
+    environment:
+      SITE_ORIGIN: "${NUXT_PUBLIC_SITE_URL:?NUXT_PUBLIC_SITE_URL required}"
+      NGINX_ENVSUBST_FILTER: ^SITE_HOST$
+    entrypoint: [/bin/sh, -ec, 'export SITE_HOST=$${SITE_ORIGIN#https://}; exec /docker-entrypoint.sh "$$@"', gateway]
+    command: [nginx, -g, "daemon off;"]
+    volumes:
+      - ./nginx/site.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./nginx/maintenance.html:/srv/public/maintenance.html:ro
+      - ./state/gateway:/run/mai-state:ro
+      - "${TLS_CERT_PATH:?TLS_CERT_PATH required}:/run/mai-tls/cert.pem:ro"
+      - "${TLS_KEY_PATH:?TLS_KEY_PATH required}:/run/mai-tls/key.pem:ro"
+volumes:
+  postgres-data:
+  redis-data:
