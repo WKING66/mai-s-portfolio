@@ -44,7 +44,10 @@ const searchEl = useTemplateRef<HTMLInputElement>('searchEl')
 const menuOpen = ref(false)
 const searchQuery = ref('')
 const showAllLoaded = ref(false)
+const isMounted = ref(false)
+const hasNativePopover = ref(true)
 const hasNativeFocusGroup = ref(false)
+let observedPanel: HTMLElement | null = null
 
 const menuFocusAttrs = computed<Record<string, string | undefined>>(() => ({
   focusgroup: 'menu nomemory',
@@ -235,17 +238,33 @@ function onOutsidePointerDown(event: PointerEvent) {
   }
 }
 
+function onPanelTransitionEnd(event: TransitionEvent) {
+  if (
+    menuOpen.value &&
+    event.target === observedPanel &&
+    (event.propertyName === 'transform' || event.propertyName === 'width')
+  ) {
+    positionFallbackPopover()
+  }
+}
+
 onMounted(() => {
+  isMounted.value = true
+  hasNativePopover.value = supportsNativePopover()
   hasNativeFocusGroup.value =
     typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype
-  if (!supportsNativePopover()) {
+  if (!hasNativePopover.value) {
     document.addEventListener('pointerdown', onOutsidePointerDown)
   }
+  observedPanel = triggerEl.value?.closest<HTMLElement>('.assistant-panel') ?? null
+  observedPanel?.addEventListener('transitionend', onPanelTransitionEnd)
   window.addEventListener('resize', positionFallbackPopover, { passive: true })
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onOutsidePointerDown)
+  observedPanel?.removeEventListener('transitionend', onPanelTransitionEnd)
+  observedPanel = null
   window.removeEventListener('resize', positionFallbackPopover)
 })
 
@@ -279,101 +298,104 @@ defineExpose({ close })
       />
     </button>
 
-    <div
-      :id="menuId"
-      ref="popoverEl"
-      popover="auto"
-      class="history-popover assistant-history-popover"
-      :class="{ 'is-fallback-open': menuOpen && !supportsNativePopover() }"
-      data-assistant-selection-ignore
-      @toggle="handleToggle"
-    >
-      <div class="history-menu-search">
-        <UIcon name="i-lucide-search" class="size-3.5 shrink-0 text-muted" aria-hidden="true" />
-        <input
-          ref="searchEl"
-          v-model="searchQuery"
-          type="search"
-          placeholder="搜索历史会话…"
-          aria-label="搜索历史会话"
-          @keydown="onSearchKeyDown"
-        />
-      </div>
-
+    <!-- 不支持原生 Popover 的旧浏览器将菜单 Teleport 至 body，避免位于侧栏 transform 动画包含块内；现代浏览器原地保留。 -->
+    <Teleport to="body" :disabled="!isMounted || hasNativePopover">
       <div
-        ref="listEl"
-        class="history-menu-list"
-        v-bind="menuFocusAttrs"
-        :aria-labelledby="triggerId"
-        @keydown="onListKeyDown"
+        :id="menuId"
+        ref="popoverEl"
+        popover="auto"
+        class="history-popover assistant-history-popover"
+        :class="{ 'is-fallback-open': menuOpen && !hasNativePopover }"
+        data-assistant-selection-ignore
+        @toggle="handleToggle"
       >
-        <div v-if="!menuView.groups.length" class="history-empty">
-          {{ searchQuery.trim() ? '没有匹配的历史会话' : '暂无历史会话' }}
+        <div class="history-menu-search">
+          <UIcon name="i-lucide-search" class="size-3.5 shrink-0 text-muted" aria-hidden="true" />
+          <input
+            ref="searchEl"
+            v-model="searchQuery"
+            type="search"
+            placeholder="搜索历史会话…"
+            aria-label="搜索历史会话"
+            @keydown="onSearchKeyDown"
+          />
         </div>
-        <template v-for="group in menuView.groups" :key="group.label">
-          <div class="history-group-label">{{ group.label }}</div>
-          <div
-            v-for="item in group.items"
-            :key="item.conversationId"
-            class="history-menu-row"
-            :class="{ 'is-active': item.conversationId === conversationId }"
-          >
-            <button
-              type="button"
-              class="history-item-btn"
-              :role="itemRole"
-              :aria-current="item.conversationId === conversationId ? 'true' : undefined"
-              :disabled="disabled"
-              @click="selectConversation(item.conversationId)"
+
+        <div
+          ref="listEl"
+          class="history-menu-list"
+          v-bind="menuFocusAttrs"
+          :aria-labelledby="triggerId"
+          @keydown="onListKeyDown"
+        >
+          <div v-if="!menuView.groups.length" class="history-empty">
+            {{ searchQuery.trim() ? '没有匹配的历史会话' : '暂无历史会话' }}
+          </div>
+          <template v-for="group in menuView.groups" :key="group.label">
+            <div class="history-group-label">{{ group.label }}</div>
+            <div
+              v-for="item in group.items"
+              :key="item.conversationId"
+              class="history-menu-row"
+              :class="{ 'is-active': item.conversationId === conversationId }"
             >
-              <span class="history-item-check" aria-hidden="true">{{
-                item.conversationId === conversationId ? '✓' : ''
-              }}</span>
-              <span class="history-item-main">
-                <span class="history-item-title">{{ resolveConversationLabel(item) }}</span>
-                <span class="history-item-meta">
-                  <time :datetime="item.updatedAt">{{
-                    formatHistoryTimeLabel(item.updatedAt)
-                  }}</time>
+              <button
+                type="button"
+                class="history-item-btn"
+                :role="itemRole"
+                :aria-current="item.conversationId === conversationId ? 'true' : undefined"
+                :disabled="disabled"
+                @click="selectConversation(item.conversationId)"
+              >
+                <span class="history-item-check" aria-hidden="true">{{
+                  item.conversationId === conversationId ? '✓' : ''
+                }}</span>
+                <span class="history-item-main">
+                  <span class="history-item-title">{{ resolveConversationLabel(item) }}</span>
+                  <span class="history-item-meta">
+                    <time :datetime="item.updatedAt">{{
+                      formatHistoryTimeLabel(item.updatedAt)
+                    }}</time>
+                  </span>
                 </span>
-              </span>
+              </button>
+            </div>
+          </template>
+        </div>
+
+        <div class="history-menu-footer">
+          <div class="history-footer-left">
+            <button
+              v-if="canToggleCollapse"
+              type="button"
+              class="history-footer-muted"
+              @click="toggleExpandLoaded"
+            >
+              {{
+                menuView.hiddenCount > 0 ? `展开更早的 ${menuView.hiddenCount} 条` : '收起更早会话'
+              }}
+            </button>
+            <button
+              v-if="showLoadMore"
+              type="button"
+              class="history-footer-muted"
+              :disabled="disabled"
+              @click="emit('loadMore')"
+            >
+              加载更多历史
             </button>
           </div>
-        </template>
-      </div>
-
-      <div class="history-menu-footer">
-        <div class="history-footer-left">
           <button
-            v-if="canToggleCollapse"
             type="button"
-            class="history-footer-muted"
-            @click="toggleExpandLoaded"
-          >
-            {{
-              menuView.hiddenCount > 0 ? `展开更早的 ${menuView.hiddenCount} 条` : '收起更早会话'
-            }}
-          </button>
-          <button
-            v-if="showLoadMore"
-            type="button"
-            class="history-footer-muted"
+            class="history-footer-btn"
             :disabled="disabled"
-            @click="emit('loadMore')"
+            @click="startNewConversation"
           >
-            加载更多历史
+            ＋ 新建对话
           </button>
         </div>
-        <button
-          type="button"
-          class="history-footer-btn"
-          :disabled="disabled"
-          @click="startNewConversation"
-        >
-          ＋ 新建对话
-        </button>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>
 

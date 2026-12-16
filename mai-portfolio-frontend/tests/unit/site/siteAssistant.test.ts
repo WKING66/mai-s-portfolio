@@ -920,6 +920,56 @@ describe('站点聊天会话恢复', () => {
     expect(api.read).toHaveBeenCalledWith('conv-latest')
   })
 
+  it('在途历史首屏请求未返回时新建会话，不复用创建前旧快照且丢弃迟到旧响应', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValueOnce({
+      items: [{ conversationId: 'conv-old', title: '旧会话', updatedAt: '2026-12-16T09:00:00Z' }],
+      nextCursor: null,
+    })
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+
+    const chat = setup()
+    await chat.bootstrap()
+
+    const staleList = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    const freshList = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    api.list.mockReturnValueOnce(staleList.promise).mockReturnValueOnce(freshList.promise)
+    api.create.mockResolvedValueOnce({ conversationId: 'conv-new' })
+
+    // 1. 打开历史菜单触发首屏请求，在服务端返回前用户立即点击新建会话。
+    const staleLoad = chat.loadHistory()
+    const creating = chat.newConversation()
+    await vi.waitFor(() => expect(api.list).toHaveBeenCalledTimes(3))
+
+    // 2. 新建会话后的新历史请求先返回（包含刚创建的 conv-new）。
+    freshList.resolve({
+      items: [
+        { conversationId: 'conv-new', title: '新会话', updatedAt: '2026-12-16T10:05:00Z' },
+        { conversationId: 'conv-old', title: '旧会话', updatedAt: '2026-12-16T09:00:00Z' },
+      ],
+      nextCursor: null,
+    })
+    await creating
+
+    expect(chat.conversationId.value).toBe('conv-new')
+    expect(chat.histories.value.map((item) => item.conversationId)).toEqual([
+      'conv-new',
+      'conv-old',
+    ])
+
+    // 3. 创建前的旧历史快照迟到返回，应被序号丢弃而非覆盖刚创建的新会话。
+    staleList.resolve({
+      items: [{ conversationId: 'conv-old', title: '旧会话', updatedAt: '2026-12-16T09:00:00Z' }],
+      nextCursor: null,
+    })
+    await staleLoad
+
+    expect(chat.histories.value.map((item) => item.conversationId)).toEqual([
+      'conv-new',
+      'conv-old',
+    ])
+  })
+
   it('恢复中的点击不会提交新问答', async () => {
     values.set(ANONYMOUS_CONVERSATION_KEY, '12')
     let finish!: (value: { turns: [] }) => void

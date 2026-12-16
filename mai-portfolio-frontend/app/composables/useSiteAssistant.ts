@@ -465,6 +465,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         }
         conversationId.value = created.conversationId
         runState.conversation = created.conversationId
+        pendingInitialHistory = undefined
         remember()
       }
       await streamWithRetry(runState, runState.conversation, receive)
@@ -771,8 +772,9 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       }
       turns.value = result.turns.map(normalizeTurn)
       error.value = ''
-      // 忽略清空响应之前发起的历史列表请求。
+      // 忽略清空响应之前发起的历史列表请求，同时作废在途首屏历史缓存避免后续复用旧快照。
       historySequence++
+      pendingInitialHistory = undefined
       histories.value = histories.value.map((item) =>
         item.conversationId === id
           ? { ...item, title: result.title, createdAt: result.createdAt }
@@ -813,6 +815,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       conversationId.value = created.conversationId
       turns.value = []
       remember()
+      // 作废创建前仍在途的首屏历史请求，确保新建后刷新能拉到刚创建的会话并丢弃旧快照。
+      pendingInitialHistory = undefined
       await loadHistory()
     } finally {
       if (owner === generation) {

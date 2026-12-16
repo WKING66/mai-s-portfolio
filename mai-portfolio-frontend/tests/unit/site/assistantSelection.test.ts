@@ -979,7 +979,16 @@ describe('HomeAssistant 选区手柄刷新与独立 quote/source 提交', () => 
       if (name === 'selectionTools') {
         return selectionToolsRef
       }
-      return { focus: vi.fn(), scrollTo: vi.fn() }
+      return {
+        focus: vi.fn(),
+        scrollTo: vi.fn(),
+        close: vi.fn(),
+        hasAttribute: () => false,
+        getAttribute: () => null,
+        closest: () => null,
+        contains: () => false,
+        querySelectorAll: () => [],
+      }
     }
     const FakeElement = function FakeElement() {}
 

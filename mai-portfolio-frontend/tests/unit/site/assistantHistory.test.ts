@@ -163,6 +163,8 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
       close = vi.fn()
       hiddenAttr = false
       ariaHidden: string | null = null
+      disabled = false
+      isConnected = true
       children: FakeDomNode[] = []
 
       hasAttribute(name: string) {
@@ -185,12 +187,16 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
     const firstControl = new FakeDomNode()
     const hiddenControl = new FakeDomNode()
     hiddenControl.hiddenAttr = true
+    const inputEl = new FakeDomNode()
     const lastControl = new FakeDomNode()
     const panelEl = new FakeDomNode()
-    panelEl.children = [firstControl, hiddenControl, lastControl]
+    panelEl.children = [firstControl, hiddenControl, inputEl, lastControl]
     const openerEl = new FakeDomNode()
+    const launchButtonEl = new FakeDomNode()
+    const pageLinkEl = new FakeDomNode()
 
     const winState = { innerWidth: initialViewportWidth, innerHeight: 800 }
+    const docListeners = new Map<string, Set<(event: unknown) => void>>()
     const docStub = {
       activeElement: openerEl as unknown,
       body: { style: bodyStyle },
@@ -206,8 +212,24 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
           removeProperty: (key: string) => cssProps.delete(key),
         },
       },
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
+      addEventListener: vi.fn((type: string, listener: (event: unknown) => void) => {
+        const set = docListeners.get(type) ?? new Set()
+        set.add(listener)
+        docListeners.set(type, set)
+      }),
+      removeEventListener: vi.fn((type: string, listener: (event: unknown) => void) => {
+        docListeners.get(type)?.delete(listener)
+      }),
+    }
+
+    const dispatchDocKeyDown = (event: {
+      key: string
+      shiftKey?: boolean
+      preventDefault: ReturnType<typeof vi.fn>
+    }) => {
+      for (const listener of docListeners.get('keydown') ?? []) {
+        listener(event)
+      }
     }
 
     vi.stubGlobal('localStorage', {
@@ -218,7 +240,7 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
 
     const vm = runInNewContext(
       compiled +
-        ';({ open, close, onSourceNavigate, onPanelKeyDown, onResize, drawerOpen, drawerWidth, preferredDrawerWidth, isMobileViewport, canShowSelectionTools, tools, currentViewportSize, resetWidth, setWidth });',
+        ';({ open, close, onSourceNavigate, onKeyDown, onResize, drawerOpen, drawerWidth, preferredDrawerWidth, isMobileViewport, canShowSelectionTools, tools, currentViewportSize, resetWidth, setWidth });',
       {
         computed,
         ref,
@@ -229,9 +251,14 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
         useNuxtApp: () => ({ payload: {}, static: {} }),
         useFeedback: () => ({ error: vi.fn(), info: vi.fn(), success: vi.fn() }),
-        useTemplateRef: (name: string) => ({
-          value: name === 'panel' ? panelEl : { focus: vi.fn(), scrollTo: vi.fn(), close: vi.fn() },
-        }),
+        useTemplateRef: (name: string) => {
+          const refs: Record<string, unknown> = {
+            panel: panelEl,
+            input: inputEl,
+            launchButton: launchButtonEl,
+          }
+          return { value: refs[name] ?? { focus: vi.fn(), scrollTo: vi.fn(), close: vi.fn() } }
+        },
         onMounted: (cb: () => void) => cb(),
         onBeforeUnmount: vi.fn(),
         requestAnimationFrame: vi.fn(),
@@ -311,8 +338,12 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
       storage,
       source,
       firstControl,
+      inputEl,
       lastControl,
       openerEl,
+      launchButtonEl,
+      pageLinkEl,
+      dispatchDocKeyDown,
       loadHistoryMock,
     }
   }
@@ -396,7 +427,7 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
     }
   })
 
-  it('移动端抽屉模式置背景主树为 inert、在抽屉内循环 Tab 焦点并在关闭时先解除 inert 再还原焦点', () => {
+  it('移动端抽屉模式置背景主树为 inert、在 document 级拦截 Tab 循环焦点并在关闭时先解除 inert 再还原焦点', () => {
     const {
       vm,
       cssProps,
@@ -406,6 +437,7 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
       firstControl,
       lastControl,
       openerEl,
+      dispatchDocKeyDown,
       source,
     } = mountPushSidebar(390)
     try {
@@ -424,14 +456,14 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
       // 焦点到达末尾按钮继续按 Tab：阻止穿透背景并回绕至首个可见控件（跳过 hidden 控件）。
       docStub.activeElement = lastControl
       const forwardTab = { key: 'Tab', shiftKey: false, preventDefault: vi.fn() }
-      vm.onPanelKeyDown(forwardTab)
+      dispatchDocKeyDown(forwardTab)
       expect(forwardTab.preventDefault).toHaveBeenCalledOnce()
       expect(firstControl.focus).toHaveBeenCalledOnce()
 
       // 焦点在首个控件按 Shift+Tab：回绕至末尾控件。
       docStub.activeElement = firstControl
       const backwardTab = { key: 'Tab', shiftKey: true, preventDefault: vi.fn() }
-      vm.onPanelKeyDown(backwardTab)
+      dispatchDocKeyDown(backwardTab)
       expect(backwardTab.preventDefault).toHaveBeenCalledOnce()
       expect(lastControl.focus).toHaveBeenCalledOnce()
 
@@ -451,6 +483,171 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it('桌面展开缩窄到移动端时自动把焦点迁入抽屉、焦点掉到 body 仍拦截 Tab 且原触发禁用时回退浮动入口', async () => {
+    const {
+      vm,
+      nuxtRoot,
+      winState,
+      docStub,
+      firstControl,
+      inputEl,
+      lastControl,
+      openerEl,
+      launchButtonEl,
+      pageLinkEl,
+      dispatchDocKeyDown,
+    } = mountPushSidebar(1440)
+    try {
+      vm.open()
+      await nextTick()
+      inputEl.focus.mockClear()
+
+      // 桌面端焦点停留在正文链接上，此时缩窄视口进入移动端抽屉。
+      // 第一次 nextTick 触发 watch -> lockMobileBackground，第二次 nextTick 执行 DOM 更新后的 focusMobilePanelEntry。
+      docStub.activeElement = pageLinkEl
+      winState.innerWidth = 390
+      vm.onResize()
+      await nextTick()
+      await nextTick()
+
+      expect(vm.isMobileViewport.value).toBe(true)
+      expect(nuxtRoot.inert).toBe(true)
+      expect(inputEl.focus).toHaveBeenCalledWith({ preventScroll: true })
+
+      // 即使焦点掉到 document.body（如手柄卸载），document 级 Tab 监听仍能把焦点拉回抽屉内。
+      docStub.activeElement = docStub.body
+      const tabFromBody = { key: 'Tab', shiftKey: false, preventDefault: vi.fn() }
+      dispatchDocKeyDown(tabFromBody)
+      expect(tabFromBody.preventDefault).toHaveBeenCalledOnce()
+      expect(firstControl.focus).toHaveBeenCalledOnce()
+
+      const shiftTabFromBody = { key: 'Tab', shiftKey: true, preventDefault: vi.fn() }
+      dispatchDocKeyDown(shiftTabFromBody)
+      expect(shiftTabFromBody.preventDefault).toHaveBeenCalledOnce()
+      expect(lastControl.focus).toHaveBeenCalledOnce()
+
+      // 模拟通过首页推荐问题按钮打开后，生成期间原按钮被禁用，关闭抽屉应回退聚焦浮动入口按钮。
+      openerEl.disabled = true
+      vm.close()
+      await nextTick()
+
+      expect(openerEl.focus).not.toHaveBeenCalled()
+      expect(launchButtonEl.focus).toHaveBeenCalledWith({ preventScroll: true })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('旧浏览器历史菜单通过 Teleport 脱离侧栏 transform 包含块，并在侧栏滑入动画结束后重算定位', async () => {
+    const menuSource = readFileSync(
+      new URL('../../../app/components/site/AssistantHistoryMenu.vue', import.meta.url),
+      'utf8',
+    )
+    expect(menuSource).toContain('<Teleport to="body" :disabled="!isMounted || hasNativePopover">')
+
+    const rawScript = menuSource.split('<script setup lang="ts">')[1]!.split('</script>')[0]!
+    const scriptBody = rawScript.replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '').trim()
+    const compiled = transpileModule(scriptBody, {}).outputText
+
+    class LegacyElement {
+      readonly nodeType = 1
+    }
+    const panelListeners = new Map<string, Set<(event: unknown) => void>>()
+    const panelEl = Object.assign(new LegacyElement(), {
+      addEventListener: vi.fn((type: string, listener: (event: unknown) => void) => {
+        const set = panelListeners.get(type) ?? new Set()
+        set.add(listener)
+        panelListeners.set(type, set)
+      }),
+      removeEventListener: vi.fn(),
+    })
+
+    const triggerRect = { left: 1280, top: 14, bottom: 48 }
+    const triggerEl = Object.assign(new LegacyElement(), {
+      closest: (selector: string) => (selector === '.assistant-panel' ? panelEl : null),
+      getBoundingClientRect: () => ({ ...triggerRect }),
+      contains: () => false,
+      focus: vi.fn(),
+    })
+
+    const docBody = new LegacyElement()
+    const popoverEl = Object.assign(new LegacyElement(), {
+      offsetWidth: 340,
+      offsetHeight: 280,
+      offsetParent: docBody,
+      style: { left: '', top: '' },
+      contains: () => false,
+    })
+
+    const menuVm = runInNewContext(
+      compiled + ';({ isMounted, hasNativePopover, menuOpen, toggleFallback });',
+      {
+        computed,
+        nextTick,
+        onMounted: (cb: () => void) => cb(),
+        onBeforeUnmount: vi.fn(),
+        ref,
+        useId: () => 'test-id',
+        useTemplateRef: (name: string) => {
+          const refs: Record<string, unknown> = {
+            triggerEl,
+            popoverEl,
+          }
+          return { value: refs[name] ?? { focus: vi.fn() } }
+        },
+        defineProps: () => ({
+          histories: [],
+          conversationId: undefined,
+          currentTitle: '当前对话',
+          nextCursor: null,
+          disabled: false,
+        }),
+        withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
+        defineEmits: () => vi.fn(),
+        defineExpose: vi.fn(),
+        HTMLElement: LegacyElement,
+        CSS: { supports: () => false },
+        window: {
+          innerWidth: 1440,
+          innerHeight: 900,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+        document: {
+          body: docBody,
+          documentElement: new LegacyElement(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        },
+        ...assistantHistoryModule,
+      },
+    )
+
+    expect(menuVm.isMounted.value).toBe(true)
+    expect(menuVm.hasNativePopover.value).toBe(false)
+
+    // 1. 侧栏滑入动画中打开历史菜单：按视口坐标钳制定位（不会因侧栏包含块双重偏移）。
+    menuVm.toggleFallback()
+    await nextTick()
+    expect(menuVm.menuOpen.value).toBe(true)
+    expect(popoverEl.style.left).toBe('1090px')
+    expect(popoverEl.style.top).toBe('54px')
+
+    // 2. 子图标的 transitionend 不触发误重算。
+    triggerRect.left = 1040
+    for (const listener of panelListeners.get('transitionend') ?? []) {
+      listener({ propertyName: 'transform', target: triggerEl })
+    }
+    expect(popoverEl.style.left).toBe('1090px')
+
+    // 3. 侧栏自身 transform 滑入动画结束后自动重算到触发按钮最终视口坐标。
+    for (const listener of panelListeners.get('transitionend') ?? []) {
+      listener({ propertyName: 'transform', target: panelEl })
+    }
+    expect(popoverEl.style.left).toBe('1040px')
+    expect(popoverEl.style.top).toBe('54px')
   })
 
   it('首页保持原列宽与 AI 向导区块尺寸，仅替换右侧头像旁白并接入标准 favicon', () => {
