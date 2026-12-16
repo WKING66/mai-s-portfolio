@@ -61,11 +61,12 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
                 .orderByDesc(AgentTurn::getId));
     }
 
-    default List<AgentTurn> recentCompleted(Long conversationId, int limit) {
+    /** 读取最近可进入模型上下文的模型轮次：已完成与访客主动中止，排除清空和静态答复。 */
+    default List<AgentTurn> recentHistory(Long conversationId, int limit) {
         return selectList(new Page<>(1, limit, false), Wrappers.lambdaQuery(AgentTurn.class)
                 .eq(AgentTurn::getConversationId, conversationId)
                 .eq(AgentTurn::isDeleted, false)
-                .eq(AgentTurn::getStatus, AgentTurnState.COMPLETED.getCode())
+                .in(AgentTurn::getStatus, AgentTurnState.COMPLETED.getCode(), AgentTurnState.INTERRUPTED.getCode())
                 .eq(AgentTurn::getResponseKind, AgentResponseKind.MODEL.getCode())
                 .orderByDesc(AgentTurn::getId));
     }

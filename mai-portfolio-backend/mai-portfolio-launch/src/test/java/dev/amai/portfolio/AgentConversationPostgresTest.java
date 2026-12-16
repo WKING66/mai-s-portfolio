@@ -1,6 +1,8 @@
 package dev.amai.portfolio;
 
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.API_PATH;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_EMPTY;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_SUFFIX;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.containsString;
@@ -644,7 +646,7 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
                     .hasMessageContaining("agent_turn_static_ck");
 
             OffsetDateTime cutoff = OffsetDateTime.now().minusMinutes(5);
-            assertThat(agentTurnMapper.recentCompleted(conversationId, 1))
+            assertThat(agentTurnMapper.recentHistory(conversationId, 1))
                     .extracting(AgentTurn::getRequestId).containsExactly(model);
             assertThat(agentTurnMapper.quotaHistorySince(cutoff))
                     .extracting(AgentTurn::getRequestId).contains(model).doesNotContain(requestId);
@@ -697,6 +699,71 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
         assertThat(jdbc.queryForMap("SELECT status, error_code FROM agent_turn WHERE request_id = ?", requestId))
                 .containsEntry("status", 0).containsEntry("error_code", null);
         verify(agentAiClient, times(2)).submit(any(), any());
+    }
+
+    @Test
+    void modelHistoryIncludesCompletedAndInterruptedTurnsWithoutTouchingPersistedContent() throws Exception {
+        Conversation conversation = createConversation();
+        long conversationId = Long.parseLong(conversation.id());
+        String completed = UUID.randomUUID().toString();
+        String interruptedPartial = UUID.randomUUID().toString();
+        String interruptedEmpty = UUID.randomUUID().toString();
+        String failed = UUID.randomUUID().toString();
+        String staticFaq = UUID.randomUUID().toString();
+        String cleared = UUID.randomUUID().toString();
+        String pending = UUID.randomUUID().toString();
+        insertHistoryTurn(conversationId, completed, "完整问题", "完整回答", 3, 0, false);
+        insertHistoryTurn(conversationId, interruptedPartial, "部分问题", "部分正文", 5, 0, false);
+        insertHistoryTurn(conversationId, interruptedEmpty, "空白问题", "", 5, 0, false);
+        insertHistoryTurn(conversationId, failed, "失败问题", "失败残留", 4, 0, false);
+        insertHistoryTurn(conversationId, staticFaq, "静态问题", "静态回答", 3, 2, false);
+        insertHistoryTurn(conversationId, cleared, "清空问题", "清空回答", 3, 0, true);
+        insertHistoryTurn(conversationId, pending, "待处理问题", "", 0, 0, false);
+
+        // 仅已完成与访客主动中止的未清空模型轮次可进入历史，按主键倒序读取后再由服务正序拼装。
+        assertThat(agentTurnMapper.recentHistory(conversationId, 10))
+                .extracting(AgentTurn::getRequestId)
+                .containsExactly(interruptedEmpty, interruptedPartial, completed);
+        jdbc.update("UPDATE agent_turn SET status = 1 WHERE request_id = ?", pending);
+        assertThat(agentTurnMapper.recentHistory(conversationId, 10))
+                .extracting(AgentTurn::getRequestId)
+                .containsExactly(interruptedEmpty, interruptedPartial, completed);
+        jdbc.update("DELETE FROM agent_turn WHERE request_id = ?", pending);
+
+        ArgumentCaptor<AgentAiClient.Submission> submission = ArgumentCaptor.forClass(AgentAiClient.Submission.class);
+        when(agentAiClient.submit(submission.capture(), any()))
+                .thenReturn(new AgentAiClient.Accepted(conversation.id(), "accepted"));
+        assertAccepted(conversation, UUID.randomUUID().toString());
+
+        assertThat(submission.getValue().history()).containsExactly(
+                new AgentAiClient.History("user", "完整问题"),
+                new AgentAiClient.History("assistant", "完整回答"),
+                new AgentAiClient.History("user", "部分问题"),
+                new AgentAiClient.History("assistant", "部分正文" + HISTORY_INTERRUPTED_SUFFIX),
+                new AgentAiClient.History("user", "空白问题"),
+                new AgentAiClient.History("assistant", HISTORY_INTERRUPTED_EMPTY));
+        assertThat(jdbc.queryForObject(
+                "SELECT answer FROM agent_turn WHERE request_id = ?", String.class, interruptedPartial))
+                .isEqualTo("部分正文");
+        mvc.perform(get(CONVERSATIONS + "/{id}", conversation.id()).cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.turns[0].text").value("完整回答"))
+                .andExpect(jsonPath("$.data.turns[1].status").value("interrupted"))
+                .andExpect(jsonPath("$.data.turns[1].text").value("部分正文"))
+                .andExpect(jsonPath("$.data.turns[2].status").value("interrupted"))
+                .andExpect(jsonPath("$.data.turns[2].text").value(""));
+    }
+
+    private void insertHistoryTurn(long conversationId, String requestId, String question, String answer,
+            int status, int responseKind, boolean deleted) {
+        boolean staticTurn = responseKind != 0;
+        jdbc.update("""
+                INSERT INTO agent_turn (request_id, conversation_id, question, answer, status, response_kind,
+                                        accept_before, quota_at, usage_status, input_tokens, output_tokens, is_deleted)
+                VALUES (?, ?, ?, ?, CAST(? AS smallint), CAST(? AS smallint), clock_timestamp(), clock_timestamp(),
+                        ?, ?, ?, ?)
+                """, requestId, conversationId, question, answer, status, responseKind,
+                staticTurn ? 1 : 3, staticTurn ? 0L : null, staticTurn ? 0L : null, deleted);
     }
 
     @Test

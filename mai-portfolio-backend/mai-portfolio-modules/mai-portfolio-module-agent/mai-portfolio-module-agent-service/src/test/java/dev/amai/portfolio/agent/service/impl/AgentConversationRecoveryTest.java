@@ -1,5 +1,8 @@
 package dev.amai.portfolio.agent.service.impl;
 
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_ASSISTANT_LENGTH_LIMIT;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_EMPTY;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_SUFFIX;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_TURN_LIMIT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -567,7 +570,7 @@ class AgentConversationRecoveryTest {
     void exhaustedSubmissionBudgetDoesNotSendPost() {
         AgentTurn pending = pendingTurn();
         givenExistingPending(pending);
-        when(agentTurnMapper.recentCompleted(1L, HISTORY_TURN_LIMIT)).thenAnswer(invocation -> {
+        when(agentTurnMapper.recentHistory(1L, HISTORY_TURN_LIMIT)).thenAnswer(invocation -> {
             nanoTime.set(Duration.ofSeconds(6).toNanos());
             return List.of();
         });
@@ -623,6 +626,69 @@ class AgentConversationRecoveryTest {
         assertEquals(ApiErrorCode.DATA_CONFLICT, error.code());
         verify(agentTurnMapper).finishUnbound(
                 pending.getRequestId(), AgentTurnState.FAILED, "这次发送未受理，请重新发送。");
+    }
+
+    @Test
+    void submissionHistoryPairsCompletedAndInterruptedTurnsChronologically() {
+        AgentTurn completed = historyTurn("完整问题", "完整回答", AgentTurnState.COMPLETED);
+        AgentTurn interruptedEmpty = historyTurn("中止问题", "", AgentTurnState.INTERRUPTED);
+        AgentTurn interruptedPartial = historyTurn("继续讨论", "已生成的部分", AgentTurnState.INTERRUPTED);
+
+        AgentAiClient.Submission submission = captureSubmission(
+                List.of(interruptedPartial, interruptedEmpty, completed));
+
+        assertEquals(List.of(
+                new AgentAiClient.History("user", "完整问题"),
+                new AgentAiClient.History("assistant", "完整回答"),
+                new AgentAiClient.History("user", "中止问题"),
+                new AgentAiClient.History("assistant", HISTORY_INTERRUPTED_EMPTY),
+                new AgentAiClient.History("user", "继续讨论"),
+                new AgentAiClient.History("assistant", "已生成的部分" + HISTORY_INTERRUPTED_SUFFIX)), submission.history());
+        verify(agentTurnMapper).recentHistory(1L, HISTORY_TURN_LIMIT);
+    }
+
+    @Test
+    void interruptedHistoryTruncationKeepsSuffixAndCodePointLimit() {
+        String partial = "😀".repeat(950);
+        AgentTurn interrupted = historyTurn("长问题", partial, AgentTurnState.INTERRUPTED);
+
+        AgentAiClient.Submission submission = captureSubmission(List.of(interrupted));
+
+        int suffixLength = HISTORY_INTERRUPTED_SUFFIX.codePointCount(0, HISTORY_INTERRUPTED_SUFFIX.length());
+        String expected = "😀".repeat(HISTORY_ASSISTANT_LENGTH_LIMIT - suffixLength) + HISTORY_INTERRUPTED_SUFFIX;
+        assertEquals(List.of(
+                new AgentAiClient.History("user", "长问题"),
+                new AgentAiClient.History("assistant", expected)), submission.history());
+        assertEquals(HISTORY_ASSISTANT_LENGTH_LIMIT,
+                submission.history().get(1).text().codePointCount(0, expected.length()));
+    }
+
+    private AgentAiClient.Submission captureSubmission(List<AgentTurn> recentTurns) {
+        givenOwnedConversation(1L, "account:7");
+        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+        when(agentTurnMapper.lockOwner("account:7")).thenReturn(now);
+        when(agentTurnMapper.lockGlobalQuota()).thenReturn(now);
+        when(agentTurnMapper.insertPending(any())).thenReturn(1);
+        when(redisRateLimiter.acquireSlidingWindow(
+                eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong()))
+                .thenReturn(RedisRateLimiter.SlidingWindowResult.ALLOWED);
+        when(agentTurnMapper.recentHistory(1L, HISTORY_TURN_LIMIT)).thenReturn(recentTurns);
+        AgentTurn linked = boundTurn(11L);
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted("11", "accepted"));
+        when(agentTurnMapper.byRequestId("request")).thenReturn(null, linked);
+
+        assertSame(linked, agentConversationService.submit(1L, "account:7", false,
+                new SubmitRequest("request", "新问题", null, null)));
+
+        ArgumentCaptor<AgentAiClient.Submission> captor = ArgumentCaptor.forClass(AgentAiClient.Submission.class);
+        verify(agentAiClient).submit(captor.capture(), eq(Duration.ofSeconds(6)));
+        return captor.getValue();
+    }
+
+    private static AgentTurn historyTurn(String question, String answer, AgentTurnState state) {
+        var turn = new AgentTurn(IdUtil.randomUUID(), 1L, 10L, question, answer, state, null,
+                OffsetDateTime.now(ZoneOffset.UTC));
+        return turn;
     }
 
     private void givenExistingPending(AgentTurn pending) {

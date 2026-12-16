@@ -69,7 +69,7 @@ Accept: text/event-stream
 
 | 方法和路径 | 请求或响应 |
 | --- | --- |
-| POST /executions | 接收 `requestId`、`question`、可选 `quote` 与 `source`、`history` 和 `acceptBefore`。历史按顺序传入，每项包含 `role` 与 `text`，最多接收 10 项。Java 发送最近 3 轮已完成问答，单条助手消息最多 900 字符，Python 保留最近 3 轮并将历史正文总量限制为 3000 字符。返回 `executionId` 和 `status`。 |
+| POST /executions | 接收 `requestId`、`question`、可选 `quote` 与 `source`、`history` 和 `acceptBefore`。历史按顺序传入，每项包含 `role` 与 `text`，最多接收 10 项。Java 发送最近 3 轮已完成或访客主动中止的模型问答，单条助手消息最多 900 字符；中止轮次保留部分正文并附中止说明，无正文时发送占位说明，Python 保留最近 3 轮并将历史正文总量限制为 3000 字符。返回 `executionId` 和 `status`。 |
 | GET /executions/{executionId} | 返回执行快照。 |
 | GET /executions?requestId={requestId} | 受理回包不明时，按原请求标识查询。 |
 | GET /executions/{executionId}/events | 订阅已经持久化的执行。 |

@@ -12,6 +12,8 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_NOT_FOUND;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_TEXT_EXPIRED;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_ASSISTANT_LENGTH_LIMIT;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_EMPTY;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_SUFFIX;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_TURN_LIMIT;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.MAX_RECOVERY_SKIP_ROUNDS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.RECOVERY_BATCH_SIZE;
@@ -398,15 +400,37 @@ public class AgentConversationServiceImpl implements AgentConversationService {
 
     private List<AgentAiClient.History> submissionHistory(AgentTurn turn) {
         List<AgentAiClient.History> history = new ArrayList<>();
-        List<AgentTurn> completedTurns =
-                agentTurnMapper.recentCompleted(turn.getConversationId(), HISTORY_TURN_LIMIT);
-        for (AgentTurn completedTurn : completedTurns.reversed()) {
-            history.add(new AgentAiClient.History(ROLE_USER, completedTurn.getQuestion()));
-            if (!completedTurn.getAnswer().isBlank()) {
-                history.add(new AgentAiClient.History(ROLE_ASSISTANT, boundedHistory(completedTurn.getAnswer())));
+        // 已完成与访客主动中止的最近模型轮次共同进入上下文，与页面聊天记录保持一致。
+        List<AgentTurn> recentTurns = agentTurnMapper.recentHistory(turn.getConversationId(), HISTORY_TURN_LIMIT);
+        for (AgentTurn recentTurn : recentTurns.reversed()) {
+            history.add(new AgentAiClient.History(ROLE_USER, recentTurn.getQuestion()));
+            String answerText = historyAssistantText(recentTurn);
+            if (answerText != null) {
+                history.add(new AgentAiClient.History(ROLE_ASSISTANT, answerText));
             }
         }
         return history;
+    }
+
+    private static String historyAssistantText(AgentTurn turn) {
+        String answer = turn.getAnswer();
+        if (turn.getStatus() == AgentTurnState.INTERRUPTED) {
+            // 中止轮次也须给出成对的助手消息，避免模型误以为漏答并在后续轮次擅自补答。
+            if (answer == null || answer.isBlank()) {
+                return HISTORY_INTERRUPTED_EMPTY;
+            }
+            return boundedInterruptedHistory(answer);
+        }
+        if (answer == null || answer.isBlank()) {
+            return null;
+        }
+        return boundedHistory(answer);
+    }
+
+    private static String boundedInterruptedHistory(String text) {
+        // 截断部分正文时先为中止说明留出预算，确保说明完整保留且总长不超助手历史上限。
+        int suffixLength = HISTORY_INTERRUPTED_SUFFIX.codePointCount(0, HISTORY_INTERRUPTED_SUFFIX.length());
+        return boundedHistory(text, HISTORY_ASSISTANT_LENGTH_LIMIT - suffixLength) + HISTORY_INTERRUPTED_SUFFIX;
     }
 
     private AgentTurn failSubmission(AgentTurn turn, ApiErrorCode code) {
@@ -803,10 +827,14 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             boolean firstAttempt) {}
 
     private static String boundedHistory(String text) {
+        return boundedHistory(text, HISTORY_ASSISTANT_LENGTH_LIMIT);
+    }
+
+    private static String boundedHistory(String text, int limit) {
         int characters = text.codePointCount(0, text.length());
-        if (characters <= HISTORY_ASSISTANT_LENGTH_LIMIT) {
+        if (characters <= limit) {
             return text;
         }
-        return text.substring(0, text.offsetByCodePoints(0, HISTORY_ASSISTANT_LENGTH_LIMIT));
+        return text.substring(0, text.offsetByCodePoints(0, limit));
     }
 }
