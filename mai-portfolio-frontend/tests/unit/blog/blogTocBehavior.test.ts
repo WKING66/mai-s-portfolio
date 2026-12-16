@@ -4,7 +4,7 @@ import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
 import { computed, nextTick, ref, watch } from 'vue'
 import { parse } from 'vue/compiler-sfc'
 import { describe, expect, it, vi } from 'vitest'
-import { visibleToc } from '../../../app/utils/blog/chapters'
+import { countTocDescendants, visibleToc } from '../../../app/utils/blog/chapters'
 
 const tocDescriptor = parse(
   readFileSync(new URL('../../../app/components/blog/BlogToc.vue', import.meta.url), 'utf8'),
@@ -75,12 +75,14 @@ function mountBlogToc({
   let unmountCb: (() => void) | undefined
 
   const vm = runInNewContext(
-    tocScript + '\n;({ activeHeadingId, navigate, update, invalidatePositions })',
+    tocScript +
+      '\n;({ activeHeadingId, selected, descendantCounts, toggleToc, navigate, update, invalidatePositions })',
     {
       ref,
       computed,
       watch,
       nextTick,
+      countTocDescendants,
       visibleToc,
       defineProps: () => ({
         items: [
@@ -177,6 +179,39 @@ function mountBlogToc({
     unmount: () => unmountCb?.(),
   }
 }
+
+describe('BlogToc 目录后代计数与折叠祖先回退', () => {
+  it('准确统计多级目录分支后代总数，并在当前高亮章节被折叠时回退高亮可见祖先', () => {
+    const tree = [
+      {
+        id: 'sec-root',
+        depth: 1,
+        text: '总览',
+        children: [
+          {
+            id: 'sec-1',
+            depth: 2,
+            text: '一、基本概念',
+            children: [
+              { id: 'sec-1-1', depth: 3, text: '常考考点' },
+              { id: 'sec-1-2', depth: 3, text: '基本术语' },
+            ],
+          },
+          { id: 'sec-2', depth: 2, text: '二、复杂度分析' },
+        ],
+      },
+    ]
+    const counts = countTocDescendants(tree)
+    expect(counts.get('sec-root')).toBe(4)
+    expect(counts.get('sec-1')).toBe(2)
+    expect(counts.get('sec-1-1')).toBe(0)
+    expect(counts.get('sec-2')).toBe(0)
+
+    // 折叠 sec-1 后，其子项不再出现在可见目录中，仅保留分支行本身供祖先回退高亮。
+    const visibleAfterFold = visibleToc(tree, new Set(), new Set(['sec-1'])).map((item) => item.id)
+    expect(visibleAfterFold).toEqual(['sec-root', 'sec-1', 'sec-2'])
+  })
+})
 
 describe('BlogToc 触底高亮与平滑定位回归', () => {
   it('仅溢出 1-2px 的短文在 scrollTop === 0 时不高亮末章，正向滚到底后高亮末章', async () => {

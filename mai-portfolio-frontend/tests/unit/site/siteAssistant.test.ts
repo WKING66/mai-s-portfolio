@@ -20,6 +20,7 @@ import {
   type SiteAssistant,
 } from '../../../app/composables/useSiteAssistant'
 import * as assistantCitationsModule from '../../../app/utils/site/assistantCitations'
+import * as assistantHistoryModule from '../../../app/utils/site/assistantHistory'
 import * as assistantQuestionModule from '../../../app/utils/site/assistantQuestion'
 import * as assistantSelectionModule from '../../../app/utils/site/assistantSelection'
 import {
@@ -1795,7 +1796,8 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         useNuxtApp: () => ({ payload: {}, static: {} }),
         useFeedback: () => ({ error: feedbackError, info: vi.fn(), success: vi.fn() }),
         useTemplateRef: (name: string) => ({
-          value: name === 'drawer' ? dialogStub : { focus: vi.fn(), scrollTo: vi.fn() },
+          value:
+            name === 'drawer' ? dialogStub : { focus: vi.fn(), scrollTo: vi.fn(), close: vi.fn() },
         }),
         onMounted: (cb: () => void) => cb(),
         onBeforeUnmount: vi.fn(),
@@ -1818,6 +1820,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         },
         HTMLElement: FakeElement,
         Element: FakeElement,
+        Node: FakeElement,
         useAssistantCitations: () => ({ titles: ref({}), ensureTitles: vi.fn() }),
         useSiteAssistant: () => ({
           enabled: ref(true),
@@ -1852,6 +1855,8 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         isActiveTurnStatus,
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
         createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
+        hasVisibleBody: assistantCitationsModule.hasVisibleBody,
+        ...assistantHistoryModule,
         ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
         ASSISTANT_QUOTE_LIMIT: assistantQuestionModule.ASSISTANT_QUOTE_LIMIT,
         prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,

@@ -311,12 +311,16 @@ async function downloadBlogPost() {
 }
 .blog-reading-meter {
   position: fixed;
-  inset: 0 0 auto;
+  inset: 0 var(--site-assistant-offset, 0px) auto 0;
   height: 2px;
   z-index: 60;
   background: var(--site-accent);
   transform-origin: left center;
   pointer-events: none;
+  transition: right 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+:global(:root[data-assistant-resizing='true']) .blog-reading-meter {
+  transition: none;
 }
 @media (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: scroll()) {

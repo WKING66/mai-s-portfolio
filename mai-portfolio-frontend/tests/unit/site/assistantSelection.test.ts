@@ -16,6 +16,7 @@ import { compileScript, compileTemplate, parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { describe, expect, it, vi } from 'vitest'
 import * as assistantCitationsModule from '../../../app/utils/site/assistantCitations'
+import * as assistantHistoryModule from '../../../app/utils/site/assistantHistory'
 import * as assistantQuestionModule from '../../../app/utils/site/assistantQuestion'
 import * as assistantSelectionModule from '../../../app/utils/site/assistantSelection'
 import {
@@ -1018,6 +1019,7 @@ describe('HomeAssistant 选区手柄刷新与独立 quote/source 提交', () => 
         },
         HTMLElement: FakeElement,
         Element: FakeElement,
+        Node: FakeElement,
         useAssistantCitations: () => ({
           titles: ref({}),
           ensureTitles: vi.fn(),
@@ -1056,6 +1058,8 @@ describe('HomeAssistant 选区手柄刷新与独立 quote/source 提交', () => 
           status === 'pending' || status === 'accepted' || status === 'running',
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
         createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
+        hasVisibleBody: assistantCitationsModule.hasVisibleBody,
+        ...assistantHistoryModule,
         ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
         ASSISTANT_QUOTE_LIMIT: assistantQuestionModule.ASSISTANT_QUOTE_LIMIT,
         prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,

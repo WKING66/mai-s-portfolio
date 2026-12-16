@@ -51,6 +51,7 @@ export default defineNuxtConfig({
     head: {
       htmlAttrs: { lang: 'zh-CN' },
       title: SEO_SITE_NAME,
+      link: [{ rel: 'icon', type: 'image/x-icon', href: '/favicon.ico', sizes: 'any' }],
       script: [
         // 1. 绘制前恢复用户主题；全站样式按该主题提供统一底色。
         { key: 'site-theme-bootstrap', innerHTML: THEME_BOOTSTRAP_SCRIPT, tagPriority: 'critical' },

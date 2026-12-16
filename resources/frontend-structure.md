@@ -40,7 +40,8 @@ tests/
 - **KaTeX 样式与异步公式组件**：全局样式入口 `app/assets/css/main.css` 不再引入 `katex/dist/katex.min.css`。样式归属 `components/blog/BlogMath.vue`，由阅读页 `components/blog/BlogRenderer.vue` 与编辑器 `components/editor/ImmersiveMath.vue` 通过 `defineAsyncComponent` 按需加载；编辑器在异步公式组件首次挂载后递增修订计数重新绑定尺寸观察器，避免无公式页面首屏加载 KaTeX 样式与字体声明。
 - **公共阅读图片渲染**：`components/blog/BlogImage.vue` 直接渲染原生 `<img loading="lazy" decoding="async">`，不再通过 `ProseImg` 引入 `motion-v`。
 - **`blogMarkdown` Web Worker 延迟加载**：`components/blog/BlogRenderer.vue` 在 SSR 阶段直接于服务端解析 Markdown；客户端仅在正文变化或实际触发客户端解析时才动态导入 `utils/markdown/parseClient.ts` 并初始化 `workers/blogMarkdown.ts`，避免 SSR 直达页面首屏预载解析 Worker。
-- **站点助手回答异步渲染与降级**：`components/site/HomeAssistant.vue` 通过 `defineAsyncComponent` 延迟加载 `components/site/AssistantTurnAnswer.vue`（详见 [站点助手](homepage-agent.md#回答渲染与分块加载降级)），抽屉未打开时不将回答 Markdown 渲染依赖打入首屏；分块加载失败时降级为纯文本展示并提供整页刷新恢复入口。
+- **站点助手回答异步渲染、并排侧边栏与历史菜单**：`components/site/HomeAssistant.vue` 采用桌面并排推挤 / 移动端底部抽屉模式，配合 `components/site/AssistantHistoryMenu.vue` 与 `utils/site/assistantHistory.ts` 承接历史会话分组搜索与游标分页，并通过 `defineAsyncComponent` 延迟加载 `components/site/AssistantTurnAnswer.vue`（详见 [站点助手](homepage-agent.md#回答渲染与分块加载降级)），侧边栏未打开时不将回答 Markdown 渲染依赖打入首屏；分块加载失败时降级为纯文本展示并提供整页刷新恢复入口。
+- **文章目录全宽高亮与行尾折叠**：`components/blog/BlogToc.vue` 与 `components/blog/BlogTocTree.vue` 配合 `utils/blog/chapters.ts`（`countTocDescendants`）实现整行渐变高亮贴合左侧导轨、行尾折叠箭头与折叠后子项数徽标、以及受 AI 侧边栏挤压时的容器查询自适应收起。
 - **Shiki 语言目录纯元数据清单**：`utils/markdown/code/codeLanguages.ts` 读取静态生成的 `utils/markdown/code/shikiLanguageMetadata.ts`（仅含 `id`、`name`、`aliases`，不含动态 `import()` 闭包），避免主线程与高亮 Worker 重复打包 Shiki 语法。升级 `shiki` 后在 `mai-portfolio-frontend/` 运行 `node scripts/generate-shiki-languages.mjs` 重新生成。
 
 演示路由、模拟保存与模拟上传不进入正式运行路径。固定测试数据和测试替身放在 `tests/`，手动性能采样保留在编辑工具栏，默认不开启。

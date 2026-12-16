@@ -122,10 +122,10 @@ onMounted(() => {
           :items="mobileItems"
           :content="{ align: 'end', sideOffset: 12 }"
           :ui="{ content: 'w-48 rounded-lg p-1' }"
-          class="md:hidden"
+          class="site-mobile-nav-menu md:hidden"
         >
           <UButton
-            class="rounded-lg md:hidden"
+            class="site-mobile-nav-trigger rounded-lg md:hidden"
             color="neutral"
             variant="outline"
             size="lg"
@@ -165,5 +165,15 @@ onMounted(() => {
 .theme-toggle {
   background: var(--site-surface);
   cursor: pointer;
+}
+/* 桌面端 AI 侧边栏挤压主站宽度至 <= 720px 时，将横向导航项折叠至下拉菜单避免双行换行。 */
+@container site (max-width: 720px) {
+  .site-nav-link {
+    display: none;
+  }
+  .site-mobile-nav-menu,
+  .site-mobile-nav-trigger {
+    display: inline-flex;
+  }
 }
 </style>

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { defineAsyncComponent } from 'vue'
+import type { DropdownMenuItem } from '@nuxt/ui'
+import AssistantHistoryMenu from './AssistantHistoryMenu.vue'
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
 import AssistantTurnQuestion from './AssistantTurnQuestion.vue'
 import { isOfflineFallbackCode } from '../../api/agentChat'
@@ -13,6 +15,13 @@ import {
 import { useFeedback } from '../../composables/useFeedback'
 import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
 import { createCitationTitleMap, hasVisibleBody } from '../../utils/site/assistantCitations'
+import {
+  ASSISTANT_MOBILE_BREAKPOINT,
+  ASSISTANT_PANEL_DEFAULT_WIDTH,
+  ASSISTANT_PANEL_MIN_WIDTH,
+  clampAssistantPanelWidth,
+  resolveCurrentConversationTitle,
+} from '../../utils/site/assistantHistory'
 import {
   ASSISTANT_QUESTION_LIMIT,
   ASSISTANT_QUOTE_LIMIT,
@@ -30,8 +39,8 @@ import {
 } from '../../utils/site/assistantSelection'
 
 /**
- * 全局单实例站点 AI 向导（浮动入口、划词快捷栏与对话抽屉），统一由 app.vue 挂载。
- * 跨公开页路由跳转时保持挂载，确保流式回复、历史会话、引用标题缓存与欢迎动画状态不丢失。
+ * 全局单实例站点 AI 向导（浮动入口、划词快捷栏与非阻塞并排侧边栏），统一由 app.vue 挂载。
+ * 桌面端采用并排推挤模式（不锁主页面滚动、跨路由与来源跳转保持展开），移动端自动切换为底部抽屉。
  */
 const props = withDefaults(
   defineProps<{
@@ -47,7 +56,7 @@ const props = withDefaults(
 )
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
 const nuxtApp = useNuxtApp()
-// 异步加载回答 Markdown 渲染器，未打开抽屉或无回答时不把 Marked/DOMPurify/htmlparser2 拉入全站首屏；
+// 异步加载回答 Markdown 渲染器，未打开侧边栏或无回答时不把 Marked/DOMPurify/htmlparser2 拉入全站首屏；
 // 静态 ESM 分包失败可能命中浏览器失败缓存或发版后旧 hash 404，降级纯文本展示并引导整页刷新恢复。
 const answerRendererFailed = ref(false)
 const AssistantTurnAnswer = defineAsyncComponent({
@@ -126,6 +135,8 @@ function collectCachedPublicBlogTitles(): Record<string, string> {
 }
 
 const drawerOpen = ref(false)
+const isMobileViewport = ref(false)
+const isResizing = ref(false)
 const { titles: citationTitles, ensureTitles: ensureCitationTitles } = useAssistantCitations({
   initialTitles: collectCachedPublicBlogTitles(),
   active: drawerOpen,
@@ -161,10 +172,20 @@ const {
   registerDrawerHost,
 } = useSiteAssistant()
 const submitLocked = computed(() => generating.value || restoring.value || clearing.value)
+const currentConversationTitle = computed(() =>
+  resolveCurrentConversationTitle(histories.value, conversationId.value, turns.value),
+)
 
-const showHistory = ref(false)
 const clearTarget = ref<string>()
 const actionError = ref('')
+const historyMenu = useTemplateRef<{ close: () => void }>('historyMenu')
+const panel = useTemplateRef<HTMLElement>('panel')
+const log = useTemplateRef<HTMLElement>('log')
+const input = useTemplateRef<HTMLInputElement>('input')
+const selectionToolsElement = useTemplateRef<HTMLElement>('selectionTools')
+const draft = ref('')
+const inviting = ref(false)
+
 watch(conversationId, () => {
   clearTarget.value = undefined
   actionError.value = ''
@@ -177,18 +198,10 @@ watch(accountKey, () => {
   selectedSource.value = undefined
   clearTarget.value = undefined
   actionError.value = ''
-  showHistory.value = false
+  historyMenu.value?.close()
   hideTools()
 })
-const historyDate = new Intl.DateTimeFormat('zh-CN', {
-  dateStyle: 'medium',
-  timeStyle: 'short',
-  timeZone: 'Asia/Shanghai',
-})
-function formatHistoryDate(value: string) {
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '' : historyDate.format(date)
-}
+
 async function manage(action: () => Promise<unknown>) {
   const ownerAccount = accountKey.value
   actionError.value = ''
@@ -200,18 +213,18 @@ async function manage(action: () => Promise<unknown>) {
     }
   }
 }
-function toggleHistory() {
-  showHistory.value = !showHistory.value
-  if (showHistory.value) {
-    void manage(() => loadHistory())
-  }
+
+function onHistoryMenuOpen() {
+  void manage(() => loadHistory())
 }
-const dialog = useTemplateRef<HTMLDialogElement>('drawer')
-const log = useTemplateRef<HTMLElement>('log')
-const input = useTemplateRef<HTMLInputElement>('input')
-const selectionToolsElement = useTemplateRef<HTMLElement>('selectionTools')
-const draft = ref('')
-const inviting = ref(false)
+
+function onSelectConversation(id: string) {
+  void manage(() => openConversation(id))
+}
+
+function onLoadMoreHistory() {
+  void manage(() => loadHistory(true))
+}
 
 function dismissInvitation() {
   inviting.value = false
@@ -222,40 +235,136 @@ function onWelcomeAnimationStart(event: AnimationEvent) {
     welcomePlayed.value = true
   }
 }
+
 const quote = ref<AssistantPreparedQuote>()
 const selectedText = ref('')
 const selectedSource = ref<AssistantQuoteSource>()
 const tools = ref<SelectionToolsPosition | null>(null)
-const drawerWidth = ref(940)
+const drawerWidth = ref(ASSISTANT_PANEL_DEFAULT_WIDTH)
 const follow = ref(true)
 let previousOverflow = ''
+let bodyScrollLocked = false
 let opener: HTMLElement | null = null
 let selectionFrame = 0
 let selectionSequence = 0
 let measuredToolsSize: { width: number; height: number } = { ...DEFAULT_SELECTION_TOOLS_SIZE }
 
+const canShowSelectionTools = computed(
+  () => Boolean(tools.value) && (!drawerOpen.value || !isMobileViewport.value),
+)
+
+const moreMenuItems = computed<DropdownMenuItem[]>(() => {
+  const items: DropdownMenuItem[] = []
+  if (!isMobileViewport.value && drawerWidth.value !== ASSISTANT_PANEL_DEFAULT_WIDTH) {
+    items.push({
+      label: `恢复默认宽度 (${ASSISTANT_PANEL_DEFAULT_WIDTH}px)`,
+      icon: 'i-lucide-panel-right',
+      onSelect: resetWidth,
+    })
+  }
+  if (conversationId.value && turns.value.length) {
+    items.push({
+      label: clearing.value ? '正在清空…' : '清空当前对话内容',
+      icon: 'i-lucide-trash-2',
+      color: 'error',
+      disabled: !canClearContent.value,
+      onSelect: requestClearContent,
+    })
+  }
+  return items
+})
+
+function lockMobileBodyScroll() {
+  if (bodyScrollLocked || !document.body?.style) {
+    return
+  }
+  previousOverflow = document.body.style.overflow
+  document.body.style.overflow = 'hidden'
+  bodyScrollLocked = true
+}
+
+function unlockMobileBodyScroll() {
+  if (!bodyScrollLocked || !document.body?.style) {
+    return
+  }
+  document.body.style.overflow = previousOverflow
+  bodyScrollLocked = false
+}
+
+// 同步桌面端并排推挤偏移与移动端滚动锁：桌面端绝不锁主页面滚动，移动端抽屉开启时才锁背景滚动。
+function syncLayoutOffset() {
+  const rootStyle = document.documentElement?.style
+  if (drawerOpen.value && !isMobileViewport.value) {
+    rootStyle?.setProperty('--site-assistant-offset', `${drawerWidth.value}px`)
+    unlockMobileBodyScroll()
+    return
+  }
+  rootStyle?.removeProperty('--site-assistant-offset')
+  if (drawerOpen.value && isMobileViewport.value) {
+    lockMobileBodyScroll()
+  } else {
+    unlockMobileBodyScroll()
+  }
+}
+
+function syncResizingAttr(active: boolean) {
+  const dataset = document.documentElement?.dataset
+  if (!dataset) {
+    return
+  }
+  if (active) {
+    dataset.assistantResizing = 'true'
+  } else {
+    delete dataset.assistantResizing
+  }
+}
+
+watch([drawerOpen, drawerWidth, isMobileViewport], syncLayoutOffset)
+
 function open() {
   dismissInvitation()
-  if (!dialog.value?.open) {
+  if (!drawerOpen.value) {
     opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    previousOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    dialog.value?.showModal()
+    drawerOpen.value = true
+    if (loggedIn.value && !histories.value.length) {
+      void manage(() => loadHistory())
+    }
   }
-  drawerOpen.value = true
-  input.value?.focus()
+  syncLayoutOffset()
+  void nextTick(() => {
+    input.value?.focus({ preventScroll: true })
+  })
 }
+
 function close() {
-  drawerOpen.value = false
-  dialog.value?.close()
-}
-function afterClose() {
+  if (!drawerOpen.value) {
+    return
+  }
+  const focusInsidePanel = Boolean(
+    panel.value &&
+    document.activeElement instanceof Node &&
+    panel.value.contains(document.activeElement),
+  )
   drawerOpen.value = false
   clearTarget.value = undefined
-  document.body.style.overflow = previousOverflow
-  hideTools()
-  opener?.focus({ preventScroll: true })
+  historyMenu.value?.close()
+  syncLayoutOffset()
+  if (isMobileViewport.value) {
+    hideTools()
+  }
+  if (focusInsidePanel) {
+    opener?.focus({ preventScroll: true })
+  }
 }
+
+// 方案 A：桌面并排推挤模式下点击回答来源或导览链接时在左侧跳转，右侧侧边栏保持打开不中断；
+// 移动端底部抽屉覆盖主体视图，跳转时收起抽屉以便用户直接阅读目标文章。
+function onSourceNavigate() {
+  if (isMobileViewport.value) {
+    close()
+  }
+}
+
 function jumpToLatest() {
   follow.value = true
   log.value?.scrollTo({ top: log.value.scrollHeight })
@@ -355,7 +464,10 @@ function confirmClearContent() {
   })
 }
 function setWidth(value: number) {
-  drawerWidth.value = Math.min(window.innerWidth, Math.max(420, value))
+  drawerWidth.value = clampAssistantPanelWidth(value, window.innerWidth)
+}
+function resetWidth() {
+  setWidth(ASSISTANT_PANEL_DEFAULT_WIDTH)
 }
 function resizeMove(event: PointerEvent) {
   if ((event.currentTarget as HTMLElement).hasPointerCapture(event.pointerId)) {
@@ -363,25 +475,40 @@ function resizeMove(event: PointerEvent) {
   }
 }
 function resizeStart(event: PointerEvent) {
-  if (event.button === 0) {
+  if (event.button === 0 && !isMobileViewport.value) {
     event.preventDefault()
+    isResizing.value = true
+    syncResizingAttr(true)
+    hideTools()
     ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
   }
+}
+function resizeEnd() {
+  if (!isResizing.value) {
+    return
+  }
+  isResizing.value = false
+  syncResizingAttr(false)
 }
 function resizeKey(event: KeyboardEvent) {
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
     event.preventDefault()
     setWidth(
-      (dialog.value?.getBoundingClientRect().width ?? drawerWidth.value) +
+      (panel.value?.getBoundingClientRect().width ?? drawerWidth.value) +
         (event.key === 'ArrowLeft' ? 40 : -40),
     )
   }
 }
 function currentViewportSize() {
-  return resolveSelectionViewport(window, {
+  const base = resolveSelectionViewport(window, {
     width: document.documentElement.clientWidth,
     height: document.documentElement.clientHeight,
   })
+  // 桌面并排推挤展开时按左侧可用阅读宽度钳制划词工具栏，防止工具栏越界覆盖到右侧 AI 侧边栏上。
+  if (drawerOpen.value && !isMobileViewport.value) {
+    return { ...base, width: Math.max(0, base.width - drawerWidth.value) }
+  }
+  return base
 }
 function readActiveSelection(): {
   text: string
@@ -486,8 +613,13 @@ function onSelectionChange() {
   inspectSelection()
 }
 function onKeyDown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && tools.value) {
+  if (event.key !== 'Escape') {
+    return
+  }
+  if (tools.value) {
     hideTools()
+  } else if (drawerOpen.value && isMobileViewport.value) {
+    close()
   }
 }
 function onKeyUp(event: KeyboardEvent) {
@@ -495,12 +627,19 @@ function onKeyUp(event: KeyboardEvent) {
     inspectSelection()
   }
 }
+function syncViewportMode() {
+  isMobileViewport.value = window.innerWidth < ASSISTANT_MOBILE_BREAKPOINT
+  if (!isMobileViewport.value) {
+    setWidth(drawerWidth.value)
+  }
+}
 function onResize() {
-  setWidth(drawerWidth.value)
+  syncViewportMode()
   hideTools()
 }
 let unregisterHost: (() => void) | undefined
 onMounted(() => {
+  syncViewportMode()
   unregisterHost = registerDrawerHost({
     open,
     submit: (question) => submit(question, 'external'),
@@ -530,9 +669,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   window.visualViewport?.removeEventListener('resize', hideTools)
   window.visualViewport?.removeEventListener('scroll', hideTools)
-  if (dialog.value?.open) {
-    document.body.style.overflow = previousOverflow
-  }
+  document.documentElement?.style?.removeProperty('--site-assistant-offset')
+  syncResizingAttr(false)
+  unlockMobileBodyScroll()
 })
 </script>
 
@@ -541,21 +680,24 @@ onBeforeUnmount(() => {
     v-if="enabled"
     type="button"
     class="assistant-launch"
-    :class="{ 'is-inviting': inviting }"
+    :class="{ 'is-inviting': inviting, 'is-hidden': drawerOpen }"
+    :aria-hidden="drawerOpen || undefined"
+    :tabindex="drawerOpen ? -1 : undefined"
     data-assistant-selection-ignore
     @click="open"
     @animationstart.self="onWelcomeAnimationStart"
     @animationend.self="$event.animationName.startsWith('launch-welcome') && dismissInvitation()"
   >
-    <span v-if="inviting" class="assistant-launch-hint" aria-hidden="true"
+    <span v-if="inviting && !drawerOpen" class="assistant-launch-hint" aria-hidden="true"
       >想了解我？从这里问问</span
     >
     <span class="assistant-launch-icon" aria-hidden="true"><UIcon name="i-lucide-sparkles" /></span>
     <span>问问 AI</span><span aria-hidden="true">↗</span>
   </button>
+
   <Teleport v-if="enabled" to="body">
     <div
-      v-if="tools && !drawerOpen"
+      v-if="canShowSelectionTools && tools"
       ref="selectionTools"
       class="selection-tools"
       role="toolbar"
@@ -578,98 +720,130 @@ onBeforeUnmount(() => {
         {{ action }}
       </button>
     </div>
-    <dialog
-      ref="drawer"
-      class="assistant-drawer"
-      :class="{ 'narrow-drawer': drawerWidth < 800 }"
-      :style="{ width: drawerWidth + 'px' }"
-      aria-labelledby="assistant-title"
+
+    <div
+      v-if="drawerOpen && isMobileViewport"
+      class="assistant-mobile-scrim"
+      aria-hidden="true"
       data-assistant-selection-ignore
-      @close="afterClose"
-      @cancel="hideTools"
+      @click="close"
+    />
+
+    <aside
+      ref="panel"
+      class="assistant-drawer assistant-panel"
+      :class="{
+        'is-closed': !drawerOpen,
+        'is-resizing': isResizing,
+        'is-mobile': isMobileViewport,
+      }"
+      :style="!isMobileViewport ? { width: drawerWidth + 'px' } : undefined"
+      :aria-hidden="!drawerOpen || undefined"
+      aria-label="AI 向导侧边栏"
+      data-assistant-selection-ignore
     >
       <div
+        v-if="!isMobileViewport"
         role="separator"
         tabindex="0"
-        aria-label="调整聊天抽屉宽度"
+        aria-label="调整 AI 侧边栏宽度"
         aria-orientation="vertical"
         :aria-valuenow="drawerWidth"
-        :aria-valuemin="420"
+        :aria-valuemin="ASSISTANT_PANEL_MIN_WIDTH"
+        title="拖拽调宽，双击恢复默认宽度"
         class="assistant-resize"
         @pointerdown="resizeStart"
         @pointermove="resizeMove"
+        @pointerup="resizeEnd"
+        @pointercancel="resizeEnd"
+        @lostpointercapture="resizeEnd"
         @keydown="resizeKey"
-        @dblclick="drawerWidth = 940"
+        @dblclick="resetWidth"
       />
       <div class="assistant-chat">
         <header class="assistant-head">
-          <div>
-            <strong id="assistant-title">{{ assistantDisplayName }}的 AI 向导</strong
-            ><small>站长数字人</small>
+          <AssistantHistoryMenu
+            v-if="loggedIn"
+            ref="historyMenu"
+            :histories="histories"
+            :conversation-id="conversationId"
+            :current-title="currentConversationTitle"
+            :next-cursor="nextCursor"
+            :disabled="submitLocked"
+            @open-menu="onHistoryMenuOpen"
+            @select="onSelectConversation"
+            @load-more="onLoadMoreHistory"
+            @new-conversation="startConversation"
+          />
+          <div v-else class="assistant-head-title">
+            <span class="assistant-head-mark" aria-hidden="true">
+              <UIcon name="i-lucide-sparkles" class="size-4" />
+            </span>
+            <strong id="assistant-title">{{ assistantDisplayName }}的 AI 向导</strong>
           </div>
+
           <div class="assistant-head-actions">
             <button
               v-if="loggedIn"
               type="button"
-              :aria-expanded="showHistory"
-              @click="toggleHistory"
-            >
-              历史
-            </button>
-            <button
-              v-if="loggedIn"
-              type="button"
-              :disabled="generating || restoring || clearing"
+              class="assistant-icon-btn"
+              title="新建对话"
+              aria-label="新建对话"
+              :disabled="submitLocked"
               @click="startConversation"
             >
-              新建
+              <UIcon name="i-lucide-plus" class="size-4" />
             </button>
-            <button
-              v-if="conversationId && turns.length"
-              type="button"
-              :disabled="!canClearContent"
-              @click="requestClearContent"
+            <UDropdownMenu
+              v-if="moreMenuItems.length"
+              :modal="false"
+              :items="moreMenuItems"
+              :content="{ align: 'end', sideOffset: 6 }"
+              :ui="{ content: 'w-48 rounded-xl p-1' }"
             >
-              {{ clearing ? '正在清空…' : '清空聊天内容' }}
+              <button
+                type="button"
+                class="assistant-icon-btn"
+                title="更多选项"
+                aria-label="更多选项"
+              >
+                <UIcon name="i-lucide-ellipsis" class="size-4" />
+              </button>
+            </UDropdownMenu>
+            <button
+              type="button"
+              class="assistant-icon-btn"
+              title="收起侧边栏"
+              aria-label="关闭 AI 向导"
+              @click="close"
+            >
+              <UIcon name="i-lucide-x" class="size-4" />
             </button>
-            <button type="button" aria-label="关闭 AI 向导" @click="close">×</button>
           </div>
         </header>
+
         <div
           v-if="clearTarget && clearTarget === conversationId"
-          class="flex flex-wrap items-center gap-2 px-4 py-3 text-sm"
+          class="assistant-clear-confirm"
           role="group"
           aria-label="确认清空聊天内容"
         >
-          <p class="w-full">
-            清空后，本会话的问答将无法恢复，也不会用于后续回复。会话与已用次数会保留。
-          </p>
-          <UButton size="sm" color="neutral" variant="outline" @click="clearTarget = undefined">
-            取消
-          </UButton>
-          <UButton
-            size="sm"
-            color="error"
-            :disabled="!canClearContent"
-            @click="confirmClearContent"
-          >
-            确认清空
-          </UButton>
+          <p>清空后，本会话的问答将无法恢复，也不会用于后续回复。会话与已用次数会保留。</p>
+          <div class="assistant-clear-confirm-btns">
+            <UButton size="sm" color="neutral" variant="outline" @click="clearTarget = undefined">
+              取消
+            </UButton>
+            <UButton
+              size="sm"
+              color="error"
+              :disabled="!canClearContent"
+              @click="confirmClearContent"
+            >
+              确认清空
+            </UButton>
+          </div>
         </div>
-        <div v-if="loggedIn && showHistory" class="assistant-history">
-          <button
-            v-for="item in histories"
-            :key="item.conversationId"
-            class="assistant-history-item"
-            :aria-current="item.conversationId === conversationId ? 'true' : undefined"
-            :disabled="generating || restoring || clearing"
-            @click="manage(() => openConversation(item.conversationId))"
-          >
-            <span>{{ item.title?.trim() || '会话' }}</span>
-            <time :datetime="item.updatedAt">{{ formatHistoryDate(item.updatedAt) }}</time>
-          </button>
-          <button v-if="nextCursor" @click="manage(() => loadHistory(true))">加载更多</button>
-        </div>
+
         <div
           ref="log"
           class="assistant-log"
@@ -686,7 +860,7 @@ onBeforeUnmount(() => {
           >
             <span>✳</span>
             <h2>你好，想了解什么？</h2>
-            <p>你可以继续追问。资料不足时，回答会说明限制。</p>
+            <p>你可以边浏览左侧页面或划词摘录，边在这里继续追问。资料不足时，回答会说明限制。</p>
           </div>
           <article v-for="turn in turns" :key="turn.requestId" class="assistant-turn">
             <AssistantTurnQuestion :raw-question="turn.question" />
@@ -711,7 +885,7 @@ onBeforeUnmount(() => {
                   )
                 "
                 @vue:mounted="onAnswerMounted"
-                @navigate="close"
+                @navigate="onSourceNavigate"
               />
               <div v-else-if="drawerOpen && answerRendererFailed" class="assistant-answer-fallback">
                 <p v-if="hasVisibleBody(turn.text)" class="assistant-answer-plain">
@@ -746,9 +920,9 @@ onBeforeUnmount(() => {
               >
                 <p role="status">{{ offlineText }}</p>
                 <nav aria-label="站内导览">
-                  <NuxtLink to="/blog" @click="close">文章</NuxtLink>
-                  <NuxtLink to="/#projects" @click="close">项目</NuxtLink>
-                  <NuxtLink to="/#contact" @click="close">联系</NuxtLink>
+                  <NuxtLink to="/blog" @click="onSourceNavigate">文章</NuxtLink>
+                  <NuxtLink to="/#projects" @click="onSourceNavigate">项目</NuxtLink>
+                  <NuxtLink to="/#contact" @click="onSourceNavigate">联系</NuxtLink>
                   <a
                     v-if="props.githubUrl"
                     :href="props.githubUrl"
@@ -765,7 +939,11 @@ onBeforeUnmount(() => {
             </div>
           </article>
         </div>
-        <button v-if="!follow" class="latest-button" @click="jumpToLatest">回到最新回复 ↓</button>
+
+        <button v-if="!follow" type="button" class="latest-button" @click="jumpToLatest">
+          回到最新回复 ↓
+        </button>
+
         <div class="assistant-bottom">
           <div v-if="quote" class="assistant-quote">
             <div class="assistant-quote-content">
@@ -777,7 +955,14 @@ onBeforeUnmount(() => {
                 选区超过 {{ ASSISTANT_QUOTE_LIMIT }} 字，仅引用前段。
               </small>
             </div>
-            <button type="button" aria-label="移除引用" @click="quote = undefined">×</button>
+            <button
+              type="button"
+              class="assistant-quote-remove"
+              aria-label="移除引用"
+              @click="quote = undefined"
+            >
+              ×
+            </button>
           </div>
           <p v-if="actionError || error" role="alert" class="assistant-status">
             {{ actionError || error }}
@@ -795,50 +980,19 @@ onBeforeUnmount(() => {
               ref="input"
               v-model="draft"
               aria-label="继续提问"
-              :placeholder="quote ? '关于所选内容，你想了解什么？' : '问问项目、文章或学习路线…'"
+              :placeholder="quote ? '关于所选内容，你想了解什么？' : '继续提问，或在左侧划词追问…'"
               :maxlength="ASSISTANT_QUESTION_LIMIT"
               required
             /><button aria-label="发送对话问题" :disabled="submitLocked || !draft.trim()">↑</button>
           </form>
-          <p>{{ loggedIn ? '登录会话可在历史中恢复' : '匿名模式保留当前会话' }}</p>
+          <p>{{ loggedIn ? '已登录 · 会话可在顶部历史菜单切换' : '匿名模式保留当前会话' }}</p>
         </div>
       </div>
-    </dialog>
+    </aside>
   </Teleport>
 </template>
 
 <style scoped>
-.assistant-form {
-  display: flex;
-  gap: 8px;
-  border: 1px solid var(--site-line);
-  padding: 6px;
-  border-radius: 9px;
-  background: var(--site-bg);
-}
-.assistant-form:focus-within {
-  outline: 2px solid var(--site-accent);
-}
-.assistant-form input {
-  flex: 1;
-  min-width: 0;
-  background: none;
-  border: 0;
-  padding: 8px;
-  font: inherit;
-  font-size: 13px;
-  outline: none;
-  color: var(--site-text);
-}
-.assistant-form button {
-  background: var(--site-accent);
-  color: var(--site-inverted);
-  border-radius: 6px;
-  padding: 5px 13px;
-}
-.assistant-form button:disabled {
-  opacity: 0.45;
-}
 .assistant-launch {
   position: fixed;
   right: 24px;
@@ -849,13 +1003,19 @@ onBeforeUnmount(() => {
   gap: 10px;
   background: var(--site-text);
   color: var(--site-bg);
-  padding: 11px 18px 11px 11px;
+  padding: 10px 17px 10px 10px;
   border: 1px solid color-mix(in srgb, var(--site-accent) 40%, var(--site-text));
-  border-radius: 30px;
+  border-radius: 999px;
   box-shadow: var(--site-shadow);
   transition:
     transform 180ms ease,
+    opacity 180ms ease,
     box-shadow 180ms ease;
+}
+.assistant-launch.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(12px) scale(0.95);
 }
 .assistant-launch::after {
   content: '';
@@ -876,8 +1036,8 @@ onBeforeUnmount(() => {
 .assistant-launch-icon {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   border-radius: 50%;
   background: var(--site-accent);
   color: var(--site-inverted);
@@ -899,7 +1059,7 @@ onBeforeUnmount(() => {
 }
 .assistant-launch:hover,
 .assistant-launch:focus-visible {
-  transform: translateY(-3px);
+  transform: translateY(-2px);
   box-shadow: 0 7px 24px color-mix(in srgb, var(--site-accent) 25%, transparent);
 }
 @keyframes launch-welcome {
@@ -944,33 +1104,82 @@ onBeforeUnmount(() => {
     transform: translateY(0);
   }
 }
-.assistant-drawer {
+
+.assistant-mobile-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 38;
+  background: rgb(0 0 0 / 28%);
+}
+
+/* 桌面端并排停靠侧边栏：右侧全高固定，与左侧 .site-stage 通过 --site-assistant-offset 协同推挤。 */
+.assistant-panel {
   position: fixed;
   inset: 0 0 0 auto;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-left: 1px solid var(--site-line);
+  z-index: 40;
   height: 100dvh;
   max-height: 100dvh;
   max-width: 100%;
-  background: var(--site-bg);
-  color: var(--site-text);
-  overflow: hidden;
-}
-.assistant-drawer[open] {
   display: flex;
-  animation: drawer-in 0.23s ease-out;
+  flex-direction: column;
+  background: var(--site-surface);
+  color: var(--site-text);
+  border-left: 1px solid var(--site-line);
+  transform: translateX(0);
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
 }
-.assistant-drawer:modal {
-  overscroll-behavior: contain;
+.assistant-panel.is-resizing {
+  transition: none;
 }
-.assistant-drawer::backdrop {
-  background: #0006;
-  backdrop-filter: blur(3px);
-  overflow: hidden;
-  overscroll-behavior: contain;
+.assistant-panel.is-closed {
+  transform: translateX(104%);
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
 }
+
+/* 移动端底部滑出面板 */
+.assistant-panel.is-mobile {
+  inset: auto 0 0 0;
+  width: 100%;
+  height: 82dvh;
+  max-height: 82dvh;
+  border-left: 0;
+  border-top: 1px solid var(--site-line);
+  border-radius: 20px 20px 0 0;
+  box-shadow: 0 -16px 42px rgb(0 0 0 / 22%);
+  transform: translateY(0);
+}
+.assistant-panel.is-mobile.is-closed {
+  transform: translateY(105%);
+}
+
+.assistant-resize {
+  position: absolute;
+  inset: 0 auto 0 -5px;
+  width: 10px;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 12;
+  display: grid;
+  place-items: center;
+}
+.assistant-resize::after {
+  content: '';
+  width: 3px;
+  height: 44px;
+  border-radius: 99px;
+  background: transparent;
+  transition: background-color 150ms ease;
+}
+.assistant-resize:hover::after,
+.assistant-resize:focus-visible::after,
+.assistant-panel.is-resizing .assistant-resize::after {
+  background: var(--site-accent);
+}
+
 .assistant-chat {
   display: flex;
   flex-direction: column;
@@ -978,97 +1187,184 @@ onBeforeUnmount(() => {
   min-width: 0;
   flex: 1;
 }
+
+/* 精简单行 54px 头部（对标 Chrome Gemini 侧边栏） */
 .assistant-head {
+  height: 54px;
+  padding: 0 12px 0 14px;
+  border-bottom: 1px solid var(--site-line);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 22px;
-  border-bottom: 1px solid var(--site-line);
+  gap: 8px;
+  flex-shrink: 0;
+  background: var(--site-surface);
 }
-.assistant-head small {
-  display: block;
-  font-size: 10px;
-  color: var(--site-muted);
-  margin-top: 4px;
+.assistant-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--site-text);
+}
+.assistant-head-title strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.assistant-head-mark {
+  display: inline-grid;
+  place-items: center;
+  color: var(--site-accent);
+  flex-shrink: 0;
 }
 .assistant-head-actions {
   display: flex;
-  gap: 12px;
   align-items: center;
-  font-size: 11px;
-  white-space: nowrap;
+  gap: 4px;
+  flex-shrink: 0;
 }
-.assistant-head-actions button:last-child {
-  font-size: 22px;
+.assistant-icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--site-muted);
+  transition:
+    background-color 150ms ease,
+    color 150ms ease;
 }
+.assistant-icon-btn:hover:not(:disabled),
+.assistant-icon-btn:focus-visible:not(:disabled) {
+  background: var(--site-bg-muted);
+  color: var(--site-text);
+}
+.assistant-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.assistant-clear-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  background: color-mix(in srgb, var(--site-error) 8%, var(--site-surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--site-error) 28%, var(--site-line));
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+.assistant-clear-confirm p {
+  margin: 0;
+  line-height: 1.5;
+  color: var(--site-text);
+}
+.assistant-clear-confirm-btns {
+  display: flex;
+  gap: 8px;
+}
+
 .assistant-log {
-  overflow: auto;
-  flex: 1;
+  overflow-y: auto;
+  flex: 1 1 auto;
   min-height: 0;
-  padding: 24px;
+  padding: 18px 16px 20px;
   overscroll-behavior: contain;
+  background: var(--site-bg);
+}
+.assistant-welcome {
+  padding: 10px 4px 12px;
 }
 .assistant-welcome span {
   color: var(--site-accent);
-  font-size: 28px;
+  font-size: 22px;
+  line-height: 1;
 }
 .assistant-welcome h2 {
-  font-size: 28px;
-  margin: 12px 0;
+  font-size: 20px;
+  font-weight: 700;
+  margin: 10px 0 6px;
 }
 .assistant-welcome p {
   font-size: 13px;
+  line-height: 1.65;
   color: var(--site-muted);
 }
 .assistant-turn {
-  margin-top: 25px;
-  font-size: 14px;
+  margin-top: 20px;
+  font-size: 13.5px;
 }
 .assistant-answer {
-  padding-top: 22px;
+  padding-top: 16px;
 }
 .assistant-answer > small {
   display: block;
   margin-bottom: 0.25rem;
-  font-size: 10px;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--site-accent);
 }
+
+.latest-button {
+  align-self: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--site-accent);
+  padding: 6px 12px;
+}
+
 .assistant-bottom {
-  padding: 16px 24px 20px;
+  padding: 10px 14px 12px;
   border-top: 1px solid var(--site-line);
+  background: var(--site-surface);
+  flex-shrink: 0;
 }
 .assistant-bottom > p {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--site-muted);
   text-align: center;
-  margin-top: 8px;
+  margin: 7px 0 0;
 }
 .assistant-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
+  gap: 8px;
   align-items: center;
+  margin-bottom: 8px;
+}
+.stop-button {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--site-accent);
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--site-accent) 32%, var(--site-line));
+  background: var(--site-bg-muted);
 }
 .assistant-quote {
   display: flex;
-  gap: 10px;
-  border-left: 2px solid var(--site-accent);
+  align-items: flex-start;
+  gap: 8px;
+  border-left: 2.5px solid var(--site-accent);
+  border-radius: 0 8px 8px 0;
   background: var(--site-bg-muted);
-  padding: 8px 12px;
-  margin-bottom: 10px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
   font-size: 12px;
 }
 .assistant-quote-content {
   display: grid;
   min-width: 0;
   flex: 1;
-  gap: 4px;
+  gap: 3px;
 }
 .assistant-quote-source {
   font-size: 11px;
   color: var(--site-accent);
-  font-weight: 500;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1076,76 +1372,79 @@ onBeforeUnmount(() => {
 .assistant-quote-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 80px;
-  overflow: auto;
-  flex: 1;
-}
-.stop-button,
-.latest-button {
-  font-size: 12px;
-  color: var(--site-accent);
-  padding: 6px 0;
-}
-.latest-button {
-  align-self: center;
-}
-.assistant-resize {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 8px;
-  cursor: ew-resize;
-  touch-action: none;
-  z-index: 5;
-}
-.assistant-resize::after {
-  content: '';
-  position: absolute;
-  top: 45%;
-  left: 2px;
-  width: 3px;
-  height: 45px;
-  border-radius: 3px;
-  background: var(--site-muted);
-}
-.assistant-history {
-  display: flex;
-  flex-wrap: wrap;
-  max-height: min(15rem, 30dvh);
+  max-height: 76px;
   overflow-y: auto;
-  gap: 8px;
-  padding: 10px 24px;
-}
-.assistant-history-item {
-  min-width: 0;
-  max-width: 100%;
-  padding: 5px 9px;
-  border: 1px solid var(--site-line);
-  border-radius: 7px;
-  text-align: start;
-}
-.assistant-history-item span,
-.assistant-history-item time {
-  display: block;
-}
-.assistant-history-item span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.assistant-history-item time {
   color: var(--site-muted);
-  font-size: 11px;
 }
-.assistant-history-item[aria-current='true'] {
+.assistant-quote-remove {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  color: var(--site-muted);
+  flex-shrink: 0;
+}
+.assistant-quote-remove:hover {
+  background: var(--site-bg-accented);
+  color: var(--site-text);
+}
+
+.assistant-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--site-border-accented);
+  padding: 5px 6px 5px 12px;
+  border-radius: 12px;
+  background: var(--site-bg);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+.assistant-form:focus-within {
   border-color: var(--site-accent);
-  background: var(--site-bg-elevated);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--site-accent) 18%, transparent);
 }
+.assistant-form input {
+  flex: 1;
+  min-width: 0;
+  background: none;
+  border: 0;
+  padding: 6px 0;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+  color: var(--site-text);
+}
+.assistant-form button {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--site-accent);
+  color: var(--site-inverted);
+  display: inline-grid;
+  place-items: center;
+  font-weight: 700;
+  flex-shrink: 0;
+  transition:
+    background-color 150ms ease,
+    opacity 150ms ease;
+}
+.assistant-form button:hover:not(:disabled) {
+  background: var(--site-primary-hover);
+}
+.assistant-form button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .assistant-offline {
   margin: 0.5rem 0;
   padding: 0.75rem 0.875rem;
   border: 1px solid var(--site-line);
   border-radius: 0.625rem;
-  background: var(--site-bg-muted);
+  background: var(--site-surface);
   font-size: 0.875rem;
 }
 .assistant-offline nav {
@@ -1160,10 +1459,11 @@ onBeforeUnmount(() => {
   text-underline-offset: 0.2em;
 }
 .assistant-status {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--site-muted);
-  margin: 14px 0;
+  margin: 10px 0;
 }
+
 .selection-tools {
   position: fixed;
   z-index: 60;
@@ -1172,63 +1472,33 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   max-inline-size: calc(100% - 16px);
   padding: 4px;
-  border: 1px solid var(--site-line);
-  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--site-accent) 35%, var(--site-line));
+  border-radius: 10px;
   background: var(--site-surface);
   color: var(--site-text);
-  box-shadow: var(--site-shadow);
+  box-shadow: 0 14px 36px rgb(24 44 40 / 12%);
 }
 .selection-tools button {
   min-inline-size: 24px;
   min-block-size: 24px;
   font-size: 12px;
-  padding: 8px 10px;
-  border-radius: 6px;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: 7px;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
 }
 .selection-tools button:hover,
 .selection-tools button:focus-visible {
-  background: var(--site-bg-muted);
+  background: color-mix(in srgb, var(--site-accent) 12%, var(--site-surface));
+  color: var(--site-accent);
 }
 .selection-tools button:focus-visible {
   outline: 2px solid var(--site-accent);
   outline-offset: 2px;
 }
-@keyframes drawer-in {
-  from {
-    opacity: 0;
-    transform: translateX(25px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-@media (max-width: 600px) {
-  .assistant-drawer {
-    width: 100% !important;
-  }
-  .assistant-resize {
-    display: none;
-  }
-  .assistant-head {
-    padding: 17px;
-  }
-  .assistant-head-actions {
-    gap: 9px;
-  }
-  .assistant-head strong {
-    font-size: 14px;
-  }
-  .assistant-launch {
-    right: 16px;
-    bottom: 16px;
-    padding: 10px 14px;
-    font-size: 12px;
-  }
-  .assistant-log {
-    padding: 20px;
-  }
-}
+
 .assistant-answer-fallback {
   display: grid;
   gap: 10px;
@@ -1259,6 +1529,16 @@ onBeforeUnmount(() => {
   border-color: var(--site-accent);
   background: var(--site-bg-accented);
 }
+
+@media (max-width: 600px) {
+  .assistant-launch {
+    right: 16px;
+    bottom: 16px;
+    padding: 9px 14px 9px 9px;
+    font-size: 12.5px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

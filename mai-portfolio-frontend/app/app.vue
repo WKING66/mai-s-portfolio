@@ -41,25 +41,36 @@ onMounted(initialize)
   <UApp :toaster="{ position: 'top-center', ui: { viewport: 'top-22' } }" :scroll-body="scrollBody">
     <!-- 普通选择器统一不锁背景滚动，避免重复补偿滚动条造成整页抖动。 -->
     <UTheme :props="{ select: { content: { bodyLock: false, position: 'popper' } } }">
-      <div :class="{ 'editor-workspace-shell': route.meta.immersiveWorkbench }">
+      <div :class="route.meta.immersiveWorkbench ? 'editor-workspace-shell' : 'site-stage'">
         <!-- 页头不随页面卸载，账户状态、主题与导航尺寸不会在路由切换时重置。 -->
         <SiteHeader :restore-session="!isAuthPage" />
         <NuxtLoadingIndicator :height="2" color="var(--site-accent)" />
         <NuxtPage />
         <SiteFooter v-if="!route.meta.immersiveWorkbench && !route.path.startsWith('/admin/')" />
-        <!-- AI 向导提升为全局单实例，跨公开页跳转不中断流式回复、历史与引用标题缓存。 -->
-        <SiteHomeAssistant
-          v-if="showAssistant"
-          :name="assistantDisplayName"
-          :github-url="portfolioStore.profile?.data?.githubUrl"
-          :email="portfolioStore.profile?.data?.email"
-        />
       </div>
+      <!-- AI 向导提升为全局单实例，跨公开页跳转不中断流式回复、历史与引用标题缓存。 -->
+      <SiteHomeAssistant
+        v-if="showAssistant"
+        :name="assistantDisplayName"
+        :github-url="portfolioStore.profile?.data?.githubUrl"
+        :email="portfolioStore.profile?.data?.email"
+      />
     </UTheme>
   </UApp>
 </template>
 
 <style scoped>
+/* 公开主站容器启用内联尺寸容器查询，并随桌面端 AI 并排推挤宽度平滑让出右侧空间。 */
+.site-stage {
+  min-width: 0;
+  min-height: 100svh;
+  container: site / inline-size;
+  margin-inline-end: var(--site-assistant-offset, 0px);
+  transition: margin-inline-end 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+:global(:root[data-assistant-resizing='true']) .site-stage {
+  transition: none;
+}
 /* 沉浸工作台由页头和剩余空间组成；页面无需第三个滚动容器，也不隐藏根滚动条掩盖尺寸。 */
 .editor-workspace-shell {
   height: 100dvh;
@@ -69,5 +80,10 @@ onMounted(initialize)
 }
 .editor-workspace-shell :deep(.site-header) {
   flex: 0 0 auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  .site-stage {
+    transition: none;
+  }
 }
 </style>

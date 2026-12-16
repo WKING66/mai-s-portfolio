@@ -5,6 +5,7 @@ import * as Vue from 'vue'
 import { compileTemplate, parse } from 'vue/compiler-sfc'
 import { describe, expect, it, vi } from 'vitest'
 import { createCitationTitleMap, hasVisibleBody } from '../../../app/utils/site/assistantCitations'
+import * as assistantHistoryModule from '../../../app/utils/site/assistantHistory'
 
 interface HeadlessNode {
   kind: 'element' | 'text' | 'comment'
@@ -147,7 +148,7 @@ function mountAssistantAnswer(options: {
 
   const vm = runInNewContext(
     assistantScript +
-      '\n;({ AssistantTurnAnswer, answerRendererFailed, reloadAnswerRenderer, onAnswerMounted, follow, drawerOpen, citationTitles, progress, close })',
+      '\n;({ AssistantTurnAnswer, answerRendererFailed, reloadAnswerRenderer, onAnswerMounted, onSourceNavigate, follow, drawerOpen, citationTitles, progress, close })',
     {
       ...Vue,
       __loadAnswerModule: options.loadAnswerModule,
@@ -183,6 +184,7 @@ function mountAssistantAnswer(options: {
       },
       HTMLElement: FakeElement,
       Element: FakeElement,
+      Node: FakeElement,
       useAssistantCitations: () => ({ titles: Vue.ref({}), ensureTitles: vi.fn() }),
       useSiteAssistant: () => ({
         enabled: Vue.ref(true),
@@ -219,6 +221,7 @@ function mountAssistantAnswer(options: {
       BLOG_PUBLIC_CACHE_PREFIX: 'blog:public:',
       createCitationTitleMap,
       hasVisibleBody,
+      ...assistantHistoryModule,
       ASSISTANT_QUESTION_LIMIT: 300,
       ASSISTANT_QUOTE_LIMIT: 200,
       prepareAssistantQuote: vi.fn(),
@@ -233,6 +236,7 @@ function mountAssistantAnswer(options: {
     answerRendererFailed: Vue.Ref<boolean>
     reloadAnswerRenderer: () => void
     onAnswerMounted: () => void
+    onSourceNavigate: () => void
     follow: Vue.Ref<boolean>
     drawerOpen: Vue.Ref<boolean>
     citationTitles: Vue.Ref<Record<string, string>>
@@ -258,6 +262,7 @@ function mountAssistantAnswer(options: {
           isActiveTurnStatus: () => false,
           hasVisibleBody,
           onAnswerMounted: vm.onAnswerMounted,
+          onSourceNavigate: vm.onSourceNavigate,
           close: vm.close,
           reloadAnswerRenderer: vm.reloadAnswerRenderer,
         }

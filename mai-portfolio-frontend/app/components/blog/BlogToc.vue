@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { TocLink } from 'comark/plugins/toc'
-import { visibleToc } from '../../utils/blog/chapters'
+import { countTocDescendants, visibleToc } from '../../utils/blog/chapters'
 import { useMediaQuery } from '@vueuse/core'
 import BlogTocTree from './BlogTocTree.vue'
 const props = defineProps<{
@@ -27,14 +27,18 @@ const compactQuery = useMediaQuery('(max-width: 1199px)')
 const isMounted = ref(false)
 const touchDirectory = computed(() => isMounted.value && touchQuery.value)
 const compactDirectory = computed(() => isMounted.value && compactQuery.value)
-// 小屏弹窗没有目录折叠按钮，不能沿用宽屏手动收起的分支而令内容不可达。
+// 小屏弹窗或受侧边栏挤压收起目录时没有目录折叠按钮，不能沿用宽屏手动收起的分支而令内容不可达。
+const mobileOpen = ref(false)
 const visibleLinks = computed(() =>
   visibleToc(
     props.items,
     props.contentCollapsedIds ?? new Set(),
-    touchDirectory.value || compactDirectory.value ? new Set() : tocCollapsedIds.value,
+    touchDirectory.value || compactDirectory.value || mobileOpen.value
+      ? new Set()
+      : tocCollapsedIds.value,
   ),
 )
+const descendantCounts = computed(() => countTocDescendants(props.items))
 const visibleIds = computed(() => new Set(visibleLinks.value.map((link) => link.id)))
 // 当前高亮标题若位于折叠分支下不可见，则向上回退到最近的可见祖先节点，保证目录始终有可见高亮项。
 const selected = computed(() => {
@@ -66,7 +70,6 @@ function toggleToc(id: string) {
 }
 const minimumDepth = computed(() => Math.min(...links.value.map((item) => item.depth)))
 const activeHeadingId = ref('')
-const mobileOpen = ref(false)
 const mobileTrigger = useTemplateRef<{ $el: HTMLElement }>('mobileTrigger')
 let mobileNavigationTarget: HTMLElement | undefined
 function restoreFocus(event: Event) {
@@ -418,6 +421,7 @@ onBeforeUnmount(() => {
       <BlogTocTree
         :links="links"
         :visible-ids="visibleIds"
+        :descendant-counts="descendantCounts"
         :selected="selected"
         :minimum-depth="minimumDepth"
         :content-collapsed-ids="contentCollapsedIds"
@@ -452,6 +456,7 @@ onBeforeUnmount(() => {
           <BlogTocTree
             :links="links"
             :visible-ids="visibleIds"
+            :descendant-counts="descendantCounts"
             :selected="selected"
             :minimum-depth="minimumDepth"
             :content-collapsed-ids="contentCollapsedIds"
