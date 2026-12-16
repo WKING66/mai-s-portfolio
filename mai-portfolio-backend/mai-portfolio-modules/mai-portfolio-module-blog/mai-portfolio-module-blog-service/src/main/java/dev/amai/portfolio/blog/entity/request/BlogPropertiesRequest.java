@@ -8,7 +8,10 @@ import dev.amai.portfolio.document.api.DocumentPublicationOptions;
 import jakarta.validation.constraints.*;
 import java.util.List;
 
-//完整属性表单，仅修改博客属性。允许清空可选文字和标签。
+/**
+ * 博客完整属性提交表单，仅更新文章元信息与发布选项，不修改正文。
+ * 允许清空可选标题、摘要与标签；知识库配置项省略时保持当前设置不变。
+ */
 public record BlogPropertiesRequest(
         //客户端读取到的写修订
         @NotNull

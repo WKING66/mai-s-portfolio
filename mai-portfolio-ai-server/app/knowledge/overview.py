@@ -93,6 +93,7 @@ class KnowledgeOverviewReader:
 
     async def read(self) -> SpaceOverview:
         """返回向量水位快照与授权计数，存储或授权服务异常向上抛出。"""
+        # 1. 在同一只读快照中读取空间指针与已入库文档，按空间指纹汇总文档计数。
         pointer, indexed = await self.store.indexed_snapshot()
         stored = Counter(key for key, _ in {(key, version.source_id) for key, version in indexed})
         result = SpaceOverview(
@@ -102,12 +103,14 @@ class KnowledgeOverviewReader:
         )
         if pointer.space is not None:
             result.active_space = SpaceConfiguration.from_space(pointer.space)
+        # 2. 检查嵌入模型候选配置；未配置候选时在启用 RAG 场景下标为 NO_CONFIGURATION。
         candidates = await self.candidates()
         if not candidates:
             if self.rag_client is not None:
                 result.status = "NO_CONFIGURATION"
             return result
 
+        # 3. 校验首选嵌入空间与全部可用路由选项，区分参数配置非法与模型全冷却不可用。
         version = pointer.preprocess_version or STRUCTURED_PREPROCESS_VERSION
         configured = self._configure_overview(result, candidates[0], version)
         if self.rag_client is None:
@@ -120,6 +123,7 @@ class KnowledgeOverviewReader:
         if not options:
             result.status = "MODEL_UNAVAILABLE"
             return result
+        # 4. 对比活跃指针与首选配置决定总状态；若当前活跃空间仍有可用模型，则回查 Java 统计可检索文档数。
         active = next((space for _, space in options if space.space_key == pointer.space_key), None)
         _set_space_status(result, pointer, configured)
         if active is not None:

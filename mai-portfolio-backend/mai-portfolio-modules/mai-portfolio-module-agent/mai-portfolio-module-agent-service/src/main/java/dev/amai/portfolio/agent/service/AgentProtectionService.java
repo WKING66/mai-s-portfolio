@@ -132,6 +132,7 @@ public class AgentProtectionService {
     }
 
     private TemplateView saveFaq(SiteStaticTemplate row, TemplateInput input) {
+        // 1. 校验 FAQ 键格式（禁止占用 system_ 前缀）、启用状态与别名数量上限，并标准化别名。
         String key = input.templateKey();
         if ((input.kind() != null && input.kind() != TemplateKind.FAQ) || key == null
                 || !KEY.matcher(key).matches() || key.startsWith("system_") || input.enabled() == null
@@ -142,6 +143,7 @@ public class AgentProtectionService {
         if (input.enabled() && !aliases.containsValue(true)) {
             throw invalid("启用 FAQ 至少需要一个启用的别名。");
         }
+        // 2. 落库模板主行并同步增删改对应别名规则，由外层 write 事务重建生效快照。
         row.setKind(FAQ);
         row.setTemplateKey(key);
         row.setAnswer(requireAnswer(input.answer(), 2000));
@@ -228,6 +230,7 @@ public class AgentProtectionService {
      * 数据访问失败或缺少系统模板报 503。
      */
     public BlockView saveBlock(Long id, BlockInput input) {
+        // 先校验匹配模式、优先级范围及标准化短语，再在串行写锁事务内落库并刷新内存快照。
         if (input.mode() == null || (input.mode() != CONTAINS && input.mode() != WORD)
                 || input.priority() == null || input.priority() < 0 || input.priority() > 999
                 || input.enabled() == null) {
@@ -281,6 +284,7 @@ public class AgentProtectionService {
     }
 
     private AgentProtectionSnapshot loadSnapshot() {
+        // 1. 读取全部未删除模板与规则，先核对 FAQ 与规则总容量上限防止配置膨胀。
         List<SiteStaticTemplate> templates = templateRows();
         List<AgentMatchRule> rules = rules();
         long faqCount = templates.stream()
@@ -289,6 +293,7 @@ public class AgentProtectionService {
         if (faqCount > MAX_FAQ || rules.size() > MAX_RULES) {
             throw new ApiException(ApiErrorCode.DATA_CONFLICT, "静态 FAQ 或匹配规则已达容量上限。");
         }
+        // 2. 分流装配系统模板与各 FAQ 的启用别名映射。
         Map<String, String> system = new HashMap<>();
         Map<String, String> faq = new HashMap<>();
         Map<Long, List<AgentMatchRule>> aliases = aliasesByTemplate(rules);
@@ -299,6 +304,7 @@ public class AgentProtectionService {
                 addFaq(row, aliases.remove(row.getId()), faq);
             }
         }
+        // 3. 强校验必需的系统拒答/离线模板存在且无孤立别名，通过后构造不可变只读快照。
         if (!system.containsKey(REFUSAL_KEY) || !system.containsKey(OFFLINE_KEY)) {
             throw missingTemplates();
         }

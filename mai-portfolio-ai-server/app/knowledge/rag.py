@@ -29,16 +29,19 @@ async def retrieve_knowledge(
     语义检索需要与活动文档兼容的向量空间，沿用存储层的距离阈值，无匹配时返回空列表。
     模型或数据库异常向上抛出。返回的候选须经 Java 授权后才能使用。
     """
+    # 1. 读取当前空间指针：无文档返回空列表，指针尚未指向有效向量空间时返回 None 交由上层降级。
     pointer = await store.pointer()
     if not pointer.has_documents:
         return []
     if pointer.space_key is None or pointer.preprocess_version is None:
         return None
+    # 2. 只挑选与活跃空间指纹及预处理版本完全一致的嵌入候选，避免跨向量空间误检索。
     version = pointer.preprocess_version
     matched = [candidate for candidate, space in routing.embedding_options(candidates, version)
                if space.space_key == pointer.space_key]
     if not matched:
         return None
+    # 3. 生成查询向量并在存储层执行向量+词法混合检索（结果尚未经 Java 授权复核）。
     query = await routing.embed(matched, question, before_dispatch=before_dispatch, preprocess_version=version)
     return await store.retrieve(query=query, question=question)
 
@@ -125,6 +128,7 @@ def assemble_evidence(verified: list[VerifiedEvidence]) -> list[VerifiedEvidence
     deferred: list[VerifiedEvidence] = []
     remaining = EVIDENCE_BUDGET
     count = 0
+    # 两轮贪心装箱：首轮按 COMPETING_SOURCE_LIMIT 限制单源块数以保证覆盖面，次轮用剩余名额与预算从 deferred 补齐。
     for batch, source_limit in ((verified, COMPETING_SOURCE_LIMIT), (deferred, EVIDENCE_LIMIT)):
         for item in batch:
             if count == EVIDENCE_LIMIT:
@@ -134,6 +138,7 @@ def assemble_evidence(verified: list[VerifiedEvidence]) -> list[VerifiedEvidence
             if len(group) >= source_limit:
                 deferred.append(item)
                 continue
+            # 按去重合并后的真实增量成本扣减字符预算，超预算则跳过该块继续尝试更短候选。
             expanded = [*group, item]
             cost = _evidence_cost(expanded) - _evidence_cost(group)
             if cost <= remaining:
@@ -141,6 +146,7 @@ def assemble_evidence(verified: list[VerifiedEvidence]) -> list[VerifiedEvidence
                 remaining -= cost
                 count += 1
 
+    # 按来源内切块顺序重组并去除相邻块重叠前缀，保持阅读连贯。
     return [item for group in selected.values() for item in _ordered_evidence(group)]
 
 

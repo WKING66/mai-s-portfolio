@@ -1,8 +1,11 @@
 flowchart TD
-    save[保存] --> prepare[事务外准备资源]
+    save[保存正文] --> prepare[事务外准备资源]
     prepare --> lock[事务内锁 Document / 校验 revision 与 requestId]
     lock --> asset[锁定 READY Asset / 校验引用]
-    asset --> persist[更新唯一草稿 / 差量写资源与标签 / 更新博客设置]
+    asset --> persist[更新唯一草稿的正文和资源]
+    properties[保存属性] --> check[锁定同一文档并核对版本与请求]
+    check -->|有变更| fields[更新属性和标签或设置]
+    fields --> receipt
     persist --> receipt[revision 加一 / 保存重试摘要 / 共同提交]
     publish[发布已保存草稿] --> promote[同一身份锁内校验就绪 / 删除旧正式关系 / 提升草稿]
     down[下架] --> hide[只关闭公开入口]

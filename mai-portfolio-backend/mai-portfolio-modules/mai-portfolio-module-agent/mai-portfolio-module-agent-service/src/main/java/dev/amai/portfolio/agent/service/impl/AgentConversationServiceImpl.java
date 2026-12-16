@@ -264,6 +264,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         AgentProtectionSnapshot.Match match = agentProtectionService.match(input.question(), quote);
         AgentTurn turn = newTurn(requestId, conversation, storedQuestion, quotaAt, match);
         int inserted;
+        // 未命中静态护栏时先占用内存提交锁并校验全局额度，再落 PENDING 行；命中黑名单/FAQ 直接落终态。
         if (match == null) {
             reserveSubmission(requestId, ownsSubmission);
             agentGlobalQuota.requirePermit(requestId, settings);
@@ -271,6 +272,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         } else {
             inserted = agentTurnMapper.insertStatic(turn);
         }
+        // requestId 冲突（inserted == 0）时按幂等语义读回原记录，并校验会话与问题一致。
         if (inserted == 0) {
             return new StoredSubmission(matching(
                     agentTurnMapper.byRequestId(requestId), conversation, storedQuestion), false);
@@ -440,6 +442,11 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         return new Receipt(turn.getRequestId(), executionIdText(turn), turn.getStatus().getApiValue());
     }
 
+    /**
+     * 按请求号取消轮次：
+     * 短事务内持个人锁先尝试将未绑定轮次直接置为 interrupted；
+     * 若已绑定活动执行则在释放锁后通知上游停止，上游暂不可达时仍返回网站已知状态交由补偿任务收尾。
+     */
     @Override
     public Cancellation cancel(Long conversationId, String owner, String requestId) {
         AgentTurn turn = transactionTemplate.execute(
@@ -493,6 +500,9 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         }
     }
 
+    /**
+     * 停止已绑定的上游执行并落库中断结果；已进入终态的轮次直接返回本地持久化快照。
+     */
     public AgentExecutionSnapshot stop(AgentTurn turn) {
         if (turn.getStatus().isTerminal()) {
             return persisted(turn);
@@ -746,14 +756,24 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         return value;
     }
 
+    /**
+     * 查证未绑定轮次时的上游核对结果。
+     */
     private record PendingLookup(
+            // 上游查回的执行快照，未找到时为空
             AgentExecutionSnapshot snapshot,
 
+            // 是否已确认超过受理窗口且不会再产生新执行
             boolean expired) {}
 
+    /**
+     * 本地落库后的提交状态包装，用于区分首次尝试与幂等重放。
+     */
     private record StoredSubmission(
+            // 已持久化的问答轮次实体
             AgentTurn turn,
 
+            // 是否由当前请求首次插入（首次建连失败可直接判离线）
             boolean firstAttempt) {}
 
     private static String boundedHistory(String text) {

@@ -73,6 +73,10 @@ public final class AliyunOssObjectStorage implements ObjectStorage {
         }
     }
 
+    /**
+     * 生成指向 OSS 对象的限时 HTTPS 签名访问地址。
+     * 本方法不查询对象是否存在也不自动续期；业务可见性与下载授权由调用方前置校验。
+     */
     @Override
     public StoredObjectAccessUrl accessUrl(String objectKey) {
         return signedUrl(objectKey, null);
@@ -117,6 +121,10 @@ public final class AliyunOssObjectStorage implements ObjectStorage {
         }
     }
 
+    /**
+     * 将输入流按声明字节长度完整暂存校验后上传到 OSS，并禁止覆盖已存在的同名对象。
+     * 无论成功或失败都会在 finally 清理本地临时文件；若上传成功后业务落库失败，已上传对象的补偿删除由上层负责。
+     */
     @Override
     public StoredObject store(ObjectStorageWriteRequest request) {
         Objects.requireNonNull(request, StorageMessageConstants.CONTENT_REQUIRED);
