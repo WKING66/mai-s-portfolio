@@ -1,6 +1,6 @@
 <script setup lang="ts">
+import { defineAsyncComponent } from 'vue'
 import AssistantReplyProgress from './AssistantReplyProgress.vue'
-import AssistantTurnAnswer from './AssistantTurnAnswer.vue'
 import AssistantTurnQuestion from './AssistantTurnQuestion.vue'
 import { isOfflineFallbackCode } from '../../api/agentChat'
 import { useAssistantCitations } from '../../composables/useAssistantCitations'
@@ -47,6 +47,32 @@ const props = withDefaults(
 )
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
 const nuxtApp = useNuxtApp()
+// 异步加载回答 Markdown 渲染器，未打开抽屉或无回答时不把 Marked/DOMPurify/htmlparser2 拉入全站首屏；
+// 静态 ESM 分包失败可能命中浏览器失败缓存或发版后旧 hash 404，降级纯文本展示并引导整页刷新恢复。
+const answerRendererFailed = ref(false)
+const AssistantTurnAnswer = defineAsyncComponent({
+  loader: async () => {
+    const module = await import('./AssistantTurnAnswer.vue')
+    answerRendererFailed.value = false
+    return module
+  },
+  onError(_error, _retry, fail) {
+    answerRendererFailed.value = true
+    fail()
+  },
+})
+function reloadAnswerRenderer() {
+  window.location.reload()
+}
+function onAnswerMounted() {
+  if (drawerOpen.value && follow.value) {
+    void nextTick(() => {
+      if (drawerOpen.value && follow.value) {
+        jumpToLatest()
+      }
+    })
+  }
+}
 
 function collectCachedPublicBlogTitles(): Record<string, string> {
   const titles = createCitationTitleMap()
@@ -672,6 +698,7 @@ onBeforeUnmount(() => {
                 :status="turn.status"
               />
               <AssistantTurnAnswer
+                v-if="drawerOpen && !answerRendererFailed"
                 :text="turn.text"
                 :sources="turn.sources ?? []"
                 :titles="citationTitles"
@@ -683,8 +710,18 @@ onBeforeUnmount(() => {
                     hasVisibleBody(turn.text),
                   )
                 "
+                @vue:mounted="onAnswerMounted"
                 @navigate="close"
               />
+              <div v-else-if="drawerOpen && answerRendererFailed" class="assistant-answer-fallback">
+                <p v-if="hasVisibleBody(turn.text)" class="assistant-answer-plain">
+                  {{ turn.text }}
+                </p>
+                <div class="assistant-answer-fallback-bar" role="status">
+                  <span>富文本渲染加载失败，已切换为纯文本展示。</span>
+                  <button type="button" @click="reloadAnswerRenderer">刷新页面恢复</button>
+                </div>
+              </div>
               <p v-if="turn.status === 'interrupted'" class="assistant-status">
                 {{
                   turn.errorMes ||
@@ -1191,6 +1228,36 @@ onBeforeUnmount(() => {
   .assistant-log {
     padding: 20px;
   }
+}
+.assistant-answer-fallback {
+  display: grid;
+  gap: 10px;
+}
+.assistant-answer-plain {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+}
+.assistant-answer-fallback-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--site-muted);
+}
+.assistant-answer-fallback-bar button {
+  padding: 3px 10px;
+  border: 1px solid var(--site-line);
+  border-radius: 999px;
+  color: var(--site-accent);
+  font-weight: 600;
+}
+.assistant-answer-fallback-bar button:hover,
+.assistant-answer-fallback-bar button:focus-visible {
+  border-color: var(--site-accent);
+  background: var(--site-bg-accented);
 }
 @media (prefers-reduced-motion: reduce) {
   *,

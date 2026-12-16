@@ -1,5 +1,6 @@
 import { useAuthState } from '../composables/useAuthState'
 import { AUTH_ACCESS } from '../constants/auth'
+import { LONG_API_TIMEOUT_MS } from './request'
 
 const settingsEndpoint = '/api/v1/admin/agent/settings'
 const endpoint = `${settingsEndpoint}/catalog`
@@ -109,7 +110,7 @@ export function useAgentSettingsApi() {
     testModel: (id: number) =>
       request<AgentModelProbe>(
         `${endpoint}/models/${id}/test`,
-        { method: 'POST', body: {} },
+        { method: 'POST', body: {}, timeout: LONG_API_TIMEOUT_MS },
         AUTH_ACCESS.OWNER,
         '模型测试失败',
       ),

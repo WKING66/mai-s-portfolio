@@ -1,6 +1,7 @@
 import { useNuxtApp } from '#app'
 import { useAuthState } from '../composables/useAuthState'
 import { AUTH_ACCESS, type AuthAccess } from '../constants/auth'
+import { LONG_API_TIMEOUT_MS } from './request'
 import { invalidateBlogPublicCache } from '../utils/blog/publicCache'
 
 export const KNOWLEDGE_ADMIN_PATH = '/api/v1/admin/knowledge'
@@ -297,7 +298,7 @@ export function createKnowledgeAdminApi(
     reconcile: (body: KnowledgeSyncOperationInput = {}) =>
       requireData<KnowledgeReconcileResult>(
         `${KNOWLEDGE_ADMIN_PATH}/sync/reconcile`,
-        { method: 'POST', body },
+        { method: 'POST', body, timeout: LONG_API_TIMEOUT_MS },
         body.dryRun ? '一致性预演失败，请重试。' : '执行一致性修复失败，请重试。',
       ),
 
@@ -305,7 +306,7 @@ export function createKnowledgeAdminApi(
     backfill: (body: KnowledgeSyncOperationInput = {}) =>
       requireData<KnowledgeBackfillResult>(
         `${KNOWLEDGE_ADMIN_PATH}/sync/backfill`,
-        { method: 'POST', body },
+        { method: 'POST', body, timeout: LONG_API_TIMEOUT_MS },
         body.dryRun ? '回填预演失败，请重试。' : '执行回填补录失败，请重试。',
       ),
   }

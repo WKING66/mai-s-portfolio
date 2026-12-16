@@ -2,6 +2,19 @@ import type { ApiResponse } from './types'
 
 const SUCCESS_CODE = 'OK'
 
+/** 普通 JSON 接口的默认有界超时，避免后端挂起时请求长期占满连接；流式请求不经由此入口。 */
+export const DEFAULT_API_TIMEOUT_MS = 10_000
+
+/** 长耗时管理操作（文件上传、博客创建与正文保存、文档导入、模型连通探测、知识索引对账与补录）的独立超时上限。 */
+export const LONG_API_TIMEOUT_MS = 120_000
+
+/** 公开页 SSR 读取的短超时上限，防止首屏渲染被慢上游拖死；超时按失败处理而非伪装为空数据。 */
+export const SSR_PUBLIC_FETCH_TIMEOUT_MS = 3_000
+
+export function publicFetchTimeoutMs(): number {
+  return import.meta.server ? SSR_PUBLIC_FETCH_TIMEOUT_MS : DEFAULT_API_TIMEOUT_MS
+}
+
 /** 保留稳定状态和业务码供鉴权处理，不向界面暴露原始 FetchError。 */
 export class ApiRequestError extends Error {
   constructor(
@@ -56,10 +69,14 @@ export async function requestApi<T>(
   options: Parameters<typeof $fetch>[1],
   fallbackMessage: string,
 ): Promise<ApiResponse<T>> {
-  // 1. 使用统一请求入口且关闭自动重试，避免写操作重复执行。
+  // 1. 使用统一请求入口且关闭自动重试并附加默认有界超时，避免写操作重复执行或长挂起。
   let response: ApiResponse<T>
   try {
-    response = await $fetch<ApiResponse<T>>(path, { ...options, retry: 0 })
+    response = await $fetch<ApiResponse<T>>(path, {
+      timeout: DEFAULT_API_TIMEOUT_MS,
+      ...options,
+      retry: 0,
+    })
   } catch (error: unknown) {
     // 2. 提取稳定 HTTP 状态与业务码；界面只显示统一错误提示。
     const errorPayload =

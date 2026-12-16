@@ -7,7 +7,6 @@ import BlogLink from './BlogLink.vue'
 import BlogToc from './BlogToc.vue'
 import BlogTocResizeHandle from './BlogTocResizeHandle.vue'
 import BlogChapter from './BlogChapter.vue'
-import BlogMath from './BlogMath.vue'
 import BlogMathML from './BlogMathML.vue'
 import BlogMermaid from './BlogMermaid.vue'
 import { defineAsyncComponent, hydrateOnIdle, hydrateOnInteraction } from 'vue'
@@ -34,7 +33,6 @@ import {
 } from '#components'
 import { BLOG_CHAPTER_STATE, buildBlogChapters, chapterAncestors } from '../../utils/blog/chapters'
 import { BLOG_RESOURCES } from '../../utils/blog/resources'
-import { parseBlogMarkdownInWorker } from '../../utils/markdown/parseClient'
 import type { DocumentResource } from '../../api/blogs'
 import type { TocLink } from 'comark/plugins/toc'
 const props = withDefaults(
@@ -298,7 +296,7 @@ provide(BLOG_CHAPTER_STATE, {
   toggle: toggleChapter,
   observeBody,
 })
-// 4. SSR 生成完整正文，客户端后续解析交给 Worker，避免阻塞阅读主线程。
+// 4. SSR 生成完整正文，客户端仅在实际触发解析时动态加载 Worker，避免 SSR 直达预载解析器。
 async function parse(markdown: string) {
   if (import.meta.server) {
     const parsedDocument = await (
@@ -309,6 +307,7 @@ async function parse(markdown: string) {
     }
     return parsedDocument
   }
+  const { parseBlogMarkdownInWorker } = await import('../../utils/markdown/parseClient')
   return parseBlogMarkdownInWorker(markdown)
 }
 const {
@@ -351,6 +350,8 @@ const ReadingChapter =
         { props: BlogChapter.props },
       )
     : BlogChapter
+// 公式组件按需异步加载，仅当正文 AST 命中公式节点时才引入 KaTeX 样式与字体声明。
+const BlogMath = defineAsyncComponent(() => import('./BlogMath.vue'))
 // 明确复用官方 Prose，避免长文每个正文节点各套一个异步组件并分批挂载/重排。
 const components = markRaw({
   p: ProseP,

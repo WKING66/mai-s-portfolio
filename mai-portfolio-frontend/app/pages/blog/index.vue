@@ -8,6 +8,7 @@ import {
   BLOG_PUBLIC_CACHE_PREFIX,
   BLOG_VIEW,
 } from '../../constants/blogs'
+import { getBlogListCanonicalPath, SEO_NOINDEX_FOLLOW } from '#shared/utils/seo'
 
 const route = useRoute()
 const router = useRouter()
@@ -69,12 +70,38 @@ watch(blogListResponse, (response) => {
   }
 })
 const displayDate = useBlogDate()
+const isSearchPage = computed(() => Boolean(keyword.value))
+const totalPages = computed(() =>
+  Math.max(1, Math.ceil((blogListResponse.value?.data?.total ?? 0) / BLOG_PUBLIC_PAGE_SIZE)),
+)
+function pageHref(targetPage: number): string {
+  const basePath = getBlogListCanonicalPath(targetPage)
+  if (!keyword.value) {
+    return basePath
+  }
+  const params = new URLSearchParams({ keyword: keyword.value })
+  if (targetPage > BLOG_FIRST_PAGE) {
+    params.set('page', String(targetPage))
+  }
+  return '/blog?' + params.toString()
+}
+function blogPageTitle(): string {
+  if (isSearchPage.value) {
+    return `搜索：${keyword.value} · 博客笔记`
+  }
+  if (currentPage.value > BLOG_FIRST_PAGE) {
+    return `博客笔记 · 第 ${currentPage.value} 页`
+  }
+  return '博客笔记'
+}
+// 搜索结果页输出 noindex,follow 且不把 canonical 指回普通列表；普通分页自规范且第一页不带 page=1。
 usePortfolioSeo({
-  title: () => '博客笔记',
+  title: blogPageTitle,
   description: () => '技术实践、项目复盘与学习记录',
   canonicalPath: () =>
-    '/blog' + (currentPage.value === BLOG_FIRST_PAGE ? '' : '?page=' + currentPage.value),
-  available: () => !blogListError.value && Boolean(items.value.length),
+    isSearchPage.value ? undefined : getBlogListCanonicalPath(currentPage.value),
+  robots: () => (isSearchPage.value ? SEO_NOINDEX_FOLLOW : undefined),
+  available: () => !blogListError.value && !isSearchPage.value && Boolean(items.value.length),
 })
 </script>
 <template>
@@ -215,7 +242,23 @@ usePortfolioSeo({
       aria-label="文章分页"
       class="journal-pagination"
     >
-      <span>第 {{ currentPage }} 页</span>
+      <div class="journal-pagination-links">
+        <NuxtLink
+          v-if="currentPage > BLOG_FIRST_PAGE"
+          :to="pageHref(currentPage - 1)"
+          rel="prev"
+          class="journal-page-link"
+          >上一页</NuxtLink
+        >
+        <span>第 {{ currentPage }} / {{ totalPages }} 页</span>
+        <NuxtLink
+          v-if="currentPage < totalPages"
+          :to="pageHref(currentPage + 1)"
+          rel="next"
+          class="journal-page-link"
+          >下一页</NuxtLink
+        >
+      </div>
       <UPagination
         v-model:page="currentPage"
         :total="blogListResponse.data.total"
@@ -468,6 +511,19 @@ usePortfolioSeo({
   margin-top: 2rem;
   font-size: 0.875rem;
   color: var(--site-muted);
+}
+.journal-pagination-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 1rem;
+}
+.journal-page-link {
+  color: var(--site-accent);
+  text-decoration: none;
+}
+.journal-page-link:hover,
+.journal-page-link:focus-visible {
+  text-decoration: underline;
 }
 @media (max-width: 600px) {
   .journal-intro {

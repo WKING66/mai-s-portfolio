@@ -83,7 +83,7 @@ API 的 revision/contentId、标签及新状态动作见 [博客契约](api/blog
 
 正式域名确定后，在 Nuxt 运行进程中设置 `NUXT_PUBLIC_SITE_URL` 为完整 HTTP(S) 根地址（部署使用 HTTPS）。该地址只能包含协议、域名及可选端口，不接受凭据、业务路径、查询或片段；前端不会从请求 Host 推断公开域名。生产构建无需为域名重新编译，运行时读取 Nuxt `runtimeConfig.public.siteUrl`。
 
-此项默认留空：首页和项目页标记 `noindex,nofollow`，不输出 canonical、`og:url` 或结构化数据；`/robots.txt` 禁止抓取，`/sitemap.xml` 返回明确的 `503` 配置未就绪状态。配置有效地址后，这两个公开页面生成规范地址与 Open Graph，首页按真实公开资料生成 ProfilePage/Person；项目页按同一公开列表生成 ItemList/CreativeWork，分页位置与外链取真实响应，每页规范到当前页。站点地图当前仅列首页与项目栏目；已实现的博客栏目及文章尚未加入，项目详情入口也未列入，不生成虚构更新时间。后台、登录和无权限页继续禁止索引；收录、排名和 AI 引用需在部署后验证，不能由本地元数据保证。
+此项默认留空：公开页面标记 `noindex,nofollow`，不输出 canonical、`og:url` 或结构化数据；`/robots.txt` 禁止抓取，`/sitemap.xml` 与 `/llms.txt` 返回明确的 `503` 配置未就绪状态。配置有效地址后，公开页面输出规范地址、简洁分享元数据（标题、规范链接与摘要，不硬凑默认分享图）及结构化数据：首页输出 `WebSite`（`#website`）、全站唯一 `Person`（`#author`）与 `ProfilePage`；项目页输出 `ItemList`/`CreativeWork`；公开文章页输出 `BlogPosting`（`#article`）与 `BreadcrumbList`；博客搜索结果页输出 `noindex,follow` 且不将 canonical 指回普通列表。`/sitemap.xml` 与 `/llms.txt` 按需匿名拉取 `PUBLIC` 公开内容，不与 `ai_index_enabled` 耦合，上游异常时返回可重试 `503` 拒绝吐残缺结果。Nuxt 同时提供内网探针 `/health/live`（仅进程存活）与 `/health/ready`（短超时核验后端 `/api/v1/profile` 有效响应，异常脱敏返回 `503`）。后台、登录和无权限页继续禁止索引；收录、排名和 AI 引用需在部署后验证，不能由本地元数据保证。
 
 
 ## 最小回归

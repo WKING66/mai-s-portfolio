@@ -374,7 +374,7 @@ async function toggleEditing() {
         return
       }
       if (currentEditor.state.doc !== document) {
-        throw new Error('准备预览期间正文又有修改，请再次点击完成编辑以预览最新内容。')
+        throw new Error('准备预览期间正文又有修改，请再次点击预览草稿以查看最新内容。')
       }
       // 冻结编辑态并记录当前滚动偏移，随后切至只读预览并将画布滚回顶部。
       readingMarkdown.value = markdown
@@ -1003,6 +1003,10 @@ defineExpose({
         <span class="hidden text-xs text-muted sm:inline" role="status">{{
           pastePending ? '正在解析粘贴内容…' : saveStatus
         }}</span>
+        <UBadge v-if="dirty" color="warning" variant="subtle" size="sm">正文未保存</UBadge>
+        <UBadge v-if="propertiesDirty" color="warning" variant="subtle" size="sm"
+          >属性未保存</UBadge
+        >
       </div>
       <div
         class="flex flex-wrap items-center gap-1"
@@ -1065,13 +1069,12 @@ defineExpose({
           @click="settingsOpen = true"
         />
         <UButton
-          :icon="isEditing ? 'i-lucide-check' : 'i-lucide-pencil'"
+          :icon="isEditing ? 'i-lucide-eye' : 'i-lucide-pencil'"
           :loading="preparingReading"
           size="sm"
           @click="toggleEditing"
-          >{{ isEditing ? '完成编辑' : '继续编辑' }}</UButton
+          >{{ isEditing ? '预览草稿' : '返回编辑' }}</UButton
         >
-        <UBadge v-if="propertiesDirty" color="warning" variant="subtle">属性未保存</UBadge>
         <slot
           name="actions"
           :dirty="dirty || propertiesDirty"

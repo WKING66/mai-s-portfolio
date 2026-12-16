@@ -4,6 +4,7 @@ import { computed, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useManagementStore } from '../stores/management'
 import type { ApiResponse } from './types'
+import { publicFetchTimeoutMs } from './request'
 import { useAuthState } from '../composables/useAuthState'
 import { PROJECT_PATH, PROJECT_MESSAGES } from '../constants/projects'
 import { assetUrlsFresh } from '../utils/assets/urls'
@@ -80,6 +81,8 @@ export function usePublicProjects(page: MaybeRefOrGetter<number>, size: number) 
   const response = useFetch<ApiResponse<ProjectPage<PublicProject>>>(PROJECT_PATH, {
     query: computed(() => ({ view: 'PUBLIC', page: toValue(page), size })),
     key,
+    timeout: publicFetchTimeoutMs(),
+    retry: 0,
     getCachedData: (cacheKey, nuxtApp) => {
       const cachedProjects =
         portfolioStore.projects[cacheKey] ??

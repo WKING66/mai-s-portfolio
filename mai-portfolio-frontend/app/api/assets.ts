@@ -1,5 +1,6 @@
 import { useAuthState } from '../composables/useAuthState'
 import { AUTH_ACCESS } from '../constants/auth'
+import { LONG_API_TIMEOUT_MS } from './request'
 
 export type AssetUsage = 'AVATAR' | 'IMAGE' | 'ATTACHMENT'
 export interface UploadedAsset {
@@ -22,7 +23,7 @@ export function useAssetApi() {
     // 2. 使用统一会话入口上传并校验资源响应，保留原有权限策略。
     const asset = await authState.request<UploadedAsset>(
       '/api/v1/assets',
-      { method: 'POST', body: uploadFormData },
+      { method: 'POST', body: uploadFormData, timeout: LONG_API_TIMEOUT_MS },
       AUTH_ACCESS.AUTHENTICATED,
       '文件上传失败，请重试。',
     )

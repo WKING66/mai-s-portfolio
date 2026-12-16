@@ -94,7 +94,9 @@ async function save() {
       /></span>
       <div>
         <h2 class="font-semibold">{{ type === 1 ? 'Chat 回复' : 'Embedding 向量化' }}</h2>
-        <p class="mt-1 text-sm text-muted">第一项为主模型，后续模型按顺序尝试。</p>
+        <p class="mt-1 text-sm text-muted">
+          第一项为主模型，后续模型按顺序尝试；供应商连通测试成功不等于已启用，保存非空执行链后才会实际生效。
+        </p>
       </div>
     </div>
     <UAlert v-if="error" color="error" variant="subtle" :description="error" class="mb-4" />
@@ -185,7 +187,9 @@ async function save() {
     <div class="mt-6 flex flex-wrap justify-end gap-2">
       <UButton variant="ghost" color="neutral" :disabled="pending || !differs" @click="reset"
         >撤销未保存修改</UButton
-      ><UButton :loading="pending" :disabled="!differs" @click="save">启用所选模型并保存链</UButton>
+      ><UButton :loading="pending" :disabled="!differs" @click="save">{{
+        selected.length ? '启用所选模型并保存链' : '保存并暂停此能力'
+      }}</UButton>
     </div>
   </section>
 </template>

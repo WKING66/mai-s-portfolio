@@ -53,9 +53,9 @@ function askSuggestion(question: string) {
         @pointerdown="assistant.dismissInvitation"
       >
         <div>
-          <p class="assistant-kicker">● AMAI / AI GUIDE</p>
+          <p class="assistant-kicker">站内 AI 向导</p>
           <h2 id="home-ask-title">从一个问题开始，认识我。</h2>
-          <p class="text-muted text-sm">关于我的项目、笔记和学习路线，问问站内向导。</p>
+          <p class="assistant-lead">问问我的项目、笔记和学习路线。</p>
         </div>
         <div>
           <form class="assistant-form" @submit.prevent="submitHomeQuestion">
@@ -89,10 +89,8 @@ function askSuggestion(question: string) {
 .home-ask-slot {
   display: grid;
   grid-template-rows: 1fr;
-  margin-bottom: 34px;
   transition:
     grid-template-rows 200ms ease,
-    margin-bottom 200ms ease,
     opacity 180ms ease;
 }
 .home-ask-slot-inner {
@@ -101,20 +99,22 @@ function askSuggestion(question: string) {
 }
 .home-ask-slot.is-collapsed {
   grid-template-rows: 0fr;
-  margin-bottom: 0;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
 }
 .home-ask {
   display: grid;
-  grid-template-columns: 1fr 1.15fr;
-  gap: 32px;
+  grid-template-columns: 0.9fr 1.25fr;
+  align-items: center;
+  gap: 4%;
   min-height: 152px;
-  padding: 28px 30px;
-  border: 1px solid var(--site-line);
-  border-radius: 14px;
-  background: var(--site-surface);
+  padding: 30px 0;
+  border-block: 1px solid var(--site-line);
+  border-inline: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
 }
 .home-ask-placeholder {
   border-color: transparent;
@@ -122,81 +122,144 @@ function askSuggestion(question: string) {
   pointer-events: none;
 }
 .home-ask h2 {
-  font-size: 25px;
-  margin: 5px 0 7px;
+  font-size: 21px;
+  margin: 6px 0;
   font-weight: 650;
+  line-height: 1.35;
+}
+.assistant-lead {
+  margin: 0;
+  font-size: 14px;
+  color: var(--site-muted);
 }
 .assistant-kicker {
-  font-size: 10px;
-  letter-spacing: 1px;
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
   color: var(--site-accent);
+}
+.assistant-kicker::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 10px;
+  border-radius: 50%;
+  background: var(--site-success);
+  animation: home-ask-pulse 3s infinite;
+}
+@keyframes home-ask-pulse {
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--site-success) 12%, transparent);
+  }
 }
 .assistant-form {
   display: flex;
-  gap: 8px;
-  border: 1px solid var(--site-line);
-  padding: 6px;
-  border-radius: 9px;
-  background: var(--site-bg);
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px 8px 18px;
+  border: 1px solid var(--site-border-accented);
+  border-radius: 30px;
+  background: var(--site-surface);
+  box-shadow:
+    inset 0 2px 4px rgb(0 0 0 / 3%),
+    var(--site-shadow);
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
 }
 .assistant-form:focus-within {
-  outline: 2px solid var(--site-accent);
+  border-color: var(--site-accent);
+  box-shadow: 0 0 0 3px var(--site-bg-accented);
 }
 .assistant-form input {
   flex: 1;
   min-width: 0;
   background: none;
   border: 0;
-  padding: 8px;
+  padding: 4px 0;
   font: inherit;
-  font-size: 13px;
+  font-size: 14px;
   outline: none;
   color: var(--site-text);
 }
+.assistant-form input::placeholder {
+  color: var(--site-muted);
+}
 .assistant-form button {
+  width: 34px;
+  height: 34px;
+  display: inline-grid;
+  place-items: center;
   background: var(--site-accent);
   color: var(--site-inverted);
-  border-radius: 6px;
-  padding: 5px 13px;
+  border-radius: 30px;
+  font-weight: 700;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 19%),
+    var(--site-shadow);
+  transition: background-color 0.2s ease;
+}
+.assistant-form button:hover:not(:disabled),
+.assistant-form button:focus-visible:not(:disabled) {
+  background: var(--site-primary-hover);
 }
 .assistant-form button:disabled {
   opacity: 0.45;
+  cursor: not-allowed;
 }
 .assistant-suggestions {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
-  margin-top: 11px;
+  gap: 8px;
+  margin-top: 12px;
 }
 .assistant-suggestions button {
-  font-size: 11px;
+  font-size: 12px;
   border: 1px solid var(--site-line);
-  border-radius: 20px;
-  padding: 5px 11px;
+  border-radius: 30px;
+  padding: 3px 12px;
   color: var(--site-muted);
+  background: var(--site-surface);
   transition:
     color 160ms ease,
-    background-color 160ms ease,
     border-color 160ms ease;
 }
 .assistant-suggestions button:hover,
 .assistant-suggestions button:focus-visible {
-  color: var(--site-text);
+  color: var(--site-accent);
   border-color: var(--site-accent);
-  background: var(--site-bg-muted);
 }
-@media (max-width: 800px) {
+@media (max-width: 860px) {
   .home-ask {
     grid-template-columns: 1fr;
     gap: 18px;
     min-height: 224px;
-    padding: 22px;
+    padding: 22px 0;
+  }
+  .home-ask h2 {
+    font-size: 19px;
+  }
+  .assistant-suggestions {
+    gap: 6px;
+  }
+  .assistant-suggestions button {
+    padding: 4px 10px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
   .home-ask-slot,
+  .assistant-form,
+  .assistant-form button,
   .assistant-suggestions button {
     transition: none;
+  }
+  .assistant-kicker::before {
+    animation: none;
   }
 }
 </style>

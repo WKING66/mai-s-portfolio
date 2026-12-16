@@ -3,6 +3,10 @@ import { useBlogApi } from '../../api/blogs'
 import { useBlogImportSelection } from '../../composables/useBlogImportSelection'
 import { MARKDOWN_EXTENSION } from '../../constants/blogs'
 import { ADMIN_PATHS } from '../../constants/admin'
+import {
+  BLOG_IMPORT_UNKNOWN_OUTCOME_WARNING,
+  classifyBlogImportFailure,
+} from '../../utils/blog/importRetry'
 
 const emit = defineEmits<{ busy: [value: boolean] }>()
 const blogApi = useBlogApi()
@@ -27,6 +31,7 @@ const importModeOptions = [
 ]
 const folderInput = ref<HTMLInputElement | null>(null)
 const isImporting = ref(false)
+const importWarning = ref('')
 watch(isImporting, (value) => emit('busy', value), { flush: 'sync' })
 let importRevision = 0
 let pendingImport: { revision: number; requestId: string } | undefined
@@ -34,6 +39,7 @@ watch(
   [selectedMarkdown, selectedResources, areRemoteRightsConfirmed],
   () => {
     pendingImport = undefined
+    importWarning.value = ''
   },
   { flush: 'sync' },
 )
@@ -81,6 +87,25 @@ function selectFolder(event: Event) {
   // 允许再次选择同一文件夹，以读取用户在本地更新后的内容。
   input.value = ''
 }
+function handleImportError(error: unknown) {
+  if (classifyBlogImportFailure(error) === 'explicit_rejection') {
+    // 后端已明确拒绝（未创建草稿），清除旧 requestId 允许当前页直接重试而不触发 DATA_CONFLICT。
+    pendingImport = undefined
+    importWarning.value = ''
+    feedback.error(error)
+    return
+  }
+  // 网络中断或超时结果未知：保留 requestId 防重并引导先核对导入记录与草稿列表。
+  importWarning.value = BLOG_IMPORT_UNKNOWN_OUTCOME_WARNING
+  feedback.error(error, BLOG_IMPORT_UNKNOWN_OUTCOME_WARNING)
+}
+function notifyImportSuccess(unresolvedResourceCount: number) {
+  if (unresolvedResourceCount) {
+    feedback.info(`草稿已导入，${unresolvedResourceCount} 个资源待修复。请在编辑页检查。`)
+    return
+  }
+  feedback.success('已导入为草稿，请检查标题与文章标识后保存、发布。')
+}
 // 2. 按当前正文、相对资源路径和权利选项创建草稿，响应只更新当前导入操作。
 async function importDocument() {
   if (!canImport.value || !selectedMarkdown.value) {
@@ -90,6 +115,7 @@ async function importDocument() {
     pendingImport = { revision: selectionRevision.value, requestId: crypto.randomUUID() }
   }
   isImporting.value = true
+  importWarning.value = ''
   const currentImportRevision = ++importRevision
   try {
     const importedBlogPost = await blogApi.importDocument(
@@ -102,19 +128,16 @@ async function importDocument() {
       return
     }
     pendingImport = undefined
+    importWarning.value = ''
     // 3. 草稿创建成功与资源保存成功分别提示，再进入草稿编辑页继续处理。
     const unresolvedResourceCount = importedBlogPost.resources.filter(
       (resource) => resource.status !== 'READY',
     ).length
-    if (unresolvedResourceCount) {
-      feedback.info(`草稿已导入，${unresolvedResourceCount} 个资源待修复。请在编辑页检查。`)
-    } else {
-      feedback.success('已导入为草稿，请检查标题与文章标识后保存、发布。')
-    }
+    notifyImportSuccess(unresolvedResourceCount)
     await navigateTo(`${ADMIN_PATHS.blogs}/${importedBlogPost.id}`)
   } catch (error) {
     if (currentImportRevision === importRevision) {
-      feedback.error(error)
+      handleImportError(error)
     }
   } finally {
     if (currentImportRevision === importRevision) {
@@ -284,6 +307,12 @@ onBeforeUnmount(() => {
     </div>
     <template #footer>
       <div class="grid min-w-0 gap-3">
+        <UAlert
+          v-if="importWarning"
+          color="warning"
+          variant="subtle"
+          :description="importWarning"
+        />
         <p role="status" class="min-h-10 break-all text-xs leading-5 text-muted">
           {{
             selectionIssue ||
