@@ -175,6 +175,15 @@ const {
   registerDrawerHost,
 } = useSiteAssistant()
 const submitLocked = computed(() => generating.value || restoring.value || clearing.value)
+const stoppingRequestId = ref<string>()
+const canAbortReply = computed(() => canStop.value || canCancelWait.value)
+const isStoppingCurrent = computed(
+  () =>
+    Boolean(stoppingRequestId.value) &&
+    stoppingRequestId.value === (latest.value?.requestId ?? '__active__'),
+)
+const abortActionLabel = computed(() => (canStop.value ? '停止生成' : '取消等待'))
+const moreMenuOpen = ref(false)
 const currentConversationTitle = computed(() =>
   resolveCurrentConversationTitle(histories.value, conversationId.value, turns.value),
 )
@@ -202,6 +211,7 @@ watch(accountKey, () => {
   selectedSource.value = undefined
   clearTarget.value = undefined
   actionError.value = ''
+  moreMenuOpen.value = false
   historyMenu.value?.close()
   hideTools()
 })
@@ -267,22 +277,21 @@ const canShowSelectionTools = computed(
 
 const moreMenuItems = computed<DropdownMenuItem[]>(() => {
   const items: DropdownMenuItem[] = []
-  if (!isMobileViewport.value && preferredDrawerWidth.value !== ASSISTANT_PANEL_DEFAULT_WIDTH) {
+  if (!isMobileViewport.value) {
     items.push({
       label: `恢复默认宽度 (${ASSISTANT_PANEL_DEFAULT_WIDTH}px)`,
       icon: 'i-lucide-panel-right',
+      disabled: preferredDrawerWidth.value === ASSISTANT_PANEL_DEFAULT_WIDTH,
       onSelect: resetWidth,
     })
   }
-  if (conversationId.value && turns.value.length) {
-    items.push({
-      label: clearing.value ? '正在清空…' : '清空当前对话内容',
-      icon: 'i-lucide-trash-2',
-      color: 'error',
-      disabled: !canClearContent.value,
-      onSelect: requestClearContent,
-    })
-  }
+  items.push({
+    label: clearing.value ? '正在清空…' : '清空当前对话内容',
+    icon: 'i-lucide-trash-2',
+    color: 'error',
+    disabled: !canClearContent.value,
+    onSelect: requestClearContent,
+  })
   return items
 })
 
@@ -298,7 +307,12 @@ function isFocusableElementVisible(element: HTMLElement): boolean {
 }
 
 function isRestorableFocusTarget(element: HTMLElement | null): element is HTMLElement {
-  if (!element || element.isConnected === false) {
+  if (
+    !element ||
+    element === document.body ||
+    element === document.documentElement ||
+    element.isConnected === false
+  ) {
     return false
   }
   if ('disabled' in element && Boolean((element as HTMLButtonElement).disabled)) {
@@ -378,20 +392,51 @@ function syncLayoutOffset() {
   }
 }
 
+// 移动端抽屉内统一串联主面板与旧版浏览器 Teleport 出去的历史菜单，确保 Tab/Shift+Tab 能从菜单回到抽屉输入框。
+function collectMobileFocusOrder(container: HTMLElement) {
+  const panelFocusables = collectPanelFocusables(container)
+  const active = document.activeElement
+  const externalPopover =
+    active instanceof Element ? active.closest<HTMLElement>('.assistant-history-popover') : null
+  if (externalPopover && !container.contains(externalPopover)) {
+    return {
+      focusables: [...panelFocusables, ...collectPanelFocusables(externalPopover)],
+      externalStartIndex: panelFocusables.length,
+    }
+  }
+  return { focusables: panelFocusables, externalStartIndex: -1 }
+}
+
+function shouldWrapMobileFocus(
+  currentIndex: number,
+  total: number,
+  externalStartIndex: number,
+  shiftKey: boolean,
+): boolean {
+  if (shiftKey) {
+    return currentIndex === 0 || currentIndex === externalStartIndex
+  }
+  return currentIndex === total - 1
+}
+
 // 移动端抽屉为模态对话框，在 document 级拦截 Tab / Shift+Tab（即使焦点掉在 body 上也能拉回抽屉内循环）。
 function cycleMobileFocus(container: HTMLElement, shiftKey: boolean, event: KeyboardEvent) {
-  const focusables = collectPanelFocusables(container)
+  const { focusables, externalStartIndex } = collectMobileFocusOrder(container)
   if (!focusables.length) {
     event.preventDefault()
     return
   }
   const active = document.activeElement
-  const inside = active instanceof Node && container.contains(active)
-  const boundary = shiftKey ? focusables[0]! : focusables.at(-1)!
-  const target = shiftKey ? focusables.at(-1)! : focusables[0]!
-  if (!inside || active === boundary) {
+  const currentIndex = active instanceof HTMLElement ? focusables.indexOf(active) : -1
+  if (currentIndex === -1) {
     event.preventDefault()
-    target.focus()
+    ;(shiftKey ? focusables.at(-1)! : focusables[0]!).focus()
+    return
+  }
+  const nextIndex = (currentIndex + (shiftKey ? -1 : 1) + focusables.length) % focusables.length
+  if (shouldWrapMobileFocus(currentIndex, focusables.length, externalStartIndex, shiftKey)) {
+    event.preventDefault()
+    focusables[nextIndex]!.focus()
   }
 }
 
@@ -412,7 +457,8 @@ watch([drawerOpen, drawerWidth, isMobileViewport], syncLayoutOffset)
 function open() {
   dismissInvitation()
   if (!drawerOpen.value) {
-    opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const active = document.activeElement
+    opener = active instanceof HTMLElement && isRestorableFocusTarget(active) ? active : null
     drawerOpen.value = true
     // 初始化恢复期间已有在途历史请求，不重复触发；恢复完成后若仍无列表才补拉历史菜单。
     if (loggedIn.value && !histories.value.length && !restoring.value) {
@@ -430,8 +476,11 @@ function close() {
     return
   }
   const shouldRestoreFocus = isMobileViewport.value || isFocusInsidePanel()
+  const restoreTarget = opener
+  opener = null
   drawerOpen.value = false
   clearTarget.value = undefined
+  moreMenuOpen.value = false
   historyMenu.value?.close()
   syncLayoutOffset()
   if (isMobileViewport.value) {
@@ -440,9 +489,9 @@ function close() {
   if (!shouldRestoreFocus) {
     return
   }
-  // 原触发按钮在生成期间可能被禁用或卸载（如首页推荐问题按钮），此时回退聚焦重新可见的浮动入口按钮。
-  if (isRestorableFocusTarget(opener)) {
-    opener.focus({ preventScroll: true })
+  // 原触发按钮在生成期间可能被禁用、卸载或本来是 body（如划词入口），此时回退聚焦重新可见的浮动入口按钮。
+  if (isRestorableFocusTarget(restoreTarget)) {
+    restoreTarget.focus({ preventScroll: true })
     return
   }
   void nextTick(() => {
@@ -537,6 +586,22 @@ watch(
     }
   },
 )
+// 防止停止请求提交瞬间重复触发；按当前轮次 requestId 绑定锁定，避免影响停止后立即发出的下一问。
+async function handleStop() {
+  if (!canAbortReply.value || isStoppingCurrent.value) {
+    return
+  }
+  const targetRequestId = latest.value?.requestId ?? '__active__'
+  stoppingRequestId.value = targetRequestId
+  try {
+    await stop()
+  } finally {
+    if (stoppingRequestId.value === targetRequestId) {
+      stoppingRequestId.value = undefined
+    }
+  }
+}
+
 function startConversation() {
   void manage(newConversation)
   quote.value = undefined
@@ -710,13 +775,6 @@ function onSelectionChange() {
   }
   inspectSelection()
 }
-function resolveMobileFocusContainer(defaultPanel: HTMLElement): HTMLElement {
-  const active = document.activeElement
-  if (active instanceof Element) {
-    return active.closest<HTMLElement>('.assistant-history-popover') ?? defaultPanel
-  }
-  return defaultPanel
-}
 function handleEscapeKey() {
   if (tools.value) {
     hideTools()
@@ -727,11 +785,11 @@ function handleEscapeKey() {
 function onKeyDown(event: KeyboardEvent) {
   if (event.key === 'Tab') {
     if (drawerOpen.value && isMobileViewport.value && panel.value) {
-      cycleMobileFocus(resolveMobileFocusContainer(panel.value), event.shiftKey, event)
+      cycleMobileFocus(panel.value, event.shiftKey, event)
     }
     return
   }
-  if (event.key === 'Escape') {
+  if (event.key === 'Escape' && !event.defaultPrevented) {
     handleEscapeKey()
   }
 }
@@ -909,11 +967,11 @@ onBeforeUnmount(() => {
               <UIcon name="i-lucide-plus" class="size-4" />
             </button>
             <UDropdownMenu
-              v-if="moreMenuItems.length"
+              v-model:open="moreMenuOpen"
               :modal="false"
               :items="moreMenuItems"
               :content="{ align: 'end', sideOffset: 6 }"
-              :ui="{ content: 'w-48 rounded-xl p-1' }"
+              :ui="{ content: 'z-[80] w-48 rounded-xl p-1' }"
             >
               <button
                 type="button"
@@ -1081,14 +1139,6 @@ onBeforeUnmount(() => {
           <p v-if="actionError || error" role="alert" class="assistant-status">
             {{ actionError || error }}
           </p>
-          <div v-if="canStop || canCancelWait" class="assistant-actions">
-            <button v-if="canStop" class="stop-button" type="button" @click="stop">
-              ■ 停止生成
-            </button>
-            <button v-else-if="canCancelWait" class="stop-button" type="button" @click="stop">
-              取消等待
-            </button>
-          </div>
           <form class="assistant-form" @submit.prevent="submit(draft, 'draft')">
             <input
               ref="input"
@@ -1097,7 +1147,28 @@ onBeforeUnmount(() => {
               :placeholder="quote ? '关于所选内容，你想了解什么？' : '继续提问，或在左侧划词追问…'"
               :maxlength="ASSISTANT_QUESTION_LIMIT"
               required
-            /><button aria-label="发送对话问题" :disabled="submitLocked || !draft.trim()">↑</button>
+            />
+            <button
+              v-if="canAbortReply"
+              type="button"
+              class="assistant-form-action is-stop"
+              :aria-label="abortActionLabel"
+              :title="abortActionLabel"
+              :disabled="isStoppingCurrent"
+              @click="handleStop"
+            >
+              <span class="assistant-stop-icon" aria-hidden="true" />
+            </button>
+            <button
+              v-else
+              type="submit"
+              class="assistant-form-action"
+              aria-label="发送对话问题"
+              title="发送对话问题"
+              :disabled="submitLocked || !draft.trim()"
+            >
+              ↑
+            </button>
           </form>
           <p>{{ loggedIn ? '已登录 · 会话可在顶部历史菜单切换' : '匿名模式保留当前会话' }}</p>
         </div>
@@ -1442,22 +1513,6 @@ onBeforeUnmount(() => {
   text-align: center;
   margin: 7px 0 0;
 }
-.assistant-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  margin-bottom: 8px;
-}
-.stop-button {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--site-accent);
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--site-accent) 32%, var(--site-line));
-  background: var(--site-bg-muted);
-}
 .assistant-quote {
   display: flex;
   align-items: flex-start;
@@ -1547,6 +1602,23 @@ onBeforeUnmount(() => {
 }
 .assistant-form button:hover:not(:disabled) {
   background: var(--site-primary-hover);
+}
+.assistant-form-action:focus-visible {
+  outline: 2px solid var(--site-accent);
+  outline-offset: 2px;
+}
+.assistant-form-action.is-stop {
+  background: var(--site-text);
+  color: var(--site-bg);
+}
+.assistant-form-action.is-stop:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--site-text) 85%, var(--site-bg));
+}
+.assistant-stop-icon {
+  width: 10px;
+  height: 10px;
+  border-radius: 2.5px;
+  background: currentColor;
 }
 .assistant-form button:disabled {
   opacity: 0.4;

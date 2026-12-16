@@ -970,6 +970,48 @@ describe('站点聊天会话恢复', () => {
     ])
   })
 
+  it('首问创建新会话后，创建前仍在途的历史响应迟到返回会被序号丢弃而非覆盖列表', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValueOnce({ items: [], nextCursor: null })
+
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.conversationId.value).toBeUndefined()
+
+    const staleList = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    api.list.mockReturnValueOnce(staleList.promise)
+    api.create.mockResolvedValueOnce({ conversationId: 'conv-first' })
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: body.requestId,
+          executionId: 'exec-first',
+          status: 'completed',
+          text: '首问回答完成',
+        },
+      })
+    })
+
+    // 1. 先触发历史列表拉取（请求在途），再发送首问自动创建会话 conv-first。
+    const staleLoad = chat.loadHistory()
+    const outcome = await chat.send('第一条问题')
+    expect(outcome).toEqual({ status: 'completed' })
+    expect(chat.conversationId.value).toBe('conv-first')
+
+    // 2. 下一次主动刷新前，首建之前发出的旧历史快照迟到返回，应被 historySequence 拦截丢弃。
+    staleList.resolve({
+      items: [
+        { conversationId: 'conv-stale', title: '过期快照', updatedAt: '2026-12-16T08:00:00Z' },
+      ],
+      nextCursor: 'cursor-stale',
+    })
+    await staleLoad
+
+    expect(chat.histories.value).toEqual([])
+    expect(chat.nextCursor.value).toBeNull()
+  })
+
   it('恢复中的点击不会提交新问答', async () => {
     values.set(ANONYMOUS_CONVERSATION_KEY, '12')
     let finish!: (value: { turns: [] }) => void

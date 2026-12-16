@@ -465,6 +465,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         }
         conversationId.value = created.conversationId
         runState.conversation = created.conversationId
+        // 作废首建会话前仍在途的历史列表请求，防止旧响应在下次刷新前通过序号校验并回写缺少新会话的快照。
+        historySequence++
         pendingInitialHistory = undefined
         remember()
       }

@@ -214,6 +214,22 @@ function resolveNextMenuIndex(key: string, current: number, length: number): num
   return (current + step + length) % length
 }
 
+// 旧浏览器不支持原生 popover 轻关闭，在菜单内任意控件按 Escape 时就地关闭并阻断冒泡，避免连带关闭外层移动抽屉。
+function closeFallbackOnEscape(event: KeyboardEvent): boolean {
+  if (event.key !== 'Escape' || supportsNativePopover() || !menuOpen.value) {
+    return false
+  }
+  event.preventDefault()
+  event.stopPropagation()
+  close()
+  triggerEl.value?.focus({ preventScroll: true })
+  return true
+}
+
+function onPopoverKeyDown(event: KeyboardEvent) {
+  closeFallbackOnEscape(event)
+}
+
 function onSearchKeyDown(event: KeyboardEvent) {
   if (event.key === 'ArrowDown') {
     const first = listEl.value?.querySelector<HTMLButtonElement>('.history-item-btn:not(:disabled)')
@@ -221,11 +237,9 @@ function onSearchKeyDown(event: KeyboardEvent) {
       event.preventDefault()
       first.focus({ preventScroll: true })
     }
-  } else if (event.key === 'Escape' && !supportsNativePopover() && menuOpen.value) {
-    event.preventDefault()
-    close()
-    triggerEl.value?.focus({ preventScroll: true })
+    return
   }
+  closeFallbackOnEscape(event)
 }
 
 function onOutsidePointerDown(event: PointerEvent) {
@@ -306,8 +320,10 @@ defineExpose({ close })
         popover="auto"
         class="history-popover assistant-history-popover"
         :class="{ 'is-fallback-open': menuOpen && !hasNativePopover }"
+        :aria-hidden="!menuOpen || undefined"
         data-assistant-selection-ignore
         @toggle="handleToggle"
+        @keydown="onPopoverKeyDown"
       >
         <div class="history-menu-search">
           <UIcon name="i-lucide-search" class="size-3.5 shrink-0 text-muted" aria-hidden="true" />
