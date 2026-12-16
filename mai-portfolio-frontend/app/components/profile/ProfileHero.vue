@@ -49,10 +49,10 @@ const profileIntro = computed(() => resolveProfileIntro(props.profile))
 <style scoped>
 .home-hero {
   display: grid;
-  grid-template-columns: minmax(0, 1.36fr) minmax(200px, 270px);
-  gap: clamp(24px, 4%, 56px);
+  grid-template-columns: 1.36fr 1fr;
+  gap: 4%;
   align-items: center;
-  padding: clamp(28px, 3.4vw, 48px) 0 clamp(24px, 3vw, 40px);
+  padding: clamp(38px, 4.2vw, 62px) 0 clamp(22px, 2.6vw, 34px);
 }
 .home-eyebrow {
   font-family: var(--font-mono);

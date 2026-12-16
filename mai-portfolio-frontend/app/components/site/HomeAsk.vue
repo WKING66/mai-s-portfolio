@@ -108,8 +108,8 @@ function askSuggestion(question: string) {
   grid-template-columns: 0.9fr 1.25fr;
   align-items: center;
   gap: 4%;
-  min-height: 136px;
-  padding: 22px 0;
+  min-height: 152px;
+  padding: 30px 0;
   border-block: 1px solid var(--site-line);
   border-inline: 0;
   border-radius: 0;
@@ -238,8 +238,8 @@ function askSuggestion(question: string) {
   .home-ask {
     grid-template-columns: 1fr;
     gap: 18px;
-    min-height: 210px;
-    padding: 20px 0;
+    min-height: 224px;
+    padding: 22px 0;
   }
   .home-ask h2 {
     font-size: 19px;
@@ -254,9 +254,9 @@ function askSuggestion(question: string) {
 @container site (max-width: 760px) {
   .home-ask {
     grid-template-columns: 1fr;
-    gap: 16px;
-    min-height: 196px;
-    padding: 20px 0;
+    gap: 18px;
+    min-height: 224px;
+    padding: 22px 0;
   }
   .home-ask h2 {
     font-size: 19px;

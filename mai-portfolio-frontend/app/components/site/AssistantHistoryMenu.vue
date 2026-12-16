@@ -4,6 +4,7 @@ import type { ConversationSummary } from '../../api/agentChat'
 import {
   ASSISTANT_HISTORY_INITIAL_VISIBLE,
   buildHistoryMenuGroups,
+  computeFallbackPopoverPosition,
   formatHistoryTimeLabel,
   resolveConversationLabel,
 } from '../../utils/site/assistantHistory'
@@ -91,22 +92,33 @@ function supportsAnchorPositioning(): boolean {
   )
 }
 
-// 不支持 CSS Anchor Positioning 时按触发按钮位置钳制到视口内，防止贴边溢出。
+function resolveContainingBlockOffset(popover: HTMLElement) {
+  const offsetParent = popover.offsetParent
+  if (
+    offsetParent instanceof HTMLElement &&
+    offsetParent !== document.body &&
+    offsetParent !== document.documentElement
+  ) {
+    return offsetParent.getBoundingClientRect()
+  }
+  return null
+}
+
+// 不支持 CSS Anchor Positioning 时按触发按钮位置钳制到视口内，并扣除潜在非视口包含块偏移，防止飞出屏幕。
 function positionFallbackPopover() {
   if (supportsAnchorPositioning() || !popoverEl.value || !triggerEl.value) {
     return
   }
   const rect = triggerEl.value.getBoundingClientRect()
   const popover = popoverEl.value
-  const pw = popover.offsetWidth || 340
-  const ph = popover.offsetHeight || 280
-  const left = Math.max(10, Math.min(window.innerWidth - pw - 10, rect.left))
-  let top = rect.bottom + 6
-  if (top + ph > window.innerHeight - 10) {
-    top = Math.max(10, rect.top - ph - 6)
-  }
-  popover.style.left = `${left}px`
-  popover.style.top = `${top}px`
+  const pos = computeFallbackPopoverPosition(
+    rect,
+    { width: popover.offsetWidth || 340, height: popover.offsetHeight || 280 },
+    { width: window.innerWidth, height: window.innerHeight },
+    resolveContainingBlockOffset(popover),
+  )
+  popover.style.left = `${pos.left}px`
+  popover.style.top = `${pos.top}px`
 }
 
 function handleToggle(event: Event) {

@@ -10,8 +10,10 @@ import {
   ASSISTANT_PANEL_DEFAULT_WIDTH,
   ASSISTANT_PANEL_MAX_WIDTH,
   ASSISTANT_PANEL_MIN_WIDTH,
+  ASSISTANT_PANEL_WIDTH_STORAGE_KEY,
   buildHistoryMenuGroups,
   clampAssistantPanelWidth,
+  computeFallbackPopoverPosition,
   formatHistoryTimeLabel,
   resolveCurrentConversationTitle,
   resolveHistoryGroupLabel,
@@ -107,10 +109,38 @@ describe('AI 侧边栏宽度约束、历史分组与标题解析', () => {
     )
     expect(resolveCurrentConversationTitle([], undefined, [])).toBe('新对话')
   })
+
+  it('回退菜单坐标在存在非视口包含块时扣除包含块偏移，防止菜单定位到屏幕外', () => {
+    // 桌面右侧 420px 侧栏位于 x=1020；若存在 transform 包含块，需扣除 1020 避免二次叠加飞出 1440px 视口。
+    expect(
+      computeFallbackPopoverPosition(
+        { left: 1034, top: 10, bottom: 44 },
+        { width: 340, height: 280 },
+        { width: 1440, height: 900 },
+        { left: 1020, top: 0 },
+      ),
+    ).toEqual({ left: 14, top: 50 })
+
+    // 无非视口包含块且贴近底边时自动向上翻转并钳制到视口边界内。
+    expect(
+      computeFallbackPopoverPosition(
+        { left: 1200, top: 820, bottom: 854 },
+        { width: 340, height: 280 },
+        { width: 1440, height: 900 },
+        null,
+      ),
+    ).toEqual({ left: 1090, top: 534 })
+  })
 })
 
 describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归', () => {
-  function mountPushSidebar(viewportWidth: number) {
+  function mountPushSidebar(
+    initialViewportWidth: number,
+    options: {
+      storage?: Map<string, string>
+      restoringInitial?: boolean
+    } = {},
+  ) {
     const source = readFileSync(
       new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url),
       'utf8',
@@ -119,14 +149,76 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
     const scriptBody = rawScript.replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '').trim()
     const compiled = transpileModule(scriptBody, {}).outputText
 
+    const storage = options.storage ?? new Map<string, string>()
     const cssProps = new Map<string, string>()
     const rootDataset: Record<string, string> = {}
     const bodyStyle = { overflow: '' }
-    const FakeElement = function FakeElement() {}
+    const nuxtRoot = { inert: false }
+    const loadHistoryMock = vi.fn().mockResolvedValue(undefined)
+    const restoring = ref(Boolean(options.restoringInitial))
+
+    class FakeDomNode {
+      focus = vi.fn()
+      scrollTo = vi.fn()
+      close = vi.fn()
+      hiddenAttr = false
+      ariaHidden: string | null = null
+      children: FakeDomNode[] = []
+
+      hasAttribute(name: string) {
+        return name === 'hidden' && this.hiddenAttr
+      }
+      getAttribute(name: string) {
+        return name === 'aria-hidden' ? this.ariaHidden : null
+      }
+      closest() {
+        return null
+      }
+      contains(target: unknown): boolean {
+        return target === this || this.children.includes(target as FakeDomNode)
+      }
+      querySelectorAll() {
+        return this.children
+      }
+    }
+
+    const firstControl = new FakeDomNode()
+    const hiddenControl = new FakeDomNode()
+    hiddenControl.hiddenAttr = true
+    const lastControl = new FakeDomNode()
+    const panelEl = new FakeDomNode()
+    panelEl.children = [firstControl, hiddenControl, lastControl]
+    const openerEl = new FakeDomNode()
+
+    const winState = { innerWidth: initialViewportWidth, innerHeight: 800 }
+    const docStub = {
+      activeElement: openerEl as unknown,
+      body: { style: bodyStyle },
+      getElementById: (id: string) => (id === '__nuxt' ? nuxtRoot : null),
+      documentElement: {
+        get clientWidth() {
+          return winState.innerWidth
+        },
+        clientHeight: 800,
+        dataset: rootDataset,
+        style: {
+          setProperty: (key: string, val: string) => cssProps.set(key, val),
+          removeProperty: (key: string) => cssProps.delete(key),
+        },
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    })
 
     const vm = runInNewContext(
       compiled +
-        ';({ open, close, onSourceNavigate, drawerOpen, drawerWidth, isMobileViewport, canShowSelectionTools, tools, currentViewportSize, resetWidth, setWidth });',
+        ';({ open, close, onSourceNavigate, onPanelKeyDown, onResize, drawerOpen, drawerWidth, preferredDrawerWidth, isMobileViewport, canShowSelectionTools, tools, currentViewportSize, resetWidth, setWidth });',
       {
         computed,
         ref,
@@ -137,37 +229,29 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
         useNuxtApp: () => ({ payload: {}, static: {} }),
         useFeedback: () => ({ error: vi.fn(), info: vi.fn(), success: vi.fn() }),
-        useTemplateRef: () => ({ value: { focus: vi.fn(), scrollTo: vi.fn(), close: vi.fn() } }),
+        useTemplateRef: (name: string) => ({
+          value: name === 'panel' ? panelEl : { focus: vi.fn(), scrollTo: vi.fn(), close: vi.fn() },
+        }),
         onMounted: (cb: () => void) => cb(),
         onBeforeUnmount: vi.fn(),
         requestAnimationFrame: vi.fn(),
         cancelAnimationFrame: vi.fn(),
         matchMedia: () => ({ matches: false }),
         window: {
-          innerWidth: viewportWidth,
-          innerHeight: 800,
+          get innerWidth() {
+            return winState.innerWidth
+          },
+          get innerHeight() {
+            return winState.innerHeight
+          },
           getSelection: () => null,
           addEventListener: vi.fn(),
           removeEventListener: vi.fn(),
         },
-        document: {
-          activeElement: null,
-          body: { style: bodyStyle },
-          documentElement: {
-            clientWidth: viewportWidth,
-            clientHeight: 800,
-            dataset: rootDataset,
-            style: {
-              setProperty: (key: string, val: string) => cssProps.set(key, val),
-              removeProperty: (key: string) => cssProps.delete(key),
-            },
-          },
-          addEventListener: vi.fn(),
-          removeEventListener: vi.fn(),
-        },
-        HTMLElement: FakeElement,
-        Element: FakeElement,
-        Node: FakeElement,
+        document: docStub,
+        HTMLElement: FakeDomNode,
+        Element: FakeDomNode,
+        Node: FakeDomNode,
         useAssistantCitations: () => ({ titles: ref({}), ensureTitles: vi.fn() }),
         useSiteAssistant: () => ({
           enabled: ref(true),
@@ -177,7 +261,7 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
           generating: ref(false),
           progress: ref(undefined),
           finishedProgress: new WeakMap(),
-          restoring: ref(false),
+          restoring,
           latest: ref(undefined),
           error: ref(''),
           canStop: ref(false),
@@ -195,7 +279,7 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
           clearContent: vi.fn(),
           newConversation: vi.fn(),
           open: vi.fn(),
-          loadHistory: vi.fn().mockResolvedValue(undefined),
+          loadHistory: loadHistoryMock,
           registerDrawerHost: () => () => undefined,
         }),
         isOfflineFallbackCode: () => false,
@@ -217,59 +301,159 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
       },
     )
 
-    return { vm, cssProps, bodyStyle, source }
+    return {
+      vm,
+      cssProps,
+      bodyStyle,
+      nuxtRoot,
+      winState,
+      docStub,
+      storage,
+      source,
+      firstControl,
+      lastControl,
+      openerEl,
+      loadHistoryMock,
+    }
   }
 
-  it('桌面端推挤模式展开时设置右侧推挤偏移、不锁 body 滚动、点击来源不关闭侧边栏且放开左侧划词', () => {
-    const { vm, cssProps, bodyStyle, source } = mountPushSidebar(1440)
-    expect(vm.isMobileViewport.value).toBe(false)
+  it('桌面端推挤模式展开时设置右侧推挤偏移、不锁 body 或 inert、点击来源不关闭侧边栏且放开左侧划词', () => {
+    const { vm, cssProps, bodyStyle, nuxtRoot, source } = mountPushSidebar(1440)
+    try {
+      expect(vm.isMobileViewport.value).toBe(false)
 
-    vm.open()
-    expect(vm.drawerOpen.value).toBe(true)
-    expect(cssProps.get('--site-assistant-offset')).toBe(`${ASSISTANT_PANEL_DEFAULT_WIDTH}px`)
-    expect(bodyStyle.overflow).toBe('')
+      vm.open()
+      expect(vm.drawerOpen.value).toBe(true)
+      expect(cssProps.get('--site-assistant-offset')).toBe(`${ASSISTANT_PANEL_DEFAULT_WIDTH}px`)
+      expect(bodyStyle.overflow).toBe('')
+      expect(nuxtRoot.inert).toBe(false)
 
-    // 方案 A：桌面并排模式下点击来源链接，右侧侧边栏保持打开不关闭。
-    vm.onSourceNavigate()
-    expect(vm.drawerOpen.value).toBe(true)
+      // 方案 A：桌面并排模式下点击来源链接，右侧侧边栏保持打开不关闭。
+      vm.onSourceNavigate()
+      expect(vm.drawerOpen.value).toBe(true)
 
-    // 并排展开时左侧划词工具栏放行，且可见宽度自动扣除侧边栏宽度防止越界遮挡。
-    vm.tools.value = { x: 120, y: 240, maxWidth: 900, placement: 'bottom' }
-    expect(vm.canShowSelectionTools.value).toBe(true)
-    expect(vm.currentViewportSize().width).toBe(1440 - ASSISTANT_PANEL_DEFAULT_WIDTH)
+      // 并排展开时左侧划词工具栏放行，且可见宽度自动扣除侧边栏宽度防止越界遮挡。
+      vm.tools.value = { x: 120, y: 240, maxWidth: 900, placement: 'bottom' }
+      expect(vm.canShowSelectionTools.value).toBe(true)
+      expect(vm.currentViewportSize().width).toBe(1440 - ASSISTANT_PANEL_DEFAULT_WIDTH)
 
-    // 调宽与恢复默认宽度实时同步偏移变量。
-    vm.setWidth(520)
-    expect(vm.drawerWidth.value).toBe(520)
-    vm.resetWidth()
-    expect(vm.drawerWidth.value).toBe(ASSISTANT_PANEL_DEFAULT_WIDTH)
+      vm.close()
+      expect(vm.drawerOpen.value).toBe(false)
+      expect(cssProps.has('--site-assistant-offset')).toBe(false)
 
-    vm.close()
-    expect(vm.drawerOpen.value).toBe(false)
-    expect(cssProps.has('--site-assistant-offset')).toBe(false)
-
-    // 确认未引入未批准的「引用当前页」功能。
-    expect(source).not.toContain('引用当前页')
+      // 确认未引入未批准的「引用当前页」功能，且面板展开态使用 transform: none 避免污染 fixed 包含块。
+      expect(source).not.toContain('引用当前页')
+      expect(source).toMatch(/\.assistant-panel\s*\{[^}]*transform:\s*none;/)
+      expect(source).toMatch(/\.assistant-panel\.is-mobile\s*\{[^}]*transform:\s*none;/)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
-  it('移动端抽屉模式不设置横向推挤、锁定并恢复背景滚动，点击来源时自动收起抽屉', () => {
-    const { vm, cssProps, bodyStyle } = mountPushSidebar(390)
-    expect(vm.isMobileViewport.value).toBe(true)
+  it('临时缩窄窗口后放宽自动恢复用户拖拽偏好宽度，且刷新后从本地存储还原', () => {
+    const sharedStorage = new Map<string, string>()
+    const first = mountPushSidebar(1440, { storage: sharedStorage })
+    try {
+      first.vm.open()
+      first.vm.setWidth(640)
+      expect(first.vm.preferredDrawerWidth.value).toBe(640)
+      expect(first.vm.drawerWidth.value).toBe(640)
+      expect(sharedStorage.get(ASSISTANT_PANEL_WIDTH_STORAGE_KEY)).toBe('640')
 
-    vm.open()
-    expect(vm.drawerOpen.value).toBe(true)
-    expect(cssProps.has('--site-assistant-offset')).toBe(false)
-    expect(bodyStyle.overflow).toBe('hidden')
+      // 临时缩窄至 900px：生效宽度自动收敛为 480px，但不覆写用户偏好 640px。
+      first.winState.innerWidth = 900
+      first.vm.onResize()
+      expect(first.vm.drawerWidth.value).toBe(480)
+      expect(first.vm.preferredDrawerWidth.value).toBe(640)
 
-    vm.tools.value = { x: 40, y: 120, maxWidth: 360, placement: 'bottom' }
-    expect(vm.canShowSelectionTools.value).toBe(false)
+      // 窗口放宽回 1440px：自动还原为用户设定的 640px。
+      first.winState.innerWidth = 1440
+      first.vm.onResize()
+      expect(first.vm.drawerWidth.value).toBe(640)
 
-    vm.onSourceNavigate()
-    expect(vm.drawerOpen.value).toBe(false)
-    expect(bodyStyle.overflow).toBe('')
+      // 模拟刷新页面重新挂载：直接恢复 640px 偏好宽度，而非回退 420px。
+      const reloaded = mountPushSidebar(1440, { storage: sharedStorage })
+      expect(reloaded.vm.preferredDrawerWidth.value).toBe(640)
+      expect(reloaded.vm.drawerWidth.value).toBe(640)
+
+      reloaded.vm.resetWidth()
+      expect(reloaded.vm.drawerWidth.value).toBe(ASSISTANT_PANEL_DEFAULT_WIDTH)
+      expect(sharedStorage.get(ASSISTANT_PANEL_WIDTH_STORAGE_KEY)).toBe(
+        String(ASSISTANT_PANEL_DEFAULT_WIDTH),
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
-  it('首页头像旁白与站点 favicon 配置符合验收约束', () => {
+  it('初始化恢复期间打开侧栏不并发重复触发首屏历史请求', () => {
+    const { vm, loadHistoryMock } = mountPushSidebar(1440, { restoringInitial: true })
+    try {
+      vm.open()
+      expect(loadHistoryMock).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('移动端抽屉模式置背景主树为 inert、在抽屉内循环 Tab 焦点并在关闭时先解除 inert 再还原焦点', () => {
+    const {
+      vm,
+      cssProps,
+      bodyStyle,
+      nuxtRoot,
+      docStub,
+      firstControl,
+      lastControl,
+      openerEl,
+      source,
+    } = mountPushSidebar(390)
+    try {
+      expect(vm.isMobileViewport.value).toBe(true)
+      expect(source).toContain(':role="isMobileViewport ? \'dialog\' : undefined"')
+      expect(source).toContain(
+        ':aria-modal="isMobileViewport && drawerOpen ? \'true\' : undefined"',
+      )
+
+      vm.open()
+      expect(vm.drawerOpen.value).toBe(true)
+      expect(cssProps.has('--site-assistant-offset')).toBe(false)
+      expect(bodyStyle.overflow).toBe('hidden')
+      expect(nuxtRoot.inert).toBe(true)
+
+      // 焦点到达末尾按钮继续按 Tab：阻止穿透背景并回绕至首个可见控件（跳过 hidden 控件）。
+      docStub.activeElement = lastControl
+      const forwardTab = { key: 'Tab', shiftKey: false, preventDefault: vi.fn() }
+      vm.onPanelKeyDown(forwardTab)
+      expect(forwardTab.preventDefault).toHaveBeenCalledOnce()
+      expect(firstControl.focus).toHaveBeenCalledOnce()
+
+      // 焦点在首个控件按 Shift+Tab：回绕至末尾控件。
+      docStub.activeElement = firstControl
+      const backwardTab = { key: 'Tab', shiftKey: true, preventDefault: vi.fn() }
+      vm.onPanelKeyDown(backwardTab)
+      expect(backwardTab.preventDefault).toHaveBeenCalledOnce()
+      expect(lastControl.focus).toHaveBeenCalledOnce()
+
+      vm.tools.value = { x: 40, y: 120, maxWidth: 360, placement: 'bottom' }
+      expect(vm.canShowSelectionTools.value).toBe(false)
+
+      // 关闭前记录 inert 状态，确认先解除背景 inert 再向原触发按钮还原焦点。
+      let inertWhenFocused: boolean | undefined
+      openerEl.focus.mockImplementation(() => {
+        inertWhenFocused = nuxtRoot.inert
+      })
+      vm.onSourceNavigate()
+      expect(vm.drawerOpen.value).toBe(false)
+      expect(bodyStyle.overflow).toBe('')
+      expect(nuxtRoot.inert).toBe(false)
+      expect(inertWhenFocused).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('首页保持原列宽与 AI 向导区块尺寸，仅替换右侧头像旁白并接入标准 favicon', () => {
     const heroSource = readFileSync(
       new URL('../../../app/components/profile/ProfileHero.vue', import.meta.url),
       'utf8',
@@ -277,7 +461,15 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
     expect(heroSource).toContain("profile.avatarUrl || '/images/home/avatar.jpg'")
     expect(heroSource).toContain('写一点代码，记一些笔记。')
     expect(heroSource).toContain('屏幕之外，也会弹电吉他。')
+    expect(heroSource).toContain('grid-template-columns: 1.36fr 1fr;')
     expect(heroSource).not.toContain('<svg')
+
+    const homeAskSource = readFileSync(
+      new URL('../../../app/components/site/HomeAsk.vue', import.meta.url),
+      'utf8',
+    )
+    expect(homeAskSource).toContain('min-height: 152px;')
+    expect(homeAskSource).toContain('padding: 30px 0;')
 
     const nuxtConfig = readFileSync(new URL('../../../nuxt.config.ts', import.meta.url), 'utf8')
     expect(nuxtConfig).toContain("href: '/favicon.ico'")

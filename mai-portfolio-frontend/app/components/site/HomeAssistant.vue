@@ -20,7 +20,9 @@ import {
   ASSISTANT_PANEL_DEFAULT_WIDTH,
   ASSISTANT_PANEL_MIN_WIDTH,
   clampAssistantPanelWidth,
+  readStoredAssistantPanelWidth,
   resolveCurrentConversationTitle,
+  writeStoredAssistantPanelWidth,
 } from '../../utils/site/assistantHistory'
 import {
   ASSISTANT_QUESTION_LIMIT,
@@ -135,7 +137,8 @@ function collectCachedPublicBlogTitles(): Record<string, string> {
 }
 
 const drawerOpen = ref(false)
-const isMobileViewport = ref(false)
+const viewportWidth = ref(1280)
+const isMobileViewport = computed(() => viewportWidth.value < ASSISTANT_MOBILE_BREAKPOINT)
 const isResizing = ref(false)
 const { titles: citationTitles, ensureTitles: ensureCitationTitles } = useAssistantCitations({
   initialTitles: collectCachedPublicBlogTitles(),
@@ -240,14 +243,22 @@ const quote = ref<AssistantPreparedQuote>()
 const selectedText = ref('')
 const selectedSource = ref<AssistantQuoteSource>()
 const tools = ref<SelectionToolsPosition | null>(null)
-const drawerWidth = ref(ASSISTANT_PANEL_DEFAULT_WIDTH)
+// 用户偏好宽度与当前视口安全限宽分离：临时缩窄窗口不覆盖用户拖拽值，恢复宽屏后自动回到偏好宽度。
+const preferredDrawerWidth = ref(ASSISTANT_PANEL_DEFAULT_WIDTH)
+const drawerWidth = computed(() =>
+  clampAssistantPanelWidth(preferredDrawerWidth.value, viewportWidth.value),
+)
 const follow = ref(true)
 let previousOverflow = ''
-let bodyScrollLocked = false
+let previousNuxtInert = false
+let mobileBackgroundLocked = false
 let opener: HTMLElement | null = null
 let selectionFrame = 0
 let selectionSequence = 0
 let measuredToolsSize: { width: number; height: number } = { ...DEFAULT_SELECTION_TOOLS_SIZE }
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
 
 const canShowSelectionTools = computed(
   () => Boolean(tools.value) && (!drawerOpen.value || !isMobileViewport.value),
@@ -255,7 +266,7 @@ const canShowSelectionTools = computed(
 
 const moreMenuItems = computed<DropdownMenuItem[]>(() => {
   const items: DropdownMenuItem[] = []
-  if (!isMobileViewport.value && drawerWidth.value !== ASSISTANT_PANEL_DEFAULT_WIDTH) {
+  if (!isMobileViewport.value && preferredDrawerWidth.value !== ASSISTANT_PANEL_DEFAULT_WIDTH) {
     items.push({
       label: `恢复默认宽度 (${ASSISTANT_PANEL_DEFAULT_WIDTH}px)`,
       icon: 'i-lucide-panel-right',
@@ -274,36 +285,93 @@ const moreMenuItems = computed<DropdownMenuItem[]>(() => {
   return items
 })
 
-function lockMobileBodyScroll() {
-  if (bodyScrollLocked || !document.body?.style) {
-    return
-  }
-  previousOverflow = document.body.style.overflow
-  document.body.style.overflow = 'hidden'
-  bodyScrollLocked = true
+function resolveBackgroundRoot(): HTMLElement | null {
+  return typeof document.getElementById === 'function' ? document.getElementById('__nuxt') : null
 }
 
-function unlockMobileBodyScroll() {
-  if (!bodyScrollLocked || !document.body?.style) {
+// 移动端抽屉打开时同步锁滚动并置背景主树为 inert，阻断键盘 Tab 与读屏穿透至遮罩下方页面。
+function lockMobileBackground() {
+  if (mobileBackgroundLocked) {
     return
   }
-  document.body.style.overflow = previousOverflow
-  bodyScrollLocked = false
+  if (document.body?.style) {
+    previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+  }
+  const backgroundRoot = resolveBackgroundRoot()
+  if (backgroundRoot) {
+    previousNuxtInert = Boolean(backgroundRoot.inert)
+    backgroundRoot.inert = true
+  }
+  mobileBackgroundLocked = true
 }
 
-// 同步桌面端并排推挤偏移与移动端滚动锁：桌面端绝不锁主页面滚动，移动端抽屉开启时才锁背景滚动。
+function unlockMobileBackground() {
+  if (!mobileBackgroundLocked) {
+    return
+  }
+  if (document.body?.style) {
+    document.body.style.overflow = previousOverflow
+  }
+  const backgroundRoot = resolveBackgroundRoot()
+  if (backgroundRoot) {
+    backgroundRoot.inert = previousNuxtInert
+  }
+  mobileBackgroundLocked = false
+}
+
+// 同步桌面端并排推挤偏移与移动端背景约束：桌面端绝不锁主页面滚动或置 inert，移动端抽屉开启时才约束背景。
 function syncLayoutOffset() {
   const rootStyle = document.documentElement?.style
   if (drawerOpen.value && !isMobileViewport.value) {
     rootStyle?.setProperty('--site-assistant-offset', `${drawerWidth.value}px`)
-    unlockMobileBodyScroll()
+    unlockMobileBackground()
     return
   }
   rootStyle?.removeProperty('--site-assistant-offset')
   if (drawerOpen.value && isMobileViewport.value) {
-    lockMobileBodyScroll()
+    lockMobileBackground()
   } else {
-    unlockMobileBodyScroll()
+    unlockMobileBackground()
+  }
+}
+
+function isFocusableElementVisible(element: HTMLElement): boolean {
+  if (element.hasAttribute('hidden') || element.getAttribute('aria-hidden') === 'true') {
+    return false
+  }
+  return !element.closest('[hidden], [aria-hidden="true"]')
+}
+
+function collectPanelFocusables(container: HTMLElement): HTMLElement[] {
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+    isFocusableElementVisible,
+  )
+}
+
+// 移动端抽屉为模态对话框，拦截首尾元素的 Tab / Shift+Tab 以把键盘焦点循环约束在抽屉内部。
+function cycleMobileFocus(container: HTMLElement, shiftKey: boolean, event: KeyboardEvent) {
+  const focusables = collectPanelFocusables(container)
+  if (!focusables.length) {
+    event.preventDefault()
+    return
+  }
+  const active = document.activeElement
+  const inside = active instanceof Node && container.contains(active)
+  const boundary = shiftKey ? focusables[0]! : focusables.at(-1)!
+  const target = shiftKey ? focusables.at(-1)! : focusables[0]!
+  if (!inside || active === boundary) {
+    event.preventDefault()
+    target.focus()
+  }
+}
+
+function onPanelKeyDown(event: KeyboardEvent) {
+  if (!isMobileViewport.value || !drawerOpen.value || event.key !== 'Tab') {
+    return
+  }
+  if (panel.value) {
+    cycleMobileFocus(panel.value, event.shiftKey, event)
   }
 }
 
@@ -326,7 +394,8 @@ function open() {
   if (!drawerOpen.value) {
     opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
     drawerOpen.value = true
-    if (loggedIn.value && !histories.value.length) {
+    // 初始化恢复期间已有在途历史请求，不重复触发；恢复完成后若仍无列表才补拉历史菜单。
+    if (loggedIn.value && !histories.value.length && !restoring.value) {
       void manage(() => loadHistory())
     }
   }
@@ -464,10 +533,13 @@ function confirmClearContent() {
   })
 }
 function setWidth(value: number) {
-  drawerWidth.value = clampAssistantPanelWidth(value, window.innerWidth)
+  const clamped = clampAssistantPanelWidth(value, viewportWidth.value)
+  preferredDrawerWidth.value = clamped
+  writeStoredAssistantPanelWidth(clamped)
 }
 function resetWidth() {
-  setWidth(ASSISTANT_PANEL_DEFAULT_WIDTH)
+  preferredDrawerWidth.value = ASSISTANT_PANEL_DEFAULT_WIDTH
+  writeStoredAssistantPanelWidth(ASSISTANT_PANEL_DEFAULT_WIDTH)
 }
 function resizeMove(event: PointerEvent) {
   if ((event.currentTarget as HTMLElement).hasPointerCapture(event.pointerId)) {
@@ -628,10 +700,7 @@ function onKeyUp(event: KeyboardEvent) {
   }
 }
 function syncViewportMode() {
-  isMobileViewport.value = window.innerWidth < ASSISTANT_MOBILE_BREAKPOINT
-  if (!isMobileViewport.value) {
-    setWidth(drawerWidth.value)
-  }
+  viewportWidth.value = window.innerWidth
 }
 function onResize() {
   syncViewportMode()
@@ -640,6 +709,7 @@ function onResize() {
 let unregisterHost: (() => void) | undefined
 onMounted(() => {
   syncViewportMode()
+  preferredDrawerWidth.value = readStoredAssistantPanelWidth()
   unregisterHost = registerDrawerHost({
     open,
     submit: (question) => submit(question, 'external'),
@@ -671,7 +741,7 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('scroll', hideTools)
   document.documentElement?.style?.removeProperty('--site-assistant-offset')
   syncResizingAttr(false)
-  unlockMobileBodyScroll()
+  unlockMobileBackground()
 })
 </script>
 
@@ -738,9 +808,12 @@ onBeforeUnmount(() => {
         'is-mobile': isMobileViewport,
       }"
       :style="!isMobileViewport ? { width: drawerWidth + 'px' } : undefined"
+      :role="isMobileViewport ? 'dialog' : undefined"
+      :aria-modal="isMobileViewport && drawerOpen ? 'true' : undefined"
       :aria-hidden="!drawerOpen || undefined"
       aria-label="AI 向导侧边栏"
       data-assistant-selection-ignore
+      @keydown="onPanelKeyDown"
     >
       <div
         v-if="!isMobileViewport"
@@ -1112,7 +1185,7 @@ onBeforeUnmount(() => {
   background: rgb(0 0 0 / 28%);
 }
 
-/* 桌面端并排停靠侧边栏：右侧全高固定，与左侧 .site-stage 通过 --site-assistant-offset 协同推挤。 */
+/* 桌面端并排停靠侧边栏：展开态使用 transform: none 避免为旧版浏览器回退的 fixed 菜单建立新包含块。 */
 .assistant-panel {
   position: fixed;
   inset: 0 0 0 auto;
@@ -1125,7 +1198,7 @@ onBeforeUnmount(() => {
   background: var(--site-surface);
   color: var(--site-text);
   border-left: 1px solid var(--site-line);
-  transform: translateX(0);
+  transform: none;
   transition:
     transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 180ms ease;
@@ -1150,7 +1223,7 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--site-line);
   border-radius: 20px 20px 0 0;
   box-shadow: 0 -16px 42px rgb(0 0 0 / 22%);
-  transform: translateY(0);
+  transform: none;
 }
 .assistant-panel.is-mobile.is-closed {
   transform: translateY(105%);

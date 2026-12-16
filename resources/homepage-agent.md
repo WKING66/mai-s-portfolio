@@ -55,7 +55,7 @@ sequenceDiagram
 
 ## 并排推挤侧边栏、历史菜单与联动交互
 
-- **桌面端并排推挤 / 移动端底部抽屉**：[HomeAssistant.vue](../mai-portfolio-frontend/app/components/site/HomeAssistant.vue) 在视口宽度 `>= 900px` 时以非阻塞 `<aside>` 停靠右侧并通过 `--site-assistant-offset` 协同 [app.vue](../mai-portfolio-frontend/app/app.vue) 的 `.site-stage`（`container: site / inline-size`）推挤主站宽度，不锁 `document.body` 滚动，支持左缘拖拽调宽（330–640px，双击恢复 420px）；视口 `< 900px` 时自动切换为底部 82dvh 抽屉并附带遮罩点击收起。
+- **桌面端并排推挤 / 移动端底部抽屉**：[HomeAssistant.vue](../mai-portfolio-frontend/app/components/site/HomeAssistant.vue) 在视口宽度 `>= 900px` 时以非阻塞 `<aside>` 停靠右侧并通过 `--site-assistant-offset` 协同 [app.vue](../mai-portfolio-frontend/app/app.vue) 的 `.site-stage`（`container: site / inline-size`）推挤主站宽度，不锁 `document.body` 滚动，支持左缘拖拽调宽（330–640px，双击恢复 420px）；用户拖拽偏好宽度与当前视口限宽分离维护并持久化到 `localStorage`，临时缩窄再放宽窗口自动恢复原偏好宽度。视口 `< 900px` 时自动切换为底部 82dvh 模态抽屉（`role="dialog"`、`aria-modal="true"`），打开期间锁定滚动并将 `#__nuxt` 置为 `inert`、在抽屉内循环 `Tab` 焦点，关闭时先解除 `inert` 再还原焦点。
 - **历史会话菜单**：已登录态由 [AssistantHistoryMenu.vue](../mai-portfolio-frontend/app/components/site/AssistantHistoryMenu.vue) 与 [assistantHistory.ts](../mai-portfolio-frontend/app/utils/site/assistantHistory.ts) 提供原生 Popover 下拉菜单，支持关键词筛选、上海时区时间分桶（今天 / 昨天 / 最近 7 天 / 更早）、当前项勾选、展开更早条目、游标分页加载更多及新建会话；清空当前对话仍经二次确认条调用 `POST /conversations/{id}/clear`。
 - **来源跳转与划词放开**：桌面并排模式下点击回答来源链接（`/blog/<slug>`）在左侧主站跳转且保持右侧侧边栏展开不中断，行内脚注仍定位高亮对应来源行；移动端跳转时收起底部抽屉。桌面并排展开期间同步放开左侧主内容区划词引用，沿用 [assistantSelection.ts](../mai-portfolio-frontend/app/utils/site/assistantSelection.ts) 与 [assistantQuestion.ts](../mai-portfolio-frontend/app/utils/site/assistantQuestion.ts) 全栈校验与结构化摘录协议，并按左侧可用宽度钳制划词工具栏防止越界覆盖侧边栏。
 

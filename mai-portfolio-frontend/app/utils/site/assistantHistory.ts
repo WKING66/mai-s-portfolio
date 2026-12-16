@@ -13,6 +13,24 @@ export const ASSISTANT_PANEL_MAX_WIDTH = 640
 export const ASSISTANT_PANEL_MIN_MAIN_WIDTH = 420
 /** 小于该宽度时切换为移动端底部抽屉模式，不横向挤压正文。 */
 export const ASSISTANT_MOBILE_BREAKPOINT = 900
+/** 桌面端用户偏好侧边栏宽度的本地持久化键。 */
+export const ASSISTANT_PANEL_WIDTH_STORAGE_KEY = 'mai-assistant-panel-width'
+
+export interface RectOffsetLike {
+  left: number
+  top: number
+}
+
+export interface PopoverRectLike {
+  left: number
+  top: number
+  bottom: number
+}
+
+export interface PopoverFallbackPosition {
+  left: number
+  top: number
+}
 
 export type HistoryGroupLabel = '今天' | '昨天' | '最近 7 天' | '更早'
 
@@ -50,6 +68,69 @@ export function clampAssistantPanelWidth(requested: number, viewportWidth: numbe
   )
   const upperBound = Math.min(ASSISTANT_PANEL_MAX_WIDTH, maxByViewport)
   return Math.round(Math.min(upperBound, Math.max(ASSISTANT_PANEL_MIN_WIDTH, requested)))
+}
+
+/** 读取本地记住的桌面侧边栏偏好宽度；存储受限或值无效时回退默认宽度。 */
+export function readStoredAssistantPanelWidth(): number {
+  try {
+    if (typeof localStorage === 'undefined') {
+      return ASSISTANT_PANEL_DEFAULT_WIDTH
+    }
+    const raw = localStorage.getItem(ASSISTANT_PANEL_WIDTH_STORAGE_KEY)
+    const parsed = raw ? Number(raw) : Number.NaN
+    if (!Number.isFinite(parsed)) {
+      return ASSISTANT_PANEL_DEFAULT_WIDTH
+    }
+    return Math.round(
+      Math.min(ASSISTANT_PANEL_MAX_WIDTH, Math.max(ASSISTANT_PANEL_MIN_WIDTH, parsed)),
+    )
+  } catch {
+    return ASSISTANT_PANEL_DEFAULT_WIDTH
+  }
+}
+
+/** 持久化桌面侧边栏用户拖拽后的偏好宽度；存储受限时静默忽略不阻塞交互。 */
+export function writeStoredAssistantPanelWidth(width: number): void {
+  try {
+    if (typeof localStorage === 'undefined') {
+      return
+    }
+    const normalized = Math.round(
+      Math.min(ASSISTANT_PANEL_MAX_WIDTH, Math.max(ASSISTANT_PANEL_MIN_WIDTH, width)),
+    )
+    localStorage.setItem(ASSISTANT_PANEL_WIDTH_STORAGE_KEY, String(normalized))
+  } catch {
+    // 隐私模式或存储受限环境不阻断拖拽调宽。
+  }
+}
+
+/**
+ * 计算不支持 CSS Anchor Positioning 时的回退弹窗坐标：
+ * 先按视口边界钳制并处理底部空间不足时的向上翻转，再扣除潜在非视口包含块（如动画期 transform 祖先）的偏移，
+ * 避免 fixed 定位相对包含块重复叠加导致菜单飞出屏幕外。
+ */
+export function computeFallbackPopoverPosition(
+  triggerRect: PopoverRectLike,
+  popoverSize: { width: number; height: number },
+  viewport: { width: number; height: number },
+  containingBlockOffset?: RectOffsetLike | null,
+): PopoverFallbackPosition {
+  const padding = 10
+  const gap = 6
+  const viewportLeft = Math.max(
+    padding,
+    Math.min(viewport.width - popoverSize.width - padding, triggerRect.left),
+  )
+  let viewportTop = triggerRect.bottom + gap
+  if (viewportTop + popoverSize.height > viewport.height - padding) {
+    viewportTop = Math.max(padding, triggerRect.top - popoverSize.height - gap)
+  }
+  const offsetLeft = containingBlockOffset?.left ?? 0
+  const offsetTop = containingBlockOffset?.top ?? 0
+  return {
+    left: Math.round(viewportLeft - offsetLeft),
+    top: Math.round(viewportTop - offsetTop),
+  }
 }
 
 /** 规范化单条历史会话标题，空标题回退为统一占位文案。 */

@@ -178,6 +178,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   let activeRun: ActiveRun | undefined
   let drawerHost: AssistantDrawerHost | undefined
   let bootstrapPromise: Promise<void> | undefined
+  let pendingInitialHistory: { owner: number; promise: Promise<void> } | undefined
   let loaded = false
   let generation = 0
   let openSequence = 0
@@ -355,7 +356,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     const { turn, controller: runController } = runState
     // 异步所有权判断：仅当代际一致、仍为当前活动轮次且未被用户主动取消时才允许回写状态。
     // 超时也会触发 abort，但仍需由本轮结算回滚；只有接收 SSE 事件时额外检查 signal.aborted。
-    const ownsRun = () => owner === generation && activeRun === runState && !runState.cancelledByUser
+    const ownsRun = () =>
+      owner === generation && activeRun === runState && !runState.cancelledByUser
     const alreadyHasVisibleText = hasVisibleBody(turn.text)
     progress.value = {
       requestId: turn.requestId,
@@ -627,13 +629,33 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return
     }
     const owner = generation
+    // 同代际首屏历史请求去重：初始化恢复期间打开侧栏或菜单直接复用在途请求，
+    // 避免并发双发导致先返回的初始化请求被序号丢弃而跳过最近会话自动恢复。
+    if (!more && pendingInitialHistory?.owner === owner) {
+      return pendingInitialHistory.promise
+    }
     const sequence = ++historySequence
-    const page = await api.list(more ? (nextCursor.value ?? undefined) : undefined)
-    if (owner !== generation || sequence !== historySequence) {
+    const task = (async () => {
+      const page = await api.list(more ? (nextCursor.value ?? undefined) : undefined)
+      if (owner !== generation || sequence !== historySequence) {
+        return
+      }
+      histories.value = more ? [...histories.value, ...page.items] : page.items
+      nextCursor.value = page.nextCursor
+    })()
+    if (!more) {
+      const tracked = { owner, promise: task }
+      pendingInitialHistory = tracked
+      try {
+        await task
+      } finally {
+        if (pendingInitialHistory === tracked) {
+          pendingInitialHistory = undefined
+        }
+      }
       return
     }
-    histories.value = more ? [...histories.value, ...page.items] : page.items
-    nextCursor.value = page.nextCursor
+    await task
   }
 
   async function send(text: string, options?: SendTurnOptions): Promise<SendTurnOutcome> {
@@ -965,6 +987,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     abortActiveRun()
     drawerHost = undefined
     bootstrapPromise = undefined
+    pendingInitialHistory = undefined
     scope.stop()
     onDispose()
   }
@@ -977,6 +1000,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         return
       }
       generation++
+      pendingInitialHistory = undefined
       abortActiveRun()
       progress.value = undefined
       opening.value = false

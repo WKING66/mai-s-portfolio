@@ -893,6 +893,33 @@ describe('站点聊天会话恢复', () => {
     expect(values.size).toBe(0)
   })
 
+  it('初始化拉取历史首屏期间并发调用 loadHistory 时复用在途请求，不跳过最近会话自动恢复', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    const listDeferred = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    api.list.mockReturnValue(listDeferred.promise)
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+
+    const chat = setup()
+    const booting = chat.bootstrap()
+    await vi.waitFor(() => expect(api.list).toHaveBeenCalledTimes(1))
+
+    // 模拟初始化在途时用户打开助手或历史菜单再次触发首屏 loadHistory。
+    const concurrentLoad = chat.loadHistory()
+    expect(api.list).toHaveBeenCalledTimes(1)
+
+    listDeferred.resolve({
+      items: [
+        { conversationId: 'conv-latest', title: '最近会话', updatedAt: '2026-12-16T10:00:00Z' },
+      ],
+      nextCursor: null,
+    })
+    await Promise.all([booting, concurrentLoad])
+
+    expect(chat.histories.value).toHaveLength(1)
+    expect(chat.conversationId.value).toBe('conv-latest')
+    expect(api.read).toHaveBeenCalledWith('conv-latest')
+  })
+
   it('恢复中的点击不会提交新问答', async () => {
     values.set(ANONYMOUS_CONVERSATION_KEY, '12')
     let finish!: (value: { turns: [] }) => void
