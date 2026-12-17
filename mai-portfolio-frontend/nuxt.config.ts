@@ -47,6 +47,20 @@ export default defineNuxtConfig({
     '/register': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
     '/forbidden': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
   },
+  // Nuxt UI 默认把全部 Prose 组件注册为全局懒加载组件，入口预取会把未使用的 ProseImg
+  // （含 motion-v 图像动效）带上每个页面；正文通过显式映射使用所需 Prose，其余模板走自动导入。
+  hooks: {
+    'components:extend'(components) {
+      for (const component of components) {
+        if (
+          component.filePath.includes('@nuxt/ui') &&
+          component.filePath.includes('runtime/components/prose')
+        ) {
+          component.global = false
+        }
+      }
+    },
+  },
   app: {
     head: {
       htmlAttrs: { lang: 'zh-CN' },

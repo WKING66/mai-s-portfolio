@@ -28,7 +28,7 @@
 
 代码超过 20 行时，编辑与阅读均默认显示部分预览；“展开全部代码 / 收起代码”文字按钮统一放在顶部工具栏，不随展开后的源码移到底部。短代码完整显示。折叠仅改变视图，完整源码、复制与撤销历史保持不变。拖选预览或编辑光标进入代码时展开，编辑文字选区覆盖代码时收起操作会保留选区并提示。
 
-正文先显示完整纯文本代码，再由共享 Worker 按需加载语言语法、后台分词，逐块分批补充五套主题的颜色。语言选择与搜索目录（`app/utils/markdown/code/codeLanguages.ts`）读取静态生成的纯元数据清单 `app/utils/markdown/code/shikiLanguageMetadata.ts`（仅含 `id`、`name`、`aliases`，升级 `shiki` 后在 `mai-portfolio-frontend/` 执行 `node scripts/generate-shiki-languages.mjs` 重新生成），主线程不打包 Shiki 动态语言加载器，语法加载由高亮 Worker 独占。编辑画布完整装载后才开始补色，收起代码的隐藏尾部在展开或光标进入后附加颜色装饰。长代码和长行不因全文/节点预算永久失去高亮，后台分词仍使用 Shiki 自身的超时保护。补色不修改代码、折叠状态或编辑历史，阅读者正在拖选代码时延后更新文本 DOM；旧版本或已卸载节点的后台结果直接丢弃。
+正文先显示完整纯文本代码，再由共享 Worker 按需加载语言语法、后台分词，逐块分批补充五套主题的颜色。公开阅读页仅在实际渲染代码块时异步加载 `BlogCodeBlock.vue`，并在挂载后补色前再动态导入高亮 Worker 客户端，纯文本文章不预载/下载高亮引擎；图表同样仅在 AST 出现 Mermaid 节点且接近阅读区时加载。语言选择与搜索目录（`app/utils/markdown/code/codeLanguages.ts`）读取静态生成的纯元数据清单 `app/utils/markdown/code/shikiLanguageMetadata.ts`（仅含 `id`、`name`、`aliases`，升级 `shiki` 后在 `mai-portfolio-frontend/` 执行 `node scripts/generate-shiki-languages.mjs` 重新生成），主线程不打包 Shiki 动态语言加载器，语法加载由高亮 Worker 独占。编辑画布完整装载后才开始补色，收起代码的隐藏尾部在展开或光标进入后附加颜色装饰。长代码和长行不因全文/节点预算永久失去高亮，后台分词仍使用 Shiki 自身的超时保护。补色不修改代码、折叠状态或编辑历史，阅读者正在拖选代码时延后更新文本 DOM；旧版本或已卸载节点的后台结果直接丢弃。
 
 代码格式化统一使用 dprint 框架，在后台线程按需加载语言插件；代码不上传第三方，不在首屏初始化格式化引擎。已覆盖 C/C++、Java、C#、Objective-C/C++、Protobuf、Python、Go、Shell、SQL/PLSQL，以及 JS/TS/JSX/TSX、JSON/JSONC/JSON5、HTML/Vue/Svelte/Astro/Angular、CSS/SCSS/Less、Markdown、YAML、TOML、GraphQL。
 

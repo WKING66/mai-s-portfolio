@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import DocumentSearch from './DocumentSearch.vue'
 import { createReadingSearch } from '../../utils/blog/readingSearch'
-import BlogCodeBlock from './BlogCodeBlock.vue'
 import BlogImage from './BlogImage.vue'
 import BlogLink from './BlogLink.vue'
 import BlogToc from './BlogToc.vue'
 import BlogTocResizeHandle from './BlogTocResizeHandle.vue'
 import BlogChapter from './BlogChapter.vue'
 import BlogMathML from './BlogMathML.vue'
-import BlogMermaid from './BlogMermaid.vue'
 import { defineAsyncComponent, hydrateOnIdle, hydrateOnInteraction } from 'vue'
 import {
   ProseP,
@@ -352,6 +350,10 @@ const ReadingChapter =
     : BlogChapter
 // 公式组件按需异步加载，仅当正文 AST 命中公式节点时才引入 KaTeX 样式与字体声明。
 const BlogMath = defineAsyncComponent(() => import('./BlogMath.vue'))
+// 代码块与图表仅在实际正文出现对应节点时加载；纯文本文章不预载高亮 Worker 客户端、
+// 代码主题选择器或图表全屏弹层等未用依赖。
+const BlogCodeBlock = defineAsyncComponent(() => import('./BlogCodeBlock.vue'))
+const BlogMermaid = defineAsyncComponent(() => import('./BlogMermaid.vue'))
 // 明确复用官方 Prose，避免长文每个正文节点各套一个异步组件并分批挂载/重排。
 const components = markRaw({
   p: ProseP,

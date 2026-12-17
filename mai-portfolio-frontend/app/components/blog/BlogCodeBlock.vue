@@ -4,7 +4,6 @@ import { h, type StyleValue, type VNodeChild } from 'vue'
 import { textContent } from 'comark/utils'
 import { useClipboard } from '@vueuse/core'
 import { CODE_THEMES, CODE_FOLD, codeLabel, type CodeTheme } from '../../constants/codeThemes'
-import { highlightCodeInWorker } from '../../utils/markdown/code/codeHighlightClient'
 defineOptions({ inheritAttrs: false })
 const props = defineProps<{
   // Comark 注入的属性名是固定协议，保留与正文 AST 的映射。
@@ -96,6 +95,11 @@ async function prepareHighlight() {
     await new Promise<void>((resolve) =>
       requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
     )
+    if (current.signal.aborted) {
+      return
+    }
+    // 仅在已挂载代码块确实需要高亮时加载 Worker 客户端与高亮引擎，避免代码块/纯文本文章首屏预载。
+    const { highlightCodeInWorker } = await import('../../utils/markdown/code/codeHighlightClient')
     if (current.signal.aborted) {
       return
     }
