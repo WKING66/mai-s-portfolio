@@ -81,6 +81,9 @@ services:
       ADMIN_ALLOWED_ORIGINS: "${ADMIN_ALLOWED_ORIGINS:?ADMIN_ALLOWED_ORIGINS required}"
       SITE_GUIDE_AI_TOKEN: "${SITE_GUIDE_AI_TOKEN:?SITE_GUIDE_AI_TOKEN required}"
       SERVER_ADDRESS: 0.0.0.0
+      # 给已受理轮次的续订留出线程，避免新提交占满 SSE 执行器。
+      SITE_GUIDE_CHAT_STREAMS_MAX_NEW: "12"
+      SITE_GUIDE_CHAT_STREAMS_RESUME_RESERVE: "4"
       # 本网络仅应用与网关，网关覆盖客户端转发头。
       SERVER_TOMCAT_REMOTEIP_INTERNAL_PROXIES: '172\.(1[6-9]|2[0-9]|3[01])\..*|192\.168\..*|10\..*'
       SPRING_DATASOURCE_DRUID_URL: "jdbc:postgresql://postgres:5432/${SITE_DB_NAME:?SITE_DB_NAME required}"
@@ -106,6 +109,9 @@ services:
       DATABASE_URL: "postgresql://${AI_DB_USER:?AI_DB_USER required}:${AI_DB_PASSWORD:?AI_DB_PASSWORD required}@postgres:5432/${AI_DB_NAME:?AI_DB_NAME required}"
       JAVA_BACKEND_BASE_URL: http://spring:9333
       AI_ENVIRONMENT: "prod"
+      # 与 Java 的新提交上限对齐，短队列吸收瞬时突发。
+      EXECUTION_CONCURRENCY: "12"
+      EXECUTION_QUEUE_LIMIT: "4"
       KNOWLEDGE_SYNC_ENABLED: "true"
       KNOWLEDGE_RAG_ENABLED: "true"
   web:

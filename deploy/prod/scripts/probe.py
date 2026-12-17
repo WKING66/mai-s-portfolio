@@ -41,7 +41,15 @@ def java_data(origin, path, token):
     return result["data"]
 
 
+def verify_capacity(java, ai):
+    # 核对实际容器进程环境，避免候选遗漏变量后以应用默认容量切流。
+    if (java.get("SITE_GUIDE_CHAT_STREAMS_MAX_NEW"), java.get("SITE_GUIDE_CHAT_STREAMS_RESUME_RESERVE"),
+            ai.get("EXECUTION_CONCURRENCY"), ai.get("EXECUTION_QUEUE_LIMIT")) != ("12", "4", "12", "4"):
+        raise SystemExit("Read-only production check failed (chat capacity).")
+
+
 def verify(java, ai):
+    verify_capacity(java, ai)
     catalog = protected(java["SITE_GUIDE_AI_BASE_URL"], "/internal/v1/settings/catalog",
                         java["SITE_GUIDE_AI_TOKEN"])
     # 按接口枚举值核对有效路由，确保聊天（1）和向量化（2）均有模型。
@@ -73,14 +81,20 @@ READY = {
     "ai": ("http://ai:9344", "/internal/v1/health/ready"),
     "web": ("http://web:3000", "/health/ready"),
 }
-mode = sys.argv[1]
-try:
-    if mode == "contracts":
-        verify(environment(sys.stdin.buffer.read()), environment(Path("/proc/1/environ").read_bytes()))
-    else:
-        origin, path = READY[mode]
-        token = environment(Path("/proc/1/environ").read_bytes())["AI_SERVER_TOKEN"] if mode == "ai" else None
-        if get(origin, path, token)[0] != 200:
-            raise ValueError("readiness")
-except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
-    raise SystemExit(f"Read-only production check failed ({mode}).") from None
+
+
+def main(mode):
+    try:
+        if mode == "contracts":
+            verify(environment(sys.stdin.buffer.read()), environment(Path("/proc/1/environ").read_bytes()))
+        else:
+            origin, path = READY[mode]
+            token = environment(Path("/proc/1/environ").read_bytes())["AI_SERVER_TOKEN"] if mode == "ai" else None
+            if get(origin, path, token)[0] != 200:
+                raise ValueError("readiness")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
+        raise SystemExit(f"Read-only production check failed ({mode}).") from None
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
