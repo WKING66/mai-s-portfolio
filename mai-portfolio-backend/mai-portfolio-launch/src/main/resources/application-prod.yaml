@@ -1,6 +1,10 @@
 # TLS 在同机 Nginx 终止，应用只监听回环地址，不能被公网绕过。
 site-guide:
   ai-base-url: ${SITE_GUIDE_AI_BASE_URL:}
+  chat-streams:
+    # 限制新提交占用的 SSE 线程，为已受理轮次的续订保留容量。
+    max-new: ${SITE_GUIDE_CHAT_STREAMS_MAX_NEW:12}
+    resume-reserve: ${SITE_GUIDE_CHAT_STREAMS_RESUME_RESERVE:4}
 
 server:
   address: 127.0.0.1
