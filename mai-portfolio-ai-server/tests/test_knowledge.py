@@ -933,12 +933,12 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
             user_prompts.append(messages[-1]["content"])
             if "tools" in payload:
                 events.append("route")
-                assert messages[1]["content"] == "旧消息中的来源卡"
+                assert messages[2]["content"] == "旧消息中的来源卡"
                 if "你是谁？" not in messages[-1]["content"]:
                     return chat_sse(*search_frames('{"query":"数据库设计"}'))
             else:
                 events.append("generate")
-                assert messages[1]["content"] == "旧消息中的来源卡"
+                assert messages[2]["content"] == "旧消息中的来源卡"
             return chat_sse(({"content": answer}, "stop"))
 
         def java(request: httpx.Request) -> httpx.Response:
@@ -1017,7 +1017,10 @@ def test_rag_stream_authorization_and_fallback(isolated_store, caplog: pytest.Lo
                 configured = ConfiguredChat(routing, [chat_candidate], knowledge=rag)
                 state = ChatState(
                     execution_id=2, request_id=request_id, question=question, persona="",
-                    history=[HistoryEntry(role="assistant", text="旧消息中的来源卡")],
+                    history=[
+                        HistoryEntry(role="user", text="旧问题"),
+                        HistoryEntry(role="assistant", text="旧消息中的来源卡"),
+                    ],
                 )
                 assert "".join([piece async for piece in configured.stream(state)]) == V2_HEADER + (expected_text or reply)
                 assert configured.sources == expected_sources

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from itertools import pairwise
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -11,6 +12,7 @@ from pydantic import SecretStr, ValidationError
 
 from app.contracts.execution_diagnostics import FinishReason
 from app.contracts.progress import Progress
+from app.contracts.quote import QuoteSource
 from app.knowledge.client import (
     CatalogBlog,
     CatalogProfile,
@@ -434,6 +436,7 @@ def test_multiturn_and_two_beat_static_prefix_is_byte_identical_without_tool_pol
         ("展开讲讲限流设计？", "参考{{cite:rate-limiting}}。", ["rate-limiting"]),
         ("还有别的文章吗？", "另见{{cite:redis-cache}}，旧标号[1]。", ["redis-cache"]),
         ("站内写过限流审计吗？", "没写过该主题，参考{{cite:rate-limiting}}{{cite:redis-cache}}。", ["rate-limiting", "redis-cache"]),
+        ("继续解释这一段？", "保留 `{{cite:private-draft}}`，略去{{cite:private-draft}}。", []),
     ]
 
     def provider(request: httpx.Request) -> httpx.Response:
@@ -442,7 +445,7 @@ def test_multiturn_and_two_beat_static_prefix_is_byte_identical_without_tool_pol
         question = body["messages"][-1]["content"]
         if "tools" in body and "限流" in question:
             return chat_sse(*tool_frames(("search_knowledge", '{"query": "限流"}')))
-        answer = next(reply for prompt, reply, _ in turns if question.startswith(prompt))
+        answer = next(reply for prompt, reply, _ in turns if prompt in question)
         return chat_sse(({"content": answer}, "stop"))
 
     async def check() -> None:
@@ -472,16 +475,23 @@ def test_multiturn_and_two_beat_static_prefix_is_byte_identical_without_tool_pol
             rendered = (f"推荐{REF1}{REF2}。", f"参考{REF1}。", f"另见{REF1}，旧标号[1]。", f"没写过该主题，参考{REF1}{REF2}。")
             for index, (question, _, expected_sources) in enumerate(turns, 1):
                 chat = ConfiguredChat(routing, [model], knowledge=knowledge, portfolio=portfolio)
-                reply = "".join([p async for p in chat.stream({
+                state: ChatState = {
                     "execution_id": index, "question": question, "history": history,
                     "persona": "自然向导。", "scope_policy": "范围策略。", "tool_routing": "路由策略。",
-                })])
+                }
+                if index == 5:
+                    state["quote"] = '引号"与换行\n仍在当前用户消息'
+                    state["source"] = QuoteSource(type="page", title="公开页面")
+                reply = "".join([p async for p in chat.stream(state)])
                 assert chat.sources == expected_sources
-                assert reply == V2_HEADER + rendered[index - 1]
+                if index < 5:
+                    assert reply == V2_HEADER + rendered[index - 1]
+                else:
+                    assert reply == V2_HEADER + "保留 `{{cite:private-draft}}`，略去。"
                 history += [HistoryEntry(role="user", text=question), HistoryEntry(role="assistant", text=reply)]
 
     asyncio.run(check())
-    _t1, t2_beat1, t2_beat2, t3, t4_beat1, t4_beat2 = recorded_requests
+    _t1, t2_beat1, t2_beat2, t3, t4_beat1, t4_beat2, t5 = recorded_requests
 
     # 所有轮次、所有拍次的 SystemMessage 字节级完全一致。
     sys_bytes = [req["messages"][0]["content"].encode("utf-8") for req in recorded_requests]
@@ -498,6 +508,15 @@ def test_multiturn_and_two_beat_static_prefix_is_byte_identical_without_tool_pol
         "推荐。", "参考。", "另见，旧标号[1]。",
     ]
     assert "UNIQUE_TOOL_EVIDENCE_PAYLOAD" not in json.dumps(t4_beat1, ensure_ascii=False)
+    assert _t1["tools"] == t2_beat1["tools"] == t3["tools"] == t4_beat1["tools"] == t5["tools"]
+    assert json.dumps(t5["messages"][1:5], ensure_ascii=False).encode() == json.dumps(
+        t4_beat1["messages"][3:7], ensure_ascii=False,
+    ).encode()
+    assert t5["messages"][-1]["content"].endswith("用户问题：继续解释这一段？")
+    quote_context = t5["messages"][-1]["content"].split("：", 1)[1].split("\n\n", 1)[0]
+    assert json.loads(quote_context) == {
+        "quote": '引号"与换行\n仍在当前用户消息', "type": "page", "title": "公开页面",
+    }
 
 
 @pytest.mark.parametrize(("provider_style", "usage_kwargs", "expected_cached"), [
@@ -1003,7 +1022,26 @@ def test_history_keeps_recent_turns_and_caps_assistant_text() -> None:
     capped = bounded_history(entries)
     assert len(capped[-2].text) == 600
     assert len(capped[-1].text) == 900
-    assert sum(len(entry.text) for entry in capped) == 3000
+    assert sum(len(entry.text) for entry in capped) == 2500
+    assert [entry.text[0] for entry in capped if entry.type == "human"] == ["2", "问"]
+    assert capped[:2] == history[2:4]
+
+
+def test_history_budget_preserves_serialized_turns_and_discards_orphans() -> None:
+    entries = [HistoryEntry(role="assistant", text="没有对应问题")]
+    snapshots: list[list[bytes]] = []
+    for turn in range(5):
+        entries.extend([
+            HistoryEntry(role="user", text=str(turn) + "问" * 799),
+            HistoryEntry(role="assistant", text=str(turn) + "答" * 1199),
+        ])
+        history = bounded_history(entries)
+        assert [entry.type for entry in history] == ["human", "ai"] * min(2, turn + 1)
+        assert [len(entry.text) for entry in history] == [600, 900] * min(2, turn + 1)
+        snapshots.append([entry.model_dump_json().encode("utf-8") for entry in history])
+    for previous, current in pairwise(snapshots):
+        assert previous[-2:] == current[:2]
+    assert [entry.text[0] for entry in bounded_history(entries)] == ["3", "3", "4", "4"]
 
 
 @pytest.mark.parametrize("payload", [

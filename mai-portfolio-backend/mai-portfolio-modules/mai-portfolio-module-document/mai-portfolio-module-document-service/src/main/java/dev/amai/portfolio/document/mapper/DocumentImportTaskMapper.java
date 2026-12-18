@@ -15,6 +15,10 @@ public interface DocumentImportTaskMapper extends BaseMapper<DocumentImportTaskD
             @Param("successStatus") int successStatus,
             @Param("issuesStatus") int issuesStatus);
 
+    /** 扫尾只作用于上一进程未完成的同步导入。 */
+    int interruptProcessing(@Param("processingStatus") int processingStatus,
+            @Param("interruptedStatus") int interruptedStatus, @Param("reason") String reason);
+
     /** 单独保留导入失败原因；不能把已经成功的记录改写成失败。 */
     int failed(@Param("id") long id, @Param("code") String code, @Param("message") String message,
             @Param("processingStatus") int processingStatus,

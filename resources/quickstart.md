@@ -57,6 +57,10 @@ Linux/macOS 用 `sh mvnw` 或已安装的 `mvn`，路径分隔符换为 `/`。�
 
 ## 接口速查
 
+后端 `prod` profile 关闭 Springdoc 文档路由、Knife4j UI 和默认静态资源映射。带 `@ApiLog` 的入口只记录 HTTP 方法、路由模板、耗时和异常类型，生产日志的异常格式也省略可能回显请求数据的异常消息与堆栈。开发环境仍可使用本地 API 文档和脱敏载荷日志。
+
+`POST /api/v1/assets` 在会话鉴权后按用途分流。头像使用登录账号 ID 作为 Redis 固定窗口的键，首次提交起 10 分钟内最多受理 5 次，后续返回 HTTP 429 和 `RATE_LIMITED`。文章插图和附件继续走 OWNER 授权和文件校验流程。
+
 前端开发地址：<http://127.0.0.1:3000>，通用登录页：<http://127.0.0.1:3000/login>，普通用户注册页：<http://127.0.0.1:3000/register>。后端本地 Knife4j 可视化文档：<http://127.0.0.1:9333/doc.html>，原始 OpenAPI 数据：<http://127.0.0.1:9333/v3/api-docs>。普通用户和站长共用会话接口，只有有效 OWNER 能访问管理页面和接口；公开阅读不要求登录。正式部署前需同时关闭或保护 Knife4j 页面与 OpenAPI 数据端点。
 
 通用认证协议：前端从 `NUXT_PUBLIC_AUTH_RSA_PUBLIC_KEY` 读取固定 SPKI 公钥，后端从 `AUTH_RSA_PRIVATE_KEY_LOCATION` 读取外部 PKCS#8 RSA-2048 私钥。前端用 Web Crypto 的 RSA-OAEP SHA-256 加密密码，`POST /api/v1/auth/session` 仅提交 `username`、`encryptedPassword`；校验后设置 HttpOnly Cookie，并返回角色和 CSRF 令牌。`GET` 查询会话，`DELETE` 注销且要求 `X-CSRF-Token`。没有挑战、公钥获取接口或客户端 SHA-256 密码摘要。RSA 单次明文上限为 190 个 UTF-8 字节；Knife4j 不自动加密密码，请用登录页验证。
