@@ -3,6 +3,7 @@ package dev.amai.portfolio.portfolio.controller;
 import cn.dev33.satoken.annotation.SaCheckRole;
 import dev.amai.portfolio.common.ContentListRequest;
 import dev.amai.portfolio.common.R;
+import dev.amai.portfolio.web.cache.PublicJsonResponse;
 import dev.amai.portfolio.common.ViewPageVO;
 import dev.amai.portfolio.logging.annotation.ApiLog;
 import dev.amai.portfolio.portfolio.constant.ProjectMessageConstants;
@@ -39,9 +40,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping(value = "/api/v1/projects", produces = "application/json")
 @Tag(name = "项目")
 public class ProjectController {
+    private final PublicJsonResponse publicJson;
     private final ProjectService projectService;
 
-    public ProjectController(ProjectService projectService) {
+    public ProjectController(ProjectService projectService, PublicJsonResponse publicJson) {
+        this.publicJson = publicJson;
         this.projectService = projectService;
     }
 
@@ -56,7 +59,9 @@ public class ProjectController {
     @ApiResponse(responseCode = "422", description = "非法视图、分页、状态或超长关键词")
     public ResponseEntity<R<ViewPageVO<ProjectItemVo>>> list(
             @Valid @ParameterObject @ModelAttribute ContentListRequest input) {
-        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(R.success(projectService.list(input)));
+        var page = projectService.list(input);
+        return "PUBLIC".equals(page.getView()) ? publicJson.ok(page)
+                : ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(R.success(page));
     }
 
     @SaCheckRole(AuthConstants.OWNER_ROLE)

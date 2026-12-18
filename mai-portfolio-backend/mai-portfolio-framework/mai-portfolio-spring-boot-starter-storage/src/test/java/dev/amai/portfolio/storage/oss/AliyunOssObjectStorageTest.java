@@ -10,7 +10,6 @@ import static org.mockito.Mockito.when;
 
 import com.aliyun.oss.OSS;
 import com.aliyun.oss.OSSException;
-import com.aliyun.oss.model.GeneratePresignedUrlRequest;
 import com.aliyun.oss.model.ObjectMetadata;
 import com.aliyun.oss.model.OSSObject;
 import com.aliyun.oss.model.PutObjectRequest;
@@ -62,18 +61,14 @@ class AliyunOssObjectStorageTest {
         remote.setObjectMetadata(metadata);
         remote.setObjectContent(new ByteArrayInputStream(content));
         when(client.putObject(any(PutObjectRequest.class))).thenReturn(new PutObjectResult());
-        when(client.generatePresignedUrl(any(GeneratePresignedUrlRequest.class)))
-                .thenReturn(new java.net.URI("https://oss.test/signed").toURL());
         when(client.getObject(BUCKET, ossKey)).thenReturn(remote);
         when(client.doesObjectExist(BUCKET, ossKey)).thenReturn(true);
         var storage = new AliyunOssObjectStorage(
-                client, BUCKET, java.time.Duration.ofHours(1), "test/mai-portfolio-a/");
+                client, BUCKET, "test/mai-portfolio-a/");
 
         var stored = storage.store(new ObjectStorageWriteRequest(
                 logicalKey, new ByteArrayInputStream(content), content.length, "image/png"));
         assertThat(stored.objectKey()).isEqualTo(logicalKey);
-        storage.accessUrl(logicalKey);
-        storage.downloadUrl(logicalKey, "object.png");
         assertThat(storage.exists(logicalKey)).isTrue();
         try (var opened = storage.open(logicalKey)) {
             assertThat(opened.inputStream().readAllBytes()).isEqualTo(content);
@@ -81,16 +76,16 @@ class AliyunOssObjectStorageTest {
         storage.delete(logicalKey);
 
         var upload = ArgumentCaptor.forClass(PutObjectRequest.class);
-        var signatures = ArgumentCaptor.forClass(GeneratePresignedUrlRequest.class);
         verify(client).putObject(upload.capture());
         assertThat(upload.getValue().getKey()).isEqualTo(ossKey);
-        verify(client, org.mockito.Mockito.times(2)).generatePresignedUrl(signatures.capture());
-        assertThat(signatures.getAllValues()).allSatisfy(request -> assertThat(request.getKey()).isEqualTo(ossKey));
+        verify(client).getObject(BUCKET, ossKey);
+        verify(client).doesObjectExist(BUCKET, ossKey);
         verify(client).deleteObject(BUCKET, ossKey);
+        org.mockito.Mockito.verifyNoMoreInteractions(client);
         assertThatThrownBy(() -> storage.delete("../unrelated"))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new AliyunOssObjectStorage(
-                client, BUCKET, java.time.Duration.ofHours(1), "test/../other/"))
+                client, BUCKET, "test/../other/"))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -170,36 +165,40 @@ class AliyunOssObjectStorageTest {
         verifyNoInteractions(client);
     }
     @Test
-    void signingReturnsSdkUrlAndExactExpiryWithoutAnyDownloadOrMetadataRequest() throws Exception {
+    void openTransfersLengthAndStreamOwnershipWithoutExtraOssCalls() throws Exception {
         OSS client = mock(OSS.class);
-        var signed = new java.net.URI("https://oss.test/image?OSSAccessKeyId=test&Signature=secret").toURL();
-        when(client.generatePresignedUrl(any(GeneratePresignedUrlRequest.class))).thenReturn(signed);
-        var storage = new AliyunOssObjectStorage(client, BUCKET, java.time.Duration.ofMinutes(10));
-        var before = java.time.Instant.now();
-        var access = storage.accessUrl("images/object.png");
-        var request = ArgumentCaptor.forClass(GeneratePresignedUrlRequest.class);
-        verify(client).generatePresignedUrl(request.capture());
-        assertThat(request.getValue().getBucketName()).isEqualTo(BUCKET);
-        assertThat(request.getValue().getKey()).isEqualTo("images/object.png");
-        assertThat(request.getValue().getResponseHeaders().getContentDisposition()).isNull();
-        assertThat(access.url()).isEqualTo(signed.toExternalForm());
-        assertThat(access.expiresAt()).isEqualTo(request.getValue().getExpiration().toInstant());
-        assertThat(access.expiresAt()).isBetween(before.plusSeconds(599), java.time.Instant.now().plusSeconds(601));
+        var bytes = org.mockito.Mockito.spy(new ByteArrayInputStream(new byte[] {7, 8}));
+        var metadata = new ObjectMetadata();
+        metadata.setContentLength(2);
+        var object = new OSSObject();
+        object.setObjectMetadata(metadata);
+        object.setObjectContent(bytes);
+        when(client.getObject(BUCKET, "images/object.png")).thenReturn(object);
+
+        var storage = new AliyunOssObjectStorage(client, BUCKET);
+        try (var opened = storage.open("images/object.png")) {
+            assertThat(opened.byteSize()).isEqualTo(2);
+            assertThat(opened.inputStream()).isSameAs(bytes);
+            verify(bytes, org.mockito.Mockito.never()).close();
+        }
+        verify(bytes).close();
+        verify(client).getObject(BUCKET, "images/object.png");
         org.mockito.Mockito.verifyNoMoreInteractions(client);
     }
 
     @Test
-    void signingFailureAndUnsafeUrlStayWithinStorageBoundary() throws Exception {
+    void unavailableBucketAndTransportFailureStayWithinStorageBoundary() {
         OSS client = mock(OSS.class);
-        when(client.generatePresignedUrl(any(GeneratePresignedUrlRequest.class)))
-            .thenThrow(new com.aliyun.oss.ClientException("secret-vendor-message"));
+        var bucketDenied = mock(OSSException.class);
+        when(bucketDenied.getErrorCode()).thenReturn("AccessDenied");
+        var transportFailure = new com.aliyun.oss.ClientException("vendor failure");
+        when(client.getObject(BUCKET, "images/object.png")).thenThrow(bucketDenied, transportFailure);
         var storage = new AliyunOssObjectStorage(client, BUCKET);
-        assertThatThrownBy(() -> storage.accessUrl("images/object.png")).isInstanceOf(ObjectStorageException.class)
-            .hasMessage("资源访问地址生成失败");
-        when(client.generatePresignedUrl(any(GeneratePresignedUrlRequest.class)))
-            .thenReturn(new java.net.URI("http://oss.test/image").toURL());
-        assertThatThrownBy(() -> storage.accessUrl("images/object.png")).isInstanceOf(ObjectStorageException.class);
-        assertThatThrownBy(() -> new AliyunOssObjectStorage(client, BUCKET, java.time.Duration.ZERO))
-            .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> storage.open("images/object.png"))
+                .isExactlyInstanceOf(ObjectStorageException.class).hasCause(bucketDenied);
+        assertThatThrownBy(() -> storage.open("images/object.png"))
+                .isExactlyInstanceOf(ObjectStorageException.class).hasCause(transportFailure);
+        assertThatThrownBy(() -> new AliyunOssObjectStorage(client, ""))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

@@ -1,5 +1,7 @@
 package dev.amai.portfolio.portfolio.controller;
 
+import dev.amai.portfolio.web.cache.PublicJsonResponse;
+import tools.jackson.databind.json.JsonMapper;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -31,7 +33,7 @@ class ProjectListContractTest {
             return new ViewPageVO<ProjectItemVo>("MANAGE", request.getPage(),
                     request.sizeOrDefault(20), 0, List.of());
         });
-        var mvc = MockMvcBuilders.standaloneSetup(new ProjectController(projects))
+        var mvc = MockMvcBuilders.standaloneSetup(new ProjectController(projects, new PublicJsonResponse(JsonMapper.builder().build())))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
 
         mvc.perform(get("/api/v1/projects").param("view", "MANAGE").param("page", "2"))
@@ -54,7 +56,7 @@ class ProjectListContractTest {
     })
     void rejectsInvalidListParametersBeforeCallingProjectService(String parameter, String value) throws Exception {
         var projectService = mock(ProjectService.class);
-        var mvc = MockMvcBuilders.standaloneSetup(new ProjectController(projectService))
+        var mvc = MockMvcBuilders.standaloneSetup(new ProjectController(projectService, new PublicJsonResponse(JsonMapper.builder().build())))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
 
         mvc.perform(get("/api/v1/projects").param(parameter, value))

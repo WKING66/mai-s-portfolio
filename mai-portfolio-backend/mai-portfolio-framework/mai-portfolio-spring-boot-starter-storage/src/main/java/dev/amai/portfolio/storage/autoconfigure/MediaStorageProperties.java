@@ -1,7 +1,6 @@
 package dev.amai.portfolio.storage.autoconfigure;
 
 import dev.amai.portfolio.storage.MediaStorageType;
-import dev.amai.portfolio.storage.StorageMessageConstants;
 import java.nio.file.Path;
 import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -13,12 +12,8 @@ public record MediaStorageProperties(
 
         Path localDirectory,
 
-        Oss oss,
-
-        Duration signedUrlTtl
-
-    ) {
-    public static final Duration DEFAULT_SIGNED_URL_TTL = Duration.ofHours(1);
+        Oss oss
+) {
 
     private static final Path DEFAULT_LOCAL_DIRECTORY = Path.of(".local-media");
 
@@ -26,10 +21,6 @@ public record MediaStorageProperties(
         storage = storage == null ? MediaStorageType.LOCAL : storage;
         localDirectory = localDirectory == null ? DEFAULT_LOCAL_DIRECTORY : localDirectory;
         oss = oss == null ? new Oss(null, null, null, null, null, null, 0, null) : oss;
-        signedUrlTtl = signedUrlTtl == null ? DEFAULT_SIGNED_URL_TTL : signedUrlTtl;
-        if (signedUrlTtl.isZero() || signedUrlTtl.isNegative()) {
-            throw new IllegalArgumentException(StorageMessageConstants.ACCESS_URL_TTL_INVALID);
-        }
     }
 
     /** OSS 客户端连接参数；超时值为 null 或非正数时使用安全默认值。 */

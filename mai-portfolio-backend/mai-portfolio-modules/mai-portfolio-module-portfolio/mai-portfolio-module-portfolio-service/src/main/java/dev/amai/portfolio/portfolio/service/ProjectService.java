@@ -24,6 +24,6 @@ public interface ProjectService {
     /** 验证内容与技术标签后发布，状态与版本在同一事务内变更。 */
     ProjectEditorVo publish(Long id, ProjectVersionRequest request);
 
-    /** 转回草稿，不删除文件或撤销已签发的普通静态资源 URL。 */
+    /** 转回草稿；提交后清理原封面的公开缓存。 */
     ProjectEditorVo unpublish(Long id, ProjectVersionRequest request);
 }

@@ -13,6 +13,7 @@ import dev.amai.portfolio.common.ContentListRequest;
 import dev.amai.portfolio.common.PageRequest;
 import dev.amai.portfolio.common.PageVO;
 import dev.amai.portfolio.common.R;
+import dev.amai.portfolio.web.cache.PublicJsonResponse;
 import dev.amai.portfolio.common.ViewPageVO;
 import dev.amai.portfolio.document.api.DocumentExportService;
 import dev.amai.portfolio.document.api.DocumentImportTaskService;
@@ -47,13 +48,15 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 @RequestMapping("/api/v1/blogs")
 @Tag(name = "博客")
 public class BlogController {
+    private final PublicJsonResponse publicJson;
     private final BlogService blogService;
     private final DocumentExportService documentExportService;
 
     private final DocumentImportTaskService documentImportTaskService;
 
     public BlogController(BlogService blogService, DocumentExportService documentExportService,
-            DocumentImportTaskService documentImportTaskService) {
+            DocumentImportTaskService documentImportTaskService, PublicJsonResponse publicJson) {
+        this.publicJson = publicJson;
         this.blogService = blogService;
         this.documentExportService = documentExportService;
         this.documentImportTaskService = documentImportTaskService;
@@ -64,9 +67,9 @@ public class BlogController {
     @Operation(summary = "分页读取博客", description = "PUBLIC 默认读取正式正文；MANAGE 需要 OWNER，可按 status=DRAFT/PUBLISHED 筛选；两种视图均可用 keyword 搜索；keyword 最多50字符，按当前编辑标题或文章标识进行不区分大小写的字面子串搜索。")
     public ResponseEntity<R<ViewPageVO<BlogCardVo>>> list(
             @Valid @ParameterObject @ModelAttribute ContentListRequest input) {
-        return ResponseEntity.ok()
-                .cacheControl(CacheControl.noStore())
-                .body(R.success(blogService.list(input)));
+        var page = blogService.list(input);
+        return PUBLIC_VIEW.equals(page.getView()) ? publicJson.ok(page)
+                : ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(R.success(page));
     }
 
     @GetMapping(value = "/meta", produces = MediaType.APPLICATION_JSON_VALUE)
@@ -77,17 +80,13 @@ public class BlogController {
             content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = R.class)))
     public ResponseEntity<R<List<BlogMetaVo>>> meta(
             @Valid @ParameterObject @ModelAttribute(binding = false) BlogMetaQuery query) {
-        return ResponseEntity.ok()
-                .cacheControl(CacheControl.noStore())
-                .body(R.success(blogService.publicMeta(query.selectedSlugs())));
+        return publicJson.ok(blogService.publicMeta(query.selectedSlugs()));
     }
 
     @GetMapping("/by-slug/{slug}")
-    @Operation(summary = "读取公开文章", description = "下架文章返回 404；普通图片直接返回 OSS URL。")
+    @Operation(summary = "读取公开文章", description = "下架文章返回 404；正文资源使用同域公开媒体路径。")
     public ResponseEntity<R<BlogVo>> article(@PathVariable String slug) {
-        return ResponseEntity.ok()
-                .cacheControl(CacheControl.noStore())
-                .body(R.success(blogService.publicArticle(slug)));
+        return publicJson.ok(blogService.publicArticle(slug));
     }
 
     @PostMapping("/by-slug/{slug}/views")
@@ -255,7 +254,7 @@ public class BlogController {
         // Sa-Token 请求上下文由 Security starter 为 REQUEST/ASYNC 绑定，不跨线程复制上下文。
         var exportPlan =
                 documentExportService.prepare(
-                        blogService.exportDocument(id, view), includeResources);
+                        blogService.exportDocument(id, view), includeResources, "MANAGE".equals(view));
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .contentType(MediaType.parseMediaType(exportPlan.contentType()))

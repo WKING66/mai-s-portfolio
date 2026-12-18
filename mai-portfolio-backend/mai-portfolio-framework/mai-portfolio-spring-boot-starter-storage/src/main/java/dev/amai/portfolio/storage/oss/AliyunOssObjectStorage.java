@@ -3,7 +3,6 @@ package dev.amai.portfolio.storage.oss;
 import com.aliyun.oss.ClientException;
 import com.aliyun.oss.OSS;
 import com.aliyun.oss.OSSException;
-import com.aliyun.oss.model.GeneratePresignedUrlRequest;
 import com.aliyun.oss.model.OSSObject;
 import com.aliyun.oss.model.ObjectMetadata;
 import com.aliyun.oss.model.PutObjectRequest;
@@ -13,25 +12,18 @@ import dev.amai.portfolio.storage.ObjectStorageKeyValidator;
 import dev.amai.portfolio.storage.ObjectStorageWriteRequest;
 import dev.amai.portfolio.storage.StorageMessageConstants;
 import dev.amai.portfolio.storage.StoredObject;
-import dev.amai.portfolio.storage.StoredObjectAccessUrl;
 import dev.amai.portfolio.storage.StoredObjectContent;
-import dev.amai.portfolio.storage.autoconfigure.MediaStorageProperties;
 import dev.amai.portfolio.storage.exception.ObjectAlreadyExistsException;
 import dev.amai.portfolio.storage.exception.ObjectNotFoundException;
 import dev.amai.portfolio.storage.exception.ObjectStorageException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
-import java.time.Instant;
-import java.util.Date;
 import java.util.Objects;
 
-/** 阿里云私有 OSS 实现；返回临时签名地址供浏览器直连，不传输 AccessKey。 */
+/** 阿里云私有 OSS 实现；仅服务端持有客户端，授权与浏览器响应由业务入口负责。 */
 public final class AliyunOssObjectStorage implements ObjectStorage {
     private static final System.Logger LOG =
             System.getLogger(AliyunOssObjectStorage.class.getName());
@@ -42,19 +34,14 @@ public final class AliyunOssObjectStorage implements ObjectStorage {
 
     private final OSS ossClient;
     private final String bucketName;
-    private final Duration signedUrlTtl;
     private final String keyPrefix;
 
     public AliyunOssObjectStorage(OSS ossClient, String bucketName) {
-        this(ossClient, bucketName, MediaStorageProperties.DEFAULT_SIGNED_URL_TTL);
-    }
-
-    public AliyunOssObjectStorage(OSS ossClient, String bucketName, Duration signedUrlTtl) {
-        this(ossClient, bucketName, signedUrlTtl, null);
+        this(ossClient, bucketName, null);
     }
 
     public AliyunOssObjectStorage(
-            OSS ossClient, String bucketName, Duration signedUrlTtl, String keyPrefix) {
+            OSS ossClient, String bucketName, String keyPrefix) {
         this.ossClient = Objects.requireNonNull(ossClient);
         if (bucketName == null || bucketName.isBlank()) {
             throw new IllegalArgumentException(
@@ -67,58 +54,6 @@ public final class AliyunOssObjectStorage implements ObjectStorage {
                 : ObjectStorageKeyValidator.validate(configuredPrefix.endsWith("/")
                         ? configuredPrefix.substring(0, configuredPrefix.length() - 1)
                         : configuredPrefix) + "/";
-        this.signedUrlTtl = Objects.requireNonNull(signedUrlTtl);
-        if (signedUrlTtl.isZero() || signedUrlTtl.isNegative()) {
-            throw new IllegalArgumentException(StorageMessageConstants.ACCESS_URL_TTL_INVALID);
-        }
-    }
-
-    /**
-     * 生成指向 OSS 对象的限时 HTTPS 签名访问地址。
-     * 本方法不查询对象是否存在也不自动续期；业务可见性与下载授权由调用方前置校验。
-     */
-    @Override
-    public StoredObjectAccessUrl accessUrl(String objectKey) {
-        return signedUrl(objectKey, null);
-    }
-
-    @Override
-    public StoredObjectAccessUrl downloadUrl(String objectKey, String filename) {
-        if (filename == null
-                || filename.isBlank()
-                || filename.indexOf('/') >= 0
-                || filename.indexOf('\\') >= 0
-                || filename.codePoints().anyMatch(Character::isISOControl)) {
-            throw new ObjectStorageException(StorageMessageConstants.DOWNLOAD_FILENAME_INVALID);
-        }
-        return signedUrl(objectKey, filename);
-    }
-
-    private StoredObjectAccessUrl signedUrl(String objectKey, String filename) {
-        // 1. 校验对象身份并将到期时间对齐到 SDK 使用的毫秒精度。
-        String key = ossKey(objectKey);
-        Instant expiresAt = Instant.ofEpochMilli(Instant.now().plus(signedUrlTtl).toEpochMilli());
-        try {
-            // 2. 下载文件名随响应头一起签名；旧 .bin 对象也能使用原始名称，无需迁移文件。
-            var request = new GeneratePresignedUrlRequest(bucketName, key);
-            request.setExpiration(Date.from(expiresAt));
-            if (filename != null) {
-                // RFC 5987 使用 UTF-8 百分号编码；空格不能变成 +，星号不能原样进入 filename*。
-                String encoded = URLEncoder.encode(filename, StandardCharsets.UTF_8)
-                        .replace("+", "%20")
-                        .replace("*", "%2A");
-                request.getResponseHeaders().setContentDisposition(
-                        "attachment; filename=\"" + encoded + "\"; filename*=UTF-8''" + encoded);
-            }
-            // 3. 只生成 HTTPS 签名地址，不查询或下载对象；业务授权由上层完成。
-            var signedUrl = ossClient.generatePresignedUrl(request);
-            if (signedUrl == null || !"https".equalsIgnoreCase(signedUrl.getProtocol())) {
-                throw new ObjectStorageException(StorageMessageConstants.ACCESS_URL_FAILED);
-            }
-            return new StoredObjectAccessUrl(signedUrl.toExternalForm(), expiresAt);
-        } catch (OSSException | ClientException error) {
-            throw new ObjectStorageException(StorageMessageConstants.ACCESS_URL_FAILED, error);
-        }
     }
 
     /**

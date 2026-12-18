@@ -102,7 +102,8 @@ import javax.imageio.ImageIO;
             "portfolio.security.login-attempt-window=5m",
             "portfolio.bootstrap.enabled=false",
             "spring.flyway.enabled=true",
-            "portfolio.media.storage=local"
+            "portfolio.media.storage=local",
+            "portfolio.site-origin=https://example.test"
         })
 @org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 @EnabledIfEnvironmentVariable(
@@ -113,6 +114,14 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     @MockitoBean ObjectStorage storage;
     @MockitoBean dev.amai.portfolio.document.component.RemoteResourceFetcher remote;
     @Autowired BlogService blogs;
+    @Autowired dev.amai.portfolio.asset.component.MediaPathFactory mediaPaths;
+    @org.junit.jupiter.api.io.TempDir static java.nio.file.Path mediaCache;
+
+    @org.springframework.test.context.DynamicPropertySource
+    static void mediaCache(org.springframework.test.context.DynamicPropertyRegistry registry) {
+        registry.add("portfolio.media.cache-directory", () -> mediaCache.toString());
+    }
+
     @Autowired DocumentService documents;
     @Autowired DocumentExportService exports;
     @Autowired AssetFileService files;
@@ -157,18 +166,6 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                             objects.put(r.objectKey(), r.inputStream().readAllBytes());
                             return new StoredObject(r.objectKey(), r.byteSize(), "etag");
                         });
-        when(storage.accessUrl(anyString()))
-                .thenAnswer(
-                        call ->
-                                new StoredObjectAccessUrl(
-                                        "https://oss.example/"
-                                                + call.getArgument(0)
-                                                + "?Signature=test",
-                                        Instant.parse("2030-01-01T00:00:00Z")));
-        when(storage.downloadUrl(anyString(), anyString()))
-                .thenAnswer(call -> new StoredObjectAccessUrl(
-                        "https://oss.example/" + call.getArgument(0) + "?Signature=test",
-                        Instant.parse("2030-01-01T00:00:00Z")));
         when(storage.open(anyString()))
                 .thenAnswer(
                         call -> {
@@ -1537,9 +1534,9 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                 .allSatisfy(r -> assertThat(r.status()).isEqualTo(ResourceStatus.READY));
         assertThat(objects).hasSize(2);
         assertThat(draft.content()).contains("resource://").doesNotContain("oss.example");
-        assertThat(draft.resources()).allSatisfy(r -> assertThat(r.resourceUrl()).startsWith("https://oss.example/"));
+        assertThat(draft.resources()).allSatisfy(r -> assertThat(r.resourceUrl()).startsWith("/api/v1/media/private/"));
         var doc = blogs.exportDocument(draft.id(), "MANAGE");
-        var plan = exports.prepare(doc, true);
+        var plan = exports.prepare(doc, true, true);
         assertThat(plan.filename()).endsWith(".zip");
         var output = new ByteArrayOutputStream();
         plan.writer().write(output);
@@ -1567,30 +1564,56 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                                 .orElseThrow()
                                 .getValue())
                 .isEqualTo("attachment".getBytes(StandardCharsets.UTF_8));
-        var bodyOnly = exports.prepare(doc, false);
+        var bodyOnly = exports.prepare(doc, false, true);
         assertThat(bodyOnly.filename()).endsWith(".md");
         output.reset();
         bodyOnly.writer().write(output);
-        assertThat(output.toString(StandardCharsets.UTF_8)).contains("https://oss.example/");
+        assertThat(output.toString(StandardCharsets.UTF_8)).contains("https://example.test/api/v1/media/private/");
         var edited = edit(draft, "resource-snapshot", "Resources", draft.content(), true);
+        long featuredAsset = draft.resources().getFirst().assetId();
+        String publicPath = mediaPaths.path(featuredAsset, dev.amai.portfolio.asset.api.AssetView.PUBLIC);
+        java.nio.file.Path cached = mediaCache.resolve(org.springframework.util.DigestUtils.md5DigestAsHex(
+                publicPath.getBytes(StandardCharsets.UTF_8)));
+        java.nio.file.Files.writeString(cached, "cached miss");
         var published = transition(edited, BlogAction.PUBLISH);
+        assertThat(cached).doesNotExist();
+        java.nio.file.Files.writeString(cached, "cached success");
         var privateDraft = edit(published, "resource-snapshot", "Private draft", "# No resources", true);
         assertThat(privateDraft.resources()).isEmpty();
+        assertThat(cached).exists();
         var publicArticle = blogs.publicArticle("resource-snapshot");
         assertThat(publicArticle.content()).isEqualTo(edited.content()).doesNotContain("Signature=");
         assertThat(publicArticle.resources()).hasSize(2);
+        String etag = mvc.perform(get("/api/v1/blogs/by-slug/resource-snapshot"))
+                .andExpect(status().isOk()).andReturn().getResponse().getHeader("ETag");
+        assertThat(etag).startsWith("W/\"");
+        mvc.perform(get("/api/v1/blogs/by-slug/resource-snapshot").header("If-None-Match", etag))
+                .andExpect(status().isNotModified());
+        // 回滚下架不能撤回网关项，也不能改变公开正文的条件响应。
+        new TransactionTemplate(transactions).executeWithoutResult(status -> {
+            transition(privateDraft, BlogAction.UNPUBLISH);
+            assertThat(cached).exists();
+            status.setRollbackOnly();
+        });
+        assertThat(cached).exists();
+        mvc.perform(get("/api/v1/blogs/by-slug/resource-snapshot").header("If-None-Match", etag))
+                .andExpect(status().isNotModified());
+
         transition(privateDraft, BlogAction.UNPUBLISH);
+        assertThat(cached).doesNotExist();
+        mvc.perform(get("/api/v1/blogs/by-slug/resource-snapshot").header("If-None-Match", etag))
+                .andExpect(status().isNotFound()).andExpect(header().doesNotExist("ETag"));
         clearInvocations(storage);
         assertThatThrownBy(() -> blogs.publicArticle("resource-snapshot"))
                 .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.code()).isEqualTo(ApiErrorCode.NOT_FOUND));
-        verify(storage, never()).accessUrl(anyString());
+        verifyNoInteractions(storage);
     }
 
     @Test
     void bodyOnlyStillReturnsMarkdownWhenIncludeResourcesSelectedAndDownloadPolicyIsEnforced()
             throws Exception {
         var draft = create("no-resource", "Text", "body", false);
-        assertThat(exports.prepare(blogs.exportDocument(draft.id(), "MANAGE"), true).filename())
+        assertThat(exports.prepare(blogs.exportDocument(draft.id(), "MANAGE"), true, true).filename())
                 .endsWith(".md");
         assertThatThrownBy(() -> blogs.exportDocument(draft.id(), "PUBLIC"))
                 .isInstanceOf(ApiException.class);
@@ -1669,11 +1692,9 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     }
 
     @Test
-    void signerFailureDoesNotTurnCommittedDraftIntoASaveFailure() throws Exception {
-        when(storage.accessUrl(anyString()))
-                .thenThrow(
-                        new dev.amai.portfolio.storage.exception.ObjectStorageException(
-                                "signer unavailable"));
+    void storageReadFailureDoesNotTurnCommittedDraftIntoASaveFailure() throws Exception {
+        doThrow(new dev.amai.portfolio.storage.exception.ObjectStorageException("storage read unavailable"))
+                .when(storage).open(anyString());
         var draft =
                 blogs.importDocument(
                         new MockMultipartFile(
@@ -1683,12 +1704,13 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                                 "![a](a.png)".getBytes(StandardCharsets.UTF_8)),
                         List.of(new MockMultipartFile("resources", "a.png", "image/png", png())),
                         false, List.of(), requestId());
-        assertThat(draft.previewIssue()).isNotBlank();
+        assertThat(draft.previewIssue()).isNull();
         assertThat(draft.content()).contains("resource://");
         assertThat(draft.resources().getFirst().status()).isEqualTo(ResourceStatus.READY);
         assertThat(blogs.get(draft.id()).revision()).isEqualTo(draft.revision());
         assertThat(jdbc.queryForObject("SELECT count(*) FROM blog_post", Long.class)).isEqualTo(1);
-        assertThatThrownBy(() -> exports.prepare(blogs.exportDocument(draft.id(), "MANAGE"), true))
+        assertThatThrownBy(() -> exports.prepare(blogs.exportDocument(draft.id(), "MANAGE"), true, true)
+                .writer().write(new ByteArrayOutputStream()))
                 .isInstanceOf(ApiException.class);
     }
 }

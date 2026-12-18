@@ -2,6 +2,7 @@ package dev.amai.portfolio.portfolio.controller;
 
 import cn.dev33.satoken.annotation.SaCheckRole;
 import dev.amai.portfolio.common.R;
+import dev.amai.portfolio.web.cache.PublicJsonResponse;
 import dev.amai.portfolio.logging.annotation.ApiLog;
 import dev.amai.portfolio.portfolio.entity.request.UpdateProfileRequest;
 import dev.amai.portfolio.portfolio.entity.vo.SiteProfileVo;
@@ -25,16 +26,18 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping(value = "/api/v1/profile", produces = "application/json")
 @Tag(name = "网站资料", description = "网站公开介绍、联系方式和技术栈")
 public class ProfileController {
+    private final PublicJsonResponse publicJson;
     private final SiteProfileService siteProfileService;
 
-    public ProfileController(SiteProfileService siteProfileService) {
+    public ProfileController(SiteProfileService siteProfileService, PublicJsonResponse publicJson) {
+        this.publicJson = publicJson;
         this.siteProfileService = siteProfileService;
     }
 
     @GetMapping
-    @Operation(summary = "获取网站资料", description = "返回公开字段、并发令牌及有期限的 OSS 地址")
+    @Operation(summary = "获取网站资料", description = "返回公开字段、并发令牌及同域公开媒体路径")
     public ResponseEntity<R<SiteProfileVo>> profile() {
-        return response(siteProfileService.profile());
+        return publicJson.ok(siteProfileService.profile());
     }
 
     @ApiResponse(responseCode = "200", description = "更新成功", useReturnTypeSchema = true)

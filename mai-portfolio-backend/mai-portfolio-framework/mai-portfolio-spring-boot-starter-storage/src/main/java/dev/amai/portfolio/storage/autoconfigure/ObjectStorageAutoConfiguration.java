@@ -60,7 +60,6 @@ public class ObjectStorageAutoConfiguration {
         return new AliyunOssObjectStorage(
                 ossClient,
                 mediaStorageProperties.oss().bucketName(),
-                mediaStorageProperties.signedUrlTtl(),
                 mediaStorageProperties.oss().keyPrefix());
     }
 

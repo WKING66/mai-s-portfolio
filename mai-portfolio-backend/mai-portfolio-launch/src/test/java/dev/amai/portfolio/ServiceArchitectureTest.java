@@ -25,6 +25,7 @@ import dev.amai.portfolio.system.config.TaxonomyBootstrapRunner;
 import dev.amai.portfolio.system.service.TaxonomyBootstrapService;
 import dev.amai.portfolio.system.service.impl.TaxonomyBootstrapServiceImpl;
 import dev.amai.portfolio.system.service.impl.TaxonomyQueryServiceImpl;
+import dev.amai.portfolio.web.cache.PublicJsonResponse;
 import org.junit.jupiter.api.Test;
 
 class ServiceArchitectureTest {
@@ -52,7 +53,7 @@ class ServiceArchitectureTest {
     @Test
     void httpBoundariesDependOnServiceInterfaces() {
         assertThat(ProfileController.class.getDeclaredConstructors()[0].getParameterTypes())
-            .containsExactly(SiteProfileService.class);
+            .containsExactly(SiteProfileService.class, PublicJsonResponse.class);
         assertThat(AuthController.class.getDeclaredConstructors()[0].getParameterTypes())
             .containsExactly(AuthService.class);
         assertThat(AuthenticationInterceptor.class.getDeclaredConstructors()[0].getParameterTypes())

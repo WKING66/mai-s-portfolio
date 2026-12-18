@@ -1,5 +1,7 @@
 package dev.amai.portfolio.blog.controller;
 
+import dev.amai.portfolio.web.cache.PublicJsonResponse;
+import tools.jackson.databind.json.JsonMapper;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -21,18 +23,19 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 class BlogMetaContractTest {
     private final BlogService blogService = mock(BlogService.class);
     private final MockMvc mvc = MockMvcBuilders.standaloneSetup(new BlogController(
-                    blogService, mock(DocumentExportService.class), mock(DocumentImportTaskService.class)))
+                    blogService, mock(DocumentExportService.class), mock(DocumentImportTaskService.class), new PublicJsonResponse(JsonMapper.builder().build())))
             .setControllerAdvice(new GlobalExceptionHandler())
             .build();
 
     @Test
-    void anonymousCatalogReturnsOnlyMetadataAndNoStore() throws Exception {
+    void anonymousCatalogReturnsOnlyMetadataAndRevalidates() throws Exception {
         LocalDateTime publishedAt = LocalDateTime.of(2026, 1, 10, 12, 45);
         when(blogService.publicMeta(null)).thenReturn(List.of(new BlogMetaVo(7, "guide", "全文指南", publishedAt)));
 
         mvc.perform(get("/api/v1/blogs/meta"))
                 .andExpect(status().isOk())
-                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Cache-Control", "public, no-cache"))
+                .andExpect(header().exists("ETag"))
                 .andExpect(jsonPath("$.code").value("OK"))
                 .andExpect(jsonPath("$.data[0].id").value(7))
                 .andExpect(jsonPath("$.data[0].slug").value("guide"))

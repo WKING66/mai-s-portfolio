@@ -131,8 +131,8 @@ PATCH /blogs/{id}/properties：
 | status | PUBLISHED=上架，DRAFT=未公开（可能从未发布或已下架） |
 | resourcesReady | 本次投影的全部资源是否就绪；false 不等于正文未保存 |
 | tags | 当前槽位的标签 id/name/slug/kind；内容标签不依赖实时标签目录改名 |
-| resources | 保留既有 key/type/status/assetId/resourceUrl/expiresAt/filename/contentType；管理另有 originalUri/errorMessage |
-| previewIssue | 管理正文已保存但资源签名暂不可用时的提示 |
+| resources | key/type/status/assetId/resourceUrl/filename/contentType；管理另有 originalUri/errorMessage |
+| previewIssue | 管理正文已保存但资源投影暂不可用时的提示 |
 
 列表条目也使用 contentId/revision/stage/hasDraft/hasPublished，不再返回旧 version。
 
@@ -148,8 +148,8 @@ PATCH /blogs/{id}/properties：
 - 明确区分“发布草稿”“恢复正式正文”“丢弃草稿”“整篇删除”，不要用 publish 代替 restore。
 - 导入仍不发布；编辑从正式正文初始化时，实际保存才创建草稿。
 - 409 后重新读取管理状态并保留本地编辑，不静默覆盖。仅最近一次已提交的编辑/状态动作可用相同 ID/输入安全重试；如果中间已发生其他写操作，旧请求返回 409，应重新读取并保留本地编辑，不能盲目换 ID 重放旧内容。创建按创建请求标识找回已有文章，导入按导入记录去重；不承诺重放任意历史请求的首次响应，也不新增请求日志表。
-- 资源文件名来自 Asset.filename；普通资源继续浏览器直连签名 URL。
-- 未勾选资源或文章无资源时导出“标题.md”，其中资源是远程签名链接；勾选且有资源时“标题.zip”，包含“标题.md”和平铺的 resources/。现有选择逻辑不改变。
+- 资源文件名来自 Asset.filename；资源字段返回根相对的同域媒体路径。公开正式正文用 public 路径，管理和草稿用 private 路径。
+- 未勾选资源或文章无资源时导出“标题.md”，其中资源是基于配置的站点来源生成的媒体绝对链接，管理导出的链接需同站登录；勾选且有资源时“标题.zip”，包含“标题.md”和平铺的 resources/。现有选择逻辑不改变。
 
 ## 标签目录
 
@@ -172,4 +172,11 @@ usage：0=AVATAR、1=IMAGE、2=ATTACHMENT。升级时由 V9 转换已有记录�
 
 ## 查询装配
 
-公开详情先 JOIN blog_post、document、document_content 读取唯一正式正文，再分别读取这份 contentId 的资源和标签，最后一次读取图片与附件 Asset 并生成 URL。含两类资源时最多 4 次查询，与资源数量无关；不是把正文和全部一对多关系拼成一条大 JOIN。正文及关系仍处于同一只读事务视图，未发布草稿不参与公开读取；签名 URL 是临时结果，不保存到正文或标签缓存中。
+公开详情先 JOIN blog_post、document、document_content 读取唯一正式正文，再分别读取这份 contentId 的资源和标签，最后一次读取图片与附件 Asset 并生成 URL。含两类资源时最多 4 次查询，与资源数量无关；不是把正文和全部一对多关系拼成一条大 JOIN。正文及关系仍处于同一只读事务视图，未发布草稿不参与公开读取；URL 由业务视图派生，正文和标签缓存只持有原有引用及业务字段。
+
+### 媒体字节与公开重校验
+
+- `GET|HEAD /api/v1/media/public/{id}/{tag}` 匿名访问。原始路径必须使用无前导零的正十进制 ID 与 32 位小写 hex 校验码。仅 READY 且仍被公开站点资料、已上架项目封面或 L1 上架正式文档引用的资产可读。非法路径、未知资产和无公开引用均返回空体 404。
+- `GET|HEAD /api/v1/media/private/{id}` 只允许上传者或 OWNER。服务端每次收到请求都会先授权，之后才比较 ETag。账号头像引用不授予匿名访问。
+- 两条入口返回完整对象长度及 MIME，并忽略 Range。安全 PNG/JPEG 可内联，其他资源通过带 UTF-8 文件名的附件头下载。明确缺失返回 404，存储故障返回不可缓存的 5xx。
+- 公开资料、公开项目与博客列表、公开博客 meta 和 slug 详情返回 `public, no-cache` 及弱 ETag。重查当前公开投影后，匹配 `If-None-Match` 返回空体 304。下架后的旧标签仍返回 404。认证、管理、导出、上传、AI 和浏览计数响应使用 `no-store`。

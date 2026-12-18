@@ -1,5 +1,7 @@
 package dev.amai.portfolio.blog.controller;
 
+import dev.amai.portfolio.web.cache.PublicJsonResponse;
+import tools.jackson.databind.json.JsonMapper;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -32,7 +34,7 @@ class PaginationContractTest {
             return new PageVO<>(page.getPage(), page.sizeOrDefault(), 31, List.of());
         });
         var mvc = MockMvcBuilders.standaloneSetup(
-                        new BlogController(blogs, mock(DocumentExportService.class), tasks))
+                        new BlogController(blogs, mock(DocumentExportService.class), tasks, new PublicJsonResponse(JsonMapper.builder().build())))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
 
         mvc.perform(get("/api/v1/blogs"))
@@ -53,7 +55,7 @@ class PaginationContractTest {
         var blogs = mock(BlogService.class);
         var tasks = mock(DocumentImportTaskService.class);
         var mvc = MockMvcBuilders.standaloneSetup(
-                        new BlogController(blogs, mock(DocumentExportService.class), tasks))
+                        new BlogController(blogs, mock(DocumentExportService.class), tasks, new PublicJsonResponse(JsonMapper.builder().build())))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
         for (String path : List.of("/api/v1/blogs", "/api/v1/blogs/imports")) {
             mvc.perform(get(path).param("page", "0")).andExpect(status().isUnprocessableEntity());

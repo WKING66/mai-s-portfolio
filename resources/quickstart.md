@@ -40,7 +40,7 @@ openssl pkey -in auth.pem -pubout -outform DER -out public.der
 | 数据 | `PSQL_HOST`、`PSQL_PORT`（默认 5432）、`PSQL_USERNAME`、`PSQL_PASSWORD`。Redis 用 `REDIS_HOST`、`REDIS_PORT`、`REDIS_PASSWORD`、`REDIS_DATABASE` 和独立 `REDIS_KEY_PREFIX`。dev 未注入端口时用 **6380**，模板为 **6379**，按实际实例显式设置 |
 | 站长 | 空库设置 `PORTFOLIO_BOOTSTRAP_ENABLED=true`，并用 `SPRING_APPLICATION_JSON` 注入 `{"portfolio":{"bootstrap":{"initial-password":"<替换为随机初始密码>"}}}`。至少 12 字符且不超过 190 个 UTF-8 字节。dev 单设模板中的 `OWNER_PASSWORD` 不会绑定 [BootstrapProperties.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-system/mai-portfolio-module-system-service/src/main/java/dev/amai/portfolio/system/config/BootstrapProperties.java)。首次登录后关闭初始化并移除初始密码，已有账号不会重置 |
 | 认证与助手 | `AUTH_RSA_PRIVATE_KEY_LOCATION` 填私钥绝对文件 URI（如 `file:///C:/keys/auth.pem`）。`SITE_GUIDE_AI_TOKEN` 与 AI 的 `AI_SERVER_TOKEN` 一致，`SITE_GUIDE_AI_BASE_URL` 默认 `http://127.0.0.1:9344` |
-| 存储 | 默认 `MEDIA_STORAGE=oss`，必须填自己的 `OSS_ENDPOINT`（HTTPS 根地址）、`OSS_BUCKET_NAME`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`。只做离线排障可显式用 `MEDIA_STORAGE=local`，不能据此验证签名直连 |
+| 存储 | 默认 `MEDIA_STORAGE=oss`，必须填自己的 `OSS_ENDPOINT`（HTTPS 根地址）、`OSS_BUCKET_NAME`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`。离线开发可用 `MEDIA_STORAGE=local`，仍经同域媒体入口读取 |
 
 ```powershell
 cd mai-portfolio-backend
@@ -70,11 +70,11 @@ Linux/macOS 用 `sh mvnw` 或已安装的 `mvn`，路径分隔符换为 `/`。�
 
 网站资料：公开调用 `GET /api/v1/profile` 读取当前资料和 `updatedAt`；`PATCH /api/v1/profile` 仅限 OWNER，须提交全部五个可编辑文本字段、原样带回 `updatedAt`，并附上会话中的 `X-CSRF-Token`。GitHub、邮箱传 `null` 或空白可取消公开；过期的 `updatedAt` 返回 `409`，头像、简历和 SEO 配置不会被此接口修改。
 
-统一资产：`POST /api/v1/assets` 接收 multipart 的 `file`、`usage`；AVATAR 允许有效登录账号，IMAGE/ATTACHMENT 要求 OWNER。头像、封面、博客插图和附件共用一套上传链路，返回资产 ID、`resourceUrl`、`expiresAt`。头像通过 `PUT /api/v1/account/avatar {"assetId":...}` 绑定本人上传的头像资产；项目封面随项目快照的 `coverMediaId` 绑定。上传者或 OWNER 可 `GET /api/v1/assets/{id}` 刷新地址。网站资料和项目投影直接返回 OSS 地址；普通静态资源没有后端字节代理，项目下架不撤销已签发的地址。私有 Bucket 保持私有，签名默认 1 小时（`MEDIA_SIGNED_URL_TTL`），浏览器直连 OSS。元数据由 Flyway 完整迁移维护；local 存储只用于离线存储测试，不提供资源直连地址。
+统一资产由 `POST /api/v1/assets` 接收 multipart 的 `file`、`usage`。AVATAR 允许已登录账号，IMAGE/ATTACHMENT 要求 OWNER。上传返回资产 ID 与私有 `resourceUrl`；`GET /api/v1/assets/{id}` 由上传者或 OWNER 查询。头像在 `PUT /api/v1/account/avatar` 绑定本人上传的资产，项目封面用 `coverMediaId` 绑定。站点头像、简历、公开封面和 L1 正式文章的资源使用公开媒体路径。local 与私有 OSS 均由服务端流式读取。开发离线可用 local；`SITE_ORIGIN` 设置纯 Markdown 导出使用的站点来源，部署需用独立持久的 `MEDIA_PATH_SECRET`。
 
-项目业务统一在 `/api/v1/projects`，标签在 `/api/v1/tags`；角色由操作权限体现。博客已接入统一 Document：支持 Markdown 导入、唯一工作草稿、显式发布/下架/恢复、草稿与文章删除、标签与导入追踪、资源直连展示及登录后的 MD/ZIP 导出。完整链路及流程图见 [文档导入导出说明](architecture/document-import-export.md)。
+项目业务统一在 `/api/v1/projects`，标签在 `/api/v1/tags`；角色由操作权限体现。博客已接入统一 Document：支持 Markdown 导入、唯一工作草稿、显式发布/下架/恢复、草稿与文章删除、标签与导入追踪、同域资源展示及登录后的 MD/ZIP 导出。完整链路及流程图见 [文档导入导出说明](architecture/document-import-export.md)。
 
-本地开发启动成功后，终端会打印 Knife4j 与 OpenAPI 地址。开发后端仅监听 `127.0.0.1`；`portfolio.api-log.enabled` 在 `dev` 环境默认开启，其余环境默认关闭。AOP 只记录显式标注 `@ApiLog` 且已经进入 Controller 的接口调用，记录路由、耗时及截断后的入参/出参；密码、令牌、Cookie、邮箱、Markdown 正文及 OSS 签名地址内置脱敏，文件/字节流直接省略。需要额外隐藏业务字段时配置 `portfolio.api-log.additional-sensitive-fields`，单条内容上限由 `portfolio.api-log.max-payload-length` 控制。未标注接口以及鉴权拦截阶段拒绝的请求不经过 Controller AOP。
+本地开发启动成功后，终端会打印 Knife4j 与 OpenAPI 地址。开发后端仅监听 `127.0.0.1`；`portfolio.api-log.enabled` 在 `dev` 环境默认开启，其余环境默认关闭。AOP 只记录显式标注 `@ApiLog` 且已经进入 Controller 的接口调用，记录路由、耗时及截断后的入参/出参；密码、令牌、Cookie、邮箱、Markdown 正文及 外部来源 URL 的鉴权参数内置脱敏，文件/字节流直接省略。需要额外隐藏业务字段时配置 `portfolio.api-log.additional-sensitive-fields`，单条内容上限由 `portfolio.api-log.max-payload-length` 控制。未标注接口以及鉴权拦截阶段拒绝的请求不经过 Controller AOP。
 
 传输安全：本地回环 HTTP 仅供开发。请求体中的密码用固定 RSA-OAEP 公钥加密，但 HTTP 下公钥及前端脚本都可能被中间人替换，因此这**不能替代 HTTPS**；非本机 HTTP 浏览器通常也不开放 Web Crypto。生产认证拦截器仍要求 HTTPS；可信反向代理、安全 Cookie 和文档访问策略见[部署说明](../deploy/test-4c4g/README.md)，当前开发配置不得直接作为公网安全配置使用。
 

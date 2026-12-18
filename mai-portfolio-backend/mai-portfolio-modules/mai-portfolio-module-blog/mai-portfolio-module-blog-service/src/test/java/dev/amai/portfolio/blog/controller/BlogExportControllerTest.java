@@ -1,5 +1,7 @@
 package dev.amai.portfolio.blog.controller;
 
+import dev.amai.portfolio.web.cache.PublicJsonResponse;
+import tools.jackson.databind.json.JsonMapper;
 import dev.amai.portfolio.document.api.DocumentImportTaskService;
 import dev.amai.portfolio.document.enums.ContentStage;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -29,14 +31,14 @@ class BlogExportControllerTest {
                 includeResources ? "application/zip" : "text/markdown;charset=UTF-8",
                 output -> output.write(1));
         when(blogService.exportDocument(3, "MANAGE")).thenReturn(document);
-        when(documentExportService.prepare(document, includeResources)).thenReturn(plan);
+        when(documentExportService.prepare(document, includeResources, true)).thenReturn(plan);
 
-        var response = new BlogController(blogService, documentExportService, mock(DocumentImportTaskService.class)).export(3, "MANAGE", includeResources);
+        var response = new BlogController(blogService, documentExportService, mock(DocumentImportTaskService.class), new PublicJsonResponse(JsonMapper.builder().build())).export(3, "MANAGE", includeResources);
 
         String header = response.getHeaders().getFirst(HttpHeaders.CONTENT_DISPOSITION);
         assertThat(header).contains("filename*=UTF-8''");
         assertThat(ContentDisposition.parse(header).getFilename()).isEqualTo(filename);
         assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
-        verify(documentExportService).prepare(document, includeResources);
+        verify(documentExportService).prepare(document, includeResources, true);
     }
 }

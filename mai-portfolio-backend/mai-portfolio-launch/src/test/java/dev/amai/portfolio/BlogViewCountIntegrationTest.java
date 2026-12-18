@@ -3,8 +3,6 @@ package dev.amai.portfolio;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.nullValue;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.doReturn;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
@@ -21,8 +19,6 @@ import dev.amai.portfolio.blog.entity.vo.BlogVo;
 import dev.amai.portfolio.document.enums.ImportTaskStatus;
 import dev.amai.portfolio.redis.define.cache.RedisKeys;
 import dev.amai.portfolio.security.password.PasswordHasher;
-import dev.amai.portfolio.storage.ObjectStorage;
-import dev.amai.portfolio.storage.StoredObjectAccessUrl;
 import dev.amai.portfolio.system.api.AuthConstants;
 import dev.amai.portfolio.system.enums.AccountStatus;
 import dev.amai.portfolio.system.enums.AccountType;
@@ -31,7 +27,6 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.sql.DriverManager;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -61,7 +56,6 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.ResultActions;
@@ -104,7 +98,6 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     @Autowired private RedisConnectionFactory redisConnectionFactory;
     @Autowired private RedisKeys redisKeys;
     @Autowired private PasswordHasher passwordHasher;
-    @MockitoSpyBean private ObjectStorage storage;
 
     @DynamicPropertySource
     static void isolatedDependencies(DynamicPropertyRegistry registry) {
@@ -163,10 +156,6 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
 
     @Test
     void avatarQuotaFollowsTheAccountAndLeavesOwnerArticleUploadsAvailable() throws Exception {
-        // 本地存储处理真实文件写入，仅以测试地址替代依赖外部 OSS 的签名结果。
-        var signed = new StoredObjectAccessUrl("https://oss.example/fixture", Instant.now().plusSeconds(60));
-        doReturn(signed).when(storage).accessUrl(anyString());
-        doReturn(signed).when(storage).downloadUrl(anyString(), anyString());
         Session reader = createReader();
         Session secondReader = createReader();
         Session owner = login("owner");

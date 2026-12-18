@@ -1,5 +1,6 @@
 package dev.amai.portfolio.portfolio.service.impl;
 
+import dev.amai.portfolio.asset.api.AssetView;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.ObjectUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -10,6 +11,7 @@ import dev.amai.portfolio.asset.api.AssetType;
 import dev.amai.portfolio.asset.api.AssetUsage;
 import dev.amai.portfolio.common.ContentListRequest;
 import dev.amai.portfolio.common.PageRequest;
+import dev.amai.portfolio.common.event.PublicMediaChanged;
 import dev.amai.portfolio.common.event.PublicSiteCatalogChanged;
 import dev.amai.portfolio.common.ViewPageVO;
 import dev.amai.portfolio.portfolio.constant.ProjectConstants;
@@ -180,6 +182,7 @@ public class ProjectServiceImpl implements ProjectService {
             throw conflict(ProjectMessageConstants.SLUG_CONFLICT);
         }
         // 3. 只替换项目持有的关联，不修改 Asset 或删除 OSS 对象。
+        invalidateCoverReplacement(existing, request.coverMediaId());
         replaceRelations(id, request);
         events.publishEvent(new PublicSiteCatalogChanged());
         return get(id);
@@ -214,7 +217,7 @@ public class ProjectServiceImpl implements ProjectService {
             return get(id);
         }
 
-        // 2. 状态与版本原子更新；下架仅隐藏公开入口，不使已签发的资源地址立即失效。
+        // 下架提交后，公开媒体读入口按当前公开引用重新判断资格。
         var update = Wrappers.<ProjectDO>lambdaUpdate()
                 .eq(ProjectDO::getId, id)
                 .eq(ProjectDO::getVersion, request.version())
@@ -227,9 +230,33 @@ public class ProjectServiceImpl implements ProjectService {
         if (projectMapper.update(null, update) != 1) {
             throw conflict(ProjectMessageConstants.CONFLICT);
         }
-        // 上架与下架直接改变公开项目目录。
+        // 上架与下架改变封面的公开资格，提交后同时清理旧成功响应和负缓存。
+        events.publishEvent(new PublicMediaChanged(coverIds(id)));
         events.publishEvent(new PublicSiteCatalogChanged());
         return get(id);
+    }
+
+    private void invalidateCoverReplacement(ProjectDO project, Long replacementId) {
+        if (project.getStatus() != ProjectStatus.PUBLISHED.code()) {
+            return;
+        }
+        Set<Long> previous = coverIds(project.getId());
+        Set<Long> replacement = replacementId == null ? Set.of() : Set.of(replacementId);
+        if (!previous.equals(replacement)) {
+            Set<Long> affected = new HashSet<>(previous);
+            affected.addAll(replacement);
+            events.publishEvent(new PublicMediaChanged(affected));
+        }
+    }
+
+    private Set<Long> coverIds(long id) {
+        return projectMediaMapper.selectList(Wrappers.<ProjectMediaDO>lambdaQuery()
+                        .select(ProjectMediaDO::getMediaId)
+                        .eq(ProjectMediaDO::getProjectId, id)
+                        .eq(ProjectMediaDO::getRole, ProjectConstants.COVER_ROLE))
+                .stream()
+                .map(ProjectMediaDO::getMediaId)
+                .collect(Collectors.toSet());
     }
 
     /** 字段长度、非负数和必填项由 Jakarta Validation 处理；此处只保留业务规则。 */
@@ -334,11 +361,15 @@ public class ProjectServiceImpl implements ProjectService {
     }
 
     /** 一次批量读取关联，避免每张公开卡片分别查询标签与外链。 */
+    private AssetView mediaView(ProjectView view) {
+        return view == ProjectView.MANAGE ? AssetView.PRIVATE : AssetView.PUBLIC;
+    }
+
     private List<ProjectItemVo> projectViews(List<ProjectDO> records, ProjectView view) {
         if (CollUtil.isEmpty(records)) {
             return List.of();
         }
-        // 1. 批量读取封面、外链和标签；资产签名继续复用 Asset 的统一能力。
+        // 1. 批量读取封面、外链和标签；管理视图始终使用私有封面路径。
         List<Long> ids = records.stream()
                 .map(ProjectDO::getId)
                 .toList();
@@ -351,7 +382,7 @@ public class ProjectServiceImpl implements ProjectService {
                 covers.values().stream()
                         .map(ProjectMediaDO::getMediaId)
                         .collect(Collectors.toSet()),
-                AssetType.IMAGE);
+                AssetType.IMAGE, mediaView(view));
         List<ProjectLinkDO> allLinks = projectLinkMapper.selectList(Wrappers.<ProjectLinkDO>lambdaQuery()
                 .in(ProjectLinkDO::getProjectId, ids)
                 .orderByAsc(ProjectLinkDO::getSortOrder, ProjectLinkDO::getId));

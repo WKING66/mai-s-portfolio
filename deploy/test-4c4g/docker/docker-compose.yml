@@ -12,7 +12,15 @@ services:
         format: raw
     # 宿主维护的运行账号与部署账号分离。
     user: "${SPRING_UID:?}:${SPRING_GID:?}"
+    group_add: ["${MEDIA_CACHE_GID:?Set the host Nginx worker group}"]
+    environment:
+      MEDIA_CACHE_DIRECTORY: /var/cache/mai-media
     volumes:
+      - type: bind
+        source: /var/cache/mai-media
+        target: /var/cache/mai-media
+        bind:
+          create_host_path: false
       - /srv/mai-portfolio/shared/logs/spring:/srv/mai-portfolio/shared/logs/spring
       - /srv/mai-portfolio/shared/media:/srv/mai-portfolio/shared/media
       # 认证私钥只读挂载：容器只读它校验登录密文。

@@ -1,13 +1,12 @@
 package dev.amai.portfolio.portfolio.entity.vo;
 
 import io.swagger.v3.oas.annotations.media.Schema;
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 
 /**
  * 站点公开个人资料视图。
- * 包含公开展示字段、限时 OSS 签名资源地址以及用于乐观并发控制的 updatedAt 令牌。
+ * 包含公开展示字段、同域公开媒体路径以及用于乐观并发控制的 updatedAt 令牌。
  */
 @Schema(description = "公开个人资料")
 public record SiteProfileVo(
@@ -31,12 +30,12 @@ public record SiteProfileVo(
         @Schema(description = "联系邮箱；未配置时为 null", example = "2899964923@qq.com")
         String email,
 
-        // 已就绪头像的 OSS 签名地址，未上传时为 null
-        @Schema(description = "已就绪头像的OSS 签名地址；未上传时为 null")
+        // 已就绪头像的公开媒体路径，未上传时为 null
+        @Schema(description = "已就绪头像的公开媒体路径；未上传时为 null")
         String avatarUrl,
 
-        // 已就绪简历的 OSS 签名地址，未上传时为 null
-        @Schema(description = "已就绪简历的OSS 签名地址；未上传时为 null")
+        // 已就绪简历的公开媒体路径，未上传时为 null
+        @Schema(description = "已就绪简历的公开媒体路径；未上传时为 null")
         String resumeUrl,
 
         // 公开展示的技术栈标签列表
@@ -45,12 +44,6 @@ public record SiteProfileVo(
 
         // 并发更新乐观锁令牌
         @Schema(description = "并发更新令牌")
-        LocalDateTime updatedAt,
-
-        // 头像签名地址到期时间（UTC），无头像时为 null
-        Instant avatarExpiresAt,
-
-        // 简历签名地址到期时间（UTC），无简历时为 null
-        Instant resumeExpiresAt
+        LocalDateTime updatedAt
 ) {
 }

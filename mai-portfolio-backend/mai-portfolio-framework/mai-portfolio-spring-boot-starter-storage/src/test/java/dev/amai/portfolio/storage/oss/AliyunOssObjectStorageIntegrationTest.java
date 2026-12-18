@@ -40,7 +40,7 @@ class AliyunOssObjectStorageIntegrationTest {
             requiredEnvironment("OSS_ACCESS_KEY_SECRET"),
             configuration);
         storage = new AliyunOssObjectStorage(
-                client, bucketName, java.time.Duration.ofHours(1), requiredEnvironment("OSS_KEY_PREFIX"));
+                client, bucketName, requiredEnvironment("OSS_KEY_PREFIX"));
     }
 
     @AfterEach
@@ -60,17 +60,14 @@ class AliyunOssObjectStorageIntegrationTest {
 
             assertThat(stored.eTag()).isNotBlank();
             assertThat(storage.exists(objectKey)).isTrue();
-            var signed = java.net.URI.create(storage.accessUrl(objectKey).url());
+            var endpoint = java.net.URI.create(requiredEnvironment("OSS_ENDPOINT"));
+            String prefix = requiredEnvironment("OSS_KEY_PREFIX").replaceFirst("/$", "");
+            var unsigned = new java.net.URI(endpoint.getScheme(), null, bucketName + "." + endpoint.getHost(),
+                    endpoint.getPort(), "/" + prefix + "/" + objectKey, null, null);
             try (var http = java.net.http.HttpClient.newHttpClient()) {
-                var request = java.net.http.HttpRequest.newBuilder(signed)
+                var request = java.net.http.HttpRequest.newBuilder(unsigned)
                         .timeout(java.time.Duration.ofSeconds(15)).GET().build();
-                var response = http.send(request, java.net.http.HttpResponse.BodyHandlers.ofByteArray());
-                assertThat(response.statusCode()).isEqualTo(200);
-                assertThat(response.body()).isEqualTo(content);
-                var unsigned = new java.net.URI(signed.getScheme(), signed.getAuthority(), signed.getPath(), null, null);
-                var unsignedRequest = java.net.http.HttpRequest.newBuilder(unsigned)
-                        .timeout(java.time.Duration.ofSeconds(15)).GET().build();
-                assertThat(http.send(unsignedRequest, java.net.http.HttpResponse.BodyHandlers.discarding()).statusCode())
+                assertThat(http.send(request, java.net.http.HttpResponse.BodyHandlers.discarding()).statusCode())
                         .isEqualTo(403);
             }
             try (var object = storage.open(objectKey)) {

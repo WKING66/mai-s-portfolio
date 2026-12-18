@@ -172,6 +172,10 @@ class BootContextSmokeTest extends AuthKeyTestSupport {
 
     @Test
     void unifiedApiKeepsPublicReadsAndProtectsWritesBeforeDtoBinding() throws Exception {
+        org.mockito.Mockito.when(projects.list(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new dev.amai.portfolio.common.ViewPageVO<>("PUBLIC", 1, 12, 0, java.util.List.of()));
+        org.mockito.Mockito.when(blogs.list(org.mockito.ArgumentMatchers.any()))
+                .thenReturn(new dev.amai.portfolio.common.ViewPageVO<>("PUBLIC", 1, 12, 0, java.util.List.of()));
         mvc.perform(get("/api/v1/profile")).andExpect(status().isOk());
         mvc.perform(get("/api/v1/projects")).andExpect(status().isOk());
         mvc.perform(get("/api/v1/blogs")).andExpect(status().isOk());
@@ -211,7 +215,8 @@ class BootContextSmokeTest extends AuthKeyTestSupport {
     void anonymousBlogMetadataReadUsesThePublicRouteAndValidation() throws Exception {
         mvc.perform(get("/api/v1/blogs/meta").secure(true))
                 .andExpect(status().isOk())
-                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Cache-Control", "public, no-cache"))
+                .andExpect(header().exists("ETag"))
                 .andExpect(jsonPath("$.code").value("OK"));
         mvc.perform(get("/api/v1/blogs/meta").secure(true).param("slugs", "invalid/slug"))
                 .andExpect(status().isUnprocessableEntity())

@@ -22,7 +22,10 @@ flock -n 9 || die "Another deployment is running."
 compose() {
   local tag=$1
   shift
+  local media_cache_gid
+  media_cache_gid="$(stat -c %g /var/cache/mai-media)" || return 1
   RELEASE="${tag#test4c4g-}" SPRING_UID="$(id -u mai-spring)" SPRING_GID="$(id -g mai-spring)" \
+    MEDIA_CACHE_GID="$media_cache_gid" \
     docker compose --project-name mai-portfolio --env-file /dev/null -f "$config/docker-compose.yml" "$@"
 }
 

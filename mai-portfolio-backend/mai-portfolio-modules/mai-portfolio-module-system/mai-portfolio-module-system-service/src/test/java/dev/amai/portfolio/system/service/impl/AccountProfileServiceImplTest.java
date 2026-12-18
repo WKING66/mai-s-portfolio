@@ -19,9 +19,9 @@ import dev.amai.portfolio.asset.api.AssetMetadataData;
 import dev.amai.portfolio.asset.api.AssetUsage;
 import dev.amai.portfolio.system.entity.request.AccountAvatarRequest;
 import dev.amai.portfolio.system.entity.request.AccountAccessRequest;
-import java.time.Instant;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetType;
+import dev.amai.portfolio.asset.api.AssetView;
 import dev.amai.portfolio.security.password.PasswordHasher;
 import dev.amai.portfolio.system.manager.CredentialManager;
 import dev.amai.portfolio.system.manager.CredentialTestSupport;
@@ -89,7 +89,7 @@ class AccountProfileServiceImplTest {
         });
         when(profiles.updateById(any(UserProfileDO.class))).thenReturn(1);
         when(accounts.update(isNull(), any())).thenReturn(1);
-        when(assets.findReady(31L, AssetType.IMAGE)).thenReturn(Optional.of(asset(AssetUsage.AVATAR, 7L)));
+        when(assets.findReady(31L, AssetType.IMAGE, AssetView.PRIVATE)).thenReturn(Optional.of(asset(AssetUsage.AVATAR, 7L)));
         when(assets.lockReady(Set.of(31L))).thenReturn(Map.of(31L, new AssetMetadataData(31L, AssetType.IMAGE, AssetUsage.AVATAR, 7L)));    }
 
     @Test
@@ -120,7 +120,7 @@ class AccountProfileServiceImplTest {
             stp.when(StpUtil::getLoginIdAsLong).thenReturn(7L);
             var result = transaction.execute(status -> service.update(new AccountProfileRequest("  阿霾  ")));
             assertThat(result.nickname()).isEqualTo("阿霾");
-            assertThat(result.avatarUrl()).isEqualTo("https://oss.test/avatar?Signature=secret");
+            assertThat(result.avatarUrl()).isEqualTo("/api/v1/media/private/31");
         }
         verify(accounts).selectForUpdate(7L);
         verify(profiles).updateById(profile);
@@ -168,14 +168,13 @@ class AccountProfileServiceImplTest {
         try (var stp = authenticatedSession()) {
             stp.when(StpUtil::getLoginIdAsLong).thenReturn(7L);
             var result = transaction.execute(status -> service.bindAvatar(new AccountAvatarRequest(31L)));
-            assertThat(result.avatarUrl()).isEqualTo("https://oss.test/avatar?Signature=secret");
-            assertThat(result.avatarExpiresAt()).isEqualTo(Instant.parse("2030-01-01T00:00:00Z"));
+            assertThat(result.avatarUrl()).isEqualTo("/api/v1/media/private/31");
         }
         var saved = ArgumentCaptor.forClass(UserProfileDO.class);
         verify(profiles).insert(saved.capture());
         assertThat(saved.getValue().getAccountId()).isEqualTo(7L);
         assertThat(saved.getValue().getAvatarMediaId()).isEqualTo(31L);
-        verify(assets).findReady(31L, AssetType.IMAGE);
+        verify(assets).findReady(31L, AssetType.IMAGE, AssetView.PRIVATE);
     }
 
     @Test
@@ -196,7 +195,7 @@ class AccountProfileServiceImplTest {
 
     private AssetResourceData asset(AssetUsage usage, Long uploader) {
         return new AssetResourceData(31L, AssetType.IMAGE, usage, uploader, "image.png", "image/png", 12L,
-            "https://oss.test/avatar?Signature=secret", Instant.parse("2030-01-01T00:00:00Z"));
+            "/api/v1/media/private/31");
     }
 
     @Test

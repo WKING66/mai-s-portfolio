@@ -15,7 +15,6 @@ public final class AssetMessageConstants {
     public static final String IMAGE_MIME_MISMATCH = "图片实际格式与声明的 MIME 类型不一致，请检查文件内容和上传类型";
     public static final String IMAGE_DIMENSIONS_INVALID = "图片宽高超过当前用途的像素限制";
     public static final String UPLOAD_INVALID = "上传文件或资产元数据不合法";
-    public static final String RESOURCE_ACCESS_FAILED = "资源地址暂时无法生成，请稍后重试";
     public static final String UPLOAD_FAILED = "文件上传失败，请稍后重试";
     public static final String AVATAR_CONFIG_INVALID =
             "Avatar limits must be within 2 MiB / 2048 pixels";

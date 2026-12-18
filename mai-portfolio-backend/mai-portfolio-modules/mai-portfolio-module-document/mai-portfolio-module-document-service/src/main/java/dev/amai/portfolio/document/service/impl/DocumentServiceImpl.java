@@ -9,6 +9,7 @@ import static org.springframework.transaction.annotation.Isolation.REPEATABLE_RE
 import cn.hutool.core.util.ObjectUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.*;
+import dev.amai.portfolio.common.event.PublicMediaChanged;
 import dev.amai.portfolio.common.event.PublicSiteCatalogChanged;
 import dev.amai.portfolio.document.api.DocumentService;
 import dev.amai.portfolio.document.convert.DocumentConvert;
@@ -442,13 +443,15 @@ public class DocumentServiceImpl implements DocumentService {
         if (documentIdentity == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "文档不存在");
         }
-        preparePublication(id, status, promoteDraft);
         // 2. 合并发布状态、可见性与 AI 索引开关；确有变化时更新主行并通知公开站点目录刷新。
         int published = status == null ? documentIdentity.getPublishStatus() : status.code();
         int visibility = ObjectUtil.defaultIfNull(options.visibilityLevel(), documentIdentity::getVisibilityLevel);
         boolean enabled = ObjectUtil.defaultIfNull(options.aiIndexEnabled(), documentIdentity::getAiIndexEnabled);
         boolean changed = promoteDraft || published != documentIdentity.getPublishStatus()
                 || visibility != documentIdentity.getVisibilityLevel() || enabled != documentIdentity.getAiIndexEnabled();
+        boolean wasPublic = publicPublication(documentIdentity.getPublishStatus(), documentIdentity.getVisibilityLevel());
+        boolean becomesPublic = publicPublication(published, visibility);
+        preparePublication(id, status, promoteDraft, wasPublic, becomesPublic);
         if (changed) {
             documentMapper.update(null, Wrappers.<DocumentDO>lambdaUpdate()
                     .eq(DocumentDO::getId, id)
@@ -461,6 +464,24 @@ public class DocumentServiceImpl implements DocumentService {
         return registerPublication(id, options, changed);
     }
 
+    private boolean publicPublication(int status, int visibility) {
+        return status == DocumentPublishStatus.PUBLISHED.code() && visibility == DocumentVisibilityLevel.L1.code();
+    }
+
+    private Set<Long> mediaIds(DocumentContentDO content) {
+        if (content == null) {
+            return Set.of();
+        }
+        return documentResourceMapper.selectList(Wrappers.<DocumentResourceDO>lambdaQuery()
+                        .select(DocumentResourceDO::getAssetId)
+                        .eq(DocumentResourceDO::getContentId, content.getId())
+                        .eq(DocumentResourceDO::getStatus, ResourceStatus.READY.code())
+                        .isNotNull(DocumentResourceDO::getAssetId))
+                .stream()
+                .map(DocumentResourceDO::getAssetId)
+                .collect(Collectors.toSet());
+    }
+
     private boolean registerPublication(long id, DocumentPublicationOptions options, boolean changed) {
         // 常规修订只推进队列序号并保留既有生效版本，构建完成才切换新索引。
         if (changed || options.purgeVectorPayload()) {
@@ -471,12 +492,22 @@ public class DocumentServiceImpl implements DocumentService {
         return false;
     }
 
-    private void preparePublication(long id, DocumentPublishStatus status, boolean promoteDraft) {
+    private void preparePublication(long id, DocumentPublishStatus status, boolean promoteDraft,
+                                    boolean wasPublic, boolean becomesPublic) {
         if (promoteDraft) {
-            promoteDraft(id);
-        } else if (status != null && status != DocumentPublishStatus.UNPUBLISHED
-                && slot(id, ContentStage.PUBLISHED) == null) {
-            throw conflict("没有可上架或下架的正式正文");
+            promoteDraft(id, wasPublic, becomesPublic);
+            return;
+        }
+        boolean formalRequired = status != null && status != DocumentPublishStatus.UNPUBLISHED;
+        boolean mediaChanges = wasPublic != becomesPublic;
+        if (formalRequired || mediaChanges) {
+            var formal = slot(id, ContentStage.PUBLISHED);
+            if (formalRequired && formal == null) {
+                throw conflict("没有可上架或下架的正式正文");
+            }
+            if (mediaChanges) {
+                events.publishEvent(new PublicMediaChanged(mediaIds(formal)));
+            }
         }
     }
 
@@ -485,13 +516,24 @@ public class DocumentServiceImpl implements DocumentService {
                 .eq(DocumentDO::getId, id).last("FOR UPDATE"));
     }
 
-    private void promoteDraft(long id) {
+    private void promoteDraft(long id, boolean wasPublic, boolean becomesPublic) {
         var draft = slot(id, ContentStage.DRAFT);
         if (draft == null) {
             throw conflict("没有已保存的草稿；重新上架请使用恢复操作");
         }
         // 删除旧正式关系后提升草稿，全部在持有身份锁的同一事务中完成。
         var published = slot(id, ContentStage.PUBLISHED);
+        // 复用已读取的两个槽位，在覆盖旧正式关系前收集需要清理的成功项和负缓存项。
+        Set<Long> affected = new HashSet<>();
+        if (wasPublic) {
+            affected.addAll(mediaIds(published));
+        }
+        if (becomesPublic) {
+            affected.addAll(mediaIds(draft));
+        }
+        if (!affected.isEmpty()) {
+            events.publishEvent(new PublicMediaChanged(affected));
+        }
         if (published != null) {
             removeContent(published.getId());
         }
@@ -530,6 +572,9 @@ public class DocumentServiceImpl implements DocumentService {
         }
         // 只有草稿的新文章，或已下架且没有草稿的正文，才会走到实际删除。
         for (var content : contents) {
+            if (content.getStage() == ContentStage.PUBLISHED.code()) {
+                events.publishEvent(new PublicMediaChanged(mediaIds(content)));
+            }
             removeContent(content.getId());
         }
         documentMapper.deleteById(id);

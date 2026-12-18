@@ -5,7 +5,6 @@ import dev.amai.portfolio.storage.ObjectStorageKeyValidator;
 import dev.amai.portfolio.storage.ObjectStorageWriteRequest;
 import dev.amai.portfolio.storage.StorageMessageConstants;
 import dev.amai.portfolio.storage.StoredObject;
-import dev.amai.portfolio.storage.StoredObjectAccessUrl;
 import dev.amai.portfolio.storage.StoredObjectContent;
 import dev.amai.portfolio.storage.exception.ObjectAlreadyExistsException;
 import dev.amai.portfolio.storage.exception.ObjectNotFoundException;
@@ -68,18 +67,6 @@ public final class LocalObjectStorage implements ObjectStorage {
             // 4. 只清理本次未发布的临时文件，保留原始写入异常优先级。
             deleteTemporaryFile(temporaryFile);
         }
-    }
-
-    @Override
-    public StoredObjectAccessUrl accessUrl(String objectKey) {
-        ObjectStorageKeyValidator.validate(objectKey);
-        throw new ObjectStorageException(StorageMessageConstants.LOCAL_DIRECT_ACCESS_UNAVAILABLE);
-    }
-
-    @Override
-    public StoredObjectAccessUrl downloadUrl(String objectKey, String filename) {
-        ObjectStorageKeyValidator.validate(objectKey);
-        throw new ObjectStorageException(StorageMessageConstants.LOCAL_DIRECT_ACCESS_UNAVAILABLE);
     }
 
     @Override

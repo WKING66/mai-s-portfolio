@@ -1,5 +1,7 @@
 package dev.amai.portfolio.blog.controller;
 
+import dev.amai.portfolio.web.cache.PublicJsonResponse;
+import tools.jackson.databind.json.JsonMapper;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -26,7 +28,7 @@ class BlogSearchContractTest {
             return new ViewPageVO<>("MANAGE", input.getPage(), input.sizeOrDefault(), 7, List.of());
         });
         var mvc = MockMvcBuilders.standaloneSetup(
-                        new BlogController(service, mock(DocumentExportService.class), mock(DocumentImportTaskService.class)))
+                        new BlogController(service, mock(DocumentExportService.class), mock(DocumentImportTaskService.class), new PublicJsonResponse(JsonMapper.builder().build())))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
         mvc.perform(get("/api/v1/blogs").param("view", "MANAGE").param("status", "DRAFT")
                         .param("keyword", "  算法%_  ").param("size", "5").param("page", "2"))
@@ -38,7 +40,7 @@ class BlogSearchContractTest {
     void oversizedKeywordReportsItsFieldAndLimit() throws Exception {
         var service = mock(BlogService.class);
         var mvc = MockMvcBuilders.standaloneSetup(
-                        new BlogController(service, mock(DocumentExportService.class), mock(DocumentImportTaskService.class)))
+                        new BlogController(service, mock(DocumentExportService.class), mock(DocumentImportTaskService.class), new PublicJsonResponse(JsonMapper.builder().build())))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
         mvc.perform(get("/api/v1/blogs").param("keyword", "x".repeat(51)))
                 .andExpect(status().isUnprocessableEntity())
@@ -49,7 +51,7 @@ class BlogSearchContractTest {
     void invalidViewAndStatusAreRejectedByDtoBeforeService() throws Exception {
         var service = mock(BlogService.class);
         var mvc = MockMvcBuilders.standaloneSetup(new BlogController(service,
-                        mock(DocumentExportService.class), mock(DocumentImportTaskService.class)))
+                        mock(DocumentExportService.class), mock(DocumentImportTaskService.class), new PublicJsonResponse(JsonMapper.builder().build())))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
         mvc.perform(get("/api/v1/blogs").param("view", "unknown"))
                 .andExpect(status().isUnprocessableEntity())

@@ -30,6 +30,7 @@ services:
       AI_DB_SCHEMA: "${AI_DB_SCHEMA:?AI_DB_SCHEMA required}"
       REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD required}"
       SPRING_PROFILES_ACTIVE: "${SPRING_PROFILES_ACTIVE:?SPRING_PROFILES_ACTIVE required}"
+      MEDIA_PATH_SECRET: "${MEDIA_PATH_SECRET:?MEDIA_PATH_SECRET required}"
       MEDIA_STORAGE: "${MEDIA_STORAGE:?MEDIA_STORAGE required}"
       OSS_ENDPOINT: "${OSS_ENDPOINT:?OSS_ENDPOINT required}"
       OSS_BUCKET_NAME: "${OSS_BUCKET_NAME:?OSS_BUCKET_NAME required}"
@@ -69,6 +70,8 @@ services:
     <<: *app
     image: "mai-portfolio-prod-spring:${RELEASE:?RELEASE required}"
     mem_limit: 1050m
+    # nginx:1.28-alpine 的 worker 主组为 101，Spring 通过该组删除缓存项。
+    group_add: ["101"]
     environment:
       SPRING_PROFILES_ACTIVE: "${SPRING_PROFILES_ACTIVE:?SPRING_PROFILES_ACTIVE required}"
       MEDIA_STORAGE: "${MEDIA_STORAGE:?MEDIA_STORAGE required}"
@@ -90,6 +93,9 @@ services:
       SPRING_DATASOURCE_DRUID_USERNAME: "${SITE_DB_USER:?SITE_DB_USER required}"
       SPRING_DATASOURCE_DRUID_PASSWORD: "${SITE_DB_PASSWORD:?SITE_DB_PASSWORD required}"
       REDIS_HOST: redis
+      MEDIA_PATH_SECRET: "${MEDIA_PATH_SECRET:?MEDIA_PATH_SECRET required}"
+      MEDIA_CACHE_DIRECTORY: /var/cache/mai-media
+      SITE_ORIGIN: "${NUXT_PUBLIC_SITE_URL:?NUXT_PUBLIC_SITE_URL required}"
       SITE_GUIDE_AI_BASE_URL: http://ai:9344
       AUTH_RSA_PRIVATE_KEY_LOCATION: file:/run/mai-auth/private.pem
       API_LOG_ENABLED: "false"
@@ -97,6 +103,11 @@ services:
       LOG_TOTAL_SIZE_CAP: 30MB
     volumes:
       - "${AUTH_RSA_PRIVATE_KEY_PATH:?AUTH_RSA_PRIVATE_KEY_PATH required}:/run/mai-auth/private.pem:ro"
+      - type: bind
+        source: ./state/media-cache
+        target: /var/cache/mai-media
+        bind:
+          create_host_path: false
   ai:
     <<: *app
     image: "mai-portfolio-prod-ai:${RELEASE:?RELEASE required}"
@@ -138,6 +149,11 @@ services:
       - ./nginx/site.conf.template:/etc/nginx/templates/default.conf.template:ro
       - ./nginx/maintenance.html:/srv/public/maintenance.html:ro
       - ./state/gateway:/run/mai-state:ro
+      - type: bind
+        source: ./state/media-cache
+        target: /var/cache/mai-media
+        bind:
+          create_host_path: false
       - "${TLS_CERT_PATH:?TLS_CERT_PATH required}:/run/mai-tls/cert.pem:ro"
       - "${TLS_KEY_PATH:?TLS_KEY_PATH required}:/run/mai-tls/key.pem:ro"
 volumes:
