@@ -32,7 +32,7 @@
 
 这四个探针从服务所在主机或网络访问，部署时禁止从公网反代。Java 就绪查询不消耗额度、不修改 Redis 窗口。切流前用调用方进程实际令牌分别检查 Java → AI 的目录及向量状态、AI → Java 的站点目录，随后验证真实模型、同步及引用链路。
 
-Java 的 2C4G 首轮实验值为 Druid 初始/最小/最大连接数 1/1/8，取连接 1 秒，校验 2 秒，查询/事务内查询 3 秒。pgJDBC 建连 2 秒、socket 读取 6 秒，业务连接的 PostgreSQL 锁/语句限时分别为 750/3000 毫秒。可通过 `JAVA_DB_INITIAL_SIZE`、`JAVA_DB_MIN_IDLE`、`JAVA_DB_MAX_ACTIVE`、`JAVA_DB_MAX_WAIT_MS`、`JAVA_DB_VALIDATION_TIMEOUT_SECONDS`、`JAVA_DB_QUERY_TIMEOUT_SECONDS`、`JAVA_DB_TRANSACTION_TIMEOUT_SECONDS`、`JAVA_DB_CONNECT_TIMEOUT_MS`、`JAVA_DB_SOCKET_TIMEOUT_MS`、`JAVA_DB_LOCK_TIMEOUT_MS`、`JAVA_DB_STATEMENT_TIMEOUT_MS` 调整。生产启动会核对锁等待（1–5000 ms）与语句（1–10000 ms）的配置范围，并检查驱动连接属性确实使用对应值。Flyway 和主机备份各使用独立连接。以上参数需用部署环境负载确定。
+Java 的 2C4G 配置基线为 Druid 初始/最小/最大连接数 1/1/8，取连接 1 秒，校验 2 秒，查询/事务内查询 3 秒。pgJDBC 建连 2 秒、socket 读取 6 秒，业务连接的 PostgreSQL 锁/语句限时分别为 750/3000 毫秒。可通过 `JAVA_DB_INITIAL_SIZE`、`JAVA_DB_MIN_IDLE`、`JAVA_DB_MAX_ACTIVE`、`JAVA_DB_MAX_WAIT_MS`、`JAVA_DB_VALIDATION_TIMEOUT_SECONDS`、`JAVA_DB_QUERY_TIMEOUT_SECONDS`、`JAVA_DB_TRANSACTION_TIMEOUT_SECONDS`、`JAVA_DB_CONNECT_TIMEOUT_MS`、`JAVA_DB_SOCKET_TIMEOUT_MS`、`JAVA_DB_LOCK_TIMEOUT_MS`、`JAVA_DB_STATEMENT_TIMEOUT_MS` 调整。生产启动会核对锁等待（1–5000 ms）与语句（1–10000 ms）的配置范围，并检查驱动连接属性确实使用对应值。Flyway 和主机备份各使用独立连接。2C4G 测试比较过最大连接数 4、8、12 和取连接等待 500、1000 毫秒；预热条件存在差异，不能据此证明最优。8 和 1000 毫秒是实测基线，其余超时未逐项标定；临时实验覆盖不是默认值。正式环境需重新验证。
 
 ## 配置中心
 

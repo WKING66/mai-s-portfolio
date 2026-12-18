@@ -1,6 +1,8 @@
-# 4 核 4 GB 单机测试部署
+# 2 核 4 GB 单机测试部署
 
-A 运行 Nuxt、Spring 和 AI 三个 Compose 容器，PostgreSQL 16 + pgvector、Redis 和 Nginx 由宿主机维护。各业务端口只监听回环，站点经 SSH 转发访问。B 保持备用。
+测试机运行 Nuxt、Spring 和 AI 三个 Compose 容器，PostgreSQL 16 + pgvector、Redis 和 Nginx 由宿主机维护。各业务端口只监听回环，站点经 SSH 转发访问。
+
+测试机 Spring / AI / Nuxt 容器限额分别为 1100 / 700 / 650 MiB。计划生产环境采用容器化中间件及不同预算，见[生产部署](../prod/README.md)，正式机需重新实测。为兼容既有脚本与发布协议，目录、工作流和标签保留历史名称。
 
 ## 首次安装与现有主机接入
 
@@ -28,7 +30,7 @@ mai-deploy ALL=(root) NOPASSWD: /usr/local/sbin/mai-portfolio-deploy ^deploy\ te
 | AI | `docker-compose.yml` 默认注入 `AI_ENVIRONMENT=test`。按测试库配置 `DATABASE_URL`、`AI_DB_SCHEMA`、`AI_SERVER_TOKEN` 和 `CONFIG_ENCRYPTION_KEY`，并通过管理界面配置模型。 |
 | Web | 使用同机 API 地址和回环监听。 |
 
-升级已有 4C4G 主机时，将新版 Compose 安装到 `/etc/mai-portfolio/docker-compose.yml`。若继续使用尚未声明 `AI_ENVIRONMENT` 的旧 Compose，在 `/srv/mai-portfolio/shared/env/ai.env` 补充 `AI_ENVIRONMENT=test`。
+升级已有测试主机时，将新版 Compose 安装到 `/etc/mai-portfolio/docker-compose.yml`。若继续使用尚未声明 `AI_ENVIRONMENT` 的旧 Compose，在 `/srv/mai-portfolio/shared/env/ai.env` 补充 `AI_ENVIRONMENT=test`。
 
 切换到 `AI_ENVIRONMENT=prod` 时，先在宿主机 Compose 的 `ai.environment` 中将该值改为 `prod`。Compose 的 `environment` 优先于 `ai.env`。启动前核对以下条件。
 
