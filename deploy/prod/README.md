@@ -47,6 +47,8 @@
 
 在 UptimeRobot 添加 HTTPS GET 监控，目标为正式域名的 `/healthz`，用 200 状态并匹配 `{"status":"ok"}`。维护、站点 readiness 失败及限频返回 503 和 `{"status":"unavailable"}`，响应不含组件详情。另加首页及公开资料 API 拨测，证书到期阈值设为 14 天。用支持证书过期告警的监控计划或云厂商拨测。真实 SSE 检查客户端首帧及后续帧，静态 JS 检查 `Content-Encoding`、`Vary` 和解压后内容。
 
+Nginx 通过请求的 `Via` 头判断 `gzip_proxied` 的适用范围。静态资源按现有 gzip 配置验证，SSE 继续禁用压缩。
+
 将企业微信 Webhook 完整地址安全写进 `state/wecom-url` 并设置 0600。运行 `bash scripts/host-health-alert.sh --dry-run`，输出仅含固定指标名。告警只涵盖磁盘或 inode 超过 80%、容器 OOM 或重启、三端内网 readiness、每日配对备份间隔超过 26 小时。上线演练应触发一次受控故障，核实告警送达。以下是维护账号的 cron 示例，路径替换为真实生产目录。
 
 ```cron
