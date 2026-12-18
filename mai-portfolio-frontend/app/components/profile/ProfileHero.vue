@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { SiteProfileResponse } from '../../api/profile'
-import { HOME_INTRO } from '../../constants/home'
-defineProps<{ profile: SiteProfileResponse }>()
+import { resolveProfileHeadline } from '../../constants/home'
+
+const props = defineProps<{ profile: SiteProfileResponse }>()
+const profileHeadline = computed(() => resolveProfileHeadline(props.profile))
 </script>
 <template>
   <section id="about" class="home-hero" aria-labelledby="profile-name">
@@ -11,11 +14,12 @@ defineProps<{ profile: SiteProfileResponse }>()
         你好，我是{{ profile.displayName }}。<br />在学习，也在<em>做东西。</em>
       </h1>
       <p class="hero-copy">
-        <strong>{{ HOME_INTRO }}</strong
+        <strong>{{ profileHeadline }}</strong
         ><br />这里放着我写过的笔记、动手做的小项目，以及学习过程中留下的问题和思考。欢迎从这些小小的积累认识我。
       </p>
       <div class="hero-actions">
         <a href="#projects" class="hero-primary">看看我在做什么</a
+        ><NuxtLink to="/blog" class="hero-secondary">读技术笔记</NuxtLink
         ><a
           v-if="profile.githubUrl"
           :href="profile.githubUrl"
@@ -73,7 +77,8 @@ h1 em {
 }
 .hero-actions {
   display: flex;
-  gap: 25px;
+  flex-wrap: wrap;
+  gap: 14px 24px;
   align-items: center;
   margin-top: 27px;
   font-size: 13px;
@@ -84,6 +89,18 @@ h1 em {
   background: var(--site-accent);
   color: var(--site-inverted);
   font-weight: 600;
+}
+.hero-secondary {
+  padding: 10px 18px;
+  border-radius: 28px;
+  border: 1px solid var(--site-line);
+  color: var(--site-text);
+  font-weight: 500;
+}
+.hero-secondary:hover,
+.hero-secondary:focus-visible {
+  border-color: var(--site-accent);
+  color: var(--site-accent);
 }
 .profile-note {
   background: var(--site-bg-muted);

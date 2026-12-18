@@ -47,7 +47,7 @@ const FIRST_PAGE = 1
 const FAILED_CLEANUPS_PAGE_SIZE = 12
 
 const BLOG_ACTION_SUCCESS_MESSAGES: Record<KnowledgeBlogAction, string> = {
-  publish: '草稿已发布。',
+  publish: '当前版本已公开；可在列表查看当前 AI 索引状态。',
   restore: '已恢复最近正式正文，文章已重新上架。',
   unpublish: '文章已下架。',
 }

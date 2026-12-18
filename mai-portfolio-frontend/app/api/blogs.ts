@@ -1,7 +1,7 @@
 import { useFetch, useNuxtApp } from '#app'
 import { toValue, type MaybeRefOrGetter } from 'vue'
 import { useAuthState } from '../composables/useAuthState'
-import { ApiRequestError, requestApi } from './request'
+import { ApiRequestError, LONG_API_TIMEOUT_MS, requestApi } from './request'
 import type { ApiResponse } from './types'
 import { AUTH_ACCESS } from '../constants/auth'
 import type { KnowledgeVisibilityCode } from './knowledgeAdmin'
@@ -15,7 +15,18 @@ import {
   BLOG_PUBLIC_CACHE_PREFIX,
 } from '../constants/blogs'
 export const BLOG_PATH = '/api/v1/blogs'
-const BLOG_HTTP_STATUS = { FORBIDDEN: 403, NOT_FOUND: 404 } as const
+const BLOG_HTTP_STATUS = {
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  REQUEST_TIMEOUT: 408,
+  CONFLICT: 409,
+} as const
+/** 文档导入协议码与状态收口在 API 层，供导入重试策略判断是否可安全更换 requestId。 */
+export const BLOG_IMPORT_PROTOCOL = {
+  CONFLICT_CODE: 'DATA_CONFLICT',
+  REQUEST_TIMEOUT_STATUS: BLOG_HTTP_STATUS.REQUEST_TIMEOUT,
+  CONFLICT_STATUS: BLOG_HTTP_STATUS.CONFLICT,
+} as const
 
 function publicArticlePath(slug: string): string {
   return BLOG_PATH + '/by-slug/' + encodeURIComponent(slug)
@@ -214,15 +225,22 @@ export function useBlogApi() {
     invalidateBlogPublicCache(nuxtApp)
   }
   async function create(body: BlogInput) {
+    // 正文含多张外链图片时后端会同步抓取并转存资产，超出默认短超时，需使用长超时避免前端提前中断。
     const blogPost = await request<Blog>(BLOG_PATH, {
       method: 'POST',
       body,
+      timeout: LONG_API_TIMEOUT_MS,
     })
     invalidate()
     return blogPost
   }
   async function saveContent(id: number, body: BlogContentInput) {
-    const post = await request<Blog>(BLOG_PATH + '/' + id, { method: 'PATCH', body })
+    // 正文保存同样可能触发多张外链图片同步抓取与上传，沿用长超时以匹配后端处理预算。
+    const post = await request<Blog>(BLOG_PATH + '/' + id, {
+      method: 'PATCH',
+      body,
+      timeout: LONG_API_TIMEOUT_MS,
+    })
     invalidate()
     return post
   }
@@ -276,7 +294,11 @@ export function useBlogApi() {
     body.append('remoteRightsConfirmed', String(rights))
     // 2. HTTP 层只序列化已确定的路径，不猜文件夹层级；服务端负责安全校验和资源绑定。
     resources.forEach(({ file, path }) => body.append('resources', file, path))
-    return request<Blog>(BLOG_PATH + '/imports', { method: 'POST', body })
+    return request<Blog>(BLOG_PATH + '/imports', {
+      method: 'POST',
+      body,
+      timeout: LONG_API_TIMEOUT_MS,
+    })
   }
   async function download(id: number, includeResources: boolean, manage = false) {
     // 1. PUBLIC 下载要求登录，MANAGE 还要求 OWNER；缓存会话只作界面快照，后端仍逐次鉴权。

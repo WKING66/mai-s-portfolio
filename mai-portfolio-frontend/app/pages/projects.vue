@@ -57,6 +57,7 @@ useHead(() => {
       id="all-projects"
       eyebrow="PROJECTS"
       title="项目作品"
+      heading-tag="h1"
       description="从项目贡献与成果，了解我的技术实践。"
     />
     <UButton

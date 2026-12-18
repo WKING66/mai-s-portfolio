@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { LONG_API_TIMEOUT_MS } from '../../../app/api/request'
 import {
   createKnowledgeAdminApi,
   KNOWLEDGE_ADMIN_PATH,
@@ -214,7 +215,7 @@ describe('知识索引管理 API 封装', () => {
     expect(request).toHaveBeenNthCalledWith(
       4,
       `${KNOWLEDGE_ADMIN_PATH}/sync/reconcile`,
-      { method: 'POST', body: { dryRun: true } },
+      { method: 'POST', body: { dryRun: true }, timeout: LONG_API_TIMEOUT_MS },
       AUTH_ACCESS.OWNER,
       expect.any(String),
     )
@@ -223,7 +224,7 @@ describe('知识索引管理 API 封装', () => {
     expect(request).toHaveBeenNthCalledWith(
       5,
       `${KNOWLEDGE_ADMIN_PATH}/sync/backfill`,
-      { method: 'POST', body: { documentIds: [1, 2], dryRun: false } },
+      { method: 'POST', body: { documentIds: [1, 2], dryRun: false }, timeout: LONG_API_TIMEOUT_MS },
       AUTH_ACCESS.OWNER,
       expect.any(String),
     )
