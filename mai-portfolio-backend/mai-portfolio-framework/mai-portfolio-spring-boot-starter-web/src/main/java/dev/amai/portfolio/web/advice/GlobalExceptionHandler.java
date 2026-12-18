@@ -177,7 +177,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     ResponseEntity<R<Void>> handleUnexpected(Exception exception) {
         // 完整堆栈只写服务端日志；响应不暴露 SQL、路径或第三方服务的内部细节。
-        LOG.error("Unexpected API error", exception);
+        LOG.error("Unexpected API error errorType={}", exception.getClass().getSimpleName(), exception);
         return ResponseEntity.internalServerError()
                 .body(
                         R.failure(

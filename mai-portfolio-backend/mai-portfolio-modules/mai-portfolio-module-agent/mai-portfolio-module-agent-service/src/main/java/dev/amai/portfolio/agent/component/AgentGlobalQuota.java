@@ -1,28 +1,24 @@
 package dev.amai.portfolio.agent.component;
 
 import dev.amai.portfolio.agent.entity.AgentSiteSettings;
-import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
+import dev.amai.portfolio.agent.enums.AgentResponseKind;
 import dev.amai.portfolio.agent.mapper.AgentSiteSettingsMapper;
+import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
 import dev.amai.portfolio.redis.rate.RedisRateLimiter;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.redisson.client.RedisException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.context.event.EventListener;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 
 /** 管理全站轮次窗口。Redis 控制新轮次放行，正式轮次仍由数据库保存。 */
 @Component
 public class AgentGlobalQuota {
-    private static final Logger log = LoggerFactory.getLogger(AgentGlobalQuota.class);
     private static final String SUBJECT = "site-guide:chat";
 
     private final AgentTurnMapper agentTurnMapper;
@@ -36,48 +32,75 @@ public class AgentGlobalQuota {
         this.redisRateLimiter = redisRateLimiter;
     }
 
-    /** 单机服务启动时补齐当前窗口，确保切换或丢失 Redis 状态后不会从零放行。 */
-    @EventListener(ApplicationReadyEvent.class)
-    void restoreAtStartup() {
+    /** 启动时在独立事务内补齐窗口，失败则拒绝启动。 */
+    public void restoreAtStartup() {
         try {
-            var settings = agentSiteSettingsMapper.read();
-            if (settings != null) {
-                restore(Duration.ofHours(settings.globalWindowHours()), true);
+            OffsetDateTime now = agentTurnMapper.lockGlobalQuota();
+            AgentSiteSettings settings = agentSiteSettingsMapper.read();
+            if (settings == null || !restore(settings, now, true, System.nanoTime() + TimeUnit.SECONDS.toNanos(1))) {
+                throw new IllegalStateException("QUOTA_STARTUP_RESTORE_FAILED");
             }
         } catch (DataAccessException | RedisException error) {
-            // 额度恢复失败不阻止网站启动。Redis 缺少当前窗口标记时仍拒绝新轮次。
-            log.warn("启动时未能恢复站点对话额度，全站窗口缺失时暂停新轮次受理",
-                    error.getClass().getSimpleName());
+            throw new IllegalStateException("QUOTA_STARTUP_RESTORE_FAILED: " + error.getClass().getSimpleName());
         }
     }
 
-    public void requirePermit(String requestId, AgentSiteSettings settings) {
-        Duration window = Duration.ofHours(settings.globalWindowHours());
-        RedisRateLimiter.SlidingWindowResult result;
+    public OffsetDateTime requirePermit(String requestId) {
         try {
-            result = redisRateLimiter.acquireSlidingWindow(SUBJECT, requestId, window, settings.globalRequestLimit());
-            // 窗口调长后才加载旧记录。合并保留 Redis 内已登记的请求，包括尚未提交的轮次。
-            if (result == RedisRateLimiter.SlidingWindowResult.HISTORY_REQUIRED && restore(window, false)) {
-                result = redisRateLimiter.acquireSlidingWindow(
-                        SUBJECT, requestId, window, settings.globalRequestLimit());
+            // 上层已拿个人锁。全局锁持续到轮次提交，拿锁后的新 SQL 才能看到先前提交。
+            OffsetDateTime now = agentTurnMapper.lockGlobalQuota();
+            AgentSiteSettings settings = agentSiteSettingsMapper.read();
+            if (settings == null) {
+                throw unavailable();
             }
-        } catch (RedisException error) {
+            if (!settings.agentEnabled()) {
+                throw new ApiException(ApiErrorCode.FORBIDDEN, "网站 AI 功能未开启。");
+            }
+            Duration window = Duration.ofHours(settings.globalWindowHours());
+            int limit = settings.globalRequestLimit();
+            if (agentTurnMapper.countModelQuotaSince(now.minus(window), AgentResponseKind.MODEL.getCode()) >= limit) {
+                throw exhausted();
+            }
+
+            RedisRateLimiter.SlidingWindowResult result = acquire(requestId, settings, now, window, limit);
+            return switch (result) {
+                case ALLOWED -> now;
+                case EXHAUSTED -> throw exhausted();
+                case UNINITIALIZED, HISTORY_REQUIRED -> throw unavailable();
+            };
+        } catch (DataAccessException | RedisException error) {
             throw unavailable();
         }
-        switch (result) {
-            case ALLOWED -> { }
-            case EXHAUSTED -> throw new ApiException(ApiErrorCode.RATE_LIMITED, "站点对话额度暂已用完，请稍后再试。");
-            case UNINITIALIZED, HISTORY_REQUIRED -> throw unavailable();
-        }
     }
 
-    private boolean restore(Duration window, boolean initialize) {
-        var cutoff = OffsetDateTime.now(ZoneOffset.UTC).minus(window);
+    private RedisRateLimiter.SlidingWindowResult acquire(String requestId, AgentSiteSettings settings,
+            OffsetDateTime now, Duration window, int limit) {
+        // 两次许可调用和中间恢复共用预算，避免全局事务依次等待三个完整 Redis 超时。
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        RedisRateLimiter.SlidingWindowResult result = redisRateLimiter.acquireSlidingWindow(
+                SUBJECT, requestId, window, limit, deadline);
+        // 重启、丢键或窗口扩张时合并已受理记录，保留 Redis 事件，并且只重试一次。
+        if (result == RedisRateLimiter.SlidingWindowResult.UNINITIALIZED
+                || result == RedisRateLimiter.SlidingWindowResult.HISTORY_REQUIRED) {
+            if (!restore(settings, now, result == RedisRateLimiter.SlidingWindowResult.UNINITIALIZED, deadline)) {
+                throw unavailable();
+            }
+            return redisRateLimiter.acquireSlidingWindow(SUBJECT, requestId, window, limit, deadline);
+        }
+        return result;
+    }
+
+    private boolean restore(AgentSiteSettings settings, OffsetDateTime now, boolean initialize, long deadline) {
+        Duration window = Duration.ofHours(settings.globalWindowHours());
         Map<String, Long> history = new HashMap<>();
-        for (var turn : agentTurnMapper.quotaHistorySince(cutoff)) {
+        for (var turn : agentTurnMapper.quotaHistorySince(now.minus(window))) {
             history.put(turn.getRequestId(), turn.getQuotaAt().toInstant().toEpochMilli());
         }
-        return redisRateLimiter.restoreSlidingWindow(SUBJECT, window, history, initialize);
+        return redisRateLimiter.restoreSlidingWindow(SUBJECT, window, history, initialize, deadline);
+    }
+
+    private static ApiException exhausted() {
+        return new ApiException(ApiErrorCode.RATE_LIMITED, "站点对话额度暂已用完，请稍后再试。");
     }
 
     private static ApiException unavailable() {

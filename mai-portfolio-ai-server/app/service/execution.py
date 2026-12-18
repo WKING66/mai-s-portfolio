@@ -39,7 +39,8 @@ from app.chat_timing import ChatTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
 from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
-from app.contracts.wire import ExecutionRejected, WireModel
+from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded, WireModel
+from app.service.background import BackgroundHealth
 from app.service.prompt_catalog import PromptSnapshot
 from app.storage.database import CONTROL_TIMEOUT, Sessions, short_transaction
 from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, align_citations
@@ -220,6 +221,17 @@ class BodyBatch:
             self.progress.append(progress)
 
 
+def report_background(health: BackgroundHealth | None, name: str, success: bool) -> None:
+    if health is not None:
+        health.report(name, success)
+
+
+def stream_failure_reason(committed: bool, reason: FinishReason | None) -> FinishReason:
+    if reason == FinishReason.STREAM_INTERRUPTED and not committed:
+        return FinishReason.UNAVAILABLE
+    return reason or (FinishReason.STREAM_INTERRUPTED if committed else FinishReason.INTERNAL_ERROR)
+
+
 class Executions:
     """受理并执行本实例拥有的对话，持久化快照供任意实例读取。"""
 
@@ -231,6 +243,7 @@ class Executions:
         concurrency: int,
         queue_limit: int,
         chat_timing_enabled: bool = False,
+        stream_total_seconds: float = 180,
     ) -> None:
         self.sessions = sessions
         self.worker_id = uuid4()
@@ -238,6 +251,7 @@ class Executions:
         self.build_configured = build_configured
         self.capacity = concurrency + queue_limit
         self.chat_timing_enabled = chat_timing_enabled
+        self.stream_total_seconds = stream_total_seconds
         self.workers = asyncio.Semaphore(concurrency)
         self.submissions = asyncio.Lock()
         self.submission_waiters = 0
@@ -505,7 +519,7 @@ class Executions:
         await session.refresh(row)
         return row
 
-    async def sweep_expired(self) -> None:
+    async def sweep_expired(self, health: BackgroundHealth | None = None) -> None:
         """低频分批中断已过期执行，其他实例持锁的记录留给后续循环。"""
         while True:
             await asyncio.sleep(SWEEP_INTERVAL)
@@ -527,9 +541,11 @@ class Executions:
                             cleaned, sources = align_citations(row.text, row.sources)
                             if cleaned != row.text or sources != row.sources:
                                 row.text, row.sources = cleaned, sources
+                report_background(health, "execution-orphan-sweep", True)
                 if interrupted:
                     logger.info("execution_orphan_sweep interrupted=%s", len(interrupted))
             except (SQLAlchemyError, TimeoutError) as error:
+                report_background(health, "execution-orphan-sweep", False)
                 log_database_unavailable("sweep_expired", error)
 
     def confirm_lease(self, execution_id: int, body: BodyBatch, started: float) -> None:
@@ -563,7 +579,7 @@ class Executions:
         if task is not None and task is not asyncio.current_task() and not task.cancelling():
             task.cancel()
 
-    async def keep_leases(self) -> None:
+    async def keep_leases(self, health: BackgroundHealth | None = None) -> None:
         """合批续租待续的队列和运行任务。闲置时不会借用数据库连接。"""
         loop = asyncio.get_running_loop()
         delay = RENEW_INTERVAL
@@ -581,6 +597,7 @@ class Executions:
                 and self.body_batches[execution_id].renew_after <= started < self.body_batches[execution_id].lease_deadline
             }
             if not due:
+                report_background(health, "execution-lease-renewal", True)
                 retry_delay = 1.0
                 continue
             try:
@@ -593,11 +610,13 @@ class Executions:
                         params={"execution_ids": list(due)},
                     )).scalars().all())
             except (SQLAlchemyError, TimeoutError) as error:
+                report_background(health, "execution-lease-renewal", False)
                 logger.warning("execution_lease_renew_failed count=%s type=%s", len(due), type(error).__name__)
                 # 本地逐任务截止计时器独立于数据库重试，即使续租卡住也会停上游。
                 delay = uniform(retry_delay / 2, retry_delay)
                 retry_delay = min(5, retry_delay * 2)
                 continue
+            report_background(health, "execution-lease-renewal", True)
             retry_delay = 1.0
             for execution_id, body in due.items():
                 if execution_id in renewed:
@@ -862,6 +881,7 @@ class Executions:
                 if timing is not None:
                     timing.running_committed_ms = timing.elapsed_ms()
                 # 2. 首块立即保存，后续合批；订阅者只读取已提交的正文。
+                body.diagnostics.stream_deadline = asyncio.get_running_loop().time() + self.stream_total_seconds
                 await self.stream_body(execution_id, request, body.graph, prompts, body)
                 # 3. 全部正文保存后，原子提交完成状态与对齐后的引用；清洗后为空正文则按 EMPTY_BODY 失败。
                 async with body.changed:
@@ -872,7 +892,7 @@ class Executions:
                         await self.finish_owned(
                             execution_id, body, ExecutionCode.FAILED, FinishReason.EMPTY_BODY, "MODEL_UNAVAILABLE",
                         )
-        except (SQLAlchemyError, TimeoutError) as error:
+        except SQLAlchemyError as error:
             log_database_unavailable("run", error)
             self.lose_ownership(execution_id, body, "transition_unconfirmed")
         except Exception as error:  # noqa: BLE001 - 任务边界统一脱敏
@@ -888,25 +908,29 @@ class Executions:
                 type(error).__name__,
                 " -> ".join(causes) or "-",
             )
-            reason = FinishReason.INTERNAL_ERROR
-            error_code = "EXECUTION_FAILED"
-            if isinstance(error, ExecutionRejected):
-                error_code = error.code
-                reason = body.diagnostics.finish_reason or (
-                    FinishReason.STREAM_INTERRUPTED
-                    if body.committed and error_code == "MODEL_STREAM_INTERRUPTED"
-                    else FinishReason.INTERNAL_ERROR
-                )
-                if reason == FinishReason.STREAM_INTERRUPTED and not body.committed:
-                    reason = FinishReason.UNAVAILABLE
-            elif isinstance(error, APIError):
-                reason = body.diagnostics.finish_reason or FinishReason.UNAVAILABLE
+            reason, error_code = self.failure_result(error, body)
             try:
                 async with body.changed:
                     await self.finish_owned(execution_id, body, ExecutionCode.FAILED, reason, error_code)
             except (SQLAlchemyError, TimeoutError) as finish_error:
                 log_database_unavailable("finish_failure", finish_error)
                 self.lose_ownership(execution_id, body, "failure_unconfirmed")
+
+    @staticmethod
+    def failure_result(error: Exception, body: BodyBatch) -> tuple[FinishReason, str]:
+        if isinstance(error, StreamDeadlineExceeded):
+            body.diagnostics.interrupt_stream()
+            # 列约束要求原因 4 有已提交正文；空正文用已支持的 0，协议错误码仍是流中断。
+            reason = FinishReason.STREAM_INTERRUPTED if body.committed else FinishReason.UNSPECIFIED
+            return reason, error.code
+        reason = body.diagnostics.finish_reason
+        if isinstance(error, ExecutionRejected):
+            if error.code == "MODEL_STREAM_INTERRUPTED":
+                return stream_failure_reason(body.committed, reason), error.code
+            return reason or FinishReason.INTERNAL_ERROR, error.code
+        if isinstance(error, APIError):
+            return reason or FinishReason.UNAVAILABLE, "EXECUTION_FAILED"
+        return FinishReason.INTERNAL_ERROR, "EXECUTION_FAILED"
 
     async def events(
         self, initial: Snapshot

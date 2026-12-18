@@ -36,6 +36,8 @@ class KnowledgeMaintenance:
 
     async def rebuild(self, version: str) -> tuple[EmbeddingSpace, int]:
         """用当前配置逐篇构建目标空间，成功写入的同序号文档在重跑时跳过。"""
+        if self.lock.locked():
+            raise ExecutionRejected(409, "KNOWLEDGE_MAINTENANCE_BUSY", "Knowledge maintenance is already running.")
         async with self.lock:
             options = self.routing.embedding_options(await self.candidates(), version)
             if not options:
@@ -56,6 +58,8 @@ class KnowledgeMaintenance:
 
     async def cutover(self, space_key: bytes) -> EmbeddingSpace:
         """只有当前模型配置派生的空间指纹且覆盖当前来源时才能切流。"""
+        if self.lock.locked():
+            raise ExecutionRejected(409, "KNOWLEDGE_MAINTENANCE_BUSY", "Knowledge maintenance is already running.")
         async with self.lock:
             candidates = await self.candidates()
             for version in (STRUCTURED_PREPROCESS_VERSION, LEGACY_PREPROCESS_VERSION):
@@ -68,5 +72,7 @@ class KnowledgeMaintenance:
 
     async def purge(self, space_key: bytes) -> int:
         """清理指定空间；空间为当前活跃空间时以 409 拒绝。"""
+        if self.lock.locked():
+            raise ExecutionRejected(409, "KNOWLEDGE_MAINTENANCE_BUSY", "Knowledge maintenance is already running.")
         async with self.lock:
             return await self.store.purge(space_key)

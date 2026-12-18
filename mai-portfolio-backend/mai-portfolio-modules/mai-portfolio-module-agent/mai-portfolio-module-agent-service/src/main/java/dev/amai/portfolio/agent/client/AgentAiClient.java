@@ -67,7 +67,7 @@ public class AgentAiClient implements AutoCloseable {
     private static final String MODEL_UNAVAILABLE = "MODEL_UNAVAILABLE";
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(2);
     private static final Duration EXECUTION_READ_TIMEOUT = Duration.ofSeconds(8);
-    private static final Duration SSE_IDLE_TIMEOUT = Duration.ofSeconds(30);
+    private static final Duration SSE_IDLE_TIMEOUT = Duration.ofSeconds(45);
     private static final Duration SETTINGS_CONNECT_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration SETTINGS_READ_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration MODEL_PROBE_READ_TIMEOUT = Duration.ofSeconds(15);
@@ -108,7 +108,7 @@ public class AgentAiClient implements AutoCloseable {
         HttpClient settingsHttpClient = HttpClient.newBuilder().connectTimeout(SETTINGS_CONNECT_TIMEOUT).build();
         this.settingsClient = createSettingsClient(baseUrl, token, settingsHttpClient, SETTINGS_READ_TIMEOUT);
         this.modelProbeClient = createSettingsClient(baseUrl, token, settingsHttpClient, MODEL_PROBE_READ_TIMEOUT);
-        this.configured = !token.isBlank();
+        this.configured = !baseUrl.isBlank() && !token.isBlank();
         this.jsonMapper = jsonMapper;
     }
 
@@ -483,7 +483,7 @@ public class AgentAiClient implements AutoCloseable {
             @JsonInclude(JsonInclude.Include.NON_NULL)
             QuoteSource source,
 
-            // 按时间正序排列的近期已完成对话历史
+            // 按时间正序排列的近期已完成与访客主动中止对话历史
             List<History> history,
 
             // 本次提交的受理截止时间（UTC），超时后上游须拒绝受理

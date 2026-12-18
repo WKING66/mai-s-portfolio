@@ -19,6 +19,21 @@
 
 升级旧库前核对 Java 轮次状态 0（待受理）、1（已受理）和 2（旧版已预占），确认没有遗留，再运行 Flyway。V19 要求两张旧金额账本为空。旧库已有账本记录时，先停止切换，完成备份、归档数量核对及获准的清理。Python 需先收尾旧执行和待上报记录，再运行 Alembic 并按 `requestId` 核对两库关联。
 
+## 生产启动和内网健康检查
+
+生产进程须显式设置 `SPRING_PROFILES_ACTIVE=prod`，只启用该 profile。设置 `PORTFOLIO_PRODUCTION=true` 可让生产启动环境同时拒绝误选 `dev`。向进程注入实际的站点库、Redis 凭据和键前缀、HTTPS 管理来源（逗号分隔，每项仅含协议、主机和可选端口）、RSA 私钥 URI、`MEDIA_STORAGE=oss`、OSS endpoint/bucket/凭据及 `SITE_GUIDE_AI_BASE_URL`、`SITE_GUIDE_AI_TOKEN`。启动时同步验证数据库迁移已达到 V16、Redis 可达及额度恢复成功。RSA 公钥由部署方从同一私钥导出并配置给 Nuxt，切流前用实际站点验证登录。
+
+| 本机检查 | 就绪条件 |
+| --- | --- |
+| Java `GET /health/live` | Web 进程能响应。 |
+| Java `GET /health/ready` | 启动已完成，2 秒内用业务池读取 `site_config` 并完成 Redis PING。503 响应含简短的 `reason`。 |
+| AI `GET /internal/v1/health/live` | 事件循环能响应。 |
+| AI `GET /internal/v1/health/ready` | 2 秒内读业务库，并核验已配置的后台任务未退出。生产还核对知识指针和必需路由，知识同步开启时等待首次成功领取，包括空批。 |
+
+这四个探针从服务所在主机或网络访问，部署时禁止从公网反代。Java 就绪查询不消耗额度、不修改 Redis 窗口。切流前用调用方进程实际令牌分别检查 Java → AI 的目录及向量状态、AI → Java 的站点目录，随后验证真实模型、同步及引用链路。
+
+Java 的 2C4G 首轮实验值为 Druid 初始/最小/最大连接数 1/1/8，取连接 1 秒，校验 2 秒，查询/事务内查询 3 秒。pgJDBC 建连 2 秒、socket 读取 6 秒，业务连接的 PostgreSQL 锁/语句限时分别为 750/3000 毫秒。可通过 `JAVA_DB_INITIAL_SIZE`、`JAVA_DB_MIN_IDLE`、`JAVA_DB_MAX_ACTIVE`、`JAVA_DB_MAX_WAIT_MS`、`JAVA_DB_VALIDATION_TIMEOUT_SECONDS`、`JAVA_DB_QUERY_TIMEOUT_SECONDS`、`JAVA_DB_TRANSACTION_TIMEOUT_SECONDS`、`JAVA_DB_CONNECT_TIMEOUT_MS`、`JAVA_DB_SOCKET_TIMEOUT_MS`、`JAVA_DB_LOCK_TIMEOUT_MS`、`JAVA_DB_STATEMENT_TIMEOUT_MS` 调整。生产启动会核对锁等待（1–5000 ms）与语句（1–10000 ms）的配置范围，并检查驱动连接属性确实使用对应值。Flyway 和主机备份各使用独立连接。以上参数需用部署环境负载确定。
+
 ## 配置中心
 
 用各自原有启动方式运行 Nuxt `3000`、Spring `9333` 和 Python `9344`。使用站长账号进入「数字人配置」。模型、执行链和 Prompt 接口位于 `/api/v1/admin/agent/settings/catalog`，站点开关和限额位于 `/api/v1/admin/agent/settings/site`。写入需要站点会话、OWNER 权限和 CSRF 校验。
@@ -51,7 +66,7 @@ AI 每小时清理已终结超过 24 小时的执行正文，保留请求标识�
 - 部署前确认入口已对全部聊天 HTTP 请求提供短时频率保护，包括重试和无效请求。
 - 模型分支的新轮次必须取得 Redis 的全站滚动窗口许可，默认最近一小时最多 60 轮。申请许可时 Redis 超时或不可用将返回 503。黑名单和 FAQ 仅计个人轮次。已受理轮次的恢复在业务层按 PostgreSQL 的原请求编号处理，站点的请求频率保护和登录本身仍依赖 Redis。
 - 切换新版时先停止旧 Java 实例的受理并等待在途事务结束，再启动新版，等 Java 就绪后恢复入口受理。Java 启动时用 PostgreSQL 中当前窗口内模型轮次的 `quota_at` 和 `request_id` 补齐 Redis，已有登记保留原时间。
-- 单机 Redis 短时断连后，原进程和原窗口仍在时，新轮次随连接恢复而恢复。Redis 进程重启后，旧快照可能缺少最近的轮次，新轮次继续返回 503。待 Redis 恢复后停止 Java 并等待旧实例退出，再启动 Java 重建窗口。若 Redis 窗口键被删除，也执行同样的 Java 重启步骤。
+- Redis 恢复后，下一次新 MODEL 受理按个人→全局顺序取得 PostgreSQL 事务锁。锁内先查当前窗口已受理数量，再尝试 Redis 许可。Redis 进程戳或历史窗口缺失时，合并 PostgreSQL 中已受理的 MODEL 请求，写入当前 Redis 进程戳并只重试一次。全局锁持有至轮次事务提交，调用 AI 与 SSE 转发在事务外。额度耗尽返回 429，依赖异常或恢复后仍缺窗口返回 503。
 
 ## 实机首字计时
 

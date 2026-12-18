@@ -1,5 +1,8 @@
 package dev.amai.portfolio.agent.service.impl;
 
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_ASSISTANT_LENGTH_LIMIT;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_EMPTY;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_SUFFIX;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_TURN_LIMIT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -7,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -42,6 +46,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.stream.LongStream;
@@ -49,6 +54,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.redisson.client.RedisException;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -61,23 +67,60 @@ class AgentConversationRecoveryTest {
     private final AgentTurnMapper agentTurnMapper = mock(AgentTurnMapper.class);
     private final AgentAiClient agentAiClient = mock(AgentAiClient.class);
     private final TransactionTemplate transactionTemplate = mock(TransactionTemplate.class);
+    private final AgentSiteSettingsMapper agentSiteSettingsMapper = mock(AgentSiteSettingsMapper.class);
     private final AgentSiteSettingsService agentSiteSettingsService = mock(AgentSiteSettingsService.class);
     private final RedisRateLimiter redisRateLimiter = mock(RedisRateLimiter.class);
     private final AgentProtectionService agentProtectionService = mock(AgentProtectionService.class);
     private final AtomicLong nanoTime = new AtomicLong();
 
+    private final AgentGlobalQuota globalQuota =
+            new AgentGlobalQuota(agentTurnMapper, agentSiteSettingsMapper, redisRateLimiter);
+
     private final AgentConversationServiceImpl agentConversationService = new AgentConversationServiceImpl(
             agentConversationMapper, agentTurnMapper, agentAiClient, transactionTemplate, agentSiteSettingsService,
-            new AgentGlobalQuota(agentTurnMapper, mock(AgentSiteSettingsMapper.class), redisRateLimiter),
+            globalQuota,
             agentProtectionService, nanoTime::get);
 
     @BeforeEach
     void executeTransactions() {
-        when(agentSiteSettingsService.read()).thenReturn(
-                new AgentSiteSettings(true, 2, 3, 1, 2, LocalDateTime.of(2026, 1, 1, 0, 0)));
+        org.mockito.Mockito.lenient().when(agentTurnMapper.lockGlobalQuota()).thenReturn(ADMISSION_TIME);
+        AgentSiteSettings settings = new AgentSiteSettings(true, 2, 3, 1, 2, LocalDateTime.of(2026, 1, 1, 0, 0));
+        when(agentSiteSettingsService.read()).thenReturn(settings);
+        org.mockito.Mockito.lenient().when(agentSiteSettingsMapper.read()).thenReturn(settings);
         when(transactionTemplate.execute(any())).thenAnswer(invocation ->
                 invocation.<TransactionCallback<Object>>getArgument(0)
                         .doInTransaction(new SimpleTransactionStatus()));
+    }
+
+    @Test
+    void failedAdmissionCommitReturnsUnconfirmedWithoutSubmittingToAi() {
+        givenOwnedConversation(1L, "account:7");
+        when(agentTurnMapper.insertPending(any())).thenReturn(1);
+        when(redisRateLimiter.acquireSlidingWindow(
+                eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong()))
+                .thenReturn(RedisRateLimiter.SlidingWindowResult.ALLOWED);
+        doAnswer(invocation -> {
+            invocation.<TransactionCallback<Object>>getArgument(0)
+                    .doInTransaction(new SimpleTransactionStatus());
+            throw new TransactionSystemException("Commit connection lost");
+        }).when(transactionTemplate).execute(any());
+
+        ApiException failure = assertThrows(ApiException.class, () -> agentConversationService.submit(
+                1L, "account:7", false, new SubmitRequest("request", "问题", null, null)));
+
+        assertEquals(ApiErrorCode.AGENT_UNAVAILABLE, failure.code());
+        verify(agentTurnMapper).insertPending(any());
+        verify(agentAiClient, never()).submit(any(), any());
+    }
+
+    @Test
+    void startupFailsWhenRedisRefusesQuotaRestoration() {
+        IllegalStateException failure = assertThrows(IllegalStateException.class, globalQuota::restoreAtStartup);
+
+        assertEquals("QUOTA_STARTUP_RESTORE_FAILED", failure.getMessage());
+        verify(agentTurnMapper).lockGlobalQuota();
+        verify(redisRateLimiter).restoreSlidingWindow(
+                eq("site-guide:chat"), eq(Duration.ofHours(2)), eq(Map.of()), eq(true), anyLong());
     }
 
     @Test
@@ -142,7 +185,7 @@ class AgentConversationRecoveryTest {
                 new SubmitRequest(stored.getRequestId(), stored.getQuestion(), null, null)));
 
         verify(agentTurnMapper, never()).countOwnerQuotaSince(anyString(), any());
-        verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt());
+        verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt(), anyLong());
         verify(agentTurnMapper, never()).insertPending(any());
     }
 
@@ -165,14 +208,14 @@ class AgentConversationRecoveryTest {
         assertNull(saved.getExecutionId());
         verify(agentConversationMapper).applyFirstTitle(1L, "站内问答");
         verify(agentTurnMapper).countOwnerQuotaSince(owner, ADMISSION_TIME.minusHours(24));
-        verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt());
+        verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt(), anyLong());
         verify(agentAiClient, never()).submit(any(), any());
     }
 
     @Test
     void exhaustedGlobalQuotaRejectsBeforeWritingTheTurn() {
         givenOwnedConversation(1L, "visitor:7");
-        when(redisRateLimiter.acquireSlidingWindow("site-guide:chat", "request", Duration.ofHours(2), 3))
+        when(redisRateLimiter.acquireSlidingWindow(eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong()))
                 .thenReturn(RedisRateLimiter.SlidingWindowResult.EXHAUSTED);
 
         var error = assertThrows(ApiException.class, () -> agentConversationService.submit(
@@ -182,7 +225,7 @@ class AgentConversationRecoveryTest {
         var order = inOrder(agentTurnMapper, redisRateLimiter);
         order.verify(agentTurnMapper).lockOwner("visitor:7");
         order.verify(agentTurnMapper).countOwnerQuotaSince("visitor:7", ADMISSION_TIME.minusHours(24));
-        order.verify(redisRateLimiter).acquireSlidingWindow("site-guide:chat", "request", Duration.ofHours(2), 3);
+        order.verify(redisRateLimiter).acquireSlidingWindow(eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong());
         verify(agentTurnMapper, never()).insertPending(any());
         verify(agentAiClient, never()).submit(any(), any());
     }
@@ -190,7 +233,7 @@ class AgentConversationRecoveryTest {
     @Test
     void redisOutageFailsClosedBeforeWritingTheTurn() {
         givenOwnedConversation(1L, "account:7");
-        when(redisRateLimiter.acquireSlidingWindow("site-guide:chat", "request", Duration.ofHours(2), 3))
+        when(redisRateLimiter.acquireSlidingWindow(eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong()))
                 .thenThrow(new RedisException("Redis connection unavailable"));
 
         var error = assertThrows(ApiException.class, () -> agentConversationService.submit(
@@ -202,15 +245,17 @@ class AgentConversationRecoveryTest {
     }
 
     @Test
-    void emptyRedisAfterRestartDoesNotAllowNewTurns() {
+    void failedWindowRestoreDoesNotAllowNewTurns() {
         givenOwnedConversation(1L, "account:7");
-        when(redisRateLimiter.acquireSlidingWindow("site-guide:chat", "request", Duration.ofHours(2), 3))
+        when(redisRateLimiter.acquireSlidingWindow(eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong()))
                 .thenReturn(RedisRateLimiter.SlidingWindowResult.UNINITIALIZED);
 
         assertThrows(ApiException.class, () -> agentConversationService.submit(
                 1L, "account:7", false, new SubmitRequest("request", "问题", null, null)));
 
-        verify(agentTurnMapper, never()).quotaHistorySince(any());
+        verify(agentTurnMapper).quotaHistorySince(ADMISSION_TIME.minusHours(2));
+        verify(redisRateLimiter).restoreSlidingWindow(
+                eq("site-guide:chat"), eq(Duration.ofHours(2)), eq(Map.of()), eq(true), anyLong());
         verify(agentTurnMapper, never()).insertPending(any());
     }
 
@@ -225,7 +270,7 @@ class AgentConversationRecoveryTest {
             assertEquals("你的对话额度暂已用完，请稍后再试。", error.getMessage());
         }
 
-        verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt());
+        verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt(), anyLong());
         verify(agentTurnMapper, never()).insertPending(any());
     }
 
@@ -370,8 +415,9 @@ class AgentConversationRecoveryTest {
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
         givenOwnedConversation(1L, "account:7");
         when(agentTurnMapper.lockOwner("account:7")).thenReturn(now);
+        when(agentTurnMapper.lockGlobalQuota()).thenReturn(now);
         when(agentTurnMapper.insertPending(any())).thenReturn(1);
-        when(redisRateLimiter.acquireSlidingWindow("site-guide:chat", "request", Duration.ofHours(2), 3))
+        when(redisRateLimiter.acquireSlidingWindow(eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong()))
                 .thenReturn(RedisRateLimiter.SlidingWindowResult.ALLOWED);
         when(agentAiClient.submit(any(), any())).thenThrow(new AgentAiClient.CapacityRejected(new IllegalStateException()));
 
@@ -392,7 +438,7 @@ class AgentConversationRecoveryTest {
         givenOwnedConversation(1L, "account:7");
         when(agentTurnMapper.lockOwner("account:7")).thenReturn(OffsetDateTime.now(ZoneOffset.UTC));
         when(agentTurnMapper.insertPending(any())).thenReturn(1);
-        when(redisRateLimiter.acquireSlidingWindow("site-guide:chat", "request", Duration.ofHours(2), 3))
+        when(redisRateLimiter.acquireSlidingWindow(eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong()))
                 .thenReturn(RedisRateLimiter.SlidingWindowResult.ALLOWED);
         when(agentAiClient.submit(any(), any())).thenThrow(new AgentAiClient.CapacityRejected(new IllegalStateException()));
         var linked = boundTurn(11L);
@@ -524,7 +570,7 @@ class AgentConversationRecoveryTest {
     void exhaustedSubmissionBudgetDoesNotSendPost() {
         AgentTurn pending = pendingTurn();
         givenExistingPending(pending);
-        when(agentTurnMapper.recentCompleted(1L, HISTORY_TURN_LIMIT)).thenAnswer(invocation -> {
+        when(agentTurnMapper.recentHistory(1L, HISTORY_TURN_LIMIT)).thenAnswer(invocation -> {
             nanoTime.set(Duration.ofSeconds(6).toNanos());
             return List.of();
         });
@@ -580,6 +626,69 @@ class AgentConversationRecoveryTest {
         assertEquals(ApiErrorCode.DATA_CONFLICT, error.code());
         verify(agentTurnMapper).finishUnbound(
                 pending.getRequestId(), AgentTurnState.FAILED, "这次发送未受理，请重新发送。");
+    }
+
+    @Test
+    void submissionHistoryPairsCompletedAndInterruptedTurnsChronologically() {
+        AgentTurn completed = historyTurn("完整问题", "完整回答", AgentTurnState.COMPLETED);
+        AgentTurn interruptedEmpty = historyTurn("中止问题", "", AgentTurnState.INTERRUPTED);
+        AgentTurn interruptedPartial = historyTurn("继续讨论", "已生成的部分", AgentTurnState.INTERRUPTED);
+
+        AgentAiClient.Submission submission = captureSubmission(
+                List.of(interruptedPartial, interruptedEmpty, completed));
+
+        assertEquals(List.of(
+                new AgentAiClient.History("user", "完整问题"),
+                new AgentAiClient.History("assistant", "完整回答"),
+                new AgentAiClient.History("user", "中止问题"),
+                new AgentAiClient.History("assistant", HISTORY_INTERRUPTED_EMPTY),
+                new AgentAiClient.History("user", "继续讨论"),
+                new AgentAiClient.History("assistant", "已生成的部分" + HISTORY_INTERRUPTED_SUFFIX)), submission.history());
+        verify(agentTurnMapper).recentHistory(1L, HISTORY_TURN_LIMIT);
+    }
+
+    @Test
+    void interruptedHistoryTruncationKeepsSuffixAndCodePointLimit() {
+        String partial = "😀".repeat(950);
+        AgentTurn interrupted = historyTurn("长问题", partial, AgentTurnState.INTERRUPTED);
+
+        AgentAiClient.Submission submission = captureSubmission(List.of(interrupted));
+
+        int suffixLength = HISTORY_INTERRUPTED_SUFFIX.codePointCount(0, HISTORY_INTERRUPTED_SUFFIX.length());
+        String expected = "😀".repeat(HISTORY_ASSISTANT_LENGTH_LIMIT - suffixLength) + HISTORY_INTERRUPTED_SUFFIX;
+        assertEquals(List.of(
+                new AgentAiClient.History("user", "长问题"),
+                new AgentAiClient.History("assistant", expected)), submission.history());
+        assertEquals(HISTORY_ASSISTANT_LENGTH_LIMIT,
+                submission.history().get(1).text().codePointCount(0, expected.length()));
+    }
+
+    private AgentAiClient.Submission captureSubmission(List<AgentTurn> recentTurns) {
+        givenOwnedConversation(1L, "account:7");
+        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+        when(agentTurnMapper.lockOwner("account:7")).thenReturn(now);
+        when(agentTurnMapper.lockGlobalQuota()).thenReturn(now);
+        when(agentTurnMapper.insertPending(any())).thenReturn(1);
+        when(redisRateLimiter.acquireSlidingWindow(
+                eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong()))
+                .thenReturn(RedisRateLimiter.SlidingWindowResult.ALLOWED);
+        when(agentTurnMapper.recentHistory(1L, HISTORY_TURN_LIMIT)).thenReturn(recentTurns);
+        AgentTurn linked = boundTurn(11L);
+        when(agentAiClient.submit(any(), any())).thenReturn(new AgentAiClient.Accepted("11", "accepted"));
+        when(agentTurnMapper.byRequestId("request")).thenReturn(null, linked);
+
+        assertSame(linked, agentConversationService.submit(1L, "account:7", false,
+                new SubmitRequest("request", "新问题", null, null)));
+
+        ArgumentCaptor<AgentAiClient.Submission> captor = ArgumentCaptor.forClass(AgentAiClient.Submission.class);
+        verify(agentAiClient).submit(captor.capture(), eq(Duration.ofSeconds(6)));
+        return captor.getValue();
+    }
+
+    private static AgentTurn historyTurn(String question, String answer, AgentTurnState state) {
+        var turn = new AgentTurn(IdUtil.randomUUID(), 1L, 10L, question, answer, state, null,
+                OffsetDateTime.now(ZoneOffset.UTC));
+        return turn;
     }
 
     private void givenExistingPending(AgentTurn pending) {

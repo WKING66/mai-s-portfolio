@@ -48,6 +48,8 @@ Accept: text/event-stream
 - **暂时繁忙**。网站返回 `429 CHAT_STREAM_BUSY` 表示本次没有进入 Java 新轮次受理流程。返回 `429 CAPACITY_EXHAUSTED` 表示 Python 拒绝了本次受理尝试，网站已登记的轮次保留，按原规则自然过期。两者在开流前返回 JSON 与 `Retry-After`（秒）。浏览器保留原问题，以同一 `requestId` 有限退避重试；已知执行编号时只重试续订。最终未拿到终态时按[断流与回填规则](homepage-agent.md)处理。返回 `429 RATE_LIMITED` 表示全站或个人轮次额度已用尽，不自动重试。
 - **模型或代理故障**。模型失败作为已保存的终态显示，保留已有正文。代理断线或网站暂时无法确认状态时，页面沿原编号恢复。收到 EOF 但没有 `terminal` 时按断线处理。用户明确重新生成或发出下一问时才使用新的 `requestId`。
 
+Java 的 `prod` profile 默认允许 12 个新提交 SSE，并为已有轮次续订预留 4 个线程。新提交同时受提交许可和 SSE 总线程数限制，续订仅受总线程数限制。部署可以用 `SITE_GUIDE_CHAT_STREAMS_MAX_NEW` 和 `SITE_GUIDE_CHAT_STREAMS_RESUME_RESERVE` 分别覆盖。
+
 ## v3 后台设置接口
 
 管理员接口以 `/api/v1/admin/agent/settings` 为基址，沿用 OWNER 权限、网站登录态和写请求 CSRF 校验。成功响应使用网站的 `data` 包装。
@@ -69,7 +71,7 @@ Accept: text/event-stream
 
 | 方法和路径 | 请求或响应 |
 | --- | --- |
-| POST /executions | 接收 `requestId`、`question`、可选 `quote` 与 `source`、`history` 和 `acceptBefore`。历史按顺序传入，每项包含 `role` 与 `text`，最多接收 10 项。Java 发送最近 3 轮已完成问答，单条助手消息最多 900 字符，Python 保留最近 3 轮并将历史正文总量限制为 3000 字符。返回 `executionId` 和 `status`。 |
+| POST /executions | 接收 `requestId`、`question`、可选 `quote` 与 `source`、`history` 和 `acceptBefore`。历史按顺序传入，每项包含 `role` 与 `text`，最多接收 10 项。Java 发送最近 3 轮已完成或访客主动中止的模型问答，单条助手消息最多 900 字符；中止轮次保留部分正文并附中止说明，无正文时发送占位说明，Python 保留最近 3 轮并将历史正文总量限制为 3000 字符。返回 `executionId` 和 `status`。 |
 | GET /executions/{executionId} | 返回执行快照。 |
 | GET /executions?requestId={requestId} | 受理回包不明时，按原请求标识查询。 |
 | GET /executions/{executionId}/events | 订阅已经持久化的执行。 |

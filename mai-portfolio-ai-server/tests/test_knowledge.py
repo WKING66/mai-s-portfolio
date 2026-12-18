@@ -221,7 +221,8 @@ def test_worker_poll_wait_and_auth_failure(
                     KnowledgeClient(backend, "http://java", TOKEN), KnowledgeStore(engine),
                     ModelRouting(backend), candidates, lambda: 0, threshold=4, poll_seconds=2,
                 )
-                await worker.run()
+                with pytest.raises(worker_module.KnowledgeAuthenticationFailed):
+                    await worker.run()
         finally:
             await engine.dispose()
 

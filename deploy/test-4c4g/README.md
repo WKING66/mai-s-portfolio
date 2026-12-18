@@ -25,7 +25,16 @@ mai-deploy ALL=(root) NOPASSWD: /usr/local/sbin/mai-portfolio-deploy ^deploy\ te
 | Spring | `SPRING_PROFILES_ACTIVE=prod`，`SPRING_DATASOURCE_DRUID_URL`、`SPRING_DATASOURCE_DRUID_USERNAME`、`SPRING_DATASOURCE_DRUID_PASSWORD`，`REDIS_PASSWORD`、`REDIS_DATABASE`、`REDIS_KEY_PREFIX`，`AUTH_RSA_PRIVATE_KEY_LOCATION` 指向已挂载的 PEM URI，ADMIN_ALLOWED_ORIGINS 指定实际 HTTPS 站点来源，`SITE_GUIDE_AI_TOKEN` 与 AI 侧一致。 |
 | 日志与本地媒体 | `LOG_FILE=/srv/mai-portfolio/shared/logs/spring/mai-portfolio.log`，`MEDIA_LOCAL_DIRECTORY=/srv/mai-portfolio/shared/media`，`MEDIA_STORAGE=local`。 |
 | OSS | 使用独立测试 Bucket，或在共享私有 Bucket 中设置专用 `OSS_KEY_PREFIX`（如 `test/mai-portfolio-a/`），并将凭据的对象权限限于该前缀。设置 `MEDIA_STORAGE=oss`、`OSS_ENDPOINT`、`OSS_BUCKET_NAME`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`。 |
-| AI 与 Web | AI 需要 `DATABASE_URL`、`AI_DB_SCHEMA`、`AI_SERVER_TOKEN` 与 `CONFIG_ENCRYPTION_KEY`；通过管理界面配置模型。Web 使用同机 API 地址和回环监听。 |
+| AI | `docker-compose.yml` 默认注入 `AI_ENVIRONMENT=test`。按测试库配置 `DATABASE_URL`、`AI_DB_SCHEMA`、`AI_SERVER_TOKEN` 和 `CONFIG_ENCRYPTION_KEY`，并通过管理界面配置模型。 |
+| Web | 使用同机 API 地址和回环监听。 |
+
+升级已有 4C4G 主机时，将新版 Compose 安装到 `/etc/mai-portfolio/docker-compose.yml`。若继续使用尚未声明 `AI_ENVIRONMENT` 的旧 Compose，在 `/srv/mai-portfolio/shared/env/ai.env` 补充 `AI_ENVIRONMENT=test`。
+
+切换到 `AI_ENVIRONMENT=prod` 时，先在宿主机 Compose 的 `ai.environment` 中将该值改为 `prod`。Compose 的 `environment` 优先于 `ai.env`。启动前核对以下条件。
+
+- 显式设置 `JAVA_BACKEND_BASE_URL`、`KNOWLEDGE_SYNC_ENABLED=true`、`KNOWLEDGE_RAG_ENABLED=true`、`AI_DB_SCHEMA` 和用于解密现有供应商密钥的 `CONFIG_ENCRYPTION_KEY`。Java 地址须为 HTTP 或 HTTPS 地址，且不含凭据、查询参数或片段。继续提供与 Spring 一致的 `AI_SERVER_TOKEN`。
+- `DATABASE_URL` 指向 AI 数据库，且不含 `options` 或 `connect_timeout` 查询参数。若同时设置 `AI_DATABASE_URL`，两者必须一致。
+- AI 数据库已执行 Alembic `0016` 或更高版本，应用账号可使用 `public` 下的 pgvector（扩展名 `vector`）和 `pg_trgm`。库中已有知识空间指针和生效提示词，以及已配置的 Chat 和 Embedding 路由。所有生效路由的参数须有效，供应商密钥须可解密。
 
 GitHub 公共 Release 的元数据通过直连 TLS 核对。若大文件需要代理，由维护者在 `/etc/mai-portfolio/github-transfer.curl` 配置受信任的出站代理，文件 root-only，仅用于传输，不增加入站端口。连接失败、持续 15 秒低于 8 KiB/s 或资产校验失败时，丢弃该次代理取得的文件，当前版本余下的资产改用直连。直连同样核对 GitHub 官方大小和 SHA-256。测试主机无需 GitHub 写权限令牌。直连和代理都太慢时，可为 mai-deploy 准备可写的 /srv/mai-portfolio/incoming 目录，然后通过现有 SSH 将官方同名资产上传到该目录的完整标签子目录。部署入口仍独立向 GitHub 取证，只接受匹配摘要的私有副本。维护者在发布成功后清理已上传的临时文件。
 

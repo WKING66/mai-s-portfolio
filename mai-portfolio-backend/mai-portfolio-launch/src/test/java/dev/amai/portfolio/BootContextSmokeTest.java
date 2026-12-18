@@ -1,6 +1,7 @@
 package dev.amai.portfolio;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -25,6 +26,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -61,6 +63,54 @@ class BootContextSmokeTest extends AuthKeyTestSupport {
 
     @Autowired private DataSource dataSource;
     @Autowired private MockMvc mvc;
+
+    @Test
+    void productionLaunchRejectsMissingOrMixedProfilesAndInvalidConfiguration() {
+        MockEnvironment environment = new MockEnvironment();
+        assertThatThrownBy(() -> ProductionStartup.validate(environment)).hasMessageContaining("spring.profiles.active");
+        environment.setActiveProfiles("prod", "dev");
+        assertThatThrownBy(() -> ProductionStartup.validate(environment)).hasMessageContaining("spring.profiles.active");
+        environment.setActiveProfiles("prod");
+        assertThatThrownBy(() -> ProductionStartup.validate(environment))
+                .hasMessage("PRODUCTION_CONFIG_INVALID: spring.datasource.druid.username");
+    }
+
+    @Test
+    void productionLaunchRejectsCredentialsInTheDatabaseUrlWithoutEchoingThem() {
+        MockEnvironment environment = new MockEnvironment()
+                .withProperty("spring.datasource.druid.username", "unused")
+                .withProperty("spring.datasource.druid.password", "unused")
+                .withProperty("spring.datasource.druid.url", "jdbc:postgresql://localhost/site?password=redacted-fixture")
+                .withProperty("spring.data.redis.password", "unused")
+                .withProperty("portfolio.redis.key-prefix", "portfolio-fixture")
+                .withProperty("portfolio.media.storage", "oss")
+                .withProperty("portfolio.media.oss.bucket-name", "fixture")
+                .withProperty("portfolio.media.oss.access-key-id", "unused")
+                .withProperty("portfolio.media.oss.access-key-secret", "unused")
+                .withProperty("portfolio.security.rsa-private-key", "file:/unused.pem")
+                .withProperty("portfolio.security.allowed-origins", "https://example.test")
+                .withProperty("portfolio.bootstrap.enabled", "false")
+                .withProperty("site-guide.ai-server-token", "startup-fixture-token".repeat(2));
+        environment.setActiveProfiles("prod");
+
+        assertThatThrownBy(() -> ProductionStartup.validate(environment))
+                .hasMessage("PRODUCTION_CONFIG_INVALID: spring.datasource.druid.url");
+    }
+
+    @Test
+    void livenessWorksWhileBusinessDatabaseIsUnavailable() throws Exception {
+        mvc.perform(get("/health/live"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("live"));
+        mvc.perform(get("/health/ready"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.reason").value("DATABASE_UNAVAILABLE"));
+        mvc.perform(get("/health/live").with(request -> {
+                    request.setRemoteAddr("192.0.2.1");
+                    return request;
+                }))
+                .andExpect(status().isNotFound());
+    }
 
     @Test
     void internalKnowledgeRejectsRequestsWithBlankConfiguredToken() throws Exception {

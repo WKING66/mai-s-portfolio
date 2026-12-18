@@ -12,6 +12,8 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_NOT_FOUND;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_TEXT_EXPIRED;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_ASSISTANT_LENGTH_LIMIT;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_EMPTY;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_SUFFIX;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_TURN_LIMIT;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.MAX_RECOVERY_SKIP_ROUNDS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.RECOVERY_BATCH_SIZE;
@@ -59,6 +61,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClientException;
 
@@ -232,13 +235,23 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 : input.quote().replace("\r\n", "\n").replace('\r', '\n');
         var ownsSubmission = new AtomicBoolean(false);
         try {
-            StoredSubmission submission = transactionTemplate.execute(transaction ->
-                    storeSubmission(conversation, owner, anonymous, input, quote, settings, ownsSubmission));
+            StoredSubmission submission = admit(conversation, owner, anonymous, input, quote, settings, ownsSubmission);
             return sendStoredSubmission(submission, input, quote, deadline);
         } finally {
             if (ownsSubmission.get()) {
                 submissionsInFlight.remove(input.requestId());
             }
+        }
+    }
+
+    private StoredSubmission admit(Long conversation, String owner, boolean anonymous, SubmitRequest input,
+            String quote, AgentSiteSettings settings, AtomicBoolean ownsSubmission) {
+        try {
+            return transactionTemplate.execute(transaction ->
+                    storeSubmission(conversation, owner, anonymous, input, quote, settings, ownsSubmission));
+        } catch (DataAccessException | TransactionException error) {
+            // 事务未确认时保留原请求号供调用方查回，避免新号重复受理。
+            throw pendingSubmission();
         }
     }
 
@@ -262,16 +275,13 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         }
         checkPersonalQuota(owner, anonymous, settings, quotaAt);
         AgentProtectionSnapshot.Match match = agentProtectionService.match(input.question(), quote);
-        AgentTurn turn = newTurn(requestId, conversation, storedQuestion, quotaAt, match);
-        int inserted;
         // 未命中静态护栏时先占用内存提交锁并校验全局额度，再落 PENDING 行；命中黑名单/FAQ 直接落终态。
         if (match == null) {
             reserveSubmission(requestId, ownsSubmission);
-            agentGlobalQuota.requirePermit(requestId, settings);
-            inserted = agentTurnMapper.insertPending(turn);
-        } else {
-            inserted = agentTurnMapper.insertStatic(turn);
+            quotaAt = agentGlobalQuota.requirePermit(requestId);
         }
+        AgentTurn turn = newTurn(requestId, conversation, storedQuestion, quotaAt, match);
+        int inserted = match == null ? agentTurnMapper.insertPending(turn) : agentTurnMapper.insertStatic(turn);
         // requestId 冲突（inserted == 0）时按幂等语义读回原记录，并校验会话与问题一致。
         if (inserted == 0) {
             return new StoredSubmission(matching(
@@ -390,15 +400,37 @@ public class AgentConversationServiceImpl implements AgentConversationService {
 
     private List<AgentAiClient.History> submissionHistory(AgentTurn turn) {
         List<AgentAiClient.History> history = new ArrayList<>();
-        List<AgentTurn> completedTurns =
-                agentTurnMapper.recentCompleted(turn.getConversationId(), HISTORY_TURN_LIMIT);
-        for (AgentTurn completedTurn : completedTurns.reversed()) {
-            history.add(new AgentAiClient.History(ROLE_USER, completedTurn.getQuestion()));
-            if (!completedTurn.getAnswer().isBlank()) {
-                history.add(new AgentAiClient.History(ROLE_ASSISTANT, boundedHistory(completedTurn.getAnswer())));
+        // 已完成与访客主动中止的最近模型轮次共同进入上下文，与页面聊天记录保持一致。
+        List<AgentTurn> recentTurns = agentTurnMapper.recentHistory(turn.getConversationId(), HISTORY_TURN_LIMIT);
+        for (AgentTurn recentTurn : recentTurns.reversed()) {
+            history.add(new AgentAiClient.History(ROLE_USER, recentTurn.getQuestion()));
+            String answerText = historyAssistantText(recentTurn);
+            if (answerText != null) {
+                history.add(new AgentAiClient.History(ROLE_ASSISTANT, answerText));
             }
         }
         return history;
+    }
+
+    private static String historyAssistantText(AgentTurn turn) {
+        String answer = turn.getAnswer();
+        if (turn.getStatus() == AgentTurnState.INTERRUPTED) {
+            // 中止轮次也须给出成对的助手消息，避免模型误以为漏答并在后续轮次擅自补答。
+            if (answer == null || answer.isBlank()) {
+                return HISTORY_INTERRUPTED_EMPTY;
+            }
+            return boundedInterruptedHistory(answer);
+        }
+        if (answer == null || answer.isBlank()) {
+            return null;
+        }
+        return boundedHistory(answer);
+    }
+
+    private static String boundedInterruptedHistory(String text) {
+        // 截断部分正文时先为中止说明留出预算，确保说明完整保留且总长不超助手历史上限。
+        int suffixLength = HISTORY_INTERRUPTED_SUFFIX.codePointCount(0, HISTORY_INTERRUPTED_SUFFIX.length());
+        return boundedHistory(text, HISTORY_ASSISTANT_LENGTH_LIMIT - suffixLength) + HISTORY_INTERRUPTED_SUFFIX;
     }
 
     private AgentTurn failSubmission(AgentTurn turn, ApiErrorCode code) {
@@ -703,10 +735,15 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                     ? saveTerminal(turn, snapshot, AgentTurnState.FAILED, EXECUTION_TEXT_EXPIRED)
                     : saveTerminal(turn, snapshot, AgentTurnState.COMPLETED, null);
             case "failed" -> saveTerminal(turn, snapshot, AgentTurnState.FAILED,
-                    MODEL_UNAVAILABLE.equals(code) ? MODEL_UNAVAILABLE : EXECUTION_FAILED);
+                    publicFailureCode(code));
             case "interrupted" -> saveTerminal(turn, snapshot, AgentTurnState.INTERRUPTED, null);
             default -> snapshot;
         };
+    }
+
+    private static String publicFailureCode(String code) {
+        // V24 只允许网站失败码。流中断的具体语义保存在提示文案中。
+        return MODEL_UNAVAILABLE.equals(code) ? MODEL_UNAVAILABLE : EXECUTION_FAILED;
     }
 
     private AgentExecutionSnapshot saveTerminal(AgentTurn turn, AgentExecutionSnapshot snapshot,
@@ -716,7 +753,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             int usageStatus = snapshot.usageStatus() == null || snapshot.usageStatus() == 0
                     ? 3 : snapshot.usageStatus();
             boolean textExpired = EXECUTION_TEXT_EXPIRED.equals(errorCode);
-            String errorMes = textExpired ? "原回答已无法恢复。" : errorCode != null ? UNAVAILABLE : null;
+            String errorMes = terminalMessage(errorCode, snapshot.error());
             List<String> sources = textExpired ? List.of() : snapshot.sources();
             if (agentTurnMapper.saveTerminal(
                     turn.getRequestId(), Long.valueOf(snapshot.executionId()), snapshot.text(), sources, terminal,
@@ -725,6 +762,19 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             }
             return persisted(agentTurnMapper.byRequestId(turn.getRequestId()));
         });
+    }
+
+    private static String terminalMessage(String code, AgentExecutionSnapshot.ExecutionError upstreamError) {
+        if (code == null) {
+            return null;
+        }
+        if (EXECUTION_TEXT_EXPIRED.equals(code)) {
+            return "原回答已无法恢复。";
+        }
+        if (upstreamError != null && "MODEL_STREAM_INTERRUPTED".equals(upstreamError.code())) {
+            return "模型输出已中断。";
+        }
+        return UNAVAILABLE;
     }
 
     private AgentExecutionSnapshot persisted(AgentTurn turn) {
@@ -777,10 +827,14 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             boolean firstAttempt) {}
 
     private static String boundedHistory(String text) {
+        return boundedHistory(text, HISTORY_ASSISTANT_LENGTH_LIMIT);
+    }
+
+    private static String boundedHistory(String text, int limit) {
         int characters = text.codePointCount(0, text.length());
-        if (characters <= HISTORY_ASSISTANT_LENGTH_LIMIT) {
+        if (characters <= limit) {
             return text;
         }
-        return text.substring(0, text.offsetByCodePoints(0, HISTORY_ASSISTANT_LENGTH_LIMIT));
+        return text.substring(0, text.offsetByCodePoints(0, limit));
     }
 }

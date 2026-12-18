@@ -9,6 +9,7 @@ import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.reflect.MethodSignature;
 import org.springframework.aop.support.AopUtils;
+import org.redisson.client.RedisException;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.web.context.request.RequestContextHolder;
@@ -34,15 +35,23 @@ public class RateLimitAspect {
         // 登录和注册使用不同方法身份，成功请求也计数，不因账号登录成功而清空同 IP 的尝试额度。
         // 沿用容器给出的来源地址；不读取客户端可伪造的 X-Forwarded-For，不在这里额外鉴权。
         String client = attributes.getRequest().getRemoteAddr();
-        boolean allowed = switch (rateLimit.strategy()) {
-            case FIXED_WINDOW -> redisRateLimiter.fixedWindow(method.toGenericString(), client,
-                    rateLimit.count(), rateLimit.windowSeconds());
-            case TOKEN_BUCKET -> redisRateLimiter.tokenBucket(method.toGenericString(), client,
-                    rateLimit.capacity(), rateLimit.refillRate());
-        };
-        if (!allowed) {
+        if (!acquire(rateLimit, method.toGenericString(), client)) {
             throw new ApiException(ApiErrorCode.RATE_LIMITED, SecurityMessageConstants.RATE_LIMITED);
         }
         return invocation.proceed();
+    }
+
+    private boolean acquire(RateLimit rateLimit, String endpoint, String client) {
+        try {
+            return switch (rateLimit.strategy()) {
+                case FIXED_WINDOW -> redisRateLimiter.fixedWindow(endpoint, client,
+                        rateLimit.count(), rateLimit.windowSeconds());
+                case TOKEN_BUCKET -> redisRateLimiter.tokenBucket(endpoint, client,
+                        rateLimit.capacity(), rateLimit.refillRate());
+            };
+        } catch (RedisException error) {
+            // 依赖故障没有给出限流结论，调用方应看到暂不可用。
+            throw new ApiException(ApiErrorCode.SERVICE_UNAVAILABLE, "服务暂时不可用。");
+        }
     }
 }

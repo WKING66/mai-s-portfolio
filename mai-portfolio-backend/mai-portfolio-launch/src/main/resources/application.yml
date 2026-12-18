@@ -6,8 +6,8 @@ spring:
   application:
     name: mai_portfolio
   profiles:
-    # 本地默认使用 dev；部署时必须通过 SPRING_PROFILES_ACTIVE 显式切换环境配置。
-    active: ${SPRING_PROFILES_ACTIVE:dev}
+    # 测试上下文沿用 dev 默认配置；实际进程入口要求显式选定 dev 或 prod。
+    default: dev
   mvc:
     async:
       # 聊天流与导出使用 MVC 异步超时，兼容已有部署变量。
@@ -42,14 +42,18 @@ spring:
   datasource:
     druid:
       driver-class-name: org.postgresql.Driver
-      # 初始连接数
-      initial-size: 5
-      # 最小连接池数量
-      min-idle: 5
-      # 最大连接池数量
-      max-active: 20
-      # 配置获取连接等待超时的时间
-      max-wait: 600000
+      # 单实例 2C4G 的初始预算，避免借连接堵住请求线程。
+      initial-size: ${JAVA_DB_INITIAL_SIZE:1}
+      min-idle: ${JAVA_DB_MIN_IDLE:1}
+      max-active: ${JAVA_DB_MAX_ACTIVE:8}
+      max-wait: ${JAVA_DB_MAX_WAIT_MS:1000}
+      validation-query-timeout: ${JAVA_DB_VALIDATION_TIMEOUT_SECONDS:2}
+      query-timeout: ${JAVA_DB_QUERY_TIMEOUT_SECONDS:3}
+      transaction-query-timeout: ${JAVA_DB_TRANSACTION_TIMEOUT_SECONDS:3}
+      # Druid 的建连和网络参数使用毫秒，由它转换成 pgJDBC 的秒数。
+      connect-timeout: ${JAVA_DB_CONNECT_TIMEOUT_MS:2000}
+      socket-timeout: ${JAVA_DB_SOCKET_TIMEOUT_MS:6000}
+      connection-properties: "options=-c lock_timeout=${JAVA_DB_LOCK_TIMEOUT_MS:750}ms -c statement_timeout=${JAVA_DB_STATEMENT_TIMEOUT_MS:3000}ms"
       # 检测间隔
       time-between-eviction-runs-millis: 60000
       # 最小生存的时间
@@ -58,6 +62,10 @@ spring:
       max-evictable-idle-time-millis: 900000
       validation-query: SELECT 1
   flyway:
+    # 迁移走独立连接，保留同一目标库和凭据，避免继承业务池的 SQL 短预算。
+    url: ${spring.datasource.druid.url}
+    user: ${spring.datasource.druid.username}
+    password: ${spring.datasource.druid.password}
     # 全环境统一读取 PostgreSQL 基线，避免非 dev 环境回退到默认 db/migration。
     locations: classpath:db/postgresql
 

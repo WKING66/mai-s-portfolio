@@ -38,6 +38,13 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
             + "CASE WHEN starts_with(#{owner}, 'visitor:') THEN 713742601 ELSE 713742602 END, hashtext(#{owner}))")
     OffsetDateTime lockOwner(@Param("owner") String owner);
 
+    // 与个人锁使用不同命名空间，串行全站额度恢复与 MODEL 轮次提交。
+    @Select("SELECT clock_timestamp() FROM pg_advisory_xact_lock(713742603, 0)")
+    OffsetDateTime lockGlobalQuota();
+
+    long countModelQuotaSince(@Param("cutoff") OffsetDateTime cutoff,
+            @Param("responseKind") int responseKind);
+
     default List<AgentTurn> quotaHistorySince(OffsetDateTime cutoff) {
         return selectList(Wrappers.lambdaQuery(AgentTurn.class)
                 .select(AgentTurn::getRequestId, AgentTurn::getQuotaAt)
@@ -54,11 +61,12 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
                 .orderByDesc(AgentTurn::getId));
     }
 
-    default List<AgentTurn> recentCompleted(Long conversationId, int limit) {
+    /** 读取最近可进入模型上下文的模型轮次：已完成与访客主动中止，排除清空和静态答复。 */
+    default List<AgentTurn> recentHistory(Long conversationId, int limit) {
         return selectList(new Page<>(1, limit, false), Wrappers.lambdaQuery(AgentTurn.class)
                 .eq(AgentTurn::getConversationId, conversationId)
                 .eq(AgentTurn::isDeleted, false)
-                .eq(AgentTurn::getStatus, AgentTurnState.COMPLETED.getCode())
+                .in(AgentTurn::getStatus, AgentTurnState.COMPLETED.getCode(), AgentTurnState.INTERRUPTED.getCode())
                 .eq(AgentTurn::getResponseKind, AgentResponseKind.MODEL.getCode())
                 .orderByDesc(AgentTurn::getId));
     }
