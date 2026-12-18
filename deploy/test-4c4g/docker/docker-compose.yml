@@ -1,4 +1,4 @@
-# 4c4g 测试环境：应用容器 + 宿主机独立中间件。
+# 2C4G 测试环境：应用容器 + 宿主机独立中间件。
 # 中间件（PostgreSQL 16 / Redis / Nginx）在宿主机原生部署，与容器生命周期解耦；
 # 三个应用容器共享宿主网络，只绑定 127.0.0.1，可直接连 127.0.0.1 的中间件，
 # 且不会有任何端口暴露到外部。
@@ -32,7 +32,7 @@ services:
     env_file:
       - path: /srv/mai-portfolio/shared/env/ai.env
         format: raw
-    # 单 worker 的 4c4g 并发压测基线。
+    # 单 worker 的 2C4G 并发压测基线。
     environment:
       AI_ENVIRONMENT: "test"
       EXECUTION_CONCURRENCY: "20"

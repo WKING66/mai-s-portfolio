@@ -8,7 +8,7 @@
 | Spring / AI / Nuxt | 1050 / 640 / 480 MiB |
 | Nginx | 80 MiB |
 
-常驻容器上限合计 2922 MiB。在 4096 MiB 主机约留 1174 MiB 给 OS、Docker 和余量。发版停应用后逐个组装镜像。高内存源码编译在预先构建资产的机器完成。容量与构建峰值以香港真机记录为准。
+常驻容器上限合计 2922 MiB。在 4096 MiB 主机约留 1174 MiB 给 OS、Docker 和余量。发版停应用后逐个组装镜像。高内存源码编译在预先构建资产的机器完成。这些是计划生产容器预算，正式机容量与构建峰值需重新实测。测试机使用宿主 PostgreSQL、Redis、Nginx，其 Spring / AI / Nuxt 限额为 1100 / 700 / 650 MiB，详见[测试部署](../test-4c4g/README.md)。
 
 生产 Compose 固定 Java 的新提交 SSE 上限为 12，并为已受理轮次的续订预留 4 个线程（`SITE_GUIDE_CHAT_STREAMS_MAX_NEW`、`SITE_GUIDE_CHAT_STREAMS_RESUME_RESERVE`）。Python 执行器同时运行 12 轮，最多排队 4 轮（`EXECUTION_CONCURRENCY`、`EXECUTION_QUEUE_LIMIT`）。发版 probe 在切流前核对两个容器主进程注入的值。饱和时的客户端行为见[站点导览对话契约](../../resources/site-guide-chat-contract.md)。
 

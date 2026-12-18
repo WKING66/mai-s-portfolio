@@ -17,4 +17,4 @@
 
 1. 修改前看[项目约束](../AGENTS.md)、[前端结构](frontend-structure.md)、[前端规范](../docs/development/frontend-coding-style.md)和[后端规范](../docs/development/coding-style.md)。跨端先核对上表契约和[共享样例](contracts/)。
 2. 用各链路末尾的定向检查定位问题，再对照[验收基线](../docs/acceptance/README.md)、[协作规范](../docs/development/agent-collaboration.md)和[分级验证](../docs/development/git-workflow.md)决定验证范围。
-3. 测试部署另读 [4C4G 部署说明](../deploy/test-4c4g/README.md)，本地开发参数不能直接作为公网配置。
+3. 测试部署另读 [2C4G 测试部署说明](../deploy/test-4c4g/README.md)，本地开发参数不能直接作为公网配置。
