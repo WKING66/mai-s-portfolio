@@ -20,6 +20,7 @@ import {
   type SiteAssistant,
 } from '../../../app/composables/useSiteAssistant'
 import * as assistantCitationsModule from '../../../app/utils/site/assistantCitations'
+import * as assistantHistoryModule from '../../../app/utils/site/assistantHistory'
 import * as assistantQuestionModule from '../../../app/utils/site/assistantQuestion'
 import * as assistantSelectionModule from '../../../app/utils/site/assistantSelection'
 import {
@@ -890,6 +891,125 @@ describe('站点聊天会话恢复', () => {
     await chat.bootstrap()
     expect(chat.conversationId.value).toBe('19')
     expect(values.size).toBe(0)
+  })
+
+  it('初始化拉取历史首屏期间并发调用 loadHistory 时复用在途请求，不跳过最近会话自动恢复', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    const listDeferred = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    api.list.mockReturnValue(listDeferred.promise)
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+
+    const chat = setup()
+    const booting = chat.bootstrap()
+    await vi.waitFor(() => expect(api.list).toHaveBeenCalledTimes(1))
+
+    // 模拟初始化在途时用户打开助手或历史菜单再次触发首屏 loadHistory。
+    const concurrentLoad = chat.loadHistory()
+    expect(api.list).toHaveBeenCalledTimes(1)
+
+    listDeferred.resolve({
+      items: [
+        { conversationId: 'conv-latest', title: '最近会话', updatedAt: '2026-12-16T10:00:00Z' },
+      ],
+      nextCursor: null,
+    })
+    await Promise.all([booting, concurrentLoad])
+
+    expect(chat.histories.value).toHaveLength(1)
+    expect(chat.conversationId.value).toBe('conv-latest')
+    expect(api.read).toHaveBeenCalledWith('conv-latest')
+  })
+
+  it('在途历史首屏请求未返回时新建会话，不复用创建前旧快照且丢弃迟到旧响应', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValueOnce({
+      items: [{ conversationId: 'conv-old', title: '旧会话', updatedAt: '2026-12-16T09:00:00Z' }],
+      nextCursor: null,
+    })
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+
+    const chat = setup()
+    await chat.bootstrap()
+
+    const staleList = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    const freshList = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    api.list.mockReturnValueOnce(staleList.promise).mockReturnValueOnce(freshList.promise)
+    api.create.mockResolvedValueOnce({ conversationId: 'conv-new' })
+
+    // 1. 打开历史菜单触发首屏请求，在服务端返回前用户立即点击新建会话。
+    const staleLoad = chat.loadHistory()
+    const creating = chat.newConversation()
+    await vi.waitFor(() => expect(api.list).toHaveBeenCalledTimes(3))
+
+    // 2. 新建会话后的新历史请求先返回（包含刚创建的 conv-new）。
+    freshList.resolve({
+      items: [
+        { conversationId: 'conv-new', title: '新会话', updatedAt: '2026-12-16T10:05:00Z' },
+        { conversationId: 'conv-old', title: '旧会话', updatedAt: '2026-12-16T09:00:00Z' },
+      ],
+      nextCursor: null,
+    })
+    await creating
+
+    expect(chat.conversationId.value).toBe('conv-new')
+    expect(chat.histories.value.map((item) => item.conversationId)).toEqual([
+      'conv-new',
+      'conv-old',
+    ])
+
+    // 3. 创建前的旧历史快照迟到返回，应被序号丢弃而非覆盖刚创建的新会话。
+    staleList.resolve({
+      items: [{ conversationId: 'conv-old', title: '旧会话', updatedAt: '2026-12-16T09:00:00Z' }],
+      nextCursor: null,
+    })
+    await staleLoad
+
+    expect(chat.histories.value.map((item) => item.conversationId)).toEqual([
+      'conv-new',
+      'conv-old',
+    ])
+  })
+
+  it('首问创建新会话后，创建前仍在途的历史响应迟到返回会被序号丢弃而非覆盖列表', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValueOnce({ items: [], nextCursor: null })
+
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.conversationId.value).toBeUndefined()
+
+    const staleList = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    api.list.mockReturnValueOnce(staleList.promise)
+    api.create.mockResolvedValueOnce({ conversationId: 'conv-first' })
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: body.requestId,
+          executionId: 'exec-first',
+          status: 'completed',
+          text: '首问回答完成',
+        },
+      })
+    })
+
+    // 1. 先触发历史列表拉取（请求在途），再发送首问自动创建会话 conv-first。
+    const staleLoad = chat.loadHistory()
+    const outcome = await chat.send('第一条问题')
+    expect(outcome).toEqual({ status: 'completed' })
+    expect(chat.conversationId.value).toBe('conv-first')
+
+    // 2. 下一次主动刷新前，首建之前发出的旧历史快照迟到返回，应被 historySequence 拦截丢弃。
+    staleList.resolve({
+      items: [
+        { conversationId: 'conv-stale', title: '过期快照', updatedAt: '2026-12-16T08:00:00Z' },
+      ],
+      nextCursor: 'cursor-stale',
+    })
+    await staleLoad
+
+    expect(chat.histories.value).toEqual([])
+    expect(chat.nextCursor.value).toBeNull()
   })
 
   it('恢复中的点击不会提交新问答', async () => {
@@ -1786,14 +1906,17 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
       {
         computed,
         ref,
+        shallowRef: (value: unknown) => ({ value }),
         watch,
         nextTick,
+        defineAsyncComponent: vi.fn(),
         defineProps: () => ({ name: '阿霾' }),
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
         useNuxtApp: () => ({ payload: {}, static: {} }),
         useFeedback: () => ({ error: feedbackError, info: vi.fn(), success: vi.fn() }),
         useTemplateRef: (name: string) => ({
-          value: name === 'drawer' ? dialogStub : { focus: vi.fn(), scrollTo: vi.fn() },
+          value:
+            name === 'drawer' ? dialogStub : { focus: vi.fn(), scrollTo: vi.fn(), close: vi.fn() },
         }),
         onMounted: (cb: () => void) => cb(),
         onBeforeUnmount: vi.fn(),
@@ -1816,6 +1939,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         },
         HTMLElement: FakeElement,
         Element: FakeElement,
+        Node: FakeElement,
         useAssistantCitations: () => ({ titles: ref({}), ensureTitles: vi.fn() }),
         useSiteAssistant: () => ({
           enabled: ref(true),
@@ -1850,6 +1974,8 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         isActiveTurnStatus,
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
         createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
+        hasVisibleBody: assistantCitationsModule.hasVisibleBody,
+        ...assistantHistoryModule,
         ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
         ASSISTANT_QUOTE_LIMIT: assistantQuestionModule.ASSISTANT_QUOTE_LIMIT,
         prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,

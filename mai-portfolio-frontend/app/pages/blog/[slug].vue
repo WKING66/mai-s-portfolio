@@ -10,6 +10,11 @@ import { useSiteProfile } from '../../api/profile'
 import { useAssetUrlRefresh } from '../../composables/useAssetUrlRefresh'
 import BlogArticle from '../../components/blog/BlogArticle.vue'
 import {
+  computeReadingProgress,
+  estimateReadingMinutes,
+  shouldUseJsReadingProgress,
+} from '../../utils/blog/readingProgress'
+import {
   createBlogArticleStructuredData,
   extractPlainTextExcerpt,
   getBlogArticleCanonicalPath,
@@ -41,7 +46,7 @@ watch(blogError, (currentError) => {
 const blogPost = computed(() => blogResponse.value?.data)
 const viewCount = computed(() => blogResponse.value?.data?.viewCount)
 if (import.meta.client) {
-  const activeArticle = computed(() => blogError.value ? null : blogPost.value)
+  const activeArticle = computed(() => (blogError.value ? null : blogPost.value))
   let reportedVisit: { slug: string } | undefined
   onScopeDispose(() => {
     reportedVisit = undefined
@@ -91,6 +96,94 @@ const articleAuthorName = computed(() => siteProfile.value?.displayName?.trim() 
 const isPublishedArticle = computed(
   () => Boolean(blogPost.value && blogPost.value.status === 'PUBLISHED') && !blogError.value,
 )
+const readingMinutes = computed(() =>
+  blogPost.value?.content ? estimateReadingMinutes(blogPost.value.content) : null,
+)
+// 顶部 2px 阅读进度条状态；支持原生 scroll-timeline 且非减少动态效果时交由 CSS 驱动，仅在需要兜底时挂载 JS 监听。
+const readingMain = useTemplateRef<HTMLElement>('readingMain')
+const readingProgress = ref(0)
+const useJsReadingProgress = ref(false)
+const readingProgressStyle = computed(() =>
+  useJsReadingProgress.value ? { transform: `scaleX(${readingProgress.value})` } : undefined,
+)
+if (import.meta.client) {
+  let progressFrameId = 0
+  let progressResizeObserver: ResizeObserver | undefined
+  let motionQuery: MediaQueryList | undefined
+  const syncReadingProgress = () => {
+    progressFrameId = 0
+    if (!blogPost.value || blogError.value) {
+      readingProgress.value = 0
+      return
+    }
+    const root = document.documentElement
+    readingProgress.value = computeReadingProgress(
+      window.scrollY,
+      root.scrollHeight,
+      window.innerHeight,
+    )
+  }
+  const scheduleReadingProgress = () => {
+    if (useJsReadingProgress.value && !progressFrameId) {
+      progressFrameId = requestAnimationFrame(syncReadingProgress)
+    }
+  }
+  const stopJsProgressTracking = () => {
+    useJsReadingProgress.value = false
+    cancelAnimationFrame(progressFrameId)
+    progressFrameId = 0
+    progressResizeObserver?.disconnect()
+    progressResizeObserver = undefined
+    window.removeEventListener('scroll', scheduleReadingProgress)
+    window.removeEventListener('resize', scheduleReadingProgress)
+  }
+  const startJsProgressTracking = () => {
+    if (useJsReadingProgress.value) {
+      return
+    }
+    useJsReadingProgress.value = true
+    window.addEventListener('scroll', scheduleReadingProgress, { passive: true })
+    window.addEventListener('resize', scheduleReadingProgress, { passive: true })
+    if (typeof ResizeObserver !== 'undefined' && readingMain.value) {
+      progressResizeObserver = new ResizeObserver(scheduleReadingProgress)
+      progressResizeObserver.observe(readingMain.value)
+    }
+    scheduleReadingProgress()
+  }
+  const syncProgressMode = () => {
+    const supportsTimeline =
+      typeof CSS !== 'undefined' &&
+      typeof CSS.supports === 'function' &&
+      CSS.supports('animation-timeline', 'scroll()')
+    const reducedMotion = Boolean(motionQuery?.matches)
+    if (shouldUseJsReadingProgress(supportsTimeline, reducedMotion)) {
+      startJsProgressTracking()
+    } else {
+      stopJsProgressTracking()
+    }
+  }
+  onMounted(() => {
+    if (typeof window.matchMedia === 'function') {
+      motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+      motionQuery.addEventListener('change', syncProgressMode)
+    }
+    syncProgressMode()
+  })
+  watch(
+    [articleSlug, () => blogPost.value?.contentId],
+    () => {
+      readingProgress.value = 0
+      if (useJsReadingProgress.value) {
+        nextTick(scheduleReadingProgress)
+      }
+    },
+    { flush: 'post' },
+  )
+  onBeforeUnmount(() => {
+    motionQuery?.removeEventListener('change', syncProgressMode)
+    stopJsProgressTracking()
+  })
+}
 const { siteOrigin } = usePortfolioSeo({
   title: () => blogPost.value?.title ?? '博客',
   description: () => articleDescription.value,
@@ -147,60 +240,106 @@ async function downloadBlogPost() {
 }
 </script>
 <template>
-  <main
-    class="site-container site-page blog-reading-page blog-editorial-page"
-    data-assistant-content
-    data-assistant-source-type="blog"
-    :data-assistant-source-title="blogPost?.title || undefined"
-    :data-assistant-source-slug="blogPost?.slug || articleSlug || undefined"
-  >
-    <nav class="article-breadcrumb" aria-label="面包屑导航">
-      <ol>
-        <li><NuxtLink to="/">首页</NuxtLink></li>
-        <li aria-hidden="true">/</li>
-        <li><NuxtLink to="/blog">博客笔记</NuxtLink></li>
-        <template v-if="blogPost?.title">
-          <li aria-hidden="true">/</li>
-          <li aria-current="page" class="article-breadcrumb-current">{{ blogPost.title }}</li>
-        </template>
-      </ol>
-    </nav>
-    <BlogArticle
+  <div class="blog-editorial-canvas">
+    <div
       v-if="blogPost && !blogError"
-      :key="blogPost.contentId"
-      :title="blogPost.title ?? ''"
-      :summary="blogPost.summary"
-      :author-name="articleAuthorName"
-      :published-at="blogPost.publishedAt"
-      :view-count="viewCount"
-      :updated-at="blogPost.updatedAt"
-      :cache-key="'public:' + blogPost.contentId"
-      :markdown="blogPost.content"
-      :resources="blogPost.resources"
-      @share="copyArticleLink"
+      class="blog-reading-meter"
+      aria-hidden="true"
+      :style="readingProgressStyle"
+    />
+    <main
+      ref="readingMain"
+      class="site-container site-page blog-reading-page blog-editorial-page"
+      data-assistant-content
+      data-assistant-source-type="blog"
+      :data-assistant-source-title="blogPost?.title || undefined"
+      :data-assistant-source-slug="blogPost?.slug || articleSlug || undefined"
     >
-      <div
-        v-if="blogPost.allowDownload"
-        class="mt-8 flex flex-wrap items-center gap-4 border-t border-line pt-6"
+      <nav class="article-breadcrumb" aria-label="面包屑导航">
+        <ol>
+          <li><NuxtLink to="/">首页</NuxtLink></li>
+          <li aria-hidden="true">/</li>
+          <li><NuxtLink to="/blog">技术笔记</NuxtLink></li>
+          <template v-if="blogPost?.title">
+            <li aria-hidden="true">/</li>
+            <li aria-current="page" class="article-breadcrumb-current">{{ blogPost.title }}</li>
+          </template>
+        </ol>
+      </nav>
+      <BlogArticle
+        v-if="blogPost && !blogError"
+        :key="blogPost.contentId"
+        :title="blogPost.title ?? ''"
+        :summary="blogPost.summary"
+        :author-name="articleAuthorName"
+        :published-at="blogPost.publishedAt"
+        :reading-minutes="readingMinutes"
+        :view-count="viewCount"
+        :updated-at="blogPost.updatedAt"
+        :cache-key="'public:' + blogPost.contentId"
+        :markdown="blogPost.content"
+        :resources="blogPost.resources"
+        @share="copyArticleLink"
       >
-        <UCheckbox
-          v-if="blogPost.resources.length"
-          :id="'blog-export-resources-' + blogPost.id"
-          v-model="includeResources"
-          label="包含图片、附件（ZIP）"
-        />
-        <UButton :loading="isDownloading" icon="i-lucide-download" @click="downloadBlogPost">{{
-          includeResources && blogPost.resources.length ? '下载正文与资源' : '下载 Markdown 正文'
-        }}</UButton>
-        <span class="text-xs text-muted">需要登录。仅正文中的资源链接有有效期。</span>
-      </div>
-    </BlogArticle>
-  </main>
+        <div
+          v-if="blogPost.allowDownload"
+          class="mt-8 flex flex-wrap items-center gap-4 border-t border-line pt-6"
+        >
+          <UCheckbox
+            v-if="blogPost.resources.length"
+            :id="'blog-export-resources-' + blogPost.id"
+            v-model="includeResources"
+            label="包含图片、附件（ZIP）"
+          />
+          <UButton :loading="isDownloading" icon="i-lucide-download" @click="downloadBlogPost">{{
+            includeResources && blogPost.resources.length ? '下载正文与资源' : '下载 Markdown 正文'
+          }}</UButton>
+          <span class="text-xs text-muted">需要登录。仅正文中的资源链接有有效期。</span>
+        </div>
+      </BlogArticle>
+    </main>
+  </div>
 </template>
 
 <style scoped>
+.blog-editorial-canvas {
+  background: linear-gradient(
+    160deg,
+    color-mix(in srgb, var(--site-cite) 4%, var(--site-bg)),
+    var(--site-bg) 65%
+  );
+}
+.blog-reading-meter {
+  position: fixed;
+  inset: 0 var(--site-assistant-offset, 0px) auto 0;
+  height: 2px;
+  z-index: 60;
+  background: var(--site-accent);
+  transform-origin: left center;
+  pointer-events: none;
+  transition: right 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+:global(:root[data-assistant-resizing='true']) .blog-reading-meter {
+  transition: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: scroll()) {
+    @keyframes blog-reading-progress {
+      from {
+        transform: scaleX(0);
+      }
+      to {
+        transform: scaleX(1);
+      }
+    }
+    .blog-reading-meter {
+      animation: blog-reading-progress auto linear;
+      animation-timeline: scroll(root block);
+    }
+  }
+}
 .blog-editorial-page {
-  max-width: calc(72.5rem + var(--site-gutter) * 2);
+  max-width: calc(68.75rem + var(--site-gutter) * 2);
 }
 .article-breadcrumb ol {
   display: flex;

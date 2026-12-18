@@ -18,6 +18,7 @@ app/
       diagnostics/ # 手动开启的性能采样
     account/ assets/ project/ site/
   workers/       # Markdown、代码高亮、代码格式化、编辑校验入口
+scripts/         # 包管理器校验、Shiki 语言元数据生成
 tests/
   unit/          # 按领域组织的功能测试
   fixtures/      # 固定输入
@@ -33,6 +34,17 @@ tests/
 - `utils/editor/markdown/validation.ts` 是 Worker 与测试共用的画布校验入口，复用当前导入、导出及完整语义校验。已移除旧源码双栏协议及其独立解析链。
 
 公开阅读页与编辑器共享 Markdown 和阅读内容块能力；编辑器仍使用自己的 ProseMirror 文档和节点视图。多块选区、拖拽、表格多选、撤销和公式预览调度保留现有实现。历史单行／单列表格辅助入口不再作为另一套交互保留。
+
+## 共享渲染与按需加载边界
+
+- **KaTeX 样式与异步公式组件**：全局样式入口 `app/assets/css/main.css` 不再引入 `katex/dist/katex.min.css`。样式归属 `components/blog/BlogMath.vue`，由阅读页 `components/blog/BlogRenderer.vue` 与编辑器 `components/editor/ImmersiveMath.vue` 通过 `defineAsyncComponent` 按需加载；编辑器在异步公式组件首次挂载后递增修订计数重新绑定尺寸观察器，避免无公式页面首屏加载 KaTeX 样式与字体声明。
+- **公共阅读图片渲染**：`components/blog/BlogImage.vue` 直接渲染原生 `<img loading="lazy" decoding="async">`，不再通过 `ProseImg` 引入 `motion-v`。
+- **Prose 组件按需自动导入**：`nuxt.config.ts` 的 `components:extend` 将 Nuxt UI Prose 组件改为非全局注册，避免入口全局懒加载在主站页面预取未使用的 `ProseImg`（含 `motion-v`）；正文通过 `BlogRenderer.vue` 显式组件映射使用所需 Prose，`BlogLink`、`BlogCodeBlock` 与编辑器图片模板由 Nuxt 自动导入。
+- **代码块与 Mermaid 异步组件**：`components/blog/BlogRenderer.vue` 仅在 AST 命中对应节点时通过 `defineAsyncReadingComponent` 加载 `BlogCodeBlock.vue` 与 `BlogMermaid.vue`；分块请求失败时回退 `utils/blog/readingFallbacks.ts` 中的静态只读组件，以 Vue 文本节点转义展示完整源码并支持复制，不执行源码且不阻断正文。`BlogCodeBlock.vue` 在组件挂载且确实需要补色时才动态导入 `utils/markdown/code/codeHighlightClient.ts` 并初始化 `workers/codeHighlight.ts`，高亮客户端或 Worker 失败时保留完整纯文本代码；纯文本文章不预载/下载高亮 Worker、Shiki/WASM/语言包、代码主题选择器或图表全屏弹层。Mermaid 组件仍在接近阅读位置时才动态加载渲染库并输出经安全检查的 SVG。
+- **`blogMarkdown` Web Worker 延迟加载**：`components/blog/BlogRenderer.vue` 在 SSR 阶段直接于服务端解析 Markdown；客户端仅在正文变化或实际触发客户端解析时才动态导入 `utils/markdown/parseClient.ts` 并初始化 `workers/blogMarkdown.ts`，避免 SSR 直达页面首屏预载解析 Worker。
+- **站点助手回答异步渲染、并排侧边栏与历史菜单**：`components/site/HomeAssistant.vue` 采用桌面并排推挤 / 移动端底部抽屉模式，配合 `components/site/AssistantHistoryMenu.vue` 与 `utils/site/assistantHistory.ts` 承接历史会话分组搜索与游标分页，并通过 `defineAsyncComponent` 延迟加载 `components/site/AssistantTurnAnswer.vue`（详见 [站点助手](homepage-agent.md#回答渲染与分块加载降级)），侧边栏未打开时不将回答 Markdown 渲染依赖打入首屏；分块加载失败时降级为纯文本展示并提供整页刷新恢复入口。
+- **文章目录全宽高亮与行尾折叠**：`components/blog/BlogToc.vue` 与 `components/blog/BlogTocTree.vue` 配合 `utils/blog/chapters.ts`（`countTocDescendants`）实现整行渐变高亮贴合左侧导轨、行尾折叠箭头与折叠后子项数徽标、以及受 AI 侧边栏挤压时的容器查询自适应收起。
+- **Shiki 语言目录纯元数据清单**：`utils/markdown/code/codeLanguages.ts` 读取静态生成的 `utils/markdown/code/shikiLanguageMetadata.ts`（仅含 `id`、`name`、`aliases`，不含动态 `import()` 闭包），避免主线程与高亮 Worker 重复打包 Shiki 语法。升级 `shiki` 后在 `mai-portfolio-frontend/` 运行 `node scripts/generate-shiki-languages.mjs` 重新生成。
 
 演示路由、模拟保存与模拟上传不进入正式运行路径。固定测试数据和测试替身放在 `tests/`，手动性能采样保留在编辑工具栏，默认不开启。
 

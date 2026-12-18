@@ -1,9 +1,9 @@
-import { bundledLanguagesInfo } from 'shiki/langs'
+import { SHIKI_LANGUAGE_METADATA } from './shikiLanguageMetadata'
 
+// 使用纯元数据清单构建语言目录，避免主线程打包第二份 Shiki 动态导入闭包（由高亮 Worker 独占）。
 export const CODE_LANGUAGES = [
   { label: '纯文本', value: 'text', aliases: 'plain plaintext txt' },
-  ...bundledLanguagesInfo
-    .filter((language) => language.id !== 'mermaid')
+  ...SHIKI_LANGUAGE_METADATA.filter((language) => language.id !== 'mermaid')
     .map((language) => ({
       label: language.name,
       value: language.id,

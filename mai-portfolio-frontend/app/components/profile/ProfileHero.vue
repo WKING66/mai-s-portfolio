@@ -1,185 +1,234 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { SiteProfileResponse } from '../../api/profile'
-import { resolveProfileHeadline } from '../../constants/home'
+import { resolveProfileHeadline, resolveProfileIntro } from '../../constants/home'
 
 const props = defineProps<{ profile: SiteProfileResponse }>()
 const profileHeadline = computed(() => resolveProfileHeadline(props.profile))
+const profileIntro = computed(() => resolveProfileIntro(props.profile))
 </script>
+
 <template>
   <section id="about" class="home-hero" aria-labelledby="profile-name">
-    <div>
-      <p class="home-eyebrow">A STUDENT, STILL LEARNING</p>
+    <div class="hero-copy-block">
+      <p class="home-eyebrow">{{ profile.displayName }}手记 · 写作与开发</p>
       <h1 id="profile-name">
-        你好，我是{{ profile.displayName }}。<br />在学习，也在<em>做东西。</em>
+        你好，我是{{ profile.displayName }}。<br /><em>{{ profileHeadline }}</em>
       </h1>
-      <p class="hero-copy">
-        <strong>{{ profileHeadline }}</strong
-        ><br />这里放着我写过的笔记、动手做的小项目，以及学习过程中留下的问题和思考。欢迎从这些小小的积累认识我。
-      </p>
+      <p class="hero-copy">{{ profileIntro }}</p>
       <div class="hero-actions">
-        <a href="#projects" class="hero-primary">看看我在做什么</a
-        ><NuxtLink to="/blog" class="hero-secondary">读技术笔记</NuxtLink
-        ><a
+        <a href="#projects" class="hero-primary">看看我的项目 ↓</a>
+        <NuxtLink to="/blog" class="hero-secondary">读技术笔记 ↗</NuxtLink>
+        <a
           v-if="profile.githubUrl"
           :href="profile.githubUrl"
           target="_blank"
           rel="noopener noreferrer"
-          >在 GitHub 找到我 ↗</a
+          class="hero-link"
+          >GitHub ↗</a
         >
       </div>
     </div>
+    <!-- 站主头像与旁白：无外框与卡片底色，保留留白呼吸感。 -->
     <aside class="profile-note">
       <img
         :src="profile.avatarUrl || '/images/home/avatar.jpg'"
         :alt="profile.displayName + '的头像'"
-        width="130"
-        height="130"
+        width="144"
+        height="144"
+        decoding="async"
       />
-      <p class="profile-name">{{ profile.displayName }}</p>
-      <p class="profile-caption">写一点代码，记一些笔记。<br />屏幕之外，也会弹电吉他。</p>
+      <div class="profile-meta">
+        <p class="profile-name">{{ profile.displayName }}</p>
+        <p class="profile-caption">写一点代码，记一些笔记。<br />屏幕之外，也会弹电吉他。</p>
+      </div>
     </aside>
   </section>
 </template>
+
 <style scoped>
 .home-hero {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 270px;
-  gap: 60px;
+  grid-template-columns: 1.36fr 1fr;
+  gap: 4%;
   align-items: center;
-  padding: 64px 0 48px;
+  padding: clamp(38px, 4.2vw, 62px) 0 clamp(22px, 2.6vw, 34px);
 }
 .home-eyebrow {
+  font-family: var(--font-mono);
   font-size: 11px;
-  letter-spacing: 1.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
   color: var(--site-accent);
+  border-left: 2px solid var(--site-accent);
+  padding-left: 12px;
 }
 h1 {
-  font-size: clamp(40px, 4.6vw, 66px);
-  line-height: 1.25;
-  font-weight: 750;
-  letter-spacing: -2.5px;
-  margin: 21px 0 22px;
+  font-size: clamp(33px, 4vw, 49px);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.45;
+  text-wrap: balance;
+  margin: 16px 0 20px;
 }
 h1 em {
   font-style: normal;
   color: var(--site-accent);
 }
 .hero-copy {
-  font-size: 15px;
+  max-width: 31em;
+  font-size: 16px;
+  line-height: 1.95;
   color: var(--site-muted);
-  line-height: 2;
-  max-width: 620px;
-}
-.hero-copy strong {
-  color: var(--site-text);
-  font-weight: 600;
 }
 .hero-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px 24px;
   align-items: center;
-  margin-top: 27px;
-  font-size: 13px;
-}
-.hero-primary {
-  padding: 11px 22px;
-  border-radius: 28px;
-  background: var(--site-accent);
-  color: var(--site-inverted);
+  gap: 20px;
+  margin-top: 26px;
+  font-size: 14px;
   font-weight: 600;
 }
+.hero-primary {
+  padding: 10px 20px;
+  border-radius: 30px;
+  background: var(--site-accent);
+  color: var(--site-inverted);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 19%),
+    var(--site-shadow);
+  transition:
+    background-color 0.2s ease,
+    transform 0.2s ease;
+}
+.hero-primary:hover,
+.hero-primary:focus-visible {
+  background: var(--site-primary-hover);
+  color: var(--site-inverted);
+  transform: translateY(-2px);
+}
 .hero-secondary {
-  padding: 10px 18px;
-  border-radius: 28px;
-  border: 1px solid var(--site-line);
+  padding: 4px 0;
+  border-bottom: 1px solid var(--site-border-accented);
   color: var(--site-text);
-  font-weight: 500;
+  transition:
+    color 0.2s ease,
+    border-color 0.2s ease;
 }
 .hero-secondary:hover,
 .hero-secondary:focus-visible {
+  color: var(--site-accent);
   border-color: var(--site-accent);
+}
+.hero-link {
+  color: var(--site-muted);
+  transition: color 0.2s ease;
+}
+.hero-link:hover,
+.hero-link:focus-visible {
   color: var(--site-accent);
 }
 .profile-note {
-  background: var(--site-bg-muted);
-  border: 1px solid var(--site-line);
-  border-radius: 100px 100px 12px 12px;
-  padding: 30px;
   text-align: center;
-  transform: rotate(2deg);
-  transition: transform 0.3s;
-}
-.profile-note:hover {
-  transform: rotate(0) translateY(-3px);
 }
 .profile-note img {
-  width: 130px;
-  height: 130px;
+  width: 144px;
+  height: 144px;
   border-radius: 50%;
   object-fit: cover;
-  margin: 0 auto 20px;
+  display: block;
+  margin: 0 auto 16px;
 }
 .profile-name {
-  font-size: 22px;
+  font-size: 21px;
   font-weight: 650;
+  line-height: 1.35;
+  color: var(--site-text);
 }
 .profile-caption {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--site-muted);
-  margin-top: 12px;
-  line-height: 1.9;
+  margin-top: 8px;
+  line-height: 1.85;
 }
-@media (max-width: 800px) {
-  .home-hero {
-    gap: 30px;
-    grid-template-columns: 1fr 200px;
-  }
-  .profile-note {
-    padding: 24px;
-  }
-}
-@media (max-width: 600px) {
+@media (max-width: 860px) {
   .home-hero {
     display: flex;
-    flex-direction: column-reverse;
+    flex-direction: column;
     align-items: stretch;
-    padding: 30px 0;
-    gap: 24px;
+    gap: 22px;
+    padding: 32px 0 22px;
+  }
+  h1 {
+    font-size: clamp(28px, 7.6vw, 40px);
   }
   .profile-note {
-    transform: none;
-    border: 0;
-    background: none;
     display: flex;
-    gap: 15px;
     align-items: center;
-    padding: 0;
+    gap: 16px;
     text-align: left;
   }
   .profile-note img {
-    width: 66px;
-    height: 66px;
+    width: 72px;
+    height: 72px;
     margin: 0;
+    flex-shrink: 0;
+  }
+  .profile-name {
+    font-size: 18px;
   }
   .profile-caption {
-    display: none;
-  }
-  h1 {
-    font-size: 32px;
-    letter-spacing: -1.3px;
-  }
-  .hero-copy {
-    font-size: 14px;
+    margin-top: 4px;
+    font-size: 12.5px;
+    line-height: 1.65;
   }
   .hero-actions {
-    gap: 18px;
+    gap: 12px 16px;
+    font-size: 13px;
+  }
+  .hero-primary {
+    padding: 9px 15px;
+  }
+}
+@container site (max-width: 760px) {
+  .home-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 22px;
+    padding: 28px 0 20px;
+  }
+  .profile-note {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    text-align: left;
+  }
+  .profile-note img {
+    width: 72px;
+    height: 72px;
+    margin: 0;
+    flex-shrink: 0;
+  }
+  .profile-name {
+    font-size: 18px;
+  }
+  .profile-caption {
+    margin-top: 4px;
+    font-size: 12.5px;
+    line-height: 1.65;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .profile-note {
+  .hero-primary,
+  .hero-secondary,
+  .hero-link {
     transition: none;
+  }
+  .hero-primary:hover,
+  .hero-primary:focus-visible {
+    transform: none;
   }
 }
 </style>

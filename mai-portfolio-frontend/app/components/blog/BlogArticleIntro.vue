@@ -1,10 +1,11 @@
 <script setup lang="ts">
-withDefaults(
+const props = withDefaults(
   defineProps<{
     title: string
     summary?: string | null
     authorName?: string | null
     publishedAt?: string | null
+    readingMinutes?: number | null
     viewCount?: number | null
     updatedAt?: string | null
     shareable?: boolean
@@ -13,6 +14,7 @@ withDefaults(
     summary: undefined,
     authorName: undefined,
     publishedAt: undefined,
+    readingMinutes: undefined,
     viewCount: undefined,
     updatedAt: undefined,
     shareable: true,
@@ -21,6 +23,7 @@ withDefaults(
 defineEmits<{ share: [] }>()
 const titleId = useId()
 const displayDate = useBlogDate()
+const authorInitial = computed(() => props.authorName?.trim().slice(0, 1).toUpperCase() || '')
 </script>
 
 <template>
@@ -30,33 +33,23 @@ const displayDate = useBlogDate()
       <p v-if="summary" class="article-summary">{{ summary }}</p>
     </div>
     <div
-      v-if="authorName || publishedAt || viewCount != null || updatedAt || shareable"
+      v-if="
+        authorName || publishedAt || readingMinutes || viewCount != null || updatedAt || shareable
+      "
       class="article-intro-footer"
     >
-      <dl class="article-metadata">
-        <div v-if="authorName">
-          <dt>作者</dt>
-          <dd>
-            <NuxtLink to="/#about" class="article-author-link">{{ authorName }}</NuxtLink>
-          </dd>
-        </div>
-        <div v-if="publishedAt">
-          <dt>发布</dt>
-          <dd>
-            <time :datetime="publishedAt">{{ displayDate(publishedAt) }}</time>
-          </dd>
-        </div>
-        <div v-if="viewCount != null">
-          <dt>浏览</dt>
-          <dd>{{ viewCount }} 次浏览</dd>
-        </div>
-        <div v-if="updatedAt && updatedAt.slice(0, 10) !== publishedAt?.slice(0, 10)">
-          <dt>更新</dt>
-          <dd>
-            <time :datetime="updatedAt">{{ displayDate(updatedAt) }}</time>
-          </dd>
-        </div>
-      </dl>
+      <div class="article-metadata">
+        <NuxtLink v-if="authorName" to="/#about" class="article-author-link">
+          <span class="article-author-badge" aria-hidden="true">{{ authorInitial }}</span>
+          <span>作者 {{ authorName }} ↗</span>
+        </NuxtLink>
+        <time v-if="publishedAt" :datetime="publishedAt">{{ displayDate(publishedAt) }}</time>
+        <span v-if="readingMinutes">阅读约 {{ readingMinutes }} 分钟</span>
+        <span v-if="viewCount != null">{{ viewCount }} 次浏览</span>
+        <span v-if="updatedAt && updatedAt.slice(0, 10) !== publishedAt?.slice(0, 10)">
+          更新于 <time :datetime="updatedAt">{{ displayDate(updatedAt) }}</time>
+        </span>
+      </div>
       <UButton
         v-if="shareable"
         color="neutral"
@@ -71,23 +64,23 @@ const displayDate = useBlogDate()
 
 <style scoped>
 .article-intro {
-  padding-top: 2rem;
+  padding-block: 1.5rem 2rem;
+  border-bottom: 1px solid var(--site-line);
 }
 .article-intro h1 {
-  font-family: var(--site-editorial-font);
-  font-size: clamp(2.5rem, 5.75vw, 5.5rem);
-  font-weight: 300;
-  line-height: 1.35;
-  letter-spacing: normal;
+  font-size: clamp(2rem, 3.7vw, 2.9375rem);
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0;
   text-wrap: balance;
   overflow-wrap: anywhere;
 }
 .article-summary {
-  max-width: 64ch;
+  max-width: 38em;
   text-wrap: pretty;
-  margin-top: 1.75rem;
-  font-size: 1.25rem;
-  line-height: 1.65;
+  margin-top: 1.125rem;
+  font-size: 1.125rem;
+  line-height: 1.9;
   color: var(--site-muted);
   overflow-wrap: anywhere;
 }
@@ -95,50 +88,63 @@ const displayDate = useBlogDate()
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1.5rem;
-  margin-top: 3rem;
-  border-block: 1px solid var(--site-line);
-  padding-block: 1.25rem;
+  gap: 1rem;
+  margin-top: 1.5rem;
 }
 .article-metadata {
   display: flex;
   flex-wrap: wrap;
-  gap: 1.5rem 2.5rem;
-  font-size: 0.9375rem;
-}
-.article-metadata dt {
-  margin-bottom: 0.5rem;
-  font-size: 0.75rem;
+  align-items: center;
+  gap: 0.5rem 0.875rem;
+  font-size: 0.8125rem;
   color: var(--site-muted);
 }
+.article-metadata > * + * {
+  border-left: 1px solid var(--site-line);
+  padding-left: 0.875rem;
+}
 .article-author-link {
-  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 700;
+  color: var(--site-accent);
   text-decoration: none;
 }
 .article-author-link:hover,
 .article-author-link:focus-visible {
-  color: var(--site-accent);
+  color: var(--site-primary-hover);
   text-decoration: underline;
+}
+.article-author-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--site-bg-accented);
+  color: var(--site-accent);
+  font-size: 0.75rem;
+  font-weight: 700;
 }
 @media (max-width: 600px) {
   .article-intro {
-    padding-top: 1rem;
+    padding-block: 1rem 1.5rem;
   }
   .article-intro h1 {
-    font-size: clamp(2rem, 9.66vw, 2.5rem);
-    line-height: 1.35;
+    font-size: clamp(1.75rem, 7.6vw, 2.25rem);
+    line-height: 1.4;
   }
   .article-summary {
     font-size: 1rem;
-    line-height: 1.75;
-  }
-  .article-intro-footer {
-    padding-block: 1.25rem;
-    gap: 0.75rem;
+    line-height: 1.8;
   }
   .article-metadata {
-    font-size: 0.875rem;
-    gap: 1.25rem;
+    font-size: 0.75rem;
+    gap: 0.5rem;
+  }
+  .article-metadata > * + * {
+    padding-left: 0.5rem;
   }
 }
 </style>

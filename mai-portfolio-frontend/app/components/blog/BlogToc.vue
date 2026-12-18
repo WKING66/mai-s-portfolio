@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { TocLink } from 'comark/plugins/toc'
-import { visibleToc } from '../../utils/blog/chapters'
+import { countTocDescendants, visibleToc } from '../../utils/blog/chapters'
 import { useMediaQuery } from '@vueuse/core'
 import BlogTocTree from './BlogTocTree.vue'
 const props = defineProps<{
@@ -27,14 +27,18 @@ const compactQuery = useMediaQuery('(max-width: 1199px)')
 const isMounted = ref(false)
 const touchDirectory = computed(() => isMounted.value && touchQuery.value)
 const compactDirectory = computed(() => isMounted.value && compactQuery.value)
-// 小屏弹窗没有目录折叠按钮，不能沿用宽屏手动收起的分支而令内容不可达。
+// 小屏弹窗或受侧边栏挤压收起目录时没有目录折叠按钮，不能沿用宽屏手动收起的分支而令内容不可达。
+const mobileOpen = ref(false)
 const visibleLinks = computed(() =>
   visibleToc(
     props.items,
     props.contentCollapsedIds ?? new Set(),
-    touchDirectory.value || compactDirectory.value ? new Set() : tocCollapsedIds.value,
+    touchDirectory.value || compactDirectory.value || mobileOpen.value
+      ? new Set()
+      : tocCollapsedIds.value,
   ),
 )
+const descendantCounts = computed(() => countTocDescendants(props.items))
 const visibleIds = computed(() => new Set(visibleLinks.value.map((link) => link.id)))
 // 当前高亮标题若位于折叠分支下不可见，则向上回退到最近的可见祖先节点，保证目录始终有可见高亮项。
 const selected = computed(() => {
@@ -66,7 +70,6 @@ function toggleToc(id: string) {
 }
 const minimumDepth = computed(() => Math.min(...links.value.map((item) => item.depth)))
 const activeHeadingId = ref('')
-const mobileOpen = ref(false)
 const mobileTrigger = useTemplateRef<{ $el: HTMLElement }>('mobileTrigger')
 let mobileNavigationTarget: HTMLElement | undefined
 function restoreFocus(event: Event) {
@@ -85,7 +88,9 @@ let layoutObserver: ResizeObserver | undefined,
   updateFrameId = 0,
   navigationRevision = 0,
   isNavigationPinned = false,
+  isSmoothScrolling = false,
   isDisposed = false
+let smoothScrollTimerId: ReturnType<typeof setTimeout> | undefined
 let arePositionsDirty = true,
   isTopologyDirty = true,
   geometryRevision = 0,
@@ -106,16 +111,55 @@ function scrollOffset() {
 function viewportTop() {
   return props.scrollRoot?.getBoundingClientRect().top ?? 0
 }
+const SMOOTH_SCROLL_IDLE_MS = 180
+function armSmoothScrollIdleTimer() {
+  clearTimeout(smoothScrollTimerId)
+  smoothScrollTimerId = setTimeout(finishSmoothScroll, SMOOTH_SCROLL_IDLE_MS)
+}
+function onSmoothScrollActivity() {
+  if (isSmoothScrolling) {
+    armSmoothScrollIdleTimer()
+  }
+}
+function clearSmoothScrollLock() {
+  isSmoothScrolling = false
+  clearTimeout(smoothScrollTimerId)
+  smoothScrollTimerId = undefined
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('scrollend', finishSmoothScroll)
+    window.removeEventListener('scroll', onSmoothScrollActivity)
+  }
+}
+function finishSmoothScroll() {
+  if (!isSmoothScrolling) {
+    return
+  }
+  clearSmoothScrollLock()
+  if (isNavigationPinned && arePositionsDirty) {
+    schedule()
+  }
+}
 function scrollToHeading(element: HTMLElement) {
   if (props.scrollRoot) {
+    clearSmoothScrollLock()
     const margin = parseFloat(getComputedStyle(element).scrollMarginTop) || 0
     props.scrollRoot.scrollTo({
       top: scrollOffset() + element.getBoundingClientRect().top - viewportTop() - margin,
       behavior: 'instant',
     })
-  } else {
-    element.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' })
+    return
   }
+  // 公开阅读页点击目录采用平滑定位，减少动态效果偏好下保持 instant；
+  // 平滑滚动期间通过 scrollend 与滚动空闲防抖护航，持续滚动超过 800ms 也不提前以 instant 打断。
+  const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+  clearSmoothScrollLock()
+  if (behavior === 'smooth') {
+    isSmoothScrolling = true
+    window.addEventListener('scrollend', finishSmoothScroll, { once: true })
+    window.addEventListener('scroll', onSmoothScrollActivity, { passive: true })
+    armSmoothScrollIdleTimer()
+  }
+  element.scrollIntoView({ block: 'start', inline: 'nearest', behavior })
 }
 function clearFlash() {
   headingAnimation?.cancel()
@@ -183,6 +227,51 @@ function click(id: string) {
     void router.push({ hash })
   }
 }
+function isScrollAtBottom() {
+  const scrollContainer = props.scrollRoot ?? document.scrollingElement
+  const offset = scrollOffset()
+  if (!scrollContainer || offset <= 0) {
+    return false
+  }
+  const { scrollHeight, clientHeight } = scrollContainer
+  return scrollHeight > clientHeight && offset + clientHeight >= scrollHeight - 2
+}
+function resolveActiveHeadingId(boundaryIndex: number) {
+  // 仅发生正向滚动后才应用触底容差，避免仅溢出 1–2px 的短文在顶部（scrollTop === 0）即误亮末章。
+  if (headingPositions.length > 0 && isScrollAtBottom()) {
+    return headingPositions.at(-1)!.id
+  }
+  return headingPositions[Math.max(0, boundaryIndex - 1)]?.id || ''
+}
+function computePinnedHeadingTop(element: HTMLElement, scrollRoot: Element) {
+  const margin = parseFloat(getComputedStyle(element).scrollMarginTop) || 0
+  const target = scrollOffset() + element.getBoundingClientRect().top - viewportTop() - margin
+  return Math.max(0, Math.min(target, scrollRoot.scrollHeight - scrollRoot.clientHeight))
+}
+function activePinnedElement() {
+  const element = heading(activeHeadingId.value)
+  if (!element || element.closest('[data-reading-folded="true"]')) {
+    return null
+  }
+  return element
+}
+function applyPinnedScroll(element: HTMLElement, scrollRoot: Element) {
+  const top = computePinnedHeadingTop(element, scrollRoot)
+  if (Math.abs(top - scrollOffset()) > 1) {
+    ;(props.scrollRoot ?? window).scrollTo({ top, behavior: 'instant' })
+  }
+}
+function stabilizePinnedHeading() {
+  if (isSmoothScrolling || !arePositionsDirty) {
+    return
+  }
+  arePositionsDirty = false
+  const element = activePinnedElement()
+  const scrollRoot = props.scrollRoot ?? document.scrollingElement
+  if (element && scrollRoot) {
+    applyPinnedScroll(element, scrollRoot)
+  }
+}
 // 3. 每帧至多更新一次高亮；几何缓存失效时只测量二分查找所需标题。
 function update() {
   updateFrameId = 0
@@ -190,26 +279,9 @@ function update() {
     return
   }
   if (isNavigationPinned) {
-    // 跳过的正文首次参与布局可能改变文档高度。只在尺寸失效时稳定明确点击的锚点，
+    // 跳过的正文首次参与布局可能改变文档高度。只在尺寸失效且平滑定位结束后稳定明确点击的锚点，
     // 不在每次 scroll 上调整位置；任何手动阅读操作立即解除锁定。
-    if (arePositionsDirty) {
-      arePositionsDirty = false
-      const element = heading(activeHeadingId.value),
-        scrollRoot = props.scrollRoot ?? document.scrollingElement
-      if (element && scrollRoot && !element.closest('[data-reading-folded="true"]')) {
-        const margin = parseFloat(getComputedStyle(element).scrollMarginTop) || 0
-        const top = Math.max(
-          0,
-          Math.min(
-            scrollOffset() + element.getBoundingClientRect().top - viewportTop() - margin,
-            scrollRoot.scrollHeight - scrollRoot.clientHeight,
-          ),
-        )
-        if (Math.abs(top - scrollOffset()) > 1) {
-          ;(props.scrollRoot ?? window).scrollTo({ top, behavior: 'instant' })
-        }
-      }
-    }
+    stabilizePinnedHeading()
     return
   }
   if (arePositionsDirty) {
@@ -247,7 +319,8 @@ function update() {
       high = middle
     }
   }
-  const id = headingPositions[Math.max(0, low - 1)]?.id || ''
+  // 短末章滚动触底时直接高亮最后一节，避免末章标题尚未越过顶部阈值导致高亮停留在上一节。
+  const id = resolveActiveHeadingId(low)
   if (activeHeadingId.value !== id) {
     activeHeadingId.value = id
   }
@@ -267,6 +340,7 @@ function manual() {
   }
   navigationRevision++
   isNavigationPinned = false
+  clearSmoothScrollLock()
   schedule()
 }
 // 4. 内容或挂载根变化才更新观察目标，渐进准备期间不查询隐藏正文。
@@ -328,6 +402,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   isDisposed = true
   navigationRevision++
+  clearSmoothScrollLock()
   clearFlash()
   layoutObserver?.disconnect()
   cancelAnimationFrame(updateFrameId)
@@ -346,6 +421,7 @@ onBeforeUnmount(() => {
       <BlogTocTree
         :links="links"
         :visible-ids="visibleIds"
+        :descendant-counts="descendantCounts"
         :selected="selected"
         :minimum-depth="minimumDepth"
         :content-collapsed-ids="contentCollapsedIds"
@@ -380,6 +456,7 @@ onBeforeUnmount(() => {
           <BlogTocTree
             :links="links"
             :visible-ids="visibleIds"
+            :descendant-counts="descendantCounts"
             :selected="selected"
             :minimum-depth="minimumDepth"
             :content-collapsed-ids="contentCollapsedIds"

@@ -8,6 +8,7 @@ withDefaults(
     summary?: string | null
     authorName?: string | null
     publishedAt?: string | null
+    readingMinutes?: number | null
     viewCount?: number | null
     updatedAt?: string | null
     markdown: string
@@ -21,6 +22,7 @@ withDefaults(
     summary: undefined,
     authorName: undefined,
     publishedAt: undefined,
+    readingMinutes: undefined,
     viewCount: undefined,
     updatedAt: undefined,
     shareable: true,
@@ -37,6 +39,7 @@ defineEmits<{ share: [] }>()
       :summary="summary"
       :author-name="authorName"
       :published-at="publishedAt"
+      :reading-minutes="readingMinutes"
       :view-count="viewCount"
       :updated-at="updatedAt"
       :shareable="shareable"

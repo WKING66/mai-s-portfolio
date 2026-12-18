@@ -1,3 +1,8 @@
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { parse } from 'vue/compiler-sfc'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMathLayoutObserver } from '../../../app/utils/editor/math/mathLayout'
 
@@ -108,5 +113,69 @@ describe('公式屏外布局生命周期', () => {
     layout.observe(target)()
     expect(target.style.contentVisibility).toBe('')
     layout.dispose()
+  })
+
+  it('ImmersiveMath 异步 BlogMath 冷加载挂载后触发尺寸观察器绑定并正常清理', async () => {
+    const descriptor = parse(
+      readFileSync(
+        new URL('../../../app/components/editor/ImmersiveMath.vue', import.meta.url),
+        'utf8',
+      ),
+    ).descriptor
+    const script = transpileModule(
+      descriptor.scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, ''),
+      { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
+    ).outputText
+
+    let mathElement: HTMLElement | null = null
+    const release = vi.fn()
+    const observe = vi.fn(() => release)
+    const anchorEl = { querySelector: () => mathElement }
+
+    const vm = runInNewContext(script + '\n;({ html, onMathMounted })', {
+      ref,
+      shallowRef,
+      computed,
+      watch,
+      nextTick,
+      defineAsyncComponent: vi.fn(),
+      defineProps: () => ({
+        node: { type: { name: 'preservedMathInline' }, attrs: { source: '$x$' } },
+        selected: false,
+        editor: { isEditable: true, state: { selection: {} } },
+        getPos: () => 0,
+        updateAttributes: vi.fn(),
+      }),
+      inject: (key: string) => (key === 'layout' ? { observe } : undefined),
+      IMMERSIVE_MATH_LAYOUT: 'layout',
+      IMMERSIVE_MATH_PREVIEWS: 'previews',
+      useTemplateRef: (name: string) => ref(name === 'anchor' ? anchorEl : null),
+      onMounted: vi.fn(),
+      onBeforeUnmount: vi.fn(),
+      AbortController,
+      NodeSelection: function NodeSelection() {},
+      renderBlogMath: vi.fn(),
+      compactBlogMath: vi.fn(),
+      immersiveMathSource: vi.fn(),
+      mathExitDirection: vi.fn(),
+      exitImmersiveMath: vi.fn(),
+    }) as { html: { value: string }; onMathMounted: () => void }
+
+    // 1. html 更新时异步 BlogMath 尚未挂载，暂不注册观察器。
+    vm.html.value = '<span class="katex">x</span>'
+    await nextTick()
+    expect(observe).not.toHaveBeenCalled()
+
+    // 2. 异步 BlogMath 挂载完成后通过 onMathMounted 触发重绑定。
+    mathElement = formula()
+    vm.onMathMounted()
+    await nextTick()
+    expect(observe).toHaveBeenCalledTimes(1)
+    expect(observe).toHaveBeenCalledWith(mathElement)
+
+    // 3. 再次重挂载前先释放旧观察器，避免泄漏。
+    vm.onMathMounted()
+    await nextTick()
+    expect(release).toHaveBeenCalledTimes(1)
   })
 })

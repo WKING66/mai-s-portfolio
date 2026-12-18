@@ -47,6 +47,18 @@ sequenceDiagram
 - `streamWithRetry` 每次重试重新检查是否已收到执行编号。有则 `GET /executions/{id}/events`，否则保留原请求体重发。缺 terminal 的 EOF 按断线处理。收到收据但未收到终态且未超时时，`restoreAfterReceipt` 限时 3 秒查一次详情，按 requestId 找终态。仍无法确认且已有正文时保留文本并提示中断。
 - 首字预算从发送算 10 秒，及时收到 thinking 或 tool 可延至总计 20 秒，queued 不延期。首字前超时或网络失败会撤回临时气泡并尝试取消。主动 `stop` 先中止本地读取，未出字用 `POST /conversations/{id}/turns/{requestId}/cancel`，已有正文和执行编号则 `POST /executions/{id}/stop`。通知失败时以后续详情为准。
 
+## 回答渲染与分块加载降级
+
+- [HomeAssistant.vue](../mai-portfolio-frontend/app/components/site/HomeAssistant.vue) 通过 `defineAsyncComponent` 延迟异步加载 [AssistantTurnAnswer.vue](../mai-portfolio-frontend/app/components/site/AssistantTurnAnswer.vue)，仅在侧边栏打开且渲染器未失败时挂载，避免未打开侧边栏时将 `marked`、`dompurify`、`htmlparser2` 等富文本渲染依赖拉入全站首屏。
+- 异步回答组件首次挂载完成（`@vue:mounted`）时，仅当侧边栏处于打开态且滚动处于底部跟随态（`follow`）才在 `nextTick` 后滚动到最新回复，不打断用户向上回看历史记录。
+- 若静态 ESM 分块加载失败（例如弱网命中浏览器失败缓存或站点发版后旧哈希 404），`onError` 会将 `answerRendererFailed` 置为 `true` 并结束本次异步加载，界面自动降级为纯文本展示当前轮次正文，同时在状态栏提供“刷新页面恢复”按钮；点击后执行 `window.location.reload()` 拉取最新构建清单与分块资源以恢复富文本渲染。
+
+## 并排推挤侧边栏、历史菜单与联动交互
+
+- **桌面端并排推挤 / 移动端底部抽屉**：[HomeAssistant.vue](../mai-portfolio-frontend/app/components/site/HomeAssistant.vue) 在视口宽度 `>= 900px` 时以非阻塞 `<aside>` 停靠右侧并通过 `--site-assistant-offset` 协同 [app.vue](../mai-portfolio-frontend/app/app.vue) 的 `.site-stage`（`container: site / inline-size`）推挤主站宽度，不锁 `document.body` 滚动，支持左缘拖拽调宽（330–640px，双击恢复 420px）；用户拖拽偏好宽度与当前视口限宽分离维护并持久化到 `localStorage`，临时缩窄再放宽窗口自动恢复原偏好宽度。视口 `< 900px` 时自动切换为底部 82dvh 模态抽屉（`role="dialog"`、`aria-modal="true"`），打开期间锁定滚动并将 `#__nuxt` 置为 `inert`、在抽屉内循环 `Tab` 焦点，关闭时先解除 `inert` 再还原焦点。
+- **历史会话菜单**：已登录态由 [AssistantHistoryMenu.vue](../mai-portfolio-frontend/app/components/site/AssistantHistoryMenu.vue) 与 [assistantHistory.ts](../mai-portfolio-frontend/app/utils/site/assistantHistory.ts) 提供原生 Popover 下拉菜单，支持关键词筛选、上海时区时间分桶（今天 / 昨天 / 最近 7 天 / 更早）、当前项勾选、展开更早条目、游标分页加载更多及新建会话；清空当前对话仍经二次确认条调用 `POST /conversations/{id}/clear`。
+- **来源跳转与划词放开**：桌面并排模式下点击回答来源链接（`/blog/<slug>`）在左侧主站跳转且保持右侧侧边栏展开不中断，行内脚注仍定位高亮对应来源行；移动端跳转时收起底部抽屉。桌面并排展开期间同步放开左侧主内容区划词引用，沿用 [assistantSelection.ts](../mai-portfolio-frontend/app/utils/site/assistantSelection.ts) 与 [assistantQuestion.ts](../mai-portfolio-frontend/app/utils/site/assistantQuestion.ts) 全栈校验与结构化摘录协议，并按左侧可用宽度钳制划词工具栏防止越界覆盖侧边栏。
+
 ## 排障演练 · 首段正文后网络断开
 
-保留浏览器网络记录，短暂断网再恢复。先查 accepted 的执行编号和续订 GET，确认快照覆盖旧文本且没有新 requestId。若续订失败，刷新并对比详情与网站 `agent_turn`。库中完成而页面重复，查 `runTurn` 事件应用。网站仍活动则按执行编号查 Python 快照和 Java `recoverTurn`。若 Python 也已失败，转查[供应商断流](model-execution.md)。前端目录运行 `pnpm test tests/unit/site/agentChat.test.ts tests/unit/site/siteAssistant.test.ts`。真实代理重连和 Cookie 归属另按上述步骤验证。
+保留浏览器网络记录，短暂断网再恢复。先查 accepted 的执行编号和续订 GET，确认快照覆盖旧文本且没有新 requestId。若续订失败，刷新并对比详情与网站 `agent_turn`。库中完成而页面重复，查 `runTurn` 事件应用。网站仍活动则按执行编号查 Python 快照和 Java `recoverTurn`。若 Python 也已失败，转查[供应商断流](model-execution.md)。前端目录运行 `pnpm test tests/unit/site/agentChat.test.ts tests/unit/site/siteAssistant.test.ts tests/unit/site/assistantAsyncAnswer.test.ts`。真实代理重连和 Cookie 归属另按上述步骤验证。

@@ -1,15 +1,20 @@
 <script setup lang="ts">
+import { defineAsyncComponent } from 'vue'
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/vue-3'
 import { NodeSelection } from '@tiptap/pm/state'
 import { renderBlogMath, compactBlogMath } from '../../utils/markdown/blogMath'
-import BlogMath from '../blog/BlogMath.vue'
 import {
   immersiveMathSource,
   mathExitDirection,
   exitImmersiveMath,
 } from '../../utils/editor/math/immersiveMath'
-import { IMMERSIVE_MATH_PREVIEWS, IMMERSIVE_MATH_LAYOUT } from '../../utils/editor/session/immersiveContext'
+import {
+  IMMERSIVE_MATH_PREVIEWS,
+  IMMERSIVE_MATH_LAYOUT,
+} from '../../utils/editor/session/immersiveContext'
 const props = defineProps<NodeViewProps>()
+// 编辑器内同样按需加载公式展示组件，避免无公式文档预载 KaTeX 样式。
+const BlogMath = defineAsyncComponent(() => import('../blog/BlogMath.vue'))
 const mathLayout = inject(IMMERSIVE_MATH_LAYOUT, undefined)
 const previews = inject(IMMERSIVE_MATH_PREVIEWS, undefined)
 const editing = ref(false)
@@ -47,8 +52,13 @@ const expression = ref('')
 const error = ref('')
 const html = shallowRef('')
 const block = computed(() => props.node.type.name === 'preservedMathBlock')
+// 异步 BlogMath 首次加载完成时递增计数，触发重新查询并绑定 .blog-math 尺寸观察器。
+const mathMountRevision = ref(0)
+function onMathMounted() {
+  mathMountRevision.value++
+}
 watch(
-  [html, anchor, editing],
+  [html, anchor, editing, mathMountRevision],
   (_values, _previous, cleanup) => {
     const element = anchor.value?.querySelector<HTMLElement>('.blog-math')
     if (element && !editing.value) {
@@ -267,7 +277,10 @@ onBeforeUnmount(() => {
       @keydown.space.prevent="open()"
     >
       <span v-if="!expression.trim()" class="math-empty text-sm text-muted">添加 LaTeX 公式</span
-      ><BlogMath v-else-if="html" :block="block" :html="html" /><code v-else>{{ expression }}</code>
+      ><BlogMath v-else-if="html" :block="block" :html="html" @vue:mounted="onMathMounted" /><code
+        v-else
+        >{{ expression }}</code
+      >
     </span>
     <UPopover
       v-if="editing"
