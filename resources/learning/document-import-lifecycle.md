@@ -809,7 +809,7 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 | [AssetUploadComponentImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/component/AssetUploadComponentImpl.java) | `upload()、pendingAsset()、updateState()` | PENDING/READY/FAILED 与独立短事务 |
 | [AssetFileServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/service/impl/AssetFileServiceImpl.java) | `upload()、discardUnbound()、openReady()` | 统一上传调用、失败回收及导出读流 |
 | [AssetQueryServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/service/impl/AssetQueryServiceImpl.java) | `findReadyMetadata()、findReady(...)` | 既有资产校验、批量就绪资产查询与按视图生成路径 |
-| [AliyunOssObjectStorage.java](../../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-storage/src/main/java/dev/amai/portfolio/storage/oss/AliyunOssObjectStorage.java) | `store()、stageAndVerify()、accessUrl()、open()、delete()` | OSS 条件上传、临时地址、读流和删除 |
+| [AliyunOssObjectStorage.java](../../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-storage/src/main/java/dev/amai/portfolio/storage/oss/AliyunOssObjectStorage.java) | `store()、stageAndVerify()、open()、delete()` | OSS 条件上传、服务端读流和删除 |
 | [resources.ts](../../mai-portfolio-frontend/app/utils/blog/resources.ts) | `resolveBlogResource()、safeBlogUrl()` | 稳定 key 到安全展示 URL |
 | [BlogEditor.vue](../../mai-portfolio-frontend/app/components/blog/BlogEditor.vue) | `installSession()、received()` | 安装编辑会话并接收保存结果，详见[保存链路](../blog-editing.md) |
 | [V1](../../mai-portfolio-backend/mai-portfolio-launch/src/main/resources/db/postgresql/V1__portfolio_and_document_core.sql) / [V5](../../mai-portfolio-backend/mai-portfolio-launch/src/main/resources/db/postgresql/V5__document_resources.sql) / [V7](../../mai-portfolio-backend/mai-portfolio-launch/src/main/resources/db/postgresql/V7__document_resource_error_message.sql) | `表结构、资源状态扩展、错误原因列` | 历史迁移来源；当前模型见 V8 |
@@ -822,7 +822,7 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 4. **草稿导入成功为什么还有图片报错？** 文档允许保存失败引用及原因，给用户继续修复；不代表具备发布条件。
 5. **数据库回滚，OSS 为什么可能还有文件？** 两套系统没有共同事务；现有回收只覆盖已登记、符合条件的新增未绑定资产，还存在清理失败和进程中断边界。
 6. **更换媒体为什么不覆盖原文件？** READY 资产按 ID 保持不可变，更换引用时使用新 ID 和路径。
-7. **普通图片为什么不用后端转发字节？** 浏览器已有临时 OSS 地址；只有导出打包等确有需要的业务才由后端读流。
+7. **普通图片怎样读取？** 浏览器请求同域媒体路径。公开缓存未命中时，后端核对公开资格，再调用存储层的 `open()` 流式转发。私有图片每次回源均先授权。
 
 可以做的纸面练习：画三张小卡片，分别写“旧资产 10”“本次成功上传 20”“本次失败引用无 ID”，模拟一次文档事务失败。正确回收候选只有 20；再加一张“20 已被其他内容绑定”，此时资产层持锁检查引用后应保留文件。无需安装新框架或建立额外演示接口，就能检查你是否理解了补偿边界。
 

@@ -9,6 +9,7 @@ import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.enums.ParameterIn;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpServletResponseWrapper;
 import java.io.IOException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -44,14 +45,28 @@ public class PrivateMediaController {
         long assetId = id.getAsLong();
         assets.requireReadable(assetId);
         String etag = "\"media-" + assetId + "\"";
-        if (new ServletWebRequest(request, response).checkNotModified(etag)) {
-            if (response.getStatus() == HttpServletResponse.SC_NOT_MODIFIED) {
-                response.setHeader(HttpHeaders.CACHE_CONTROL, MediaResponseWriter.PRIVATE_CACHE);
-            }
+        if (checkPreconditions(request, response, etag)) {
             return;
         }
-        response.setHeader(HttpHeaders.ETAG, null);
         writer.write(assetId, etag, request, response);
+    }
+
+    private boolean checkPreconditions(HttpServletRequest request, HttpServletResponse response, String etag) {
+        // 保留框架的 304/412 判定，成功打开对象前不写 ETag，避免给存储错误附上有效标签。
+        var conditionalResponse = new HttpServletResponseWrapper(response) {
+            @Override
+            public void setHeader(String name, String value) {
+                if (!HttpHeaders.ETAG.equalsIgnoreCase(name)) {
+                    super.setHeader(name, value);
+                }
+            }
+        };
+        boolean handled = new ServletWebRequest(request, conditionalResponse).checkNotModified(etag);
+        if (handled && response.getStatus() == HttpServletResponse.SC_NOT_MODIFIED) {
+            response.setHeader(HttpHeaders.ETAG, etag);
+            response.setHeader(HttpHeaders.CACHE_CONTROL, MediaResponseWriter.PRIVATE_CACHE);
+        }
+        return handled;
     }
 
     @ExceptionHandler(IOException.class)

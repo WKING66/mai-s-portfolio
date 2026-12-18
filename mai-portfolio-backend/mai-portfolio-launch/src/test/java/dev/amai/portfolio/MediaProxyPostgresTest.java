@@ -167,6 +167,7 @@ class MediaProxyPostgresTest extends AuthKeyTestSupport {
         assertThat(etag).startsWith("W/\"");
         mvc.perform(get("/api/v1/profile").header("If-None-Match", etag))
                 .andExpect(status().isNotModified()).andExpect(header().string("ETag", etag))
+                .andExpect(header().string("Cache-Control", "public, no-cache"))
                 .andExpect(content().string(""));
         mvc.perform(get(path)).andExpect(status().isOk()).andExpect(header().string("Content-Type", "image/png"));
         jdbc.update("UPDATE site_config SET avatar_media_id = NULL");

@@ -109,7 +109,6 @@ server {
         if (!-f /run/mai-state/live) { return 503; }
         if ($canonical_public_media = 0) {
             add_header Cache-Control "public, max-age=0, must-revalidate" always;
-            add_header X-Accel-Expires 10 always;
             set $empty_media_body "";
             return 404 $empty_media_body;
         }

@@ -19,6 +19,10 @@ import dev.amai.portfolio.asset.api.AssetView;
 import dev.amai.portfolio.asset.component.MediaPathFactory;
 import dev.amai.portfolio.asset.component.MediaResponseWriter;
 import dev.amai.portfolio.asset.mapper.MediaAssetMapper;
+import dev.amai.portfolio.asset.service.AssetService;
+import jakarta.servlet.Filter;
+import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpServletResponseWrapper;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
 import java.io.ByteArrayInputStream;
@@ -27,6 +31,7 @@ import java.net.URI;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.ContentDisposition;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -101,6 +106,31 @@ class MediaControllerTest {
         mvc.perform(get(PUBLIC_PATH)).andExpect(status().isInternalServerError())
                 .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(header().doesNotExist("X-Accel-Expires"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ApiErrorCode.class, names = {"NOT_FOUND", "INTERNAL_ERROR"})
+    void privateOpenFailureDoesNotWriteAnEtag(ApiErrorCode failure) throws Exception {
+        var privateAssets = mock(AssetService.class);
+        when(files.openReady(19L)).thenThrow(new ApiException(failure, "storage failure"));
+        Filter tomcatHeaderBehavior = (request, response, chain) ->
+                chain.doFilter(request, new HttpServletResponseWrapper((HttpServletResponse) response) {
+                    @Override
+                    public void setHeader(String name, String value) {
+                        if (value != null) {
+                            super.setHeader(name, value);
+                        }
+                    }
+                });
+        var mvc = MockMvcBuilders.standaloneSetup(new PrivateMediaController(paths, privateAssets, writer))
+                .setControllerAdvice(new dev.amai.portfolio.web.advice.GlobalExceptionHandler())
+                .addFilters(tomcatHeaderBehavior).build();
+
+        mvc.perform(get("/api/v1/media/private/19").header("If-None-Match", "\"other\""))
+                .andExpect(status().is(failure.status().value()))
+                .andExpect(header().doesNotExist("ETag"));
+        verify(privateAssets).requireReadable(19L);
+        verify(files).openReady(19L);
     }
 
     @ParameterizedTest

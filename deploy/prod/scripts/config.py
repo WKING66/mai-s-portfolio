@@ -41,7 +41,9 @@ def validate(values, fields):
                 and not re.search(PLACEHOLDER, value, re.I), name)
     require(values["SPRING_PROFILES_ACTIVE"] == "prod", "SPRING_PROFILES_ACTIVE")
     require(values["MEDIA_STORAGE"] == "oss", "MEDIA_STORAGE")
-    require(re.fullmatch(r"[0-9a-f]{64}", values["MEDIA_PATH_SECRET"]), "MEDIA_PATH_SECRET")
+    media_secret = values["MEDIA_PATH_SECRET"]
+    require(re.fullmatch(r"[0-9a-f]{64}", media_secret) and len(set(media_secret)) > 1,
+            "MEDIA_PATH_SECRET")
     require(re.fullmatch("[a-f0-9]{40}", values["RELEASE"]), "RELEASE")
     for name in ("AI_DB_SCHEMA", "SITE_DB_NAME", "AI_DB_NAME", "SITE_DB_USER", "AI_DB_USER"):
         require(re.fullmatch("[a-z][a-z0-9_]{0,62}", values[name])

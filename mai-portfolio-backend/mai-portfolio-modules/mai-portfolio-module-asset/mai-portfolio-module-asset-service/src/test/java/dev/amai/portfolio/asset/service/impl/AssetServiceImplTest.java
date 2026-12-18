@@ -65,7 +65,7 @@ class AssetServiceImplTest {
                             "name",
                             "application/octet-stream",
                             12L,
-                            "/api/v1/media/private/19file?Signature=secret");
+                            "/api/v1/media/private/19");
             when(assets.findReady(19L, usage.assetType(), AssetView.PRIVATE)).thenReturn(Optional.of(asset));
             byte[] bytes;
             if (usage.assetType() == AssetType.IMAGE) {

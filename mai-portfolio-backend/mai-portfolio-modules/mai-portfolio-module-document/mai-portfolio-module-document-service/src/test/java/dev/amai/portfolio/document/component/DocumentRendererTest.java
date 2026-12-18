@@ -51,7 +51,7 @@ class DocumentRendererTest {
     void failedResourcesWithNoAssetsDoNotDependOnMapNullKeySupport() {
         var failed = new DocumentResource("failed", ResourceType.IMAGE, ResourceSource.REMOTE,
                 "https://example.test/missing.png", null, ResourceStatus.FETCH_FAILED, "远程图片获取失败");
-        when(assetQueryService.findReady(Set.of(), AssetView.PRIVATE)).thenReturn(Map.of());
+        when(assetQueryService.findReady(Set.of(), AssetView.PUBLIC)).thenReturn(Map.of());
 
         var resources = renderer.resources(document(List.of(failed)), false);
 
