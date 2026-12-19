@@ -1054,6 +1054,7 @@ describe('HomeAssistant 选区手柄刷新与独立 quote/source 提交', () => 
           loadStatus: vi.fn().mockResolvedValue(undefined),
           closeHistory: vi.fn(),
           loadOlderTurns: vi.fn(),
+          conversationTitle: ref(undefined),
           olderCursor: ref(null),
           loadingOlder: ref(false),
           sendWhenReady: send,

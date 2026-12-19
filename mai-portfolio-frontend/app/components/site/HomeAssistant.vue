@@ -161,6 +161,7 @@ const {
   canCancelWait,
   histories,
   conversationId,
+  conversationTitle,
   nextCursor,
   olderCursor,
   loadingOlder,
@@ -191,7 +192,12 @@ const isStoppingCurrent = computed(
 const abortActionLabel = computed(() => (canStop.value ? '停止生成' : '取消等待'))
 const moreMenuOpen = ref(false)
 const currentConversationTitle = computed(() =>
-  resolveCurrentConversationTitle(histories.value, conversationId.value, turns.value),
+  resolveCurrentConversationTitle(
+    histories.value,
+    conversationId.value,
+    turns.value,
+    conversationTitle.value,
+  ),
 )
 
 const clearTarget = ref<string>()

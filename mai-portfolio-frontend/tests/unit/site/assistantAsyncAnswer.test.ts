@@ -209,6 +209,7 @@ function mountAssistantAnswer(options: {
         loadStatus: vi.fn().mockResolvedValue(undefined),
         closeHistory: vi.fn(),
         loadOlderTurns: vi.fn(),
+        conversationTitle: Vue.ref(undefined),
         olderCursor: Vue.ref(null),
         loadingOlder: Vue.ref(false),
         sendWhenReady: vi.fn(),

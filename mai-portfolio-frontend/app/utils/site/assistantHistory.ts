@@ -143,12 +143,12 @@ export function resolveCurrentConversationTitle(
   histories: readonly ConversationSummary[],
   conversationId: string | undefined,
   turns: readonly Pick<SavedTurn, 'question'>[],
+  openedTitle?: string,
 ): string {
-  if (conversationId) {
-    const matched = histories.find((item) => item.conversationId === conversationId)
-    if (matched?.title?.trim()) {
-      return matched.title.trim()
-    }
+  const matched = histories.find((item) => item.conversationId === conversationId)
+  const title = matched?.title?.trim() || openedTitle
+  if (title) {
+    return title
   }
   const firstTurn = turns[0]
   if (firstTurn) {

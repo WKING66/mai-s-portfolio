@@ -28,9 +28,12 @@ import {
 } from '../utils/site/assistantQuestion'
 import { useAuthState } from './useAuthState'
 import {
+  rememberAnonymousClaimAccount,
   rememberAnonymousConversation,
+  restoreAnonymousClaimAccount,
   restoreAnonymousConversation,
 } from '../utils/site/assistantStorage'
+import { resolveCurrentConversationTitle } from '../utils/site/assistantHistory'
 
 export { isActiveTurnStatus }
 
@@ -146,6 +149,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const opening = ref(false)
   const clearing = ref(false)
   const conversationId = ref<string>()
+  const conversationTitle = ref<string>()
   const olderCursor = ref<string | null>(null)
   const loadingOlder = ref(false)
   const blocksOlderRead = computed(
@@ -184,6 +188,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   let drawerHost: AssistantDrawerHost | undefined
   let statusPromise: Promise<void> | undefined
   let restorePromise: Promise<void> | undefined
+  let claimPromise: Promise<string | null> | undefined
+  let pendingClaimAccount: string | undefined
   let historyRequested = false
   let historyRestored = false
   let olderRead: AbortController | undefined
@@ -635,6 +641,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       error.value = ''
       conversationId.value = target
       turns.value = result.turns.map(normalizeTurn)
+      conversationTitle.value = firstPageTitle(result.turns, result.title)
       olderCursor.value = result.olderCursor ?? null
       remember()
       resumeOpenedTurn(target, owner)
@@ -647,6 +654,13 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         opening.value = false
       }
     }
+  }
+
+  function firstPageTitle(page: SavedTurn[], title?: string) {
+    return (
+      title?.trim() ||
+      (page.length ? resolveCurrentConversationTitle([], undefined, page) : undefined)
+    )
   }
 
   function prependOlderTurns(
@@ -735,7 +749,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     // 快捷入口与面板首次恢复共享一个请求；换账号后不能把旧身份的提问发给新会话。
     const owner = generation
     return bootstrap().then(() =>
-      owner === generation ? send(text, options) : { status: 'ignored' },
+      owner === generation && historyRestored ? send(text, options) : { status: 'ignored' },
     )
   }
 
@@ -852,6 +866,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         return false
       }
       turns.value = result.turns.map(normalizeTurn)
+      conversationTitle.value = result.title
       olderCursor.value = null
       error.value = ''
       // 忽略清空响应之前发起的历史列表请求，同时作废在途首屏历史缓存避免后续复用旧快照。
@@ -895,6 +910,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       }
       error.value = ''
       conversationId.value = created.conversationId
+      conversationTitle.value = undefined
       turns.value = []
       cancelOlderRead()
       olderCursor.value = null
@@ -960,46 +976,97 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
-  // 按登录态初始化当前会话：匿名直接恢复本地编号；已登录依次尝试认领访客会话、恢复账号记忆会话、回退最近历史。
-  async function initialize() {
+  /** 登录身份确认后立即认领，面板只等待此结果；未知结果仅原账号可重试。 */
+  function claimForCurrentAccount(): Promise<string | null> {
+    const account = key.value
+    if (!loggedIn.value) {
+      return Promise.resolve(null)
+    }
+    if (claimPromise) {
+      return claimPromise
+    }
+    const claimant = restoreAnonymousClaimAccount() ?? pendingClaimAccount
+    if (claimant && claimant !== account) {
+      // 本次登录跳过认领；之后重试正文也不能把前一个账号的动作延后执行。
+      claimPromise = Promise.resolve(null)
+      return claimPromise
+    }
+    const owner = generation
+    pendingClaimAccount = account
+    rememberAnonymousClaimAccount(account)
+    const request = api.claim().then(({ conversationId: claimed }) => {
+      // 服务端已确认认领或无可认领会话，解除下一身份的保护。
+      finishAnonymousClaim(account)
+      if (owner === generation) {
+        rememberAnonymousConversation()
+      }
+      return claimed
+    })
+    claimPromise = request
+    // 挂载时认领的错误留给首次打开面板处理，后台无需等待或重复提交。
+    void request.catch(() => undefined)
+    return request
+  }
+
+  async function restoreClaimedConversation() {
+    const request = claimForCurrentAccount()
+    try {
+      return await request
+    } catch (failure) {
+      if (claimPromise === request) {
+        claimPromise = undefined
+      }
+      throw failure
+    }
+  }
+
+  function finishAnonymousClaim(account: string) {
+    if (pendingClaimAccount === account) {
+      pendingClaimAccount = undefined
+    }
+    if (restoreAnonymousClaimAccount() === account) {
+      rememberAnonymousClaimAccount()
+    }
+  }
+
+  // 匿名恢复本地编号；登录态只在打开面板后读取已认领、记忆或最近的会话正文。
+  async function initialize(): Promise<boolean> {
     const owner = generation
     const anonymousId = restoreAnonymousConversation()
     if (!enabled.value) {
-      return
+      return true
     }
+    error.value = ''
     restoring.value = true
     try {
       if (!loggedIn.value) {
         await restoreAnonymous(owner, anonymousId)
-        return
+        return true
       }
 
-      // 即使本地编号丢失，服务端仍可通过 HttpOnly 访客 Cookie 认领。
-      const claimed = await api.claim()
+      const claimed = await restoreClaimedConversation()
       if (owner !== generation) {
-        return
+        return false
       }
-      if (claimed.conversationId) {
-        await open(claimed.conversationId)
-        if (owner === generation) {
-          rememberAnonymousConversation()
-        }
-        return
+      if (claimed) {
+        await open(claimed)
+        return true
       }
-      rememberAnonymousConversation()
       const restored = await restoreRememberedAccountConversation(owner)
       if (owner !== generation || restored) {
-        return
+        return restored
       }
       await loadHistory()
       const latestConversation = histories.value[0]
       if (owner === generation && latestConversation) {
         await open(latestConversation.conversationId)
       }
+      return true
     } catch (failure) {
       if (owner === generation) {
         error.value = failure instanceof Error ? failure.message : '无法恢复会话。'
       }
+      return false
     } finally {
       if (owner === generation) {
         restoring.value = false
@@ -1015,13 +1082,15 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     if (statusPromise) {
       return statusPromise
     }
-    const owner = generation
     statusPromise = (async () => {
       try {
-        // 2. 先确认登录态再拉取向导总开关与离线文案；校验代际防止中途销毁或切换身份回写旧状态。
+        // 先确认身份并立即提交认领；站点开关与面板正文恢复彼此独立。
         await auth.ensureSession()
+        if (scope.active) {
+          void claimForCurrentAccount()
+        }
         const status = await api.status()
-        if (owner !== generation) {
+        if (!scope.active) {
           return
         }
         enabled.value = status.enabled
@@ -1029,7 +1098,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         statusLoaded.value = true
       } catch {
         // 3. 引导接口失败时降级为关闭态，避免界面持续重试阻塞正常浏览。
-        if (owner === generation) {
+        if (scope.active) {
           enabled.value = false
           statusLoaded.value = true
         }
@@ -1040,17 +1109,17 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     return statusPromise
   }
 
-  /** 打开面板后才按当前身份认领或恢复，重复打开复用已恢复的正文。 */
+  /** 打开面板后按当前身份恢复，成功后复用，失败可在重开时重试。 */
   async function bootstrap() {
     historyRequested = true
-    const owner = generation
     await loadStatus()
-    if (owner !== generation || !historyRequested || historyRestored) {
+    if (!scope.active || !historyRequested || historyRestored) {
       return
     }
-    restorePromise ??= initialize().finally(() => {
+    const owner = generation
+    restorePromise ??= initialize().then((restored) => {
       if (owner === generation) {
-        historyRestored = true
+        historyRestored = restored
         restorePromise = undefined
       }
     })
@@ -1080,7 +1149,9 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return
     }
     await bootstrap()
-    await send(question)
+    if (historyRestored) {
+      await send(question)
+    }
   }
 
   function dismissInvitation() {
@@ -1103,12 +1174,13 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   watch(
     key,
     () => {
-      if (!statusLoaded.value) {
+      if (!statusPromise && !statusLoaded.value) {
         return
       }
       generation++
       historyRestored = false
       restorePromise = undefined
+      claimPromise = undefined
       cancelOlderRead()
       pendingInitialHistory = undefined
       abortActiveRun()
@@ -1118,12 +1190,16 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       restoring.value = false
       generating.value = false
       conversationId.value = undefined
+      conversationTitle.value = undefined
       rememberedAccountConversation.value = null
       turns.value = []
       olderCursor.value = null
       histories.value = []
       nextCursor.value = null
       error.value = ''
+      if (loggedIn.value) {
+        void claimForCurrentAccount()
+      }
       if (historyRequested) {
         void bootstrap()
       }
@@ -1143,6 +1219,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     finishedProgress,
     error,
     conversationId,
+    conversationTitle,
     histories,
     nextCursor,
     olderCursor,

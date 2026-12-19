@@ -386,12 +386,10 @@ export function createAgentChatApi(csrfToken: () => string) {
       ),
     read: async (id: string, signal?: AbortSignal, before?: string) => {
       const query = before ? '?before=' + encodeURIComponent(before) : ''
-      const details = await json<Pick<ConversationDetails, 'turns' | 'olderCursor'>>(
-        `/conversations/${encodeURIComponent(id)}${query}`,
-        'GET',
-        undefined,
-        signal,
-      )
+      const details = await json<
+        Pick<ConversationDetails, 'turns' | 'olderCursor'> &
+          Partial<Pick<ConversationDetails, 'title'>>
+      >(`/conversations/${encodeURIComponent(id)}${query}`, 'GET', undefined, signal)
       return {
         ...details,
         turns: details.turns.map(normalizeSnapshot),
