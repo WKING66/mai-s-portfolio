@@ -97,6 +97,7 @@ export interface ConversationDetails {
   title: string
   createdAt: string
   turns: SavedTurn[]
+  olderCursor?: string | null
 }
 
 const PROGRESS_CONTROL_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu
@@ -383,9 +384,10 @@ export function createAgentChatApi(csrfToken: () => string) {
       json<{ items: ConversationSummary[]; nextCursor: string | null }>(
         cursor ? `/conversations?cursor=${encodeURIComponent(cursor)}` : '/conversations',
       ),
-    read: async (id: string, signal?: AbortSignal) => {
-      const details = await json<{ turns: SavedTurn[] }>(
-        `/conversations/${encodeURIComponent(id)}`,
+    read: async (id: string, signal?: AbortSignal, before?: string) => {
+      const query = before ? '?before=' + encodeURIComponent(before) : ''
+      const details = await json<Pick<ConversationDetails, 'turns' | 'olderCursor'>>(
+        `/conversations/${encodeURIComponent(id)}${query}`,
         'GET',
         undefined,
         signal,
@@ -395,6 +397,15 @@ export function createAgentChatApi(csrfToken: () => string) {
         turns: details.turns.map(normalizeSnapshot),
       }
     },
+    readTurn: async (id: string, requestId: string, signal: AbortSignal) =>
+      normalizeSnapshot(
+        await json<SavedTurn>(
+          `/conversations/${encodeURIComponent(id)}/turns/${encodeURIComponent(requestId)}`,
+          'GET',
+          undefined,
+          signal,
+        ),
+      ),
     clearContent: async (id: string) => {
       const details = await json<ConversationDetails>(
         `/conversations/${encodeURIComponent(id)}/clear`,

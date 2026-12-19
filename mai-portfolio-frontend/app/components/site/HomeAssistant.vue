@@ -11,6 +11,7 @@ import {
   ASSISTANT_TIMEOUT_ERROR_MESSAGE,
   isActiveTurnStatus,
   useSiteAssistant,
+  type SendTurnOutcome,
 } from '../../composables/useSiteAssistant'
 import { useFeedback } from '../../composables/useFeedback'
 import { BLOG_PUBLIC_CACHE_PREFIX } from '../../constants/blogs'
@@ -161,10 +162,15 @@ const {
   histories,
   conversationId,
   nextCursor,
+  olderCursor,
+  loadingOlder,
   loggedIn,
   accountKey,
   bootstrap,
-  send,
+  loadStatus,
+  closeHistory,
+  loadOlderTurns,
+  sendWhenReady,
   stop,
   clearing,
   canClearContent,
@@ -202,6 +208,12 @@ const inviting = ref(false)
 watch(conversationId, () => {
   clearTarget.value = undefined
   actionError.value = ''
+  follow.value = true
+  void nextTick(() => {
+    if (drawerOpen.value && follow.value) {
+      jumpToLatest()
+    }
+  })
 })
 // 原地登出或切换账号时清空当前草稿、引用与选区弹层，避免跨账号残留内容。
 watch(accountKey, () => {
@@ -240,6 +252,25 @@ function onLoadMoreHistory() {
   void manage(() => loadHistory(true))
 }
 
+function onLoadOlderTurns() {
+  void manage(async () => {
+    let anchor: { element: HTMLElement; top: number } | undefined
+    await loadOlderTurns(() => {
+      // 插入前记录原首轮的位置；请求期间用户仍可滚动，避免用过期的 scrollTop。
+      const element = log.value?.querySelector<HTMLElement>('.assistant-turn')
+      if (element) {
+        anchor = { element, top: element.getBoundingClientRect().top }
+      }
+      follow.value = false
+    })
+    await nextTick()
+    if (anchor?.element.isConnected && log.value) {
+      // 对齐原轮次的视口位置，兼容浏览器已完成的部分滚动锚定。
+      log.value.scrollTop += anchor.element.getBoundingClientRect().top - anchor.top
+    }
+  })
+}
+
 function dismissInvitation() {
   inviting.value = false
   welcomePlayed.value = true
@@ -260,6 +291,8 @@ const drawerWidth = computed(() =>
   clampAssistantPanelWidth(preferredDrawerWidth.value, viewportWidth.value),
 )
 const follow = ref(true)
+const OLDER_TURNS_SCROLL_THRESHOLD = 96
+let previousLogTop = 0
 let previousOverflow = ''
 let previousNuxtInert = false
 let mobileBackgroundLocked = false
@@ -460,10 +493,7 @@ function open() {
     const active = document.activeElement
     opener = active instanceof HTMLElement && isRestorableFocusTarget(active) ? active : null
     drawerOpen.value = true
-    // 初始化恢复期间已有在途历史请求，不重复触发；恢复完成后若仍无列表才补拉历史菜单。
-    if (loggedIn.value && !histories.value.length && !restoring.value) {
-      void manage(() => loadHistory())
-    }
+    void bootstrap()
   }
   syncLayoutOffset()
   void nextTick(() => {
@@ -479,6 +509,7 @@ function close() {
   const restoreTarget = opener
   opener = null
   drawerOpen.value = false
+  closeHistory()
   clearTarget.value = undefined
   moreMenuOpen.value = false
   historyMenu.value?.close()
@@ -512,11 +543,25 @@ function onSourceNavigate() {
 function jumpToLatest() {
   follow.value = true
   log.value?.scrollTo({ top: log.value.scrollHeight })
+  previousLogTop = log.value?.scrollTop ?? 0
 }
 function trackScroll() {
   const element = log.value
   if (element) {
     follow.value = element.scrollHeight - element.clientHeight - element.scrollTop < 70
+    // 只在向上浏览到顶部附近时请求，插入后恢复滚动位置不会继续触发下一页。
+    const movingUp = element.scrollTop < previousLogTop
+    previousLogTop = element.scrollTop
+    if (
+      movingUp &&
+      element.scrollTop <= OLDER_TURNS_SCROLL_THRESHOLD &&
+      olderCursor.value &&
+      !loadingOlder.value &&
+      !restoring.value &&
+      !clearing.value
+    ) {
+      onLoadOlderTurns()
+    }
   }
 }
 async function submit(question: string, source?: 'draft' | 'external') {
@@ -529,6 +574,7 @@ async function submit(question: string, source?: 'draft' | 'external') {
     actionError.value = `问题共 ${trimmedQuestion.length} 字，最多 ${ASSISTANT_QUESTION_LIMIT} 字，请适当精简。`
     return
   }
+  const ownerAccount = accountKey.value
   const contextQuote = source === 'external' ? undefined : quote.value
   actionError.value = ''
   follow.value = true
@@ -539,25 +585,34 @@ async function submit(question: string, source?: 'draft' | 'external') {
   if (contextQuote && quote.value === contextQuote) {
     quote.value = undefined
   }
-  const outcome = await send(
+  const outcome = await sendWhenReady(
     trimmedQuestion,
     contextQuote ? { quote: contextQuote.text, source: contextQuote.source } : undefined,
   )
-  if (outcome.status === 'rolled_back') {
-    // 仅当输入框仍为空时回填原问题，绝不覆盖用户在等待期间预写的新草稿。
-    if (!draft.value) {
-      draft.value = question
-      if (contextQuote && !quote.value) {
-        quote.value = contextQuote
-      }
-    }
-    if (!drawerOpen.value) {
-      feedback.error(
-        outcome.reason === 'timeout'
-          ? ASSISTANT_TIMEOUT_ERROR_MESSAGE
-          : ASSISTANT_NETWORK_ERROR_MESSAGE,
-      )
-    }
+  if (ownerAccount === accountKey.value) {
+    restoreDraftAfterSend(outcome, question, contextQuote)
+  }
+}
+
+function restoreDraftAfterSend(
+  outcome: SendTurnOutcome,
+  question: string,
+  contextQuote?: AssistantPreparedQuote,
+) {
+  if (outcome.status !== 'rolled_back' && outcome.status !== 'ignored') {
+    return
+  }
+  // 提交被恢复流程拦住或超时回退时，只回填空白输入框，保留手头的新草稿。
+  if (!draft.value) {
+    draft.value = question
+    quote.value ??= contextQuote
+  }
+  if (outcome.status === 'rolled_back' && !drawerOpen.value) {
+    feedback.error(
+      outcome.reason === 'timeout'
+        ? ASSISTANT_TIMEOUT_ERROR_MESSAGE
+        : ASSISTANT_NETWORK_ERROR_MESSAGE,
+    )
   }
 }
 const citationSlugKey = computed(() =>
@@ -814,7 +869,7 @@ onMounted(() => {
     submit: (question) => submit(question, 'external'),
     dismissInvitation,
   })
-  void bootstrap()
+  void loadStatus()
   // 浮动入口整个会话仅短暂邀请一次；待按钮实际渲染并开始播放 launch-welcome 动画时写入已播标记。
   inviting.value = !welcomePlayed.value && !matchMedia('(prefers-reduced-motion: reduce)').matches
   document.addEventListener('pointerup', onPointerUp)
@@ -1034,6 +1089,17 @@ onBeforeUnmount(() => {
             <h2>你好，想了解什么？</h2>
             <p>你可以边浏览左侧页面或划词摘录，边在这里继续追问。资料不足时，回答会说明限制。</p>
           </div>
+          <UButton
+            v-if="olderCursor"
+            size="sm"
+            color="neutral"
+            variant="outline"
+            :loading="loadingOlder"
+            :disabled="restoring || clearing"
+            @click="onLoadOlderTurns"
+          >
+            加载更早的对话
+          </UButton>
           <article v-for="turn in turns" :key="turn.requestId" class="assistant-turn">
             <AssistantTurnQuestion :raw-question="turn.question" />
             <div class="assistant-answer">

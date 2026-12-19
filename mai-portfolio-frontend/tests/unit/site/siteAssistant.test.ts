@@ -41,6 +41,7 @@ const api = vi.hoisted(() => ({
   clearContent: vi.fn<ChatApi['clearContent']>(),
   list: vi.fn<ChatApi['list']>(),
   read: vi.fn<ChatApi['read']>(),
+  readTurn: vi.fn<ChatApi['readTurn']>(),
   submit: vi.fn<ChatApi['submit']>(),
   cancel: vi.fn<ChatApi['cancel']>(),
   execution: vi.fn<ChatApi['execution']>(),
@@ -102,6 +103,7 @@ beforeEach(() => {
   api.create.mockResolvedValue({ conversationId: '12' })
   api.list.mockResolvedValue({ items: [], nextCursor: null })
   api.read.mockResolvedValue({ turns: [] })
+  api.readTurn.mockRejectedValue(new AgentChatError('轮次不存在', 404))
   api.cancel.mockResolvedValue(undefined)
 })
 
@@ -130,14 +132,65 @@ const cleared = {
   turns: [],
 }
 
+describe('会话正文按需恢复与向上分页', () => {
+  it('普通页面只探测状态，打开后才认领与读取最近页，重复打开复用结果', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.claim.mockResolvedValue({ conversationId: '12' })
+    api.read.mockResolvedValue({ turns: [oldTurn], olderCursor: '27' })
+    const chat = setup()
+    await chat.loadStatus()
+    expect(api.status).toHaveBeenCalledOnce()
+    expect(api.claim).not.toHaveBeenCalled()
+    expect(api.list).not.toHaveBeenCalled()
+    expect(api.read).not.toHaveBeenCalled()
+
+    await Promise.all([chat.bootstrap(), chat.bootstrap()])
+    chat.closeHistory()
+    await chat.bootstrap()
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(api.read).toHaveBeenCalledExactlyOnceWith('12')
+    expect(chat.turns.value).toEqual([oldTurn])
+    expect(chat.olderCursor.value).toBe('27')
+  })
+
+  it('合并更早页面、去重并忽略切换会话前发起的迟到页', async () => {
+    const chat = setup()
+    const older = { ...oldTurn, requestId: 'older' }
+    api.read.mockResolvedValueOnce({ turns: [oldTurn], olderCursor: '27' })
+    await chat.open('12')
+    api.read.mockResolvedValueOnce({ turns: [older, oldTurn, older], olderCursor: '17' })
+    const beforePrepend = vi.fn(() => expect(chat.turns.value).toEqual([oldTurn]))
+    await chat.loadOlderTurns(beforePrepend)
+    expect(api.read).toHaveBeenLastCalledWith('12', expect.any(AbortSignal), '27')
+    expect(beforePrepend).toHaveBeenCalledOnce()
+    expect(chat.turns.value).toEqual([older, oldTurn])
+    expect(chat.olderCursor.value).toBe('17')
+
+    const pending = Promise.withResolvers<Awaited<ReturnType<ChatApi['read']>>>()
+    api.read.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ turns: [oldTurn] })
+    const staleAnchor = vi.fn()
+    const loading = chat.loadOlderTurns(staleAnchor)
+    await chat.loadOlderTurns(staleAnchor)
+    expect(api.read).toHaveBeenCalledTimes(3)
+    await chat.open('34')
+    pending.resolve({ turns: [older], olderCursor: '7' })
+    await loading
+    expect(staleAnchor).not.toHaveBeenCalled()
+    expect(chat.conversationId.value).toBe('34')
+    expect(chat.turns.value).toEqual([oldTurn])
+    expect(chat.olderCursor.value).toBeNull()
+    expect(chat.loadingOlder.value).toBe(false)
+  })
+})
+
 describe('离线导览与断流查证', () => {
   it('查证期间停止并重发，迟到的已保存终态不能改写旧气泡或解锁新轮', async () => {
     const chat = setup()
     await chat.bootstrap()
-    const lookup = Promise.withResolvers<Awaited<ReturnType<ChatApi['read']>>>()
+    const lookup = Promise.withResolvers<Awaited<ReturnType<ChatApi['readTurn']>>>()
     const reading = Promise.withResolvers<undefined>()
     const secondStream = Promise.withResolvers<undefined>()
-    api.read.mockImplementationOnce(() => {
+    api.readTurn.mockImplementationOnce(() => {
       reading.resolve(undefined)
       return lookup.promise
     })
@@ -162,7 +215,7 @@ describe('离线导览与断流查证', () => {
     const requestId = chat.latest.value!.requestId
     await chat.stop()
     const second = chat.send('第二问')
-    lookup.resolve({ turns: [{ ...oldTurn, requestId, text: '迟到的答复' }] })
+    lookup.resolve({ ...oldTurn, requestId, text: '迟到的答复' })
     expect(await first).toEqual({ status: 'interrupted' })
     expect(chat.turns.value[0]).toMatchObject({ status: 'interrupted', text: '' })
     expect(chat.latest.value).toMatchObject({ question: '第二问', text: '新正文' })
@@ -279,17 +332,12 @@ describe('离线导览与断流查证', () => {
         kind: 'accepted',
         value: { requestId: body.requestId, executionId: null, status: 'completed' },
       })
-      api.read.mockResolvedValueOnce({
-        turns: [
-          { ...oldTurn, requestId: 'different', text: '不相关' },
-          {
-            ...oldTurn,
-            requestId: body.requestId,
-            text: '静态答复',
-            executionId: null,
-            responseKind: 'FAQ',
-          },
-        ],
+      api.readTurn.mockResolvedValueOnce({
+        ...oldTurn,
+        requestId: body.requestId,
+        text: '静态答复',
+        executionId: null,
+        responseKind: 'FAQ',
       })
       throw new AgentChatError('回答连接已中断。', 0)
     })
@@ -297,7 +345,12 @@ describe('离线导览与断流查证', () => {
     await chat.bootstrap()
     expect(await chat.send('普通问题')).toEqual({ status: 'completed' })
     expect(chat.latest.value).toMatchObject({ text: '静态答复', responseKind: 'FAQ' })
-    expect(api.read).toHaveBeenCalledExactlyOnceWith('12', expect.any(AbortSignal))
+    expect(api.readTurn).toHaveBeenCalledExactlyOnceWith(
+      '12',
+      chat.latest.value!.requestId,
+      expect.any(AbortSignal),
+    )
+    expect(api.read).not.toHaveBeenCalled()
     expect(api.cancel).not.toHaveBeenCalled()
   })
 
@@ -313,7 +366,8 @@ describe('离线导览与断流查证', () => {
     await chat.bootstrap()
     expect(await chat.send('普通问题')).toEqual({ status: 'rolled_back', reason: 'network' })
     expect(chat.latest.value).toBeUndefined()
-    expect(api.read).toHaveBeenCalledTimes(1)
+    expect(api.readTurn).toHaveBeenCalledTimes(1)
+    expect(api.read).not.toHaveBeenCalled()
   })
 
   it('抽屉在失败状态区展示导览，收到受理后继续展示等待提示', () => {
@@ -1589,7 +1643,8 @@ describe('方案 A（10s/20s）首字超时与首字后断流（ATDD #4 & #5）'
     const outcome = await chat.send('断网问题')
     expect(outcome).toEqual({ status: 'rolled_back', reason: 'network' })
     expect(api.cancel).toHaveBeenCalledTimes(1)
-    expect(api.read).toHaveBeenCalledTimes(firstDelta ? 1 : 0)
+    expect(api.readTurn).toHaveBeenCalledTimes(firstDelta ? 1 : 0)
+    expect(api.read).not.toHaveBeenCalled()
     expect(chat.turns.value).toEqual([])
     expect(chat.error.value).toBe(ASSISTANT_NETWORK_ERROR_MESSAGE)
     expect(chat.generating.value).toBe(false)
@@ -1959,7 +2014,12 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
           loggedIn: ref(false),
           accountKey,
           bootstrap: vi.fn().mockResolvedValue(undefined),
-          send: sendMock,
+          loadStatus: vi.fn().mockResolvedValue(undefined),
+          closeHistory: vi.fn(),
+          loadOlderTurns: vi.fn(),
+          olderCursor: ref(null),
+          loadingOlder: ref(false),
+          sendWhenReady: sendMock,
           stop: vi.fn(),
           clearing: ref(false),
           canClearContent: ref(false),

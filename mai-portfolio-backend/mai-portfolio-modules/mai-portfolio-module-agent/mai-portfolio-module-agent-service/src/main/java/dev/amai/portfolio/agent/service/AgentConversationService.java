@@ -20,7 +20,9 @@ public interface AgentConversationService {
 
     ConversationPage list(String owner, Long cursor);
 
-    ConversationDetails details(Long id, String owner);
+    ConversationDetails details(Long id, String owner, Long before);
+
+    TurnView readTurn(Long conversationId, String owner, String requestId);
 
     ConversationDetails clear(Long id, String owner);
 
@@ -100,7 +102,7 @@ public interface AgentConversationService {
             String nextCursor) {}
 
     /**
-     * 单个会话的详情视图，包含基础元信息与最近最多 100 条未删除轮次（按时间正序返回）。
+     * 单个会话的一页历史视图，每页最多 10 轮，可逐页访问已保留且未删除的轮次。
      */
     record ConversationDetails(
             // 会话编号
@@ -112,8 +114,11 @@ public interface AgentConversationService {
             // 会话创建时间
             OffsetDateTime createdAt,
 
-            // 会话下最近最多 100 条未删除轮次（按时间正序）
-            List<TurnView> turns) {}
+            // 本页轮次，按会话内顺序正序展示
+            List<TurnView> turns,
+
+            // 请求更早轮次的排他游标；已到可见范围起点时为空
+            String olderCursor) {}
 
     /**
      * 会话历史中的问答轮次，来源保留该轮提交终态时记录的公开文档 Slug。
