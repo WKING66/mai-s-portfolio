@@ -212,6 +212,28 @@ describe('会话正文按需恢复与向上分页', () => {
     expect(bob.error.value).toBe('')
   })
 
+  it('首个账号关闭面板时认领完成，后登录的账号只打开自己的历史', async () => {
+    values.set(ANONYMOUS_CONVERSATION_KEY, 'guest-history')
+    const chat = setup()
+    await chat.loadStatus()
+    api.claim.mockResolvedValueOnce({ conversationId: 'guest-history' })
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    await vi.waitFor(() => expect(values.has(ANONYMOUS_CONVERSATION_KEY)).toBe(false))
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(api.list).not.toHaveBeenCalled()
+    expect(api.read).not.toHaveBeenCalled()
+
+    session.value = { loggedIn: false, username: '', csrfToken: '' }
+    session.value = { loggedIn: true, username: 'bob', csrfToken: 'bob-csrf' }
+    api.list.mockResolvedValue({
+      items: [{ conversationId: 'bob-history', updatedAt: cleared.createdAt }],
+      nextCursor: null,
+    })
+    await chat.bootstrap()
+    expect(api.read).toHaveBeenCalledExactlyOnceWith('bob-history')
+    expect(chat.conversationId.value).toBe('bob-history')
+  })
+
   it('正文恢复失败后重开重试，成功后重新打开不重复读取', async () => {
     values.set(ANONYMOUS_CONVERSATION_KEY, '12')
     api.read.mockRejectedValueOnce(new Error('读取失败')).mockResolvedValue({ turns: [oldTurn] })
@@ -225,6 +247,53 @@ describe('会话正文按需恢复与向上分页', () => {
     chat.closeHistory()
     await chat.bootstrap()
     expect(api.read.mock.calls).toEqual([['12'], ['12']])
+  })
+
+  it('账号列表暂不可用时重开重试，并复用已完成的认领', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    api.list.mockRejectedValueOnce(new Error('列表暂不可用')).mockResolvedValueOnce({
+      items: [{ conversationId: 'alice-history', updatedAt: cleared.createdAt }],
+      nextCursor: null,
+    })
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.error.value).toBe('列表暂不可用')
+    expect(api.read).not.toHaveBeenCalled()
+    chat.closeHistory()
+    await chat.bootstrap()
+    expect(api.list).toHaveBeenCalledTimes(2)
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(api.read).toHaveBeenCalledExactlyOnceWith('alice-history')
+    expect(chat.error.value).toBe('')
+  })
+
+  it('没有会话列表标题时，读完 24 轮仍沿用详情标题', async () => {
+    const turns = Array.from({ length: 24 }, (_, index) => ({
+      ...oldTurn,
+      requestId: String(index + 1),
+      question: '问题 ' + (index + 1),
+    }))
+    api.read
+      .mockResolvedValueOnce({ title: '服务端标题', turns: turns.slice(14), olderCursor: '15' })
+      .mockResolvedValueOnce({ turns: turns.slice(4, 14), olderCursor: '5' })
+      .mockResolvedValueOnce({ turns: turns.slice(0, 4), olderCursor: null })
+    const chat = setup()
+    const title = () =>
+      assistantHistoryModule.resolveCurrentConversationTitle(
+        chat.histories.value,
+        chat.conversationId.value,
+        chat.turns.value,
+        chat.conversationTitle.value,
+      )
+    await chat.open('12')
+    expect(title()).toBe('服务端标题')
+    await chat.loadOlderTurns(vi.fn())
+    expect(title()).toBe('服务端标题')
+    await chat.loadOlderTurns(vi.fn())
+    expect(chat.turns.value).toEqual(turns)
+    expect(title()).toBe('服务端标题')
+    expect(api.list).not.toHaveBeenCalled()
   })
 
   it('原账号重开可重试失败的认领，确认无历史后清除错误', async () => {
