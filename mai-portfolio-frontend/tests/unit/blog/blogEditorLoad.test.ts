@@ -56,7 +56,6 @@ function post(id: number, revision: number | null = 1) {
         assetId: id,
         resourceUrl: null,
         originalUri: null,
-        expiresAt: null,
       } satisfies DocumentResource,
     ],
   }
@@ -83,7 +82,6 @@ function mountEditor(initial: number | null) {
     '../../api/blogs': { useBlogApi: () => api },
     '../../utils/blog/properties': { editableBlogProperties },
     '../../api/assets': { useAssetApi: () => ({ upload }) },
-    '../../composables/useAssetUrlRefresh': { useAssetUrlRefresh: vi.fn() },
     '../../utils/editor/markdown/validationClient': {
       createCanvasValidator: () => ({ check, dispose: vi.fn() }),
     },
@@ -308,7 +306,11 @@ it('切文释放旧预览，迟到上传不能登记到新画布，新上传仍�
   expect(page.active!.editor.getText()).toBe('正文2')
   expect(page.error).not.toHaveBeenCalled()
   const next = page.active!.persistence.resources
-  page.upload.mockResolvedValueOnce({ id: 9, resourceUrl: '/9', contentType: file.type })
+  page.upload.mockResolvedValueOnce({
+    id: 9,
+    resourceUrl: '/api/v1/media/private/9',
+    contentType: file.type,
+  })
   const result = await next.prepare(next.add(file))
   expect(result.document.attrs!.src).toBe('asset://9')
   expect(page.active!.resources).toEqual([
@@ -317,7 +319,7 @@ it('切文释放旧预览，迟到上传不能登记到新画布，新上传仍�
       key: 'pending-asset-9',
       type: 'IMAGE',
       filename: file.name,
-      resourceUrl: '/9',
+      resourceUrl: '/api/v1/media/private/9',
     }),
   ])
 })

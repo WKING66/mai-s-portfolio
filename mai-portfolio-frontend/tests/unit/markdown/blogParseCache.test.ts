@@ -1,33 +1,56 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import katex from 'katex'
-import { BLOG_PARSE_CACHE_LIMITS, parseBlogMarkdown } from '../../../app/utils/markdown/parser'
+import { parseBlogMarkdown } from '../../../app/utils/markdown/parser'
+import {
+  BLOG_PARSE_CACHE_LIMITS,
+  reusePublicMarkdown,
+} from '../../../app/utils/markdown/publicParseCache'
 import { buildBlogChapters } from '../../../app/utils/blog/chapters'
 
 afterEach(() => vi.restoreAllMocks())
+
+const parsePublic = (source: string) => reusePublicMarkdown(source, () => parseBlogMarkdown(source))
 
 describe('bounded immutable reading result reuse', () => {
   it('reuses parsing/highlighting/math for identical content, but refreshes changed source', async () => {
     const render = vi.spyOn(katex, 'renderToString')
     const source = '# 缓存验证\n\n公式 $a^2$\n\n```java\nclass CachedArticle {}\n```'
-    const first = await parseBlogMarkdown(source),
+    const first = await parsePublic(source),
       snapshot = JSON.stringify(first)
     buildBlogChapters(first.nodes)
-    const second = await parseBlogMarkdown(source)
+    const second = await parsePublic(source)
     expect(second).toBe(first)
     expect(JSON.stringify(second)).toBe(snapshot)
     expect(render).toHaveBeenCalledOnce()
     // 首次解析与缓存命中均不等待高亮，着色由代码组件在后台单独补充。
     expect(snapshot).toContain('pending')
-    const changed = await parseBlogMarkdown(source + '\n\n## 新章节')
+    const changed = await parsePublic(source + '\n\n## 新章节')
     expect(changed).not.toBe(first)
     expect(buildBlogChapters(changed.nodes).byId.has('新章节')).toBe(true)
   })
+  it('uses hydrated AST on a public revisit while private previews parse independently', async () => {
+    const source = '# Hydrated public article'
+    const hydrated = await parseBlogMarkdown(source)
+    await reusePublicMarkdown(source, () => Promise.resolve(hydrated))
+
+    const worker = vi.fn(() => parseBlogMarkdown(source))
+    expect(await reusePublicMarkdown(source, worker)).toBe(hydrated)
+    expect(worker).not.toHaveBeenCalled()
+    expect(await parseBlogMarkdown(source)).not.toBe(hydrated)
+  })
+  it('allows retry after a public parse fails', async () => {
+    const source = '# Retry a failed parse'
+    await expect(
+      reusePublicMarkdown(source, () => Promise.reject(new Error('failed'))),
+    ).rejects.toThrow('failed')
+    await expect(parsePublic(source)).resolves.toHaveProperty('nodes')
+  })
   it('evicts old article results instead of growing without bounds', async () => {
     const source = '# 有界缓存基点'
-    const first = await parseBlogMarkdown(source)
+    const first = await parsePublic(source)
     for (let i = 0; i < BLOG_PARSE_CACHE_LIMITS.entries; i++) {
-      await parseBlogMarkdown('# 有界缓存文章 ' + i)
+      await parsePublic('# 有界缓存文章 ' + i)
     }
-    expect(await parseBlogMarkdown(source)).not.toBe(first)
+    expect(await parsePublic(source)).not.toBe(first)
   })
 })

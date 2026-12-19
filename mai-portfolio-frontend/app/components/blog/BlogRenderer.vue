@@ -38,6 +38,7 @@ import {
 } from '../../utils/blog/readingFallbacks'
 import type { DocumentResource } from '../../api/blogs'
 import type { TocLink } from 'comark/plugins/toc'
+import { reusePublicMarkdown } from '../../utils/markdown/publicParseCache'
 const props = withDefaults(
   defineProps<{
     markdown: string
@@ -48,7 +49,7 @@ const props = withDefaults(
     scrollRoot?: HTMLElement | null
     showToc?: boolean
     progressive?: boolean
-    cacheKey?: string
+    publicVersionKey?: string
   }>(),
   {
     articleTitle: undefined,
@@ -58,7 +59,7 @@ const props = withDefaults(
     progressive: false,
     resources: () => [],
     showToc: false,
-    cacheKey: undefined,
+    publicVersionKey: undefined,
   },
 )
 const emit = defineEmits<{ toc: [items: TocLink[]] }>()
@@ -66,7 +67,7 @@ const emit = defineEmits<{ toc: [items: TocLink[]] }>()
 const instanceId = useId()
 const isInitiallyHydrating = Boolean(useNuxtApp().isHydrating)
 // 异步页面内 Vue useId 的 SSR/客户端前缀可能不同；业务阅读使用稳定版本键。
-const readerKey = props.cacheKey ?? instanceId
+const readerKey = props.publicVersionKey ?? instanceId
 const initialMarkdown = props.markdown
 provide(BLOG_RESOURCES, toRef(props, 'resources'))
 const bodyRoot = useTemplateRef<HTMLElement>('bodyRoot')
@@ -300,7 +301,7 @@ provide(BLOG_CHAPTER_STATE, {
   observeBody,
 })
 // 4. SSR 生成完整正文，客户端仅在实际触发解析时动态加载 Worker，避免 SSR 直达预载解析器。
-async function parse(markdown: string) {
+async function parseUncached(markdown: string) {
   if (import.meta.server) {
     const parsedDocument = await (
       await import('../../utils/markdown/parser')
@@ -318,6 +319,18 @@ const {
   error: initialError,
   refresh,
 } = await useAsyncData('blog-renderer-' + readerKey, () => parse(props.markdown))
+
+function parse(markdown: string) {
+  // 私有预览只存活于当前阅读器；公开文章才允许复用经过安全解析的纯正文 AST。
+  return props.publicVersionKey
+    ? reusePublicMarkdown(markdown, () => parseUncached(markdown))
+    : parseUncached(markdown)
+}
+if (import.meta.client && isInitiallyHydrating && props.publicVersionKey && initialDocument.value) {
+  // 首次 SSR 已交付 AST，存入浏览器的有界缓存，回访通过接口复核后可直接复用。
+  const document = toRaw(initialDocument.value)
+  void reusePublicMarkdown(initialMarkdown, () => Promise.resolve(document))
+}
 const parsedDocument = shallowRef(
   initialDocument.value ? markRaw(toRaw(initialDocument.value)) : initialDocument.value,
 )

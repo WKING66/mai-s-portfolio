@@ -29,7 +29,7 @@ describe('Pinia account and content snapshots', () => {
   it('shares the account across callers and preserves profile on same-account confirmation', () => {
     const store = useAccountStore()
     store.setSession(owner)
-    store.profile = { username: 'owner', nickname: '昵称', avatarUrl: null, avatarExpiresAt: null }
+    store.profile = { username: 'owner', nickname: '昵称', avatarUrl: null }
     store.setSession({ ...owner, csrfToken: 'renewed' })
     expect(useAccountStore().profile?.nickname).toBe('昵称')
     expect(store.ready).toBe(true)
@@ -41,7 +41,6 @@ describe('Pinia account and content snapshots', () => {
       username: 'owner',
       nickname: '旧账号',
       avatarUrl: null,
-      avatarExpiresAt: null,
     }
     store.profilePending = true
     const revision = store.profileRevision

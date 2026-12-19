@@ -9,7 +9,6 @@ export interface AccountProfileVo {
   username: string
   nickname: string | null
   avatarUrl: string | null
-  avatarExpiresAt: string | null
 }
 
 export interface UpdateAccountProfileRequest {

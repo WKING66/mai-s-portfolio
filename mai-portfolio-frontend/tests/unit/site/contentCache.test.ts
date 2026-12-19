@@ -70,23 +70,27 @@ function publicRequest(value: unknown) {
 }
 
 describe('API-level Pinia cache behavior', () => {
-  it('writes completed SSR public profile into Pinia, not only a pre-fetch watcher', async () => {
+  it('reuses the completed public profile on client navigation', async () => {
     const value = envelope({ displayName: '公开昵称', techStack: [] })
     mocks.useFetch.mockReturnValue(publicRequest(value))
     await useSiteProfile()
     expect(usePortfolioStore().profile).toEqual(value)
     const options = mocks.useFetch.mock.calls[0]![1]
-    expect(options.getCachedData(PROFILE_PUBLIC_DATA_KEY, {})).toEqual(value)
+    expect(options.getCachedData(PROFILE_PUBLIC_DATA_KEY, {}, { cause: 'initial' })).toEqual(value)
   })
   it('falls back to the Nuxt SSR payload during hydration', async () => {
     mocks.useFetch.mockReturnValue(publicRequest(null))
     await useSiteProfile()
     const cached = envelope({ displayName: 'SSR' })
     expect(
-      mocks.useFetch.mock.calls[0]![1].getCachedData(PROFILE_PUBLIC_DATA_KEY, {
-        payload: { data: { [PROFILE_PUBLIC_DATA_KEY]: cached } },
-        static: { data: {} },
-      }),
+      mocks.useFetch.mock.calls[0]![1].getCachedData(
+        PROFILE_PUBLIC_DATA_KEY,
+        {
+          isHydrating: true,
+          payload: { data: { [PROFILE_PUBLIC_DATA_KEY]: cached } },
+        },
+        { cause: 'initial' },
+      ),
     ).toEqual(cached)
   })
   it('never caches a management page as PUBLIC', async () => {
@@ -149,8 +153,6 @@ describe('API-level Pinia cache behavior', () => {
       updatedAt: '2026-10-07T00:00:00',
       avatarUrl: null,
       resumeUrl: null,
-      avatarExpiresAt: null,
-      resumeExpiresAt: null,
     }
     mocks.request.mockResolvedValue(profile)
     const api = useSiteProfileApi()
@@ -163,25 +165,22 @@ describe('API-level Pinia cache behavior', () => {
     expect(mocks.clearNuxtData).toHaveBeenCalledTimes(1)
     expect(mocks.clearNuxtData).toHaveBeenCalledWith(PROFILE_PUBLIC_DATA_KEY)
   })
-  it('does not reuse expired OSS URLs from public or editor caches', async () => {
-    const expired = '2020-01-01T00:00:00Z'
+  it('reuses a saved project preview and lets an explicit public refresh bypass the snapshot', async () => {
     const store = useManagementStore()
-    store.projects[1] = {
+    const saved = {
       ...project,
-      cover: { assetId: 19, url: 'https://oss.test/old', alt: null, expiresAt: expired },
+      cover: { assetId: 19, url: '/api/v1/media/private/19', alt: null },
     }
-    mocks.request.mockResolvedValue(project)
-    await useProjectApi().getProject(1)
-    expect(mocks.request).toHaveBeenCalledTimes(1)
-    mocks.useFetch.mockReturnValue(publicRequest(null))
+    store.projects[1] = saved
+    expect(await useProjectApi().getProject(1)).toEqual(saved)
+    expect(mocks.request).not.toHaveBeenCalled()
+
+    const cached = envelope({ avatarUrl: '/api/v1/media/public/19/' + 'a'.repeat(32) })
+    mocks.useFetch.mockReturnValue(publicRequest(cached))
     await useSiteProfile()
-    const cached = envelope({ avatarUrl: 'https://oss.test/old', avatarExpiresAt: expired })
-    expect(
-      mocks.useFetch.mock.calls[0]![1].getCachedData(PROFILE_PUBLIC_DATA_KEY, {
-        payload: { data: { [PROFILE_PUBLIC_DATA_KEY]: cached } },
-        static: { data: {} },
-      }),
-    ).toBeUndefined()
+    const { getCachedData } = mocks.useFetch.mock.calls[0]![1]
+    expect(getCachedData(PROFILE_PUBLIC_DATA_KEY, {}, { cause: 'initial' })).toEqual(cached)
+    expect(getCachedData(PROFILE_PUBLIC_DATA_KEY, {}, { cause: 'refresh:manual' })).toBeUndefined()
   })
 })
 

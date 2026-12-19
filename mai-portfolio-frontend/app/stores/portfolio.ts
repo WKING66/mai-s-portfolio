@@ -3,7 +3,7 @@ import type { SiteProfileResponse } from '../api/profile'
 import type { PublicProject, ProjectPage } from '../api/projects'
 import type { ApiResponse } from '../api/types'
 
-/** 仅保存公开 API 响应，可用于 SSR；绝不接受管理实体或会话资料。 */
+/** 浏览器内跨页复用公开 API 响应；首次 SSR 数据由 Nuxt payload 直接交接。 */
 export const usePortfolioStore = defineStore('portfolio', {
   state: () => ({
     profile: null as ApiResponse<SiteProfileResponse> | null,

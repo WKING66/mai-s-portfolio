@@ -1,4 +1,3 @@
-import { useAssetUrlRefresh } from '../composables/useAssetUrlRefresh'
 import { clearNuxtData, useFetch, useNuxtApp } from '#app'
 import { computed, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import { usePortfolioStore } from '../stores/portfolio'
@@ -7,7 +6,6 @@ import type { ApiResponse } from './types'
 import { publicFetchTimeoutMs } from './request'
 import { useAuthState } from '../composables/useAuthState'
 import { PROJECT_PATH, PROJECT_MESSAGES } from '../constants/projects'
-import { assetUrlsFresh } from '../utils/assets/urls'
 import { AUTH_ACCESS } from '../constants/auth'
 
 export interface ProjectTag {
@@ -34,7 +32,7 @@ export interface PublicProject {
   timeLabel: string | null
   tags: ProjectTag[]
   links: Pick<ProjectLink, 'type' | 'label' | 'url'>[]
-  cover?: { assetId: number; url: string; alt: string | null; expiresAt: string } | null
+  cover?: { assetId: number; url: string; alt: string | null } | null
 }
 export interface ProjectEditor extends PublicProject {
   links: ProjectLink[]
@@ -83,46 +81,36 @@ export function usePublicProjects(page: MaybeRefOrGetter<number>, size: number) 
     key,
     timeout: publicFetchTimeoutMs(),
     retry: 0,
-    getCachedData: (cacheKey, nuxtApp) => {
-      const cachedProjects =
-        portfolioStore.projects[cacheKey] ??
-        nuxtApp.payload.data[cacheKey] ??
-        nuxtApp.static.data[cacheKey]
-      return cachedProjects && assetUrlsFresh(cachedProjects) ? cachedProjects : undefined
-    },
-  })
-  useAssetUrlRefresh(
-    () => response.data.value,
-    () => response.refresh(),
-  )
-  watch(
-    response.data,
-    (projectResponse) => {
-      if (
-        portfolioStore.projectsRevision === projectsRevision &&
-        projectResponse?.code === 'OK' &&
-        projectResponse.data?.view === 'PUBLIC'
-      ) {
-        portfolioStore.projects[
-          'projects:PUBLIC:' + projectResponse.data.page + ':' + projectResponse.data.size
-        ] = projectResponse
+    $fetch: globalThis.$fetch,
+    credentials: 'omit',
+    getCachedData: (cacheKey, nuxtApp, { cause }) => {
+      if (cause !== 'initial') {
+        return undefined
       }
+      return nuxtApp.isHydrating
+        ? nuxtApp.payload.data[cacheKey]
+        : portfolioStore.projects[cacheKey]
     },
-    { immediate: true },
-  )
-  return response.then((requestResult) => {
-    const projectResponse = requestResult.data.value
-    if (
-      portfolioStore.projectsRevision === projectsRevision &&
-      projectResponse?.code === 'OK' &&
-      projectResponse.data?.view === 'PUBLIC'
-    ) {
-      portfolioStore.projects[
-        'projects:PUBLIC:' + projectResponse.data.page + ':' + projectResponse.data.size
-      ] = projectResponse
-    }
-    return requestResult
   })
+  if (!import.meta.server) {
+    // 水合后记住已成功读取的公开分页，管理实体和过时响应不能回填。
+    watch(
+      response.data,
+      (projectResponse) => {
+        if (
+          portfolioStore.projectsRevision === projectsRevision &&
+          projectResponse?.code === 'OK' &&
+          projectResponse.data?.view === 'PUBLIC'
+        ) {
+          portfolioStore.projects[
+            'projects:PUBLIC:' + projectResponse.data.page + ':' + projectResponse.data.size
+          ] = projectResponse
+        }
+      },
+      { immediate: true },
+    )
+  }
+  return response
 }
 
 /** 在 setup 时绑定 Nuxt 会话，事件/await 之后不再尝试获取隐式组件上下文。 */

@@ -41,6 +41,15 @@ export default defineNuxtConfig({
     '/api/v1/**': {
       proxy: `${process.env.NUXT_BACKEND_URL || 'http://127.0.0.1:9333'}/api/v1/**`,
     },
+    '/api/v1/media/**': {
+      // 直连模式由浏览器跟随授权后的 302，开发备用代理也保留 Location 和 no-store。
+      proxy: {
+        to: `${process.env.NUXT_BACKEND_URL || 'http://127.0.0.1:9333'}/api/v1/media/**`,
+        fetchOptions: { redirect: 'manual' },
+      },
+    },
+    // 文章下架后每次访问须复核可见性，公开正文、SSR payload 和错误页均不进入 HTTP 缓存。
+    '/blog/**': { headers: { 'Cache-Control': 'no-store' } },
     '/admin/**': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
     '/account': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
     '/login': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },

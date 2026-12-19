@@ -2,7 +2,6 @@
 import { markRaw, shallowRef } from 'vue'
 import { useBlogApi, type Blog, type BlogTag, type DocumentResource } from '../../api/blogs'
 import { useAssetApi } from '../../api/assets'
-import { useAssetUrlRefresh } from '../../composables/useAssetUrlRefresh'
 import { editableBlogProperties } from '../../utils/blog/properties'
 import { createCanvasValidator } from '../../utils/editor/markdown/validationClient'
 import {
@@ -86,7 +85,6 @@ function createSessionResources(current: number) {
         status: 'READY',
         assetId: asset.id,
         resourceUrl: asset.resourceUrl,
-        expiresAt: asset.expiresAt,
         originalUri: null,
         filename: file.name,
         contentType: asset.contentType,
@@ -196,29 +194,6 @@ onBeforeRouteUpdate(async (to) => {
   }
   return (await workbench.value?.requestLeave()) ?? true
 })
-useAssetUrlRefresh(
-  () => savedPost.value,
-  async () => {
-    const post = savedPost.value
-    if (!post || session.value?.busy.value) {
-      return
-    }
-    const latest = await api.get(post.id)
-    if (disposed || savedPost.value !== post) {
-      return
-    }
-    if (latest.revision === post.revision && latest.contentId === post.contentId) {
-      resources.value = latest.resources
-      session.value!.post.value = {
-        ...post,
-        resources: latest.resources,
-        previewIssue: latest.previewIssue,
-      }
-    } else {
-      feedback.info('服务器内容已变化。本地输入仍保留，保存前请核对最新状态。')
-    }
-  },
-)
 async function reload() {
   reloadOpen.value = false
   if (workbench.value && !(await workbench.value.requestLeave())) {

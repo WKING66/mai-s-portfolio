@@ -9,7 +9,7 @@ export const BLOG_VIEW = { PUBLIC: 'PUBLIC', MANAGE: 'MANAGE' } as const
 /** 缓存只包含公开投影；账号/管理快照由认证层独立维护。 */
 export const BLOG_PUBLIC_CACHE_PREFIX = 'blogs:PUBLIC:'
 export const MARKDOWN_EXTENSION = '.md'
-/** 后端 DocumentResource 的稳定正文引用，不能替换为带有效期的 OSS URL 后持久化。 */
+/** 后端 DocumentResource 的稳定正文引用，不能替换为当前展示地址后持久化。 */
 export const DOCUMENT_RESOURCE_REFERENCE_PREFIX = 'resource://'
 /** 对齐 AssetUsage.IMAGE 当前允许的类型；真实格式和大小由统一 Asset 服务校验。 */
 export const BLOG_IMAGE_ACCEPT = 'image/png,image/jpeg'
@@ -26,5 +26,5 @@ export const BLOG_INPUT_LIMITS = {
   summary: 60,
 } as const
 
-/** 给浏览器时间接管下载，再释放临时地址；不是 OSS 签名有效期。 */
+/** 给浏览器时间接管下载，再释放临时地址；给浏览器留出读取 Blob 的时间。 */
 export const BLOG_DOWNLOAD_URL_RELEASE_DELAY_MS = 30_000
