@@ -8,8 +8,8 @@ alerts=()
 
 # 仅检查部署目录和 Docker 数据目录所在文件系统。
 docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null) || die "Docker unavailable."
-disk=$(df -P -- . "$docker_root")
-inodes=$(df -Pi -- . "$docker_root")
+disk=$(df -P -- . "$docker_root" /var/cache/mai-media /var/lib/postgresql /var/lib/redis)
+inodes=$(df -Pi -- . "$docker_root" /var/cache/mai-media /var/lib/postgresql /var/lib/redis)
 if awk 'NR>1 && $5+0>80 {red=1} END {exit !red}' <<< "$disk"; then alerts+=(DISK_OVER_80); fi
 if awk 'NR>1 && $5+0>80 {red=1} END {exit !red}' <<< "$inodes"; then alerts+=(INODE_OVER_80); fi
 
@@ -25,7 +25,12 @@ for id in $ids; do
     [[ $state != true* ]] || alerts+=(CONTAINER_OOM)
     [[ ${state##* } == 0 ]] || alerts+=(CONTAINER_RESTART)
 done
-if [[ -f state/gateway/live ]]; then
+for middleware in postgresql@16-main redis-server nginx; do
+    if ! systemctl is-active --quiet "$middleware"; then
+        alerts+=("HOST_SERVICE_DOWN_${middleware%%@*}")
+    fi
+done
+if [[ -f $GATEWAY_DIR/live ]]; then
     for service in spring web; do
         if ! probe_ready "$service" >/dev/null 2>&1; then
             alerts+=("READINESS_${service^^}")

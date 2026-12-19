@@ -20,21 +20,11 @@ build_images() (
         rm -- "$work/$artifact"
     done
 )
-wait_ready() {
-    local target=$1 deadline=$((SECONDS + 150))
-    while (( SECONDS < deadline )); do
-        if probe_ready "$target" >/dev/null 2>&1; then
-            return
-        fi
-        sleep 3
-    done
-    die "$target readiness failed."
-}
 check_writers_stopped() {
     local active sessions
     active=$(compose ps --status running -q spring ai web)
     [[ -z $active ]] || die "Application containers still running."
-    sessions=$(admin_sql -c "SELECT count(*) FROM pg_stat_activity
+    sessions=$(admin_sql -d postgres -c "SELECT count(*) FROM pg_stat_activity
         WHERE datname IN ('$SITE_DB_NAME', '$AI_DB_NAME') AND backend_type = 'client backend'")
     [[ $sessions == 0 ]] || die "Database client sessions remain."
 }
@@ -44,22 +34,25 @@ check_old_targets() {
         ids=$(compose ps --status running -q "$service")
         [[ -n $ids ]] || continue
         case "$service" in
-            spring) key=SPRING_DATASOURCE_DRUID_URL; expected="jdbc:postgresql://postgres:5432/$SITE_DB_NAME" ;;
-            ai) key=DATABASE_URL; expected="postgresql://$AI_DB_USER:$AI_DB_PASSWORD@postgres:5432/$AI_DB_NAME" ;;
+            spring) key=SPRING_DATASOURCE_DRUID_URL; expected="jdbc:postgresql://127.0.0.1:5432/$SITE_DB_NAME" ;;
+            ai) key=DATABASE_URL; expected="127.0.0.1:5432/$AI_DB_NAME" ;;
         esac
         actual=$(compose exec -T "$service" sh -ec 'tr "\000" "\n" < /proc/1/environ' |
             sed -n "s/^$key=//p") || die "Cannot read previous database configuration."
         if [[ $service == ai ]]; then
             # 比较实际目标库与固定网络地址。允许维护窗口内同步更换数据库密码。
             actual=${actual##*@}
-            expected=${expected##*@}
         fi
         [[ $actual == "$expected" ]] || die "Previous application database target differs."
     done
 }
 gateway_status() {
-    curl -q --silent --noproxy '*' --max-time 8 --output /dev/null --write-out '%{http_code}' \
-        --resolve "${NUXT_PUBLIC_SITE_URL#https://}:443:127.0.0.1" "$NUXT_PUBLIC_SITE_URL$1"
+    gateway_curl --output /dev/null --write-out '%{http_code}' "$NUXT_PUBLIC_SITE_URL$1"
+}
+gateway_health_is() {
+    local status=$1 body=$2 actual
+    actual=$(gateway_curl --write-out '\n%{http_code}' "$NUXT_PUBLIC_SITE_URL/healthz") || return 1
+    [[ $actual == "$body"$'\n'"$status" ]]
 }
 
 [[ $# == 0 || ($# == 1 && $1 == --dry-run) ]] || die "Usage: release.sh [--dry-run]"
@@ -71,29 +64,32 @@ if [[ ${1:-} == --dry-run ]]; then
 fi
 lock_state
 [[ ! -e state/pending ]] || die "Previous release requires operator recovery."
+[[ -d $GATEWAY_DIR && -r $GATEWAY_DIR/maintenance.html ]] || die "Host gateway is not installed."
+nginx -t >/dev/null 2>&1 || die "Host Nginx configuration rejected."
 verify_databases
+verify_postgres
 check_redis
 check_old_targets
-compose run --rm --no-deps -T validate >/dev/null 2>&1 ||
-    die "Container configuration validation failed."
-# 用候选 TLS 和完整模板执行 Nginx 自检，线上网关此时不受影响。
-compose run --rm --no-deps -T nginx nginx -t >/dev/null 2>&1 ||
-    die "Candidate Nginx configuration rejected."
+# 在进入维护前验证最终应用 UID/GID 可读认证私钥。
+setpriv --reuid "$SPRING_UID" --regid "$SPRING_GID" --clear-groups \
+    test -r "$AUTH_RSA_PRIVATE_KEY_PATH" || die "Spring cannot read its mounted private key."
 
 # 进入维护后任何错误都撤回放行标记。保留配对备份与候选记录供恢复。
-trap 'status=$?; if (( status != 0 )); then rm -f state/gateway/live; printf "[prod] Maintenance retained. Inspect state/pending.\n" >&2; fi' EXIT
+trap 'status=$?; if (( status != 0 )); then rm -f "$GATEWAY_DIR/live"; printf "[prod] Maintenance retained. Inspect state/pending.\n" >&2; fi' EXIT
 trap 'exit 1' HUP INT TERM
-rm -f state/gateway/live
-printf '%s\n' "$RELEASE" > state/pending
-compose up -d --no-deps --force-recreate nginx
+previous=$(cat state/active-release 2>/dev/null || true)
+printf 'candidate=%s\nprevious=%s\n' "$RELEASE" "$previous" > state/pending
+rm -f -- "$GATEWAY_DIR/live"
 deadline=$((SECONDS + 20))
-until [[ $(gateway_status /) == 503 && $(gateway_status /healthz) == 503 ]]; do
+until [[ $(gateway_status /) == 503 ]] && gateway_health_is 503 '{"status":"unavailable"}'; do
     (( SECONDS < deadline )) || die "Gateway did not enter maintenance mode."
     sleep 1
 done
 compose stop -t 45 spring ai web
 check_writers_stopped
-backup_pair
+pair=$(backup_pair)
+printf 'backup=%s\n' "${pair##*/}" >> state/pending
+printf '[prod] Complete stopped-writer backup %s\n' "$pair"
 build_images
 
 # Alembic 先升级 AI 库。Flyway 随 Java 启动、在其 readiness 放行前完成。
@@ -107,13 +103,20 @@ for service in ai web; do wait_ready "$service"; done
 # Java 的实际 PID 1 配置走管道，AI 的配置从其 PID 1 读取。只输出验收结果。
 compose exec -T spring cat /proc/1/environ |
     compose exec -T ai python -c "$(cat scripts/probe.py)" contracts
-printf '%s\n' "$RELEASE" > state/gateway/live.next
-mv -T state/gateway/live.next state/gateway/live
-[[ $(gateway_status /healthz) == 200 ]] || die "Public readiness check failed."
+# 网关放行前先匹配媒体交付模式，避免直连部署意外命中旧缓存。
+touch "$GATEWAY_DIR/media-direct"
+if [[ $MEDIA_DELIVERY_MODE == proxy ]]; then
+    rm -- "$GATEWAY_DIR/media-direct"
+fi
+printf '%s\n' "$RELEASE" > "$GATEWAY_DIR/live.next"
+chmod 0644 "$GATEWAY_DIR/live.next"
+mv -T "$GATEWAY_DIR/live.next" "$GATEWAY_DIR/live"
+gateway_health_is 200 '{"status":"ok"}' || die "Public readiness check failed."
 # Retention needs the actual previous cutover, including after a failed candidate.
-previous=$(cat state/active-release 2>/dev/null || true)
 if [[ $previous =~ ^[a-f0-9]{40}$ && $previous != "$RELEASE" ]]; then
     printf '%s\n' "$previous" > state/previous-release
+    cp -- state/pending state/rollback.next
+    mv -T state/rollback.next state/rollback
 fi
 printf '%s\n' "$RELEASE" > state/active-release.next
 mv -T state/active-release.next state/active-release

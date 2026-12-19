@@ -27,6 +27,12 @@ mai-deploy ALL=(root) NOPASSWD: /usr/local/sbin/mai-portfolio-deploy ^deploy\ te
 | Spring | `SPRING_PROFILES_ACTIVE=prod`，`SPRING_DATASOURCE_DRUID_URL`、`SPRING_DATASOURCE_DRUID_USERNAME`、`SPRING_DATASOURCE_DRUID_PASSWORD`，`REDIS_PASSWORD`、`REDIS_DATABASE`、`REDIS_KEY_PREFIX`，`AUTH_RSA_PRIVATE_KEY_LOCATION` 指向已挂载的 PEM URI，ADMIN_ALLOWED_ORIGINS 指定实际 HTTPS 站点来源，`SITE_GUIDE_AI_TOKEN` 与 AI 侧一致。 |
 | 日志与本地媒体 | `LOG_FILE=/srv/mai-portfolio/shared/logs/spring/mai-portfolio.log`，`MEDIA_LOCAL_DIRECTORY=/srv/mai-portfolio/shared/media`，`MEDIA_STORAGE=local`。 |
 | OSS | 使用独立测试 Bucket，或在共享私有 Bucket 中设置专用 `OSS_KEY_PREFIX`（如 `test/mai-portfolio-a/`），并将凭据的对象权限限于该前缀。设置 `MEDIA_STORAGE=oss`、`OSS_ENDPOINT`、`OSS_BUCKET_NAME`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`。 |
+
+### 测试网关的媒体配置
+
+同步 [生产网关的媒体片段](../prod/nginx/) 中的 `media-*.conf` 到 `/etc/nginx/mai-media/`，以 Nginx worker 为所有者建立权限 0700 的 `/var/cache/mai-media`，并安装本目录的 [HTTPS 配置](nginx/mai-portfolio.conf)。`nginx -t` 通过后重载，继续通过原 SSH 隧道访问。媒体路由 (GET/HEAD)、缓存和限流与生产一致，旧的本地媒体地址继续由既有路由处理。
+
+验直连时，在 `/etc/nginx/mai-media/browser-csp.conf` 以生产模板中同样的 CSP 指令放行测试 OSS 的实际签名 origin，按需授予隧道的浏览器 origin `https://localhost:8443` Bucket CORS。先创建 `/srv/mai-portfolio/gateway/media-direct`，再用测试部署入口将 Spring 切到 `MEDIA_DELIVERY_MODE=direct`。用 GET 确认源 URL 返回 302/no-store，并验浏览器加载、下载与授权。返回代理时先恢复 Spring 的 `proxy` 并确认 200，然后撤掉该标记，避免切换时命中遗留缓存。
 | AI | `docker-compose.yml` 默认注入 `AI_ENVIRONMENT=test`。按测试库配置 `DATABASE_URL`、`AI_DB_SCHEMA`、`AI_SERVER_TOKEN` 和 `CONFIG_ENCRYPTION_KEY`，并通过管理界面配置模型。 |
 | Web | 使用同机 API 地址和回环监听。 |
 

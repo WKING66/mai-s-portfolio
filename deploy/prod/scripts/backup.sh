@@ -3,9 +3,9 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 dump_database() {
     local db=$1 target=$2 details
-    compose exec -T postgres pg_dump -U postgres --lock-wait-timeout=10s -Fc -d "$db" > "$target"
+    as_postgres pg_dump -h "$PG_SOCKET" -p 5432 -U postgres --lock-wait-timeout=10s -Fc -d "$db" > "$target"
     [[ -s $target ]] || die "Empty PostgreSQL archive."
-    details=$(compose exec -T postgres pg_restore --list < "$target")
+    details=$(pg_restore --list < "$target")
     [[ $(awk '/^;[[:space:]]+dbname:/ {print $3}' <<< "$details") == "$db" ]] ||
         die "Unexpected archive database."
 }
@@ -21,15 +21,28 @@ backup_pair() (
     (cd "$work"; sha256sum site.dump ai.dump databases > SHA256SUMS; sha256sum -c --status SHA256SUMS)
     mv -T -- "$work" "$pair"
     trap - EXIT
-    printf '[prod] Complete backup %s\n' "$pair"
+    printf '%s\n' "$pair"
 )
+
+verify_pair() {
+    local name=$1
+    [[ $name =~ ^pair-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{8}$ ]] || die "Invalid backup pair name."
+    # 重算固定清单，校验文件不能将读操作引向其他路径。
+    (
+        cd "state/backups/$name" || exit 1
+        sha256sum site.dump ai.dump databases | cmp -s - SHA256SUMS
+    ) || die "Backup checksum mismatch."
+    printf '%s\n%s\n' "$SITE_DB_NAME" "$AI_DB_NAME" | cmp -s - "state/backups/$name/databases" ||
+        die "Backup database identities differ from production configuration."
+}
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     [[ $# == 0 ]] || die "Usage: backup.sh"
     load_config
     lock_state
     verify_databases
-    backup_pair
+    pair=$(backup_pair)
+    printf '[prod] Complete backup %s\n' "$pair"
     # 巡检只认定时备份成功，发布备份不会掩盖 cron 失效。
     touch state/daily-backup.next
     mv -T state/daily-backup.next state/daily-backup
