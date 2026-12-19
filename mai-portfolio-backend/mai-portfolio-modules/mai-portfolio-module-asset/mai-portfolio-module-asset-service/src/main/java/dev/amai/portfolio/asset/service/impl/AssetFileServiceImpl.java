@@ -5,9 +5,12 @@ import dev.amai.portfolio.asset.api.*;
 import dev.amai.portfolio.asset.component.ImageContentValidator;
 import dev.amai.portfolio.asset.constant.AssetMessageConstants;
 import dev.amai.portfolio.asset.entity.domain.MediaAssetDO;
+import dev.amai.portfolio.asset.enums.MediaAssetType;
 import dev.amai.portfolio.asset.enums.MediaStatus;
 import dev.amai.portfolio.asset.mapper.MediaAssetMapper;
 import dev.amai.portfolio.storage.ObjectStorage;
+import dev.amai.portfolio.storage.exception.ObjectNotFoundException;
+import java.io.IOException;
 import dev.amai.portfolio.web.exception.*;
 import java.util.Objects;
 import java.util.Set;
@@ -98,29 +101,59 @@ public class AssetFileServiceImpl implements AssetFileService {
         return name;
     }
 
-    /** 供已完成业务授权的导出调用；调用方必须关闭返回流，普通展示只使用 AssetQueryService。 */
     @Override
-    public AssetFileContent openReady(long id) {
+    public String signedUrl(long id) {
+        var asset = ready(id);
+        try {
+            if (MediaAssetType.toApiType(asset.getType()) == AssetType.IMAGE) {
+                return objectStorage.accessUrl(asset.getStorageKey()).url();
+            }
+            String filename = AssetFileContent.safeFilename(asset.getOriginalFilename());
+            return objectStorage.downloadUrl(asset.getStorageKey(), filename).url();
+        } catch (RuntimeException failure) {
+            throw readFailure(id, failure);
+        }
+    }
+
+    private MediaAssetDO ready(long id) {
         var asset = mediaAssetMapper.selectById(id);
-        if (asset == null || asset.getStatus() != MediaStatus.READY.code()) {
+        if (asset == null || !Objects.equals(asset.getStatus(), MediaStatus.READY.code()) || asset.getStorageKey() == null) {
             throw new ApiException(
                     ApiErrorCode.NOT_FOUND, AssetMessageConstants.FILE_CONTENT_NOT_FOUND);
         }
+        return asset;
+    }
+
+    @Override
+    public AssetFileContent openReady(long id) {
+        var asset = ready(id);
         try {
-            var content = objectStorage.open(asset.getStorageKey());
-            return new AssetFileContent(
-                    content.inputStream(),
-                    content.byteSize(),
-                    asset.getOriginalFilename(),
-                    asset.getContentType());
-        } catch (RuntimeException failure) {
-            LOG.warn(
-                    "Asset read failed, assetId={}, failureType={}",
-                    id,
-                    failure.getClass().getSimpleName());
-            throw new ApiException(
-                    ApiErrorCode.INTERNAL_ERROR, AssetMessageConstants.FILE_READ_FAILED);
+            return openContent(asset);
+        } catch (IOException | RuntimeException failure) {
+            throw readFailure(id, failure);
         }
+    }
+
+    private ApiException readFailure(long id, Exception failure) {
+        // 两种分发方式都只暴露业务错误，避免 SDK 异常中的对象键或签名进入日志。
+        if (failure instanceof ObjectNotFoundException) {
+            return new ApiException(ApiErrorCode.NOT_FOUND, AssetMessageConstants.FILE_CONTENT_NOT_FOUND);
+        }
+        LOG.warn("Asset read failed, assetId={}, failureType={}", id, failure.getClass().getSimpleName());
+        return new ApiException(ApiErrorCode.INTERNAL_ERROR, AssetMessageConstants.FILE_READ_FAILED);
+    }
+
+    private AssetFileContent openContent(MediaAssetDO asset) throws IOException {
+        // 先解析可信类型，再检查存储侧长度；不一致时关闭连接，禁止发送可缓存的成功头。
+        var type = MediaAssetType.toApiType(asset.getType());
+        long expectedSize = asset.getByteSize();
+        var content = objectStorage.open(asset.getStorageKey());
+        if (content.byteSize() != expectedSize) {
+            content.close();
+            throw new IOException("Stored asset length differs from metadata");
+        }
+        return new AssetFileContent(content.inputStream(), expectedSize, asset.getOriginalFilename(),
+                asset.getContentType(), type);
     }
 
     @Override

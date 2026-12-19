@@ -61,7 +61,9 @@ portfolio:
     payload-enabled: false
     max-payload-length: ${API_LOG_MAX_PAYLOAD_LENGTH:2048}
     additional-sensitive-fields: []
+  site-origin: ${SITE_ORIGIN}
   media:
+    path-secret: ${MEDIA_PATH_SECRET}
     storage: ${MEDIA_STORAGE:}
     local-directory: ${MEDIA_LOCAL_DIRECTORY:.local-media}
     oss:

@@ -56,6 +56,18 @@ class ProductionStartupTest {
         assertInvalid(validProduction().withProperty(CONNECTION_PROPERTIES, properties), CONNECTION_PROPERTIES);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"http://example.test", "https://example.test/", "https://example.test/files"})
+    void rejectsNonCanonicalProductionSiteOrigin(String origin) {
+        assertInvalid(validProduction().withProperty("portfolio.site-origin", origin), "portfolio.site-origin");
+    }
+
+    @Test
+    void rejectsDevelopmentMediaSecretInProduction() {
+        assertInvalid(validProduction().withProperty("portfolio.media.path-secret", "0".repeat(64)),
+                "portfolio.media.path-secret");
+    }
+
     private static void assertInvalid(MockEnvironment environment, String key) {
         assertThatThrownBy(() -> ProductionStartup.validate(environment))
                 .hasMessage("PRODUCTION_CONFIG_INVALID: " + key);
@@ -69,6 +81,8 @@ class ProductionStartupTest {
                 .withProperty("spring.data.redis.password", "unused")
                 .withProperty("portfolio.redis.key-prefix", "portfolio-fixture")
                 .withProperty("portfolio.media.storage", "oss")
+                .withProperty("portfolio.site-origin", "https://example.test:8443")
+                .withProperty("portfolio.media.path-secret", "ab".repeat(32))
                 .withProperty("portfolio.media.oss.endpoint", "https://oss.example.test")
                 .withProperty("portfolio.media.oss.bucket-name", "fixture")
                 .withProperty("portfolio.media.oss.access-key-id", "unused")

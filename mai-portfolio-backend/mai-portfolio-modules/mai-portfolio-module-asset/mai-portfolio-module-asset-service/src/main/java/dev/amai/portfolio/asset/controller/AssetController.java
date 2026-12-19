@@ -45,7 +45,7 @@ public class AssetController {
     }
 
     @GetMapping("/{id}")
-    @Operation(summary = "读取资产信息与新的签名地址", description = "仅上传者或 OWNER 可读；不代理文件字节")
+    @Operation(summary = "读取资产信息与私有媒体路径", description = "仅上传者或 OWNER 可读；文件字节从返回的站内路径读取")
     public ResponseEntity<R<AssetVo>> resource(@PathVariable Long id) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
@@ -59,7 +59,7 @@ public class AssetController {
             description =
                     "AVATAR 仅本人：PNG/JPEG，默认 2 MiB / 2048 像素；"
                             + "IMAGE 要求 OWNER：PNG/JPEG，8 MiB / 4096 像素，封面、截图和博客插图共用；"
-                            + "ATTACHMENT 要求 OWNER：最多 64 MiB，以下载文件保存。图片校验重编码后上传，返回 OSS 签名 URL 与到期时间，不自动绑定、不代理字节。",
+                            + "ATTACHMENT 要求 OWNER：最多 64 MiB，以下载文件保存。图片校验重编码后上传，返回私有媒体路径；后续由具体业务接口绑定。",
             parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<AssetVo> upload(
             @RequestPart("file") MultipartFile file, @RequestParam AssetUsage usage) {

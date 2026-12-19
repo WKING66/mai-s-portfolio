@@ -1,5 +1,6 @@
 package dev.amai.portfolio.portfolio.service.impl;
 
+import dev.amai.portfolio.asset.api.AssetView;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.AssetQueryService;
@@ -105,10 +106,10 @@ public class SiteProfileServiceImpl implements SiteProfileService {
         return profiles.getFirst();
     }
 
-    /** 仅返回就绪资产的签名链接；普通静态文件由浏览器直连 OSS。 */
+    /** 站点资料使用公开媒体路径；字节入口独立检查站点的当前引用。 */
     private SiteProfileVo toVo(SiteConfigDO profile) {
-        AssetResourceData avatar = assetQueryService.findReady(profile.getAvatarMediaId(), AssetType.IMAGE).orElse(null);
-        AssetResourceData resume = assetQueryService.findReady(profile.getResumeMediaId(), AssetType.DOCUMENT).orElse(null);
+        AssetResourceData avatar = assetQueryService.findReady(profile.getAvatarMediaId(), AssetType.IMAGE, AssetView.PUBLIC).orElse(null);
+        AssetResourceData resume = assetQueryService.findReady(profile.getResumeMediaId(), AssetType.DOCUMENT, AssetView.PUBLIC).orElse(null);
         List<TechTagVo> techStack = taxonomyQueryService.featuredTechTags().stream()
                 .map(SiteProfileConvert.MAPPER::to)
                 .toList();
@@ -116,9 +117,7 @@ public class SiteProfileServiceImpl implements SiteProfileService {
                 profile,
                 avatar == null ? null : avatar.resourceUrl(),
                 resume == null ? null : resume.resourceUrl(),
-                techStack,
-                avatar == null ? null : avatar.expiresAt(),
-                resume == null ? null : resume.expiresAt());
+                techStack);
     }
 
     private String blankToNull(String value) {

@@ -3,8 +3,6 @@ package dev.amai.portfolio;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.nullValue;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.doReturn;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
@@ -15,14 +13,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import cn.dev33.satoken.stp.StpUtil;
 import dev.amai.portfolio.blog.entity.request.BlogContentRequest;
+import dev.amai.portfolio.blog.entity.request.BlogPropertiesRequest;
 import dev.amai.portfolio.blog.entity.request.BlogRequest;
 import dev.amai.portfolio.blog.entity.request.BlogRevisionRequest;
 import dev.amai.portfolio.blog.entity.vo.BlogVo;
 import dev.amai.portfolio.document.enums.ImportTaskStatus;
 import dev.amai.portfolio.redis.define.cache.RedisKeys;
 import dev.amai.portfolio.security.password.PasswordHasher;
-import dev.amai.portfolio.storage.ObjectStorage;
-import dev.amai.portfolio.storage.StoredObjectAccessUrl;
 import dev.amai.portfolio.system.api.AuthConstants;
 import dev.amai.portfolio.system.enums.AccountStatus;
 import dev.amai.portfolio.system.enums.AccountType;
@@ -31,7 +28,6 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.sql.DriverManager;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -61,7 +57,6 @@ import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.ResultActions;
@@ -104,7 +99,6 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     @Autowired private RedisConnectionFactory redisConnectionFactory;
     @Autowired private RedisKeys redisKeys;
     @Autowired private PasswordHasher passwordHasher;
-    @MockitoSpyBean private ObjectStorage storage;
 
     @DynamicPropertySource
     static void isolatedDependencies(DynamicPropertyRegistry registry) {
@@ -163,10 +157,6 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
 
     @Test
     void avatarQuotaFollowsTheAccountAndLeavesOwnerArticleUploadsAvailable() throws Exception {
-        // 本地存储处理真实文件写入，仅以测试地址替代依赖外部 OSS 的签名结果。
-        var signed = new StoredObjectAccessUrl("https://oss.example/fixture", Instant.now().plusSeconds(60));
-        doReturn(signed).when(storage).accessUrl(anyString());
-        doReturn(signed).when(storage).downloadUrl(anyString(), anyString());
         Session reader = createReader();
         Session secondReader = createReader();
         Session owner = login("owner");
@@ -244,6 +234,98 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
                 view(blog.slug()).header("Sec-Fetch-Site", "same-site").cookie(owner.cookie()));
         assertThat(count(blog)).isZero();
         assertThat(viewKeys(blog)).isZero();
+    }
+
+    @Test
+    void publicPagesRoundTripThroughRedisWithoutCachingManagedOrSearchQueries() throws Exception {
+        Session owner = login("owner");
+        var viewed = transition(create(owner), "publish", 1, owner);
+        var blog = transition(create(owner), "publish", 1, owner);
+        String slug = "project-" + UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO project(slug, title, summary, status, is_featured, sort_order, version, published_at,
+                                    created_at, updated_at)
+                VALUES (?, 'Cache title', 'Summary', 1, 1, 0, 0, now(), now(), now())
+                """, slug);
+        mvc.perform(get("/api/v1/projects").secure(true))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].title").value("Cache title"));
+        record(sameOriginView(viewed.slug())).andExpect(jsonPath("$.data").value(1));
+        jdbc.update("UPDATE project SET title = 'Fresh title' WHERE slug = ?", slug);
+        mvc.perform(get("/api/v1/projects").secure(true))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].title").value("Cache title"));
+        mvc.perform(get("/api/v1/projects").secure(true).param("keyword", slug))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].title").value("Fresh title"));
+        mvc.perform(get("/api/v1/projects").secure(true).param("view", "MANAGE").cookie(owner.cookie()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].title").value("Fresh title"));
+        mvc.perform(get(BLOGS).secure(true)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].slug").value(blog.slug()));
+        jdbc.update("UPDATE blog_post SET view_count = 9 WHERE id = ?", blog.id());
+        mvc.perform(get(BLOGS).secure(true)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].viewCount").value(0));
+        transition(blog, "unpublish", null, owner);
+        mvc.perform(get("/api/v1/projects").secure(true))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].title").value("Fresh title"));
+    }
+
+    @Test
+    void visibilityChangeInvalidatesArticleAndCatalogAndProfileSharesTheGeneration() throws Exception {
+        Session owner = login("owner");
+        var blog = transition(create(owner), "publish", 1, owner);
+        jdbc.update("""
+                INSERT INTO site_config(display_name, headline, intro, updated_at)
+                VALUES ('Cache profile', 'Test', 'Test', now()) ON CONFLICT DO NOTHING
+                """);
+        jdbc.update("UPDATE site_config SET display_name = 'Cache profile'");
+        mvc.perform(get("/api/v1/profile").secure(true)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.displayName").value("Cache profile"));
+        mvc.perform(get(BLOGS + "/meta").secure(true)).andExpect(status().isOk());
+        // 缩短 TTL 后若发生重新回填，TTL 会恢复到默认值，可区分命中和重复加载。
+        var meta = redis.getBucket(redisKeys.publicRead("meta"), StringCodec.INSTANCE);
+        assertThat(meta.remainTimeToLive()).isGreaterThan(120000L);
+        assertThat(meta.expire(Duration.ofSeconds(60))).isTrue();
+        record(sameOriginView(blog.slug())).andExpect(jsonPath("$.data").value(1));
+        mvc.perform(get(BLOGS + "/meta").secure(true)).andExpect(status().isOk());
+        assertThat(meta.remainTimeToLive()).isBetween(1L, 60000L);
+        jdbc.update("UPDATE site_config SET display_name = 'Fresh profile'");
+        mvc.perform(get("/api/v1/profile").secure(true)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.displayName").value("Cache profile"));
+        mvc.perform(get(ARTICLE, blog.slug()).secure(true)).andExpect(status().isOk());
+        mvc.perform(get(BLOGS + "/meta").secure(true)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].slug").value(blog.slug()));
+        assertThat(redis.getBucket(redisKeys.publicRead("meta"), StringCodec.INSTANCE).isExists()).isTrue();
+        var request = new BlogPropertiesRequest(blog.revision(), UUID.randomUUID().toString(),
+                blog.title(), blog.summary(), blog.slug(), List.of(), false, 2, false, null);
+        mvc.perform(ownerWrite(patch(BLOGS + "/{id}/properties", blog.id()), owner, request))
+                .andExpect(status().isOk());
+        mvc.perform(get(ARTICLE, blog.slug()).secure(true)).andExpect(status().isNotFound());
+        mvc.perform(get(BLOGS + "/meta").secure(true)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[*].slug", org.hamcrest.Matchers.not(org.hamcrest.Matchers.hasItem(blog.slug()))));
+        mvc.perform(get("/api/v1/profile").secure(true)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.displayName").value("Fresh profile"));
+    }
+
+    @Test
+    void publicCacheHitsButCannotResurrectUnpublishedBody() throws Exception {
+        Session owner = login("owner");
+        var viewed = transition(create(owner), "publish", 1, owner);
+        var blog = transition(create(owner), "publish", 1, owner);
+        mvc.perform(get(ARTICLE, blog.slug()).secure(true))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.viewCount").value(0));
+        RBucket<String> bucket = redis.getBucket(redisKeys.publicRead("article:" + blog.slug()), StringCodec.INSTANCE);
+        String original = bucket.get();
+        assertThat(original).contains(blog.slug());
+        assertThat(bucket.remainTimeToLive()).isBetween(1L, 120000L);
+        record(sameOriginView(viewed.slug())).andExpect(jsonPath("$.data").value(1));
+        // 直接改统计列，区分真实缓存命中与重新查询；搜索必须实时读取。
+        jdbc.update("UPDATE blog_post SET view_count = 7 WHERE id = ?", blog.id());
+        mvc.perform(get(ARTICLE, blog.slug()).secure(true))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.viewCount").value(0));
+        mvc.perform(get(BLOGS).secure(true).param("keyword", blog.slug()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].viewCount").value(7));
+        transition(blog, "unpublish", null, owner);
+        // 模拟写前的查询在提交后才回填，已撤下正文仍须拒绝。
+        bucket.set(original, Duration.ofMinutes(1));
+        mvc.perform(get(ARTICLE, blog.slug()).secure(true)).andExpect(status().isNotFound());
     }
 
     @Test

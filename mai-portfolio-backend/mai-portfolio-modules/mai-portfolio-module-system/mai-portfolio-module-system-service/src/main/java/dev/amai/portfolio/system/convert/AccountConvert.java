@@ -21,6 +21,5 @@ public interface AccountConvert {
     SessionVo to(Account account, boolean loggedIn, String csrfToken);
 
     @Mapping(target = "avatarUrl", source = "avatar.resourceUrl")
-    @Mapping(target = "avatarExpiresAt", source = "avatar.expiresAt")
     AccountProfileVo to(Account account, String nickname, AssetResourceData avatar);
 }

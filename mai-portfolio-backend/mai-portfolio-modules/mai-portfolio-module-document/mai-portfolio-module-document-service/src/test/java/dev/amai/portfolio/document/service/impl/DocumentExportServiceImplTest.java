@@ -14,6 +14,7 @@ import dev.amai.portfolio.asset.api.AssetFileService;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetResourceData;
 import dev.amai.portfolio.asset.api.AssetType;
+import dev.amai.portfolio.asset.api.AssetView;
 import dev.amai.portfolio.asset.api.AssetUsage;
 import dev.amai.portfolio.document.component.DocumentRenderer;
 import dev.amai.portfolio.document.entity.domain.Document;
@@ -27,7 +28,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,11 +44,11 @@ class DocumentExportServiceImplTest {
     private final AssetQueryService assetQueryService = mock(AssetQueryService.class);
     private final Map<Long, AssetResourceData> metadata = new HashMap<>();
     private final DocumentExportServiceImpl exporter =
-            new DocumentExportServiceImpl(assetFileService, new DocumentRenderer(assetQueryService));
+            new DocumentExportServiceImpl(assetFileService, new DocumentRenderer(assetQueryService), "https://example.test");
 
     @BeforeEach
     void readyAssets() {
-        when(assetQueryService.findReady(anySet())).thenAnswer(invocation -> {
+        when(assetQueryService.findReady(anySet(), any(AssetView.class))).thenAnswer(invocation -> {
             Set<Long> ids = invocation.getArgument(0);
             return metadata.entrySet().stream()
                     .filter(entry -> ids.contains(entry.getKey()))
@@ -59,7 +59,7 @@ class DocumentExportServiceImplTest {
     @Test
     void textOnlyUsesTitleAndMarkdownWithoutOpeningAssets() throws Exception {
         String body = "# 正文\n\n普通文字和 [网页](https://example.test)";
-        var plan = exporter.prepare(document("数据结构与算法", body, List.of()), false);
+        var plan = exporter.prepare(document("数据结构与算法", body, List.of()), false, true);
         var output = new ByteArrayOutputStream();
         plan.writer().write(output);
         assertThat(plan.filename()).isEqualTo("数据结构与算法.md");
@@ -75,7 +75,7 @@ class DocumentExportServiceImplTest {
         var doc = document("数据结构与算法",
                 "![图](resource://image)\n[附件](resource://file)\n\n~~~md\n![示例](resource://image)\n~~~\n",
                 List.of(image, attachment));
-        var plan = exporter.prepare(doc, true);
+        var plan = exporter.prepare(doc, true, true);
         var entries = archive(plan);
         assertThat(plan.filename()).isEqualTo("数据结构与算法.zip");
         assertThat(plan.contentType()).isEqualTo("application/zip");
@@ -99,7 +99,7 @@ class DocumentExportServiceImplTest {
         var second = resource(22, "b", ResourceType.ATTACHMENT, "report.txt", "second");
         var third = resource(23, "c", ResourceType.ATTACHMENT, "REPORT.TXT", "third");
         var entries = archive(exporter.prepare(document("文章",
-                "[一](resource://a) [二](resource://b) [三](resource://c)", List.of(first, second, third)), true));
+                "[一](resource://a) [二](resource://b) [三](resource://c)", List.of(first, second, third)), true, true));
         assertThat(entries.keySet()).containsExactly("文章.md", "resources/report.txt",
                 "resources/report (2).txt", "resources/REPORT (3).TXT");
         assertThat(entries.keySet().stream().map(name -> name.toLowerCase(Locale.ROOT)).distinct().count())
@@ -113,7 +113,7 @@ class DocumentExportServiceImplTest {
     @Test
     void unsafeNamesCannotEscapeTheArchiveAndLiteralPercentIsEncoded() throws Exception {
         var attachment = resource(31, "file", ResourceType.ATTACHMENT, "..\\..\\a#%20?.txt", "safe");
-        var entries = archive(exporter.prepare(document("../CON", "[附件](resource://file)", List.of(attachment)), true));
+        var entries = archive(exporter.prepare(document("../CON", "[附件](resource://file)", List.of(attachment)), true, true));
         assertThat(entries.keySet()).containsExactly("file-CON.md", "resources/a#%20_.txt");
         assertThat(new String(entries.get("file-CON.md"), StandardCharsets.UTF_8))
                 .contains("resources/" + encode("a#%20_.txt"));
@@ -123,7 +123,7 @@ class DocumentExportServiceImplTest {
     void unavailableResourceFailsBeforeOpeningAnyAsset() {
         var missing = new DocumentResource("bad", ResourceType.ATTACHMENT, ResourceSource.LOCAL,
                 "missing.txt", null, ResourceStatus.INVALID, "未找到文件");
-        assertThatThrownBy(() -> exporter.prepare(document("文章", "[附件](resource://bad)", List.of(missing)), true))
+        assertThatThrownBy(() -> exporter.prepare(document("文章", "[附件](resource://bad)", List.of(missing)), true, true))
                 .isInstanceOf(ApiException.class).hasMessageContaining("未就绪");
         verifyNoInteractions(assetFileService);
     }
@@ -134,9 +134,9 @@ class DocumentExportServiceImplTest {
         metadata.put(id, new AssetResourceData(id, assetType,
                 type == ResourceType.IMAGE ? AssetUsage.IMAGE : AssetUsage.ATTACHMENT,
                 7L, filename, "application/octet-stream", bytes.length,
-                "https://oss.example/legacy.bin?Signature=test", Instant.now().plusSeconds(600)));
+                "/api/v1/media/private/" + id));
         when(assetFileService.openReady(id)).thenAnswer(invocation ->
-                new AssetFileContent(new ByteArrayInputStream(bytes), bytes.length, filename, "application/octet-stream"));
+                new AssetFileContent(new ByteArrayInputStream(bytes), bytes.length, filename, "application/octet-stream", assetType));
         return new DocumentResource(key, type, ResourceSource.LOCAL, filename, id, ResourceStatus.READY);
     }
 
@@ -161,25 +161,19 @@ class DocumentExportServiceImplTest {
     }
 
     @Test
-    void bodyOnlySelectionKeepsRemoteLinksAndTitleWithoutOpeningFiles() throws Exception {
+    void bodyOnlySelectionUsesTrustedOriginAndPrivatePathWithoutOpeningFiles() throws Exception {
         var attachment = resource(41, "file", ResourceType.ATTACHMENT, "附件.md", "attachment");
-        String signed = "https://oss.example/legacy.bin?response-content-disposition="
-                + "attachment%3B%20filename%3D%22name%25E9%25A1%25B9.md%22&Signature=test%2Bvalue%2F";
-        var original = metadata.get(41L);
-        metadata.put(41L, new AssetResourceData(
-                original.id(), original.type(), original.usage(), original.uploaderAccountId(),
-                original.originalFilename(), original.contentType(), original.byteSize(), signed, original.expiresAt()));
-        var plan = exporter.prepare(document("中文标题", "[附件](resource://file)", List.of(attachment)), false);
+        var plan = exporter.prepare(document("中文标题", "[附件](resource://file)", List.of(attachment)), false, true);
         var output = new ByteArrayOutputStream();
         plan.writer().write(output);
         assertThat(plan.filename()).isEqualTo("中文标题.md");
-        assertThat(output.toString(StandardCharsets.UTF_8)).isEqualTo("[附件](" + signed + ")");
+        assertThat(output.toString(StandardCharsets.UTF_8)).isEqualTo("[附件](https://example.test/api/v1/media/private/41)");
         verifyNoInteractions(assetFileService);
     }
 
     @Test
     void selectedResourcesWithoutAnyResourcesStillExportMarkdown() {
-        assertThat(exporter.prepare(document("纯正文", "body", List.of()), true).filename())
+        assertThat(exporter.prepare(document("纯正文", "body", List.of()), true, true).filename())
                 .isEqualTo("纯正文.md");
     }
 }

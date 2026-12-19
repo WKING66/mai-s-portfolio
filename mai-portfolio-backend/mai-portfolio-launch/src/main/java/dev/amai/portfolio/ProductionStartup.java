@@ -47,6 +47,11 @@ final class ProductionStartup {
         validateUrl(environment, "portfolio.media.oss.endpoint", true);
         validateUrl(environment, "site-guide.ai-base-url", false);
         validateAllowedOrigins(environment);
+        // 导出链接必须使用可信 HTTPS 源；开发用的公开密钥不能用于生产路径校验。
+        validateOrigin(required(environment, "portfolio.site-origin"), "portfolio.site-origin");
+        if ("0".repeat(64).equals(required(environment, "portfolio.media.path-secret"))) {
+            throw invalid("portfolio.media.path-secret");
+        }
         if (required(environment, "site-guide.ai-server-token").length() < 32) {
             throw invalid("site-guide.ai-server-token");
         }
@@ -134,10 +139,14 @@ final class ProductionStartup {
     private static void validateAllowedOrigins(Environment environment) {
         // Origin 只表示 HTTPS 的协议、主机与可选端口，路径或尾斜杠会使精确来源匹配失效。
         for (String entry : required(environment, ALLOWED_ORIGINS).split(",", -1)) {
-            URI origin = parseUri(entry.strip(), ALLOWED_ORIGINS);
-            if (!isNetworkUri(origin, true) || !origin.getRawPath().isEmpty() || !hasOriginPort(origin)) {
-                throw invalid(ALLOWED_ORIGINS);
-            }
+            validateOrigin(entry.strip(), ALLOWED_ORIGINS);
+        }
+    }
+
+    private static void validateOrigin(String value, String key) {
+        URI origin = parseUri(value, key);
+        if (!isNetworkUri(origin, true) || !origin.getRawPath().isEmpty() || !hasOriginPort(origin)) {
+            throw invalid(key);
         }
     }
 

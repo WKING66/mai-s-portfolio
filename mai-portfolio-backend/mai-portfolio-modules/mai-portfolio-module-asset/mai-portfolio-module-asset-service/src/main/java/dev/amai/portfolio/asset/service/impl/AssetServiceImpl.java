@@ -1,5 +1,7 @@
 package dev.amai.portfolio.asset.service.impl;
 
+import dev.amai.portfolio.asset.api.AssetView;
+import dev.amai.portfolio.asset.api.AssetMetadataData;
 import dev.amai.portfolio.asset.api.AssetFileService;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetResourceData;
@@ -35,7 +37,7 @@ public class AssetServiceImpl implements AssetService {
     }
 
     @Override
-    public AssetVo resource(Long assetId) {
+    public AssetMetadataData requireReadable(Long assetId) {
         // 1. 直接从共享上下文取当前账号，不接受客户端指定上传者。
         var account = AccountContext.currentAccount();
         long accountId = account.id();
@@ -52,9 +54,15 @@ public class AssetServiceImpl implements AssetService {
                 && !account.roles().contains(AuthConstants.OWNER_ROLE)) {
             throw new ApiException(ApiErrorCode.FORBIDDEN, "无权访问他人上传的资产");
         }
+        return metadata;
+    }
+
+    @Override
+    public AssetVo resource(Long assetId) {
+        var metadata = requireReadable(assetId);
         var resource =
                 assetQueryService
-                        .findReady(assetId, metadata.type())
+                        .findReady(assetId, metadata.type(), AssetView.PRIVATE)
                         .orElseThrow(
                                 () ->
                                         new ApiException(
@@ -71,13 +79,13 @@ public class AssetServiceImpl implements AssetService {
             throw invalid(AssetMessageConstants.UPLOAD_INVALID);
         }
         byte[] bytes = readUpload(file, usage);
-        // 3. 复用文件校验与唯一上传生命周期；成功后查询 READY 元数据及签名地址。
+        // 3. 复用文件校验与唯一上传生命周期；成功后查询 READY 元数据及私有媒体路径。
         long id =
                 assetFileService.upload(
                         usage, accountId, file.getOriginalFilename(), file.getContentType(), bytes);
         AssetResourceData resource =
                 assetQueryService
-                        .findReady(id, usage.assetType())
+                        .findReady(id, usage.assetType(), AssetView.PRIVATE)
                         .orElseThrow(
                                 () ->
                                         new ApiException(
