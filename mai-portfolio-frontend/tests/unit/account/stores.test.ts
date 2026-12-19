@@ -56,13 +56,13 @@ describe('Pinia account and content snapshots', () => {
     useManagementStore(first).acceptProject(project)
     expect(useAccountStore(second).session.loggedIn).toBe(false)
     expect(useManagementStore(second).projects).toEqual({})
-    usePortfolioStore(first).projects.test = {
+    usePortfolioStore(first).profile = {
       code: 'OK',
       message: '',
-      data: { view: 'PUBLIC', page: 1, size: 4, total: 0, items: [] },
+      data: null,
       details: [],
     }
-    expect(usePortfolioStore(second).projects).toEqual({})
+    expect(usePortfolioStore(second).profile).toBeNull()
   })
   it('reuses technical tags and deduplicates concurrent reads', async () => {
     const store = useManagementStore()
