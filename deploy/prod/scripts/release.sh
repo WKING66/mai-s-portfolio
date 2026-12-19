@@ -87,7 +87,7 @@ until [[ $(gateway_status /) == 503 ]] && gateway_health_is 503 '{"status":"unav
 done
 compose stop -t 45 spring ai web
 check_writers_stopped
-pair=$(backup_pair)
+pair=$(backup_pair) || die "Stopped-writer backup failed. No migrations were attempted."
 printf 'backup=%s\n' "${pair##*/}" >> state/pending
 printf '[prod] Complete stopped-writer backup %s\n' "$pair"
 build_images

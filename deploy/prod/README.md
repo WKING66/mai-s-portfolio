@@ -45,7 +45,7 @@
 2. 更新 `.env` 的 `RELEASE`，执行 `bash scripts/release.sh --dry-run` 检查配置、证书、密钥、Compose 插值及资产摘要。正式调用 `bash scripts/release.sh` 时，脚本额外检查运行中的应用使用的目标库、回环认证、扩展、Redis 和宿主 Nginx。首次发版前准备模型路由、知识库的有效向量空间和公开来源，以满足切流探针。
 3. 正式发布撤回 `live`，在 HTTPS 确认进入维护，停止三个应用并确认两库无客户端连接。维护期间停止所有人工和外部写方。对两库生成同一停写窗口的归档与校验和，随候选和旧版本记到 `state/pending`。随后逐个组装镜像、运行 Alembic，由 Spring 启动运行 Flyway。三端内网 readiness、有效模型路由、向量空间及内部请求拒绝路径通过后，按媒体模式设置旁路，原子发布 `live`。负向探针与公共 200 检查是切流条件。
 4. 故障时保持维护并保留 `state/pending`。从 `state/pending` 查失败候选对应的旧 SHA 和停写配对。成功切流后的回滚参考 `state/rollback` 中的版本和配对。先判断迁移与旧候选的兼容性。兼容时切回旧 SHA，走下次正式发版流程。已有数据将回退到配对归档时刻时，明确批准该次数据恢复并先额外备份当前状态。维护者须确认两个库使用同一配对，任何一库恢复失败都保持维护，排除原因后从同一归档重新恢复两库。只在确认兼容或恢复完毕时归档 `state/pending`，再以旧 SHA 重跑完整验活。
-5. 每日 `bash scripts/backup.sh`。两份在线快照各自一致，发版前停写备份用于跨库回滚。将完整配对和独立备份的 Fernet 密钥传到受限异机位置。低峰执行 `bash scripts/restore-verify.sh <pair-目录名>`，校验库名和文件摘要，以宿主 PG16 二进制在受限临时目录启动仅 Unix socket 的演练实例并回放两份归档，退出后销毁实例。恢复演练不会验证独立应用身份或密钥解密，须在隔离应用环境补验。
+5. 每日 `bash scripts/backup.sh`。两份在线快照各自一致，发版前停写备份用于跨库回滚。只在双库导出、摘要校验和原子发布均成功后更新每日成功标记或继续发版。将完整配对和独立备份的 Fernet 密钥传到受限异机位置。低峰执行 `bash scripts/restore-verify.sh <pair-目录名>`，校验库名和文件摘要，以宿主 PG16 二进制在受限临时目录启动仅 Unix socket 的演练实例并回放两份归档，退出后销毁实例。恢复演练不会验证独立应用身份或密钥解密，须在隔离应用环境补验。
 6. 每日 `bash scripts/retention.sh`，可先加 `--dry-run`。保留最新七对、上次切流对应的回滚配对、活动镜像和上次切流镜像，待恢复时保留全部。需离线保留较早候选资产时另行归档。
 
 ### 人工恢复双库
@@ -79,12 +79,14 @@ done
 
 为 `/healthz` 设置 HTTPS GET 拨测，以 200 和 `{"status":"ok"}` 为成功条件。维护、站点 readiness 失败与探测限流返回 503 和 `{"status":"unavailable"}`。另监控首页、公开资料 API、证书剩余 14 天以及实际 SSE 首帧与连续帧。网关访问日志位于 `/var/log/nginx/mai-portfolio.access.log`，只记录规范化路径、响应元数据和缓存状态。
 
-将企业微信 Webhook 地址写到权限 0600 的 `state/wecom-url`。运行 `bash scripts/host-health-alert.sh --dry-run` 查看固定指标名，随后做一次受控故障验证送达。巡检覆盖宿主中间件 systemd 单元、磁盘/inode、容器 OOM/重启、三端 readiness 与每日备份超时。示例 cron 路径按实际部署位置替换。
+将企业微信 Webhook 地址写到权限 0600 的 `state/wecom-url`。运行 `bash scripts/host-health-alert.sh --dry-run` 查看固定指标名，随后做一次受控故障验证送达。巡检覆盖宿主中间件 systemd 单元、磁盘/inode、容器 OOM/重启、三端 readiness 与每日备份超时。以下为 root 的 crontab，路径按实际部署位置替换。`PATH` 包含 `/usr/sbin`，备份可通过 `runuser` 使用 PostgreSQL 本地 peer 认证。
 
 ```cron
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 */5 * * * * cd /srv/mai-portfolio/deploy/prod && /bin/bash scripts/host-health-alert.sh
 15 3 * * * cd /srv/mai-portfolio/deploy/prod && /bin/bash scripts/backup.sh
 35 4 * * * cd /srv/mai-portfolio/deploy/prod && /bin/bash scripts/retention.sh
 ```
 
 本地网关回归需 Nginx 和 OpenSSL。运行 `python3 -m unittest discover -s deploy/prod/scripts -v`，可用 `NGINX_BIN` 指定可执行程序路径。
+在 Linux 上从仓库根目录运行 `bash deploy/prod/scripts/test_backup_failures.sh`，通过命令替身对备份和发版入口注入归档、校验及发布故障。
