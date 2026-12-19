@@ -8,7 +8,7 @@ import {
 } from '../../../app/utils/account/snapshot'
 
 const owner = { loggedIn: true, username: 'owner', roles: ['OWNER'], csrfToken: 'test-csrf' }
-const profile = { username: 'owner', nickname: '昵称', avatarUrl: null, avatarExpiresAt: null }
+const profile = { username: 'owner', nickname: '昵称', avatarUrl: '/api/v1/media/private/19' }
 function storage() {
   const values = new Map<string, string>()
   return {
@@ -64,16 +64,22 @@ describe('persistent account display snapshot', () => {
     expect(readAccountSnapshot(disk)?.session.loggedIn).toBe(false)
     expect(readAccountSnapshot(disk)?.profile).toBeNull()
   })
-  it('drops an expired avatar but retains the session instead of refetching both', () => {
+  it('drops a legacy external avatar but retains the session for profile reload', () => {
     const disk = storage(),
       store = useAccountStore()
     store.setSession(owner)
     store.profile = {
       ...profile,
       avatarUrl: 'https://oss.test/avatar',
-      avatarExpiresAt: '2000-01-01T00:00:00Z',
     }
-    persistAccountSnapshot(disk, store.$state)
+    disk.setItem(
+      ACCOUNT_SNAPSHOT_KEY,
+      JSON.stringify({
+        version: 1,
+        session: owner,
+        profile: { ...store.profile, avatarExpiresAt: '2000-01-01T00:00:00Z' },
+      }),
+    )
     expect(readAccountSnapshot(disk)).toEqual({ session: owner, profile: null })
   })
   it.each(['{invalid', '{"version":2}', '{"version":1,"session":{"loggedIn":true}}'])(

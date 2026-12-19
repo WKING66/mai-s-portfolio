@@ -1,5 +1,4 @@
 import { computed, reactive, ref } from 'vue'
-import { useAssetUrlRefresh } from './useAssetUrlRefresh'
 import { useAssetApi } from '../api/assets'
 import {
   useProjectApi,
@@ -17,7 +16,6 @@ export function useProjectEditor(projectId?: number) {
   const assetApi = useAssetApi()
   const feedback = useFeedback()
   const coverPreview = ref<string | null>(null)
-  const coverExpiresAt = ref<string | null>(null)
   const savedProjectId = ref(projectId ?? null)
   const projectForm = reactive<ProjectInput>({
     slug: '',
@@ -64,7 +62,6 @@ export function useProjectEditor(projectId?: number) {
     // 2. 同步版本、发布和封面状态，再记录用于未保存判断的完整表单快照。
     projectStatus.value = project.status
     coverPreview.value = project.cover?.url ?? null
-    coverExpiresAt.value = project.cover?.expiresAt ?? null
     wasPreviouslyPublished.value = project.publishedAt !== null
     savedFormSnapshot.value = JSON.stringify(projectForm)
   }
@@ -221,7 +218,6 @@ export function useProjectEditor(projectId?: number) {
       const uploadedCover = await assetApi.upload(file, 'IMAGE')
       projectForm.coverMediaId = uploadedCover.id
       coverPreview.value = uploadedCover.resourceUrl
-      coverExpiresAt.value = uploadedCover.expiresAt
       feedback.success(PROJECT_MESSAGES.coverUploaded)
     } catch (error) {
       // 上传失败保留之前的封面和其他未保存输入，不伪装为成功、不清空整个表单。
@@ -237,29 +233,7 @@ export function useProjectEditor(projectId?: number) {
     }
     projectForm.coverMediaId = null
     coverPreview.value = null
-    coverExpiresAt.value = null
   }
-
-  useAssetUrlRefresh(
-    () => ({ expiresAt: coverExpiresAt.value }),
-    async () => {
-      // 刷新签名期间用户可能换封面；只回填仍引用同一资源的表单。
-      const id = projectForm.coverMediaId
-      if (!id) {
-        return
-      }
-      try {
-        const resource = await assetApi.resource(id)
-        if (projectForm.coverMediaId === id) {
-          coverPreview.value = resource.resourceUrl
-          coverExpiresAt.value = resource.expiresAt
-        }
-      } catch (error) {
-        feedback.error(error, PROJECT_MESSAGES.coverFailed)
-        throw error
-      }
-    },
-  )
 
   return {
     form: projectForm,

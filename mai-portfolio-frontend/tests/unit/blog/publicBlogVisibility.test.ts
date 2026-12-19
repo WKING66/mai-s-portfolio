@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('#app', () => ({
   useFetch: mocks.useFetch,
+  createError: (options: { statusCode: number }) => Object.assign(new Error(), options),
   clearNuxtData: mocks.clearNuxtData,
   useNuxtApp: () => ({
     runWithContext: (fn: () => unknown) => fn(),
@@ -60,54 +61,67 @@ beforeEach(() => {
 })
 
 describe('公开博客文章缓存与下架复核', () => {
-  it('首次 SSR 水合复用有效 payload，签名资源过期时不复用', () => {
+  it('rejects a draft projection before Nuxt can serialize the response', () => {
+    usePublicBlogArticle('withdrawn-article')
+    const transform = mocks.useFetch.mock.calls[0]![1].transform
+    const published = sampleBlogResponse()
+    expect(transform(published)).toEqual(published)
+    expect(() =>
+      transform({ ...published, data: { ...published.data, stage: 'DRAFT' } }),
+    ).toThrow(expect.objectContaining({ statusCode: 404 }))
+  })
+
+  it('首次 SSR 水合复用携带稳定媒体地址的公开 payload', () => {
     const slug = 'withdrawn-article'
     const cacheKey = publicBlogCacheKey(slug)
-    const freshPayload = sampleBlogResponse()
-    expect(
-      getPublicBlogCachedData(cacheKey, {
-        isHydrating: true,
-        payload: { data: { [cacheKey]: freshPayload } },
-        static: { data: {} },
-      }),
-    ).toEqual(freshPayload)
-
-    const expiredPayload = sampleBlogResponse([
+    const freshPayload = sampleBlogResponse([
       {
         key: 'img-1',
         type: 'IMAGE',
         status: 'READY',
         assetId: 9,
-        resourceUrl: 'https://oss.test/expired',
-        expiresAt: '2020-01-01T00:00:00Z',
+        resourceUrl: '/api/v1/media/public/9/' + 'a'.repeat(32),
         originalUri: null,
       },
     ])
     expect(
       getPublicBlogCachedData(cacheKey, {
         isHydrating: true,
-        payload: { data: { [cacheKey]: expiredPayload } },
-        static: { data: {} },
+        payload: { data: { [cacheKey]: freshPayload } },
       }),
-    ).toBeUndefined()
+    ).toEqual(freshPayload)
   })
 
   it('读文章回首页后文章下架，再点击历史来源链接时跳过旧缓存并按 404/403 报错', async () => {
     const slug = ref('withdrawn-article')
     const cacheKey = publicBlogCacheKey(slug.value)
-    // 无签名资源的文章曾被缓存于 Nuxt payload 中（旧逻辑会恒通过 assetUrlsFresh 检查）。
     const stalePayload = sampleBlogResponse([])
     const payloadStore: Record<string, unknown> = { [cacheKey]: stalePayload }
 
     mocks.useFetch.mockImplementation((urlFactory: () => string, options) => {
       const resolvedKey = options.key()
-      const cached = options.getCachedData(resolvedKey, {
-        isHydrating: false,
-        payload: { data: payloadStore },
-        static: { data: {} },
-      })
+      const cached = options.getCachedData(
+        resolvedKey,
+        {
+          isHydrating: false,
+          payload: { data: payloadStore },
+        },
+        { cause: 'initial' },
+      )
       // 客户端再次进入文章页时不得命中旧缓存，必须发请求向公开接口确认可见性。
       expect(cached).toBeUndefined()
+      expect(
+        options.getCachedData(
+          resolvedKey,
+          {
+            isHydrating: true,
+            payload: { data: payloadStore },
+          },
+          { cause: 'refresh:manual' },
+        ),
+      ).toBeUndefined()
+      expect(options.credentials).toBe('omit')
+      expect(options.cache).toBe('no-store')
       expect(urlFactory()).toBe('/api/v1/blogs/by-slug/withdrawn-article')
       return Promise.resolve({
         data: ref(undefined),

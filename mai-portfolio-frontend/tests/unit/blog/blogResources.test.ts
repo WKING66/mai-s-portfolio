@@ -6,12 +6,11 @@ const resource: DocumentResource = {
   type: 'IMAGE',
   status: 'READY',
   assetId: 7,
-  resourceUrl: 'https://oss.example/a?Signature=test%2Bvalue',
-  expiresAt: null,
+  resourceUrl: '/api/v1/media/private/7',
   originalUri: null,
 }
 describe('blog resource display projection', () => {
-  it('accepts only safe Web addresses and preserves signed values', () => {
+  it('accepts only safe Web addresses and preserves encoded external URLs', () => {
     for (const url of [
       'javascript:alert(1)',
       'java%73cript:alert(1)',
@@ -24,6 +23,8 @@ describe('blog resource display projection', () => {
       expect(safeBlogUrl(url)).toBeUndefined()
     }
     expect(safeBlogUrl(resource.resourceUrl, true)).toBe(resource.resourceUrl)
+    const externalUrl = 'https://example.com/a?value=test%2Bvalue'
+    expect(safeBlogUrl(externalUrl, true)).toBe(externalUrl)
     expect(safeBlogUrl('/images/example.svg', true)).toBe('/images/example.svg')
     expect(safeBlogUrl('mailto:a@example.com')).toBe('mailto:a@example.com')
     expect(safeBlogUrl('mailto:a@example.com', true)).toBeUndefined()
@@ -49,7 +50,7 @@ describe('blog resource display projection', () => {
   })
   it('updated URL projections change display without modifying Markdown references', () => {
     const source = '![a](resource://image)\n\n`asset://7`'
-    const updated = { ...resource, resourceUrl: 'https://oss.example/new' }
+    const updated = { ...resource, resourceUrl: '/api/v1/media/public/7/' + 'a'.repeat(32) }
     expect(resolveBlogResource('resource://image', [updated], true)).toBe(updated.resourceUrl)
     expect(source).toBe('![a](resource://image)\n\n`asset://7`')
   })

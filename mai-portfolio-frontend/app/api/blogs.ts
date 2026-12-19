@@ -1,12 +1,11 @@
-import { useFetch, useNuxtApp } from '#app'
+import { createError, useFetch, useNuxtApp } from '#app'
 import { toValue, type MaybeRefOrGetter } from 'vue'
 import { useAuthState } from '../composables/useAuthState'
-import { ApiRequestError, LONG_API_TIMEOUT_MS, requestApi } from './request'
+import { ApiRequestError, LONG_API_TIMEOUT_MS, publicFetchTimeoutMs, requestApi } from './request'
 import type { ApiResponse } from './types'
 import { AUTH_ACCESS } from '../constants/auth'
 import type { KnowledgeVisibilityCode } from './knowledgeAdmin'
 import { invalidateBlogPublicCache } from '../utils/blog/publicCache'
-import { assetUrlsFresh } from '../utils/assets/urls'
 import {
   BLOG_DOWNLOAD_URL_RELEASE_DELAY_MS,
   BLOG_PAGE_SIZE,
@@ -36,7 +35,6 @@ function publicArticlePath(slug: string): string {
 export interface PublicBlogCacheContext {
   isHydrating?: boolean
   payload: { data: Record<string, unknown> }
-  static: { data: Record<string, unknown> }
 }
 
 /** 公开文章详情的 Nuxt 缓存键。 */
@@ -45,38 +43,39 @@ export function publicBlogCacheKey(slug: string): string {
 }
 
 /**
- * 仅在首次 SSR 水合且签名资源仍有效时复用公开文章缓存；
+ * 仅在首次 SSR 水合时复用已校验的公开文章；
  * 客户端再次导航进入文章页时返回 undefined，强制向公开接口复核文章可见性，
  * 避免已下架或撤回的历史来源继续展示旧正文。
  */
 export function getPublicBlogCachedData(
   cacheKey: string,
   nuxtApp: PublicBlogCacheContext,
-  now?: number,
 ): ApiResponse<Blog> | undefined {
   if (!nuxtApp.isHydrating) {
     return undefined
   }
-  const cachedBlogResponse = (nuxtApp.payload.data[cacheKey] ?? nuxtApp.static.data[cacheKey]) as
-    ApiResponse<Blog> | undefined
-  return cachedBlogResponse && assetUrlsFresh(cachedBlogResponse, now)
-    ? cachedBlogResponse
-    : undefined
+  return nuxtApp.payload.data[cacheKey] as ApiResponse<Blog> | undefined
 }
 
 /** 公开文章详情返回 404/403 时生成对应的致命路由错误配置。 */
-export function toPublicBlogVisibilityError(
-  error: { statusCode?: number } | null | undefined,
-): {
+export function toPublicBlogVisibilityError(error: { statusCode?: number } | null | undefined): {
   statusCode: (typeof BLOG_HTTP_STATUS)[keyof typeof BLOG_HTTP_STATUS]
   statusMessage: string
   fatal: true
 } | null {
   if (error?.statusCode === BLOG_HTTP_STATUS.NOT_FOUND) {
-    return { statusCode: BLOG_HTTP_STATUS.NOT_FOUND, statusMessage: '文章不存在或未公开', fatal: true }
+    return {
+      statusCode: BLOG_HTTP_STATUS.NOT_FOUND,
+      statusMessage: '文章不存在或未公开',
+      fatal: true,
+    }
   }
   if (error?.statusCode === BLOG_HTTP_STATUS.FORBIDDEN) {
-    return { statusCode: BLOG_HTTP_STATUS.FORBIDDEN, statusMessage: '你没有访问此文章的权限', fatal: true }
+    return {
+      statusCode: BLOG_HTTP_STATUS.FORBIDDEN,
+      statusMessage: '你没有访问此文章的权限',
+      fatal: true,
+    }
   }
   return null
 }
@@ -86,13 +85,24 @@ export function toPublicBlogVisibilityError(
  * 保留首次 SSR 水合的数据复用；客户端再次访问时向公开接口重新校验可见性。
  */
 export function usePublicBlogArticle(articleSlug: MaybeRefOrGetter<string>) {
-  return useFetch<ApiResponse<Blog>>(
-    () => publicArticlePath(toValue(articleSlug)),
-    {
-      key: () => publicBlogCacheKey(toValue(articleSlug)),
-      getCachedData: (cacheKey, nuxtApp) => getPublicBlogCachedData(cacheKey, nuxtApp),
+  return useFetch<ApiResponse<Blog>>(() => publicArticlePath(toValue(articleSlug)), {
+    key: () => publicBlogCacheKey(toValue(articleSlug)),
+    transform(response) {
+      // 草稿或缺失正文在进入 SSR payload 前失败，避免错误投影落入公开渲染或缓存。
+      if (response.data?.status !== 'PUBLISHED' || response.data.stage !== 'PUBLISHED') {
+        throw createError({ statusCode: BLOG_HTTP_STATUS.NOT_FOUND })
+      }
+      return response
     },
-  )
+    getCachedData: (cacheKey, nuxtApp, { cause }) =>
+      cause === 'initial' ? getPublicBlogCachedData(cacheKey, nuxtApp) : undefined,
+    // 每次客户端进入都向公开端点复核；绕开浏览器 HTTP 缓存并限制 SSR 等待。
+    $fetch: globalThis.$fetch,
+    credentials: 'omit',
+    cache: 'no-store',
+    timeout: publicFetchTimeoutMs(),
+    retry: 0,
+  })
 }
 
 export async function reportBlogView(slug: string): Promise<number | null> {
@@ -103,14 +113,13 @@ export async function reportBlogView(slug: string): Promise<number | null> {
   )
   return response.data
 }
-/** 资源引用的展示投影；resourceUrl/expiresAt 可刷新，key/assetId 才是稳定身份。 */
+/** resourceUrl 是同源访问入口，正文引用使用 key/assetId。 */
 export interface DocumentResource {
   key: string
   type: 'IMAGE' | 'ATTACHMENT'
   status: 'READY' | 'INVALID' | 'FETCH_FAILED'
   assetId: number | null
   resourceUrl: string | null
-  expiresAt: string | null
   originalUri: string | null
   /** 管理端资源诊断；历史记录可能为空，公开投影不返回原因。 */
   errorMessage?: string | null

@@ -31,7 +31,6 @@ const profile = {
   username: 'visitor',
   nickname: '测试昵称',
   avatarUrl: null,
-  avatarExpiresAt: null,
 }
 
 describe('personal account API', () => {
