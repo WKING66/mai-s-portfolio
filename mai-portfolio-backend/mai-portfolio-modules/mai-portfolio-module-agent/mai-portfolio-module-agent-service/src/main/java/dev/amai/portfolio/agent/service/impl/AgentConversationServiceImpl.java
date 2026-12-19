@@ -3,7 +3,7 @@ package dev.amai.portfolio.agent.service.impl;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.ACCEPTANCE_WINDOW_SECONDS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.BUSY_RETRY_AFTER_SECONDS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.CONVERSATION_PAGE_SIZE;
-import static dev.amai.portfolio.agent.constant.AgentConversationConstants.CONVERSATION_TURN_LIMIT;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.CONVERSATION_TURN_PAGE_SIZE;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT_DELTA;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT_PROGRESS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT_SNAPSHOT;
@@ -186,23 +186,39 @@ public class AgentConversationServiceImpl implements AgentConversationService {
      *
      * @param id 会话编号
      * @param owner 当前会话所有者
-     * @return 会话信息与最近轮次，未知编号与他人会话统一返回不存在
+     * @param before 更早一页的排他游标，空值表示从最新轮次起读
+     * @return 会话信息及当页轮次，未知编号与他人会话统一返回不存在
      */
-    public ConversationDetails details(Long id, String owner) {
+    public ConversationDetails details(Long id, String owner, Long before) {
         // 1. 先校验会话归属。
         AgentConversation conversation = agentConversationMapper.findOwned(id, owner);
         if (conversation == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "会话或执行不存在。");
         }
-        // 2. 按问答顺序返回已落库内容。历史来源保留发送时的结果。
-        List<AgentTurn> recentTurns = agentTurnMapper.turns(id, CONVERSATION_TURN_LIMIT);
-        List<TurnView> turns = recentTurns.reversed().stream()
-                .map(turn -> new TurnView(turn.getRequestId(), executionIdText(turn), turn.getQuestion(),
-                        turn.getAnswer(), turn.getSources(), turn.getStatus().getApiValue(), turn.getErrorMes(),
-                        turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus(),
-                        turn.getResponseKind(), turn.getErrorCode()))
+        // 2. 多读一轮判断是否还有更早页面；先截断再反转，正文仍按会话顺序展示。
+        List<AgentTurn> recentTurns = agentTurnMapper.turns(id, before, CONVERSATION_TURN_PAGE_SIZE + 1);
+        boolean hasOlder = recentTurns.size() > CONVERSATION_TURN_PAGE_SIZE;
+        List<AgentTurn> page = hasOlder ? recentTurns.subList(0, CONVERSATION_TURN_PAGE_SIZE) : recentTurns;
+        List<TurnView> turns = page.reversed().stream()
+                .map(AgentConversationServiceImpl::turnView)
                 .toList();
-        return new ConversationDetails(id.toString(), conversation.getTitle(), conversation.getCreatedAt(), turns);
+        String olderCursor = hasOlder ? page.getLast().getId().toString() : null;
+        return new ConversationDetails(id.toString(), conversation.getTitle(), conversation.getCreatedAt(), turns,
+                olderCursor);
+    }
+
+    /** 按请求号读取已落库轮次，供收到收据后断流的客户端查证，独立于最近页的位置。 */
+    @Override
+    public TurnView readTurn(Long conversationId, String owner, String requestId) {
+        requireFound(agentConversationMapper.findOwned(conversationId, owner));
+        return turnView(requireFound(agentTurnMapper.byRequestId(conversationId, requestId)));
+    }
+
+    private static TurnView turnView(AgentTurn turn) {
+        return new TurnView(turn.getRequestId(), executionIdText(turn), turn.getQuestion(),
+                turn.getAnswer(), turn.getSources(), turn.getStatus().getApiValue(), turn.getErrorMes(),
+                turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus(),
+                turn.getResponseKind(), turn.getErrorCode());
     }
 
     /** 清空当前所有者的会话内容，保留会话及已计轮次。 */
@@ -220,7 +236,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 title = "新会话 " + DEFAULT_TITLE_TIME.format(conversation.getCreatedAt());
                 agentConversationMapper.resetTitle(id, title);
             }
-            return new ConversationDetails(id.toString(), title, conversation.getCreatedAt(), List.of());
+            return new ConversationDetails(id.toString(), title, conversation.getCreatedAt(), List.of(), null);
         });
     }
 

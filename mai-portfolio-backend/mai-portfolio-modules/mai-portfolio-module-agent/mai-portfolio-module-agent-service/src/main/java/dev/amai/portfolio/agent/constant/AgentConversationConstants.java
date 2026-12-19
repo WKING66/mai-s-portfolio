@@ -5,7 +5,7 @@ public final class AgentConversationConstants {
     public static final String IDENTIFIER_PATTERN =
             "(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
     public static final int CONVERSATION_PAGE_SIZE = 20;
-    public static final int CONVERSATION_TURN_LIMIT = 100;
+    public static final int CONVERSATION_TURN_PAGE_SIZE = 10;
     public static final int HISTORY_TURN_LIMIT = 3;
     public static final int HISTORY_ASSISTANT_LENGTH_LIMIT = 900;
     public static final String HISTORY_INTERRUPTED_EMPTY = "（访客已主动中止本轮回答，未生成正文。）";

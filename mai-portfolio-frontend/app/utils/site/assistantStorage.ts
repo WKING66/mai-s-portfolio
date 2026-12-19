@@ -1,5 +1,26 @@
-/** 浏览器只保留匿名会话编号，正式问答由服务端恢复。 */
+/** 浏览器保留匿名编号与待确认认领身份，正式问答从服务端读取。 */
 export const ANONYMOUS_CONVERSATION_KEY = 'portfolio-agent:visitor'
+const ANONYMOUS_CLAIM_KEY = 'portfolio-agent:visitor-claim-account'
+
+export function restoreAnonymousClaimAccount(): string | undefined {
+  try {
+    return localStorage.getItem(ANONYMOUS_CLAIM_KEY) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function rememberAnonymousClaimAccount(account?: string) {
+  try {
+    if (account) {
+      localStorage.setItem(ANONYMOUS_CLAIM_KEY, account)
+    } else {
+      localStorage.removeItem(ANONYMOUS_CLAIM_KEY)
+    }
+  } catch {
+    // 当前应用仍在内存中保留认领身份，直到服务器确认结果。
+  }
+}
 
 export function restoreAnonymousConversation(storage?: Storage): string | undefined {
   try {

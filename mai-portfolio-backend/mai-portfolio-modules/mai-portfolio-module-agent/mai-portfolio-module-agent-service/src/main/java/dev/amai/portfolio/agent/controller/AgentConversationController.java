@@ -117,12 +117,13 @@ public class AgentConversationController {
     }
 
     @Operation(summary = "读取会话详情与历史轮次",
-            description = "校验会话归属后返回标题、创建时间及最近最多 100 条未删除轮次（按时间正序）；编号无效或无权访问返回 404。")
+            description = "归属校验后返回最近 10 轮，传入 before 游标读取更早的 10 轮，直到读完已保留且未删除的轮次。编号无效或无权访问返回 404。")
     @GetMapping("/conversations/{id}")
     @AnonymousConversation
     public R<AgentConversationService.ConversationDetails> details(
-            @PathVariable String id, HttpServletRequest request) {
-        return R.success(agentConversationService.details(positiveId(id), agentConversationOwnerResolver.resolve(request, null).key()));
+            @PathVariable String id, @RequestParam(required = false) String before, HttpServletRequest request) {
+        return R.success(agentConversationService.details(positiveId(id),
+                agentConversationOwnerResolver.resolve(request, null).key(), before == null ? null : positiveId(before)));
     }
 
     @Operation(summary = "清空会话聊天内容",
@@ -151,6 +152,18 @@ public class AgentConversationController {
         // 专用线程可用后才开始受理。拒绝时响应尚未开流，可返回原业务状态码。
         return output -> streams.runSubmission(() -> stream(output, response, true, requestStart,
                 () -> agentConversationService.submit(conversationId, owner.key(), owner.anonymous(), input)));
+    }
+
+    @Operation(summary = "按请求号查询已保存轮次",
+            description = "用于断流后查证原请求，按会话归属及逻辑删除状态过滤；无权访问或不存在返回 404。")
+    @GetMapping("/conversations/{id}/turns/{requestId}")
+    @AnonymousConversation
+    public R<AgentConversationService.TurnView> readTurn(
+            @PathVariable String id, @PathVariable @Pattern(regexp = IDENTIFIER_PATTERN) String requestId,
+            HttpServletRequest request) {
+        AgentConversationOwnerResolver.Owner owner = agentConversationOwnerResolver.resolve(request, null);
+        return R.success(agentConversationService.readTurn(
+                positiveId(id), owner.key(), requestId.toLowerCase(Locale.ROOT)));
     }
 
     @Operation(summary = "按请求号取消本会话轮次",

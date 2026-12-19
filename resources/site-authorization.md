@@ -52,6 +52,7 @@ flowchart TD
 | 匿名可直接访问 | `GET /api/agent/v1/status` | 返回网站 AI 功能开关 |
 | 匿名或已登录 | `POST /api/agent/v1/conversations` | 匿名首次创建会话，随后复用同一访客会话 |
 | 匿名或已登录 | `GET /api/agent/v1/conversations/{id}`、`POST /api/agent/v1/conversations/{id}/turns` | 会话归属。发送要求开启 AI，匿名来源每分钟最多 12 次 |
+| 匿名或已登录 | `GET /api/agent/v1/conversations/{id}/turns/{requestId}` | 会话归属，且轮次仍属于该会话并未被清空 |
 | 匿名或已登录 | `GET /api/agent/v1/executions/{id}`、`GET /api/agent/v1/executions/{id}/events`、`POST /api/agent/v1/executions/{id}/stop` | 执行归属 |
 | 登录 | `DELETE /api/v1/auth/session`、`GET/PUT /api/v1/account/profile`、`PUT /api/v1/account/avatar`、`PUT /api/v1/account/password` | 管理自己的账号和会话 |
 | 登录 | `GET /api/agent/v1/conversations`、`POST /api/agent/v1/conversations/import` | 列出账号历史或导入本地问答 |
