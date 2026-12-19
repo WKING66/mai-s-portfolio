@@ -6,7 +6,7 @@
 
 ## 首次安装与现有主机接入
 
-在维护窗口前准备 Docker Engine、Compose 2.30 以上、PostgreSQL 客户端、jq、curl、util-linux 和 Nginx。先建立 `portfolio_test` 与 `mai_portfolio_ai_test`，分别分配应用数据库账号。向 AI 库安装 pgvector，并按 AI 环境变量约定准备测试 schema。Redis 使用单独的测试数据库、口令和键前缀。限制 PostgreSQL、Redis 和 Nginx 的业务监听为回环。云安全组只允许已核对的 SSH 出口访问 22，维护者先验证独立控制台恢复。安装过程沿用已有 SSH 账号、公钥和防火墙。
+在维护窗口前准备 Docker Engine、Compose 2.30 以上、PostgreSQL 客户端、Python 3、jq、curl、util-linux 和 Nginx。先建立 `portfolio_test` 与 `mai_portfolio_ai_test`，分别分配应用数据库账号。向 AI 库安装 pgvector，并按 AI 环境变量约定准备测试 schema。Redis 使用单独的测试数据库、口令和键前缀。限制 PostgreSQL、Redis 和 Nginx 的业务监听为回环。云安全组只允许已核对的 SSH 出口访问 22，维护者先验证独立控制台恢复。安装过程沿用已有 SSH 账号、公钥和防火墙。
 
 以维护者权限创建无登录 shell 的宿主账号 `mai-spring`，运行脚本会读取其实际 UID/GID。将共用的媒体和 Spring 日志目录授权给该账号，将认证私钥设为该账号可读，保留只读容器挂载。检查父目录的遍历权限，部署账号无需读取密钥或应用环境文件。Nginx 需要维护者提供适用于 localhost 和 127.0.0.1 的测试 TLS 证书，启用 `nginx/mai-portfolio.conf` 前先运行 `nginx -t`。
 
@@ -25,10 +25,19 @@ mai-deploy ALL=(root) NOPASSWD: /usr/local/sbin/mai-portfolio-deploy ^deploy\ te
 | 组件 | 必须配置或核对的变量 |
 | --- | --- |
 | Spring | `SPRING_PROFILES_ACTIVE=prod`，`SPRING_DATASOURCE_DRUID_URL`、`SPRING_DATASOURCE_DRUID_USERNAME`、`SPRING_DATASOURCE_DRUID_PASSWORD`，`REDIS_PASSWORD`、`REDIS_DATABASE`、`REDIS_KEY_PREFIX`，`AUTH_RSA_PRIVATE_KEY_LOCATION` 指向已挂载的 PEM URI，ADMIN_ALLOWED_ORIGINS 指定实际 HTTPS 站点来源，`SITE_GUIDE_AI_TOKEN` 与 AI 侧一致。 |
+| Spring 媒体 | `MEDIA_PATH_SECRET` 为 64 位小写十六进制且不能全零。`SITE_ORIGIN` 为浏览器实际访问的 HTTPS origin，例如 `https://localhost:8443`，末尾无斜杠。 |
 | 日志与本地媒体 | `LOG_FILE=/srv/mai-portfolio/shared/logs/spring/mai-portfolio.log`，`MEDIA_LOCAL_DIRECTORY=/srv/mai-portfolio/shared/media`，`MEDIA_STORAGE=local`。 |
 | OSS | 使用独立测试 Bucket，或在共享私有 Bucket 中设置专用 `OSS_KEY_PREFIX`（如 `test/mai-portfolio-a/`），并将凭据的对象权限限于该前缀。设置 `MEDIA_STORAGE=oss`、`OSS_ENDPOINT`、`OSS_BUCKET_NAME`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`。 |
 | AI | `docker-compose.yml` 默认注入 `AI_ENVIRONMENT=test`。按测试库配置 `DATABASE_URL`、`AI_DB_SCHEMA`、`AI_SERVER_TOKEN` 和 `CONFIG_ENCRYPTION_KEY`，并通过管理界面配置模型。 |
 | Web | 使用同机 API 地址和回环监听。 |
+
+首次部署或升级到媒体网关版本前，在宿主以 root 将两项媒体配置写入 `spring.env`。已有测试密钥须沿用。首次缺少密钥时用 `openssl rand -hex 32` 生成独立测试密钥并随受限配置备份，后续升级和回滚均保留同一值，避免已发出的媒体 URL 失效。部署入口在下载候选和停止应用前核对 Compose 实际传给 Spring 的值。
+
+### 测试网关的媒体配置
+
+同步 [生产网关的媒体片段](../prod/nginx/) 中的 `media-*.conf` 到 `/etc/nginx/mai-media/`，以 Nginx worker 为所有者建立权限 0700 的 `/var/cache/mai-media`，并安装本目录的 [HTTPS 配置](nginx/mai-portfolio.conf)。`nginx -t` 通过后重载，继续通过原 SSH 隧道访问。媒体路由 (GET/HEAD)、缓存和限流与生产一致，旧的本地媒体地址继续由既有路由处理。
+
+验直连时，在 `/etc/nginx/mai-media/browser-csp.conf` 以生产模板中同样的 CSP 指令放行测试 OSS 的实际签名 origin，按需授予隧道的浏览器 origin `https://localhost:8443` Bucket CORS。先创建 `/srv/mai-portfolio/gateway/media-direct`，再用测试部署入口将 Spring 切到 `MEDIA_DELIVERY_MODE=direct`。用 GET 确认源 URL 返回 302/no-store，并验浏览器加载、下载与授权。返回代理时先恢复 Spring 的 `proxy` 并确认 200，然后撤掉该标记，避免切换时命中遗留缓存。
 
 升级已有测试主机时，将新版 Compose 安装到 `/etc/mai-portfolio/docker-compose.yml`。若继续使用尚未声明 `AI_ENVIRONMENT` 的旧 Compose，在 `/srv/mai-portfolio/shared/env/ai.env` 补充 `AI_ENVIRONMENT=test`。
 
