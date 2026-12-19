@@ -8,6 +8,7 @@ import static org.mockito.Mockito.when;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetResourceData;
 import dev.amai.portfolio.asset.api.AssetType;
+import dev.amai.portfolio.asset.api.AssetView;
 import dev.amai.portfolio.asset.api.AssetUsage;
 import dev.amai.portfolio.document.entity.domain.Document;
 import dev.amai.portfolio.document.entity.domain.DocumentResource;
@@ -32,9 +33,8 @@ class DocumentRendererTest {
         var missing = new DocumentResource("missing", ResourceType.ATTACHMENT, ResourceSource.LOCAL,
                 "missing/report.pdf", null, ResourceStatus.INVALID, "未提供本地文件：missing/report.pdf");
         var asset = new AssetResourceData(9L, AssetType.FILE, AssetUsage.ATTACHMENT, 7L,
-                "report.pdf", "application/pdf", 10, "https://example.test/signed",
-                Instant.parse("2030-01-01T00:00:00Z"));
-        when(assetQueryService.findReady(Set.of(9L))).thenReturn(Map.of(9L, asset));
+                "report.pdf", "application/pdf", 10, "/api/v1/media/private/9");
+        when(assetQueryService.findReady(Set.of(9L), AssetView.PRIVATE)).thenReturn(Map.of(9L, asset));
 
         var resources = renderer.resources(document(List.of(ready, missing)), true);
 
@@ -44,14 +44,14 @@ class DocumentRendererTest {
         assertThat(resources.getLast().assetId()).isNull();
         assertThat(resources.getLast().resourceUrl()).isNull();
         assertThat(resources.getLast().errorMessage()).isEqualTo(missing.errorMessage());
-        verify(assetQueryService).findReady(Set.of(9L));
+        verify(assetQueryService).findReady(Set.of(9L), AssetView.PRIVATE);
     }
 
     @Test
     void failedResourcesWithNoAssetsDoNotDependOnMapNullKeySupport() {
         var failed = new DocumentResource("failed", ResourceType.IMAGE, ResourceSource.REMOTE,
                 "https://example.test/missing.png", null, ResourceStatus.FETCH_FAILED, "远程图片获取失败");
-        when(assetQueryService.findReady(Set.of())).thenReturn(Map.of());
+        when(assetQueryService.findReady(Set.of(), AssetView.PUBLIC)).thenReturn(Map.of());
 
         var resources = renderer.resources(document(List.of(failed)), false);
 

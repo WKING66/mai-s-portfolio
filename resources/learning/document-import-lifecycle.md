@@ -610,7 +610,7 @@ flowchart TD
     F["资源数量或规范化正文容量超限"] --> E
     G["准备成功，进入 BlogServiceImpl.persistNew()"] --> H{"文档/博客事务是否成功？"}
     H -- "失败并回滚" --> I["persistNew() 的 catch<br/>回收 prepared.newlyCreatedAssets()"]
-    H -- "成功" --> J["资源已绑定到内容<br/>进入签名与结果投影"]
+    H -- "成功" --> J["资源已绑定到内容<br/>进入结果投影"]
     E --> K["AssetFileServiceImpl.discardUnbound()"]
     I --> K
     K --> L["逐项检查：ID 存在且上传者相同"]
@@ -661,46 +661,15 @@ Asset 层的 PENDING/FAILED 记录和文档层的 INVALID/FETCH_FAILED 是两套
 
 ## 17. 保存完之后，图片怎样真正显示
 
-`BlogServiceImpl.project()` 调用 `DocumentRenderer.resources(document, manage)`：
-
-1. 按 IMAGE/FILE 汇总资源中的 Asset ID，调用 `AssetQueryServiceImpl.findReady(Set, type)` 批量查询，而不是每个正文节点各查一次。
-2. 只为匹配类型、元数据完整且 READY 的资产生成地址。
-3. `AliyunOssObjectStorage.accessUrl()` 调用 `ossClient.generatePresignedUrl()`，返回 HTTPS URL 与 `expiresAt`；这里不下载图片，也不验证实际对象字节是否仍存在。
-4. `DocumentConvert.to(...)` 组成资源 VO。管理投影额外给出 `originalUri` 和 `errorMessage`；公开投影隐藏这两项。
-
-```mermaid
-sequenceDiagram
-    participant B as BlogServiceImpl
-    participant R as Document<br/>Renderer
-    participant A as AssetQuery<br/>ServiceImpl
-    participant O as AliyunOss<br/>ObjectStorage
-    participant N as Nuxt 展示组件
-    participant S as OSS
-    B->>R: resources(document,<br/>manage)
-    R->>A: findReady(ids,<br/>expectedType)
-    A->>O: accessUrl(storageKey)
-    O-->>A: 临时 HTTPS 地址、expiresAt
-    A-->>R: AssetResourceData
-    R-->>B: DocumentResourceVo 列表
-    B-->>N: BlogVo：稳定正文<br/>+ 资源列表
-    N->>N: resolveBlogResource(<br/>资源引用, resources)
-    N->>S: 浏览器直接加载图片<br/>或访问附件 URL
-    S-->>N: 文件字节
-```
-
-普通 Markdown 展示中，[BlogRenderer.vue](../../mai-portfolio-frontend/app/components/blog/BlogRenderer.vue) 提供内容资源列表。[BlogImage.vue](../../mai-portfolio-frontend/app/components/blog/BlogImage.vue)、[BlogLink.vue](../../mai-portfolio-frontend/app/components/blog/BlogLink.vue) 调用 `resolveBlogResource()`：先按 key 找当前内容资源，再检查 READY、图片类型及安全 URL，最后设置实际图片地址或附件链接。没有就绪资源则显示占位，不让浏览器把 `resource://` 当真实网络协议发出去。
-
-管理编辑器也利用资源投影展示图片；其资源未就绪提示在 `BlogEditor.vue` 中优先显示 `resource.errorMessage`。资源 URL 到期刷新由 `useAssetUrlRefresh()` 根据到期时间调度，不是每刷新一次就重新上传。
-
-私有 Bucket 地址有有效期，默认由 `MediaStorageProperties.signedUrlTtl` 决定（源码默认 1 小时）。签名过期只需要获取新投影，不改变正文 key，也不重传文件。
+`DocumentRenderer` 按资源清单批量检查 READY 资产。管理预览生成私有路径，公开正式正文生成带校验码的公开路径。浏览器按原路径请求，默认由网关和 Spring 提供文件，切换直连后由入口签发短链接。详见[媒体分发](../api/media-delivery.md)。
 
 ### 17.1 预览失败，不要误判成草稿没保存
 
-`BlogServiceImpl.persistNew()` 先提交数据库，再调用 `project()`。若管理投影的资源签名发生已知 5xx，`project()` 返回 `previewIssue`，说明正文已保存、预览暂不可用。
+`BlogServiceImpl.persistNew()` 先提交数据库，再调用 `project()`。若管理投影的资源投影发生已知 5xx，`project()` 返回 `previewIssue`，说明正文已保存、预览暂不可用。
 
 若资产元数据当前已找不到，投影会把原来 READY 的资源展示为不可用，并给出“已绑定的资源不存在或尚未就绪，请重新上传”；它不会回写已保存内容的资源状态。
 
-签名生成也不意味着真的请求过 OSS 确认图片存在；例如元数据还在但对象已被外部删除，最终浏览器仍可能加载失败。网络超时或未知错误发生在提交之后时，也不能据响应失败断言数据库完全没有写入。
+路径生成也不意味着真的请求过 OSS 确认图片存在；例如元数据还在但对象已被外部删除，最终浏览器仍可能加载失败。网络超时或未知错误发生在提交之后时，也不能据响应失败断言数据库完全没有写入。
 
 ## 18. 怎么看错误，才知道该改哪里
 
@@ -762,8 +731,8 @@ testmarkdown/
 7. 官网链接是普通 HTTP(S) 超链接，不下载、不建 Asset。
 8. 正文中的三个资源地址分别换成 `resource://keyA`、`resource://keyB`、`resource://keyC`。这里的 A/B/C 仅示意，实际新 key 为 UUID。
 9. 一次文档/博客事务保存唯一草稿、三个资源关系、标签和导入结果，再创建未公开博客。
-10. 管理响应给出稳定正文及 A/B/C 的签名地址；浏览器向 OSS 请求图片/附件。
-11. 后续保存继续沿用这些 key，不因重新显示或刷新签名而重复上传。
+10. 管理响应给出稳定正文及 A/B/C 的同源路径；浏览器向站点 请求图片/附件。
+11. 后续保存继续沿用这些 key，不因重新显示或切换分发模式而重复上传。
 
 如果第 5 步缺少本地截图，但第 4、6 步成功：仍可保存草稿，B 是失败资源；A、C 正常绑定。发布前必须处理 B。若数据库提交失败，则回收本次成功返回的 A、C 等新增未绑定资产，历史资产不进入这批回收。
 
@@ -781,7 +750,7 @@ BlogController.export()
 
 | 选择 | 实际输出 | 正文里的资源地址 |
 | --- | --- | --- |
-| 只导出正文 | `.md` | 临时 OSS 签名 URL，有效期过后不能当永久离线地址 |
+| 只导出正文 | `.md` | 站点绝对链接，私有路径需登录 |
 | 包含资源且确有资源 | `.zip` | `resources/安全文件名`，包内真实带文件 |
 | 正文没有资源，即使勾选包含资源 | `.md` | 无资源需要打包 |
 
@@ -791,7 +760,7 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 
 完整写入才 `finish()`；中途失败不把缺资源 ZIP 包装成完整成功文件。流响应已经开始后，不能保证还能变回一个整齐的 JSON 错误响应。
 
-**普通图片展示走浏览器直连；受保护导出为了打包读取字节。二者不是同一个“图片代理接口”。** 导出不会回写正文，不修改 Document 内容，也不要求重新解析原始导入文件。
+**打包导出从存储直接读取字节。** 导出不会回写正文，不修改 Document 内容，也不要求重新解析原始导入文件。
 
 ## 21. 这些限制具体从哪里来
 
@@ -806,7 +775,7 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 | 跟随重定向 | 3 次 | `maxRedirects` |
 | 普通来源地址、资源 key、诊断摘要 | 2048、36、512 字符 | `DocumentPolicy` 与数据库对应列 |
 | data URI 头部 | 128 字符 | `DocumentDataUri.MAX_HEADER_LENGTH`；编码主体另外按容量检查 |
-| 签名 URL 默认有效期 | 1 小时 | `MediaStorageProperties.DEFAULT_SIGNED_URL_TTL`；可配置 |
+| 签名 URL 默认有效期 | 5 分钟 | `MEDIA_SIGNED_URL_TTL`；可配置 |
 
 导入不是全程流式的：当前正文、已选择本地资源、远程图片和 Base64 解码都存在有界的内存字节对象；OSS 适配器另有短期暂存。ZIP 导出才按文件流逐段复制。不能仅因为某处使用了 InputStream，就认定整条导入链路完全不占内存。
 
@@ -841,7 +810,7 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 | [ImageContentValidator.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/component/ImageContentValidator.java) | `inspect()` | 图片真实格式、尺寸及安全重编码 |
 | [AssetUploadComponentImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/component/AssetUploadComponentImpl.java) | `upload()、pendingAsset()、updateState()` | PENDING/READY/FAILED 与独立短事务 |
 | [AssetFileServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/service/impl/AssetFileServiceImpl.java) | `upload()、discardUnbound()、openReady()` | 统一上传调用、失败回收及导出读流 |
-| [AssetQueryServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/service/impl/AssetQueryServiceImpl.java) | `findReadyMetadata()、findReady(...)` | 既有资产校验、批量就绪资产查询与签名 |
+| [AssetQueryServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/service/impl/AssetQueryServiceImpl.java) | `findReadyMetadata()、findReady(...)` | 既有资产校验、批量就绪资产查询与路径投影 |
 | [AliyunOssObjectStorage.java](../../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-storage/src/main/java/dev/amai/portfolio/storage/oss/AliyunOssObjectStorage.java) | `store()、stageAndVerify()、accessUrl()、open()、delete()` | OSS 条件上传、临时地址、读流和删除 |
 | [resources.ts](../../mai-portfolio-frontend/app/utils/blog/resources.ts) | `resolveBlogResource()、safeBlogUrl()` | 稳定 key 到安全展示 URL |
 | [BlogEditor.vue](../../mai-portfolio-frontend/app/components/blog/BlogEditor.vue) | `installSession()、received()` | 安装编辑会话并接收保存结果，详见[保存链路](../blog-editing.md) |
@@ -854,7 +823,7 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 3. **同名图片为什么又上传了一份？** 原始新输入并没有实现全站文件名/哈希去重；一次正文去重也只看类型加原始地址。
 4. **草稿导入成功为什么还有图片报错？** 文档允许保存失败引用及原因，给用户继续修复；不代表具备发布条件。
 5. **数据库回滚，OSS 为什么可能还有文件？** 两套系统没有共同事务；现有回收只覆盖已登记、符合条件的新增未绑定资产，还存在清理失败和进程中断边界。
-6. **签名过期为什么不改正文？** 正文存稳定 key，URL 是临时投影，重新获取即可。
+6. **签名过期为什么不改正文？** 正文存稳定 key，浏览器始终请求同源路径，直连时由后端签发短链接。
 7. **普通图片为什么不用后端转发字节？** 浏览器已有临时 OSS 地址；只有导出打包等确有需要的业务才由后端读流。
 
 可以做的纸面练习：画三张小卡片，分别写“旧资产 10”“本次成功上传 20”“本次失败引用无 ID”，模拟一次文档事务失败。正确回收候选只有 20；再加一张“20 已被其他内容绑定”，此时资产层持锁检查引用后应保留文件。无需安装新框架或建立额外演示接口，就能检查你是否理解了补偿边界。

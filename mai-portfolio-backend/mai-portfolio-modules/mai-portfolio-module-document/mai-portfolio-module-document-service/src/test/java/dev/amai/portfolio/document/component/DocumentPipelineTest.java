@@ -325,7 +325,7 @@ class DocumentPipelineTest {
                         ResourceStatus.READY);
         var document =
                 new Document(1, 2, 1, ContentStage.DRAFT, true, false, "Title", "", "![a](resource://image)", List.of(resource), List.of());
-        when(assets.findReady(Set.of(9L)))
+        when(assets.findReady(Set.of(9L), AssetView.PRIVATE))
                 .thenReturn(
                         Map.of(
                                 9L,
@@ -337,8 +337,7 @@ class DocumentPipelineTest {
                                         "a.png",
                                         "image/png",
                                         100,
-                                        "https://oss.example/a.png",
-                                        java.time.Instant.now().plusSeconds(300))));
+                                        "/api/v1/media/private/9")));
         var closed = new java.util.concurrent.atomic.AtomicBoolean();
         var broken =
                 new java.io.InputStream() {
@@ -353,13 +352,13 @@ class DocumentPipelineTest {
                     }
                 };
         when(files.openReady(9L))
-                .thenReturn(new AssetFileContent(broken, 100, "a.png", "image/png"));
+                .thenReturn(new AssetFileContent(broken, 100, "a.png", "image/png", AssetType.IMAGE));
         var exporter =
                 new dev.amai.portfolio.document.service.impl.DocumentExportServiceImpl(
-                        files, new DocumentRenderer(assets));
+                        files, new DocumentRenderer(assets), "https://example.test");
         var archive = temp.resolve("partial.zip");
         try (var output = java.nio.file.Files.newOutputStream(archive)) {
-            assertThatThrownBy(() -> exporter.prepare(document, true).writer().write(output))
+            assertThatThrownBy(() -> exporter.prepare(document, true, true).writer().write(output))
                     .isInstanceOf(java.io.IOException.class);
         }
         assertThat(closed).isTrue();

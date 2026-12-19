@@ -29,7 +29,7 @@ class BlogExportControllerTest {
                 includeResources ? "application/zip" : "text/markdown;charset=UTF-8",
                 output -> output.write(1));
         when(blogService.exportDocument(3, "MANAGE")).thenReturn(document);
-        when(documentExportService.prepare(document, includeResources)).thenReturn(plan);
+        when(documentExportService.prepare(document, includeResources, true)).thenReturn(plan);
 
         var response = new BlogController(blogService, documentExportService, mock(DocumentImportTaskService.class)).export(3, "MANAGE", includeResources);
 
@@ -37,6 +37,6 @@ class BlogExportControllerTest {
         assertThat(header).contains("filename*=UTF-8''");
         assertThat(ContentDisposition.parse(header).getFilename()).isEqualTo(filename);
         assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
-        verify(documentExportService).prepare(document, includeResources);
+        verify(documentExportService).prepare(document, includeResources, true);
     }
 }

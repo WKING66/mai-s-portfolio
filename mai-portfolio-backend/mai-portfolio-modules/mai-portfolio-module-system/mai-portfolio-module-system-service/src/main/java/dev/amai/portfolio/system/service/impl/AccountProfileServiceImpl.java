@@ -1,5 +1,6 @@
 package dev.amai.portfolio.system.service.impl;
 
+import dev.amai.portfolio.asset.api.AssetView;
 import cn.dev33.satoken.stp.StpUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.AssetQueryService;
@@ -252,7 +253,7 @@ public class AccountProfileServiceImpl implements AccountProfileService {
                 assetQueryService
                         .findReady(
                                 profile == null ? null : profile.getAvatarMediaId(),
-                                AssetType.IMAGE)
+                                AssetType.IMAGE, AssetView.PRIVATE)
                         .orElse(null));
     }
 

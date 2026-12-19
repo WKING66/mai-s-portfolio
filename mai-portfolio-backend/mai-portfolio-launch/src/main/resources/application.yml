@@ -98,9 +98,12 @@ knowledge:
     cache-ttl: ${KNOWLEDGE_SITE_CATALOG_TTL:PT5M}
 
 portfolio:
+  site-origin: ${SITE_ORIGIN:http://localhost:3000}
   media:
-    # 私有 Bucket 的签名直连地址有效期；浏览器到期前重新查询业务 API。
-    signed-url-ttl: ${MEDIA_SIGNED_URL_TTL:1h}
+    # 直连仅在 GET 时签发短地址，前端始终保留同源路径。
+    signed-url-ttl: ${MEDIA_SIGNED_URL_TTL:5m}
+    # 固定开发默认值；部署使用独立、持久的随机密钥。
+    path-secret: ${MEDIA_PATH_SECRET:0000000000000000000000000000000000000000000000000000000000000000}
 
 logging:
   file:

@@ -32,7 +32,7 @@ public class ProfileController {
     }
 
     @GetMapping
-    @Operation(summary = "获取网站资料", description = "返回公开字段、并发令牌及有期限的 OSS 地址")
+    @Operation(summary = "获取网站资料", description = "返回公开字段、并发令牌及同源媒体路径")
     public ResponseEntity<R<SiteProfileVo>> profile() {
         return response(siteProfileService.profile());
     }

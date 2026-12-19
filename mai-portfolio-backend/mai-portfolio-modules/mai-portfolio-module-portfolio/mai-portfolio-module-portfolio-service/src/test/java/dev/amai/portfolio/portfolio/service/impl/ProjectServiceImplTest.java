@@ -130,18 +130,17 @@ class ProjectServiceImplTest {
         when(tags.selectList(org.mockito.ArgumentMatchers.any())).thenReturn(List.of());
         var asset = new dev.amai.portfolio.asset.api.AssetResourceData(19L,
             dev.amai.portfolio.asset.api.AssetType.IMAGE, dev.amai.portfolio.asset.api.AssetUsage.IMAGE, 7L,
-            "image.png", "image/png", 12L, "https://oss.test/direct",
-            java.time.Instant.parse("2030-01-01T00:00:00Z"));
-        when(assets.findReady(java.util.Set.of(19L), dev.amai.portfolio.asset.api.AssetType.IMAGE)).thenReturn(java.util.Map.of(19L, asset));
+            "image.png", "image/png", 12L, "/api/v1/media/private/19");
+        when(assets.findReady(java.util.Set.of(19L), dev.amai.portfolio.asset.api.AssetType.IMAGE, dev.amai.portfolio.asset.api.AssetView.PRIVATE)).thenReturn(java.util.Map.of(19L, asset));
         var published = service.get(1L);
         project.setStatus(0);
         var draft = service.get(1L);
         org.assertj.core.api.Assertions.assertThat(draft.cover()).isEqualTo(published.cover());
         org.assertj.core.api.Assertions.assertThat(draft.cover().url()).isEqualTo(asset.resourceUrl());
         org.mockito.Mockito.verify(assets, org.mockito.Mockito.times(2))
-            .findReady(java.util.Set.of(19L), dev.amai.portfolio.asset.api.AssetType.IMAGE);
+            .findReady(java.util.Set.of(19L), dev.amai.portfolio.asset.api.AssetType.IMAGE, dev.amai.portfolio.asset.api.AssetView.PRIVATE);
         org.mockito.Mockito.verify(assets, org.mockito.Mockito.never())
-            .findReady(org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any(dev.amai.portfolio.asset.api.AssetType.class));
+            .findReady(org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any(dev.amai.portfolio.asset.api.AssetType.class), org.mockito.ArgumentMatchers.any(dev.amai.portfolio.asset.api.AssetView.class));
     }
 
     private ProjectRequest input(List<Long> tagIds, List<ProjectLinkRequest> inputLinks) {
