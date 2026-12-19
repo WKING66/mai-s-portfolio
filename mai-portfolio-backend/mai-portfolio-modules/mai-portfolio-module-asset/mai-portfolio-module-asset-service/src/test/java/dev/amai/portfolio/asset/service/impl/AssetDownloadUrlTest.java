@@ -1,6 +1,7 @@
 package dev.amai.portfolio.asset.service.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -19,6 +20,9 @@ import dev.amai.portfolio.asset.enums.MediaStatus;
 import dev.amai.portfolio.asset.mapper.MediaAssetMapper;
 import dev.amai.portfolio.storage.ObjectStorage;
 import dev.amai.portfolio.storage.StoredObjectAccessUrl;
+import dev.amai.portfolio.storage.exception.ObjectStorageException;
+import dev.amai.portfolio.web.exception.ApiErrorCode;
+import dev.amai.portfolio.web.exception.ApiException;
 import java.time.Instant;
 import java.util.List;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -100,6 +104,24 @@ class AssetDownloadUrlTest {
         assertThat(files.signedUrl(20L)).isEqualTo("attachment-url");
         verify(storage).accessUrl("images/icon.png");
         verify(storage).downloadUrl("files/legacy.bin", "报告.pdf");
+        verifyNoMoreInteractions(storage);
+    }
+
+    @Test
+    void directAttachmentUsesProxyFallbackAndMasksSigningFailure() {
+        var mapper = mock(MediaAssetMapper.class);
+        var storage = mock(ObjectStorage.class);
+        var files = new AssetFileServiceImpl(null, null, mapper, storage, mock(PlatformTransactionManager.class));
+        // 上传校验允许单点文件名；两种下载方式都必须用同一个安全名称。
+        when(mapper.selectById(19L)).thenReturn(readyAsset(AssetType.FILE, "ATTACHMENT", ".", "files/object"));
+        when(storage.downloadUrl("files/object", "attachment"))
+                .thenThrow(new ObjectStorageException("sensitive signing details"));
+        assertThatThrownBy(() -> files.signedUrl(19L))
+                .isInstanceOfSatisfying(ApiException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ApiErrorCode.INTERNAL_ERROR);
+                    assertThat(error.getMessage()).isEqualTo("资源读取失败，请重试");
+                });
+        verify(storage).downloadUrl("files/object", "attachment");
         verifyNoMoreInteractions(storage);
     }
 

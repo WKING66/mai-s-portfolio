@@ -95,7 +95,7 @@ public class MediaResponseWriter {
         boolean inline = content.type() == AssetType.IMAGE
                 && (MediaType.IMAGE_PNG_VALUE.equals(mime) || MediaType.IMAGE_JPEG_VALUE.equals(mime));
         String disposition = (inline ? ContentDisposition.inline() : ContentDisposition.attachment())
-                .filename(safeFilename(content.filename()), StandardCharsets.UTF_8)
+                .filename(AssetFileContent.safeFilename(content.filename()), StandardCharsets.UTF_8)
                 .build().toString();
 
         response.setContentType(mime);
@@ -111,13 +111,6 @@ public class MediaResponseWriter {
             response.setHeader(HttpHeaders.ETAG, privateEtag);
             response.setHeader("X-Accel-Buffering", "no");
         }
-    }
-
-    private String safeFilename(String raw) {
-        String name = raw == null ? "" : raw.replace((char) 92, '/');
-        name = name.substring(name.lastIndexOf('/') + 1)
-                .replaceAll("[\\p{Cntrl}]", "_").strip();
-        return name.isEmpty() || name.equals(".") || name.equals("..") ? "attachment" : name;
     }
 
     private void copyExactly(InputStream input, OutputStream output, long size) throws IOException {

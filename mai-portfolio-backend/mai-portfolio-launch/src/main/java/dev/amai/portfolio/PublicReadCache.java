@@ -30,7 +30,10 @@ import tools.jackson.databind.json.JsonMapper;
 @Component
 public class PublicReadCache {
     private static final Logger LOG = LoggerFactory.getLogger(PublicReadCache.class);
-    private static final Duration TTL = Duration.ofMinutes(2);
+    // 浏览量由 POST 实时返回，含计数的 GET 允许两分钟内复用，避免每次阅读淘汰缓存。
+    private static final Duration WITH_VIEWS_TTL = Duration.ofMinutes(2);
+    // 资料、项目与目录依靠提交事件刷新，较长 TTL 只负责回收低频访问的槽位。
+    private static final Duration CATALOG_TTL = Duration.ofMinutes(30);
     private static final int MAX_BYTES = 128 * 1024;
     private final RedissonClient redis;
     private final RedisKeys keys;
@@ -49,18 +52,10 @@ public class PublicReadCache {
         generation = UUID.randomUUID();
     }
 
-    // 下载开关、slug 和浏览量可以独立写入，不一定伴随文档发布事件。
+    // 下载开关和 slug 可以独立写入，不一定伴随文档发布事件。
     @AfterReturning("execution(* dev.amai.portfolio.blog.service.BlogService.saveProperties(..))")
     public void propertiesChanged() {
         generation = UUID.randomUUID();
-    }
-
-    @AfterReturning(pointcut = "execution(* dev.amai.portfolio.blog.service.BlogService.recordPublicView(..))",
-            returning = "count")
-    public void viewRecorded(Long count) {
-        if (count != null) {
-            generation = UUID.randomUUID();
-        }
     }
 
     @Around("execution(* dev.amai.portfolio.blog.service.BlogService.list(..)) || "
@@ -71,28 +66,30 @@ public class PublicReadCache {
                 || (input.getView() != null && !"PUBLIC".equals(input.getView()))) {
             return call.proceed();
         }
-        String name = call.getTarget() instanceof ProjectService ? "projects" : "blogs";
-        return read(call, name + ":" + input.getPage() + ":" + input.sizeOrDefault());
+        boolean project = call.getTarget() instanceof ProjectService;
+        String name = project ? "projects" : "blogs";
+        return read(call, name + ":" + input.getPage() + ":" + input.sizeOrDefault(),
+                project ? CATALOG_TTL : WITH_VIEWS_TTL);
     }
 
     @Around("execution(* dev.amai.portfolio.blog.service.BlogService.publicMeta(..))")
     public Object meta(ProceedingJoinPoint call) throws Throwable {
         // 自由组合的 slug 批量查询不占用全站目录缓存。
-        return call.getArgs()[0] == null ? read(call, "meta") : call.proceed();
+        return call.getArgs()[0] == null ? read(call, "meta", CATALOG_TTL) : call.proceed();
     }
 
     @Around("execution(* dev.amai.portfolio.portfolio.service.SiteProfileService.profile())")
     public Object profile(ProceedingJoinPoint call) throws Throwable {
-        return read(call, "profile");
+        return read(call, "profile", CATALOG_TTL);
     }
 
     @Around("execution(* dev.amai.portfolio.blog.service.BlogService.publicArticle(..))")
     public Object article(ProceedingJoinPoint call) throws Throwable {
         String slug = (String) call.getArgs()[0];
-        return slug.length() <= 128 ? read(call, "article:" + slug) : call.proceed();
+        return slug.length() <= 128 ? read(call, "article:" + slug, WITH_VIEWS_TTL) : call.proceed();
     }
 
-    private Object read(ProceedingJoinPoint call, String identity) throws Throwable {
+    private Object read(ProceedingJoinPoint call, String identity, Duration ttl) throws Throwable {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             return call.proceed();
         }
@@ -108,7 +105,7 @@ public class PublicReadCache {
         try {
             String payload = prefix + json.writeValueAsString(value);
             if (payload.getBytes(StandardCharsets.UTF_8).length <= MAX_BYTES) {
-                redis.getBucket(key, StringCodec.INSTANCE).set(payload, TTL);
+                redis.getBucket(key, StringCodec.INSTANCE).set(payload, ttl);
             }
         } catch (RuntimeException failure) {
             LOG.debug("Public cache write unavailable: {}", failure.getClass().getSimpleName());

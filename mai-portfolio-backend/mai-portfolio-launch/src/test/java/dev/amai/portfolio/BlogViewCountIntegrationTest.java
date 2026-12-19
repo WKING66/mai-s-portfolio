@@ -239,6 +239,7 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     @Test
     void publicPagesRoundTripThroughRedisWithoutCachingManagedOrSearchQueries() throws Exception {
         Session owner = login("owner");
+        var viewed = transition(create(owner), "publish", 1, owner);
         var blog = transition(create(owner), "publish", 1, owner);
         String slug = "project-" + UUID.randomUUID();
         jdbc.update("""
@@ -248,6 +249,7 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
                 """, slug);
         mvc.perform(get("/api/v1/projects").secure(true))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].title").value("Cache title"));
+        record(sameOriginView(viewed.slug())).andExpect(jsonPath("$.data").value(1));
         jdbc.update("UPDATE project SET title = 'Fresh title' WHERE slug = ?", slug);
         mvc.perform(get("/api/v1/projects").secure(true))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].title").value("Cache title"));
@@ -276,6 +278,14 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
         jdbc.update("UPDATE site_config SET display_name = 'Cache profile'");
         mvc.perform(get("/api/v1/profile").secure(true)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.displayName").value("Cache profile"));
+        mvc.perform(get(BLOGS + "/meta").secure(true)).andExpect(status().isOk());
+        // 缩短 TTL 后若发生重新回填，TTL 会恢复到默认值，可区分命中和重复加载。
+        var meta = redis.getBucket(redisKeys.publicRead("meta"), StringCodec.INSTANCE);
+        assertThat(meta.remainTimeToLive()).isGreaterThan(120000L);
+        assertThat(meta.expire(Duration.ofSeconds(60))).isTrue();
+        record(sameOriginView(blog.slug())).andExpect(jsonPath("$.data").value(1));
+        mvc.perform(get(BLOGS + "/meta").secure(true)).andExpect(status().isOk());
+        assertThat(meta.remainTimeToLive()).isBetween(1L, 60000L);
         jdbc.update("UPDATE site_config SET display_name = 'Fresh profile'");
         mvc.perform(get("/api/v1/profile").secure(true)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.displayName").value("Cache profile"));
@@ -297,6 +307,7 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     @Test
     void publicCacheHitsButCannotResurrectUnpublishedBody() throws Exception {
         Session owner = login("owner");
+        var viewed = transition(create(owner), "publish", 1, owner);
         var blog = transition(create(owner), "publish", 1, owner);
         mvc.perform(get(ARTICLE, blog.slug()).secure(true))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.viewCount").value(0));
@@ -304,6 +315,7 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
         String original = bucket.get();
         assertThat(original).contains(blog.slug());
         assertThat(bucket.remainTimeToLive()).isBetween(1L, 120000L);
+        record(sameOriginView(viewed.slug())).andExpect(jsonPath("$.data").value(1));
         // 直接改统计列，区分真实缓存命中与重新查询；搜索必须实时读取。
         jdbc.update("UPDATE blog_post SET view_count = 7 WHERE id = ?", blog.id());
         mvc.perform(get(ARTICLE, blog.slug()).secure(true))

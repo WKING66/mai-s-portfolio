@@ -20,6 +20,14 @@ public record AssetFileContent(
         // 区分可内联图片与强制下载的文档、附件
         AssetType type)
         implements AutoCloseable {
+    /** 代理响应和 OSS 签名共用下载名称，避免切换模式后出现不同的文件名。 */
+    public static String safeFilename(String raw) {
+        String name = raw == null ? "" : raw.replace((char) 92, '/');
+        name = name.substring(name.lastIndexOf('/') + 1)
+                .replaceAll("[\\p{Cntrl}]", "_").strip();
+        return name.isEmpty() || name.equals(".") || name.equals("..") ? "attachment" : name;
+    }
+
     @Override
     public void close() throws IOException {
         input.close();

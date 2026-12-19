@@ -101,14 +101,18 @@ public class AssetFileServiceImpl implements AssetFileService {
         return name;
     }
 
-    /** 供已授权的媒体代理和导出使用；查库完成后才打开对象，调用方负责关闭返回流。 */
     @Override
     public String signedUrl(long id) {
         var asset = ready(id);
-        // 历史附件使用无扩展名的对象键，签名必须保留业务文件名。
-        return MediaAssetType.toApiType(asset.getType()) == AssetType.IMAGE
-                ? objectStorage.accessUrl(asset.getStorageKey()).url()
-                : objectStorage.downloadUrl(asset.getStorageKey(), asset.getOriginalFilename()).url();
+        try {
+            if (MediaAssetType.toApiType(asset.getType()) == AssetType.IMAGE) {
+                return objectStorage.accessUrl(asset.getStorageKey()).url();
+            }
+            String filename = AssetFileContent.safeFilename(asset.getOriginalFilename());
+            return objectStorage.downloadUrl(asset.getStorageKey(), filename).url();
+        } catch (RuntimeException failure) {
+            throw readFailure(id, failure);
+        }
     }
 
     private MediaAssetDO ready(long id) {
@@ -125,16 +129,18 @@ public class AssetFileServiceImpl implements AssetFileService {
         var asset = ready(id);
         try {
             return openContent(asset);
-        } catch (ObjectNotFoundException missing) {
-            throw new ApiException(ApiErrorCode.NOT_FOUND, AssetMessageConstants.FILE_CONTENT_NOT_FOUND);
         } catch (IOException | RuntimeException failure) {
-            LOG.warn(
-                    "Asset read failed, assetId={}, failureType={}",
-                    id,
-                    failure.getClass().getSimpleName());
-            throw new ApiException(
-                    ApiErrorCode.INTERNAL_ERROR, AssetMessageConstants.FILE_READ_FAILED);
+            throw readFailure(id, failure);
         }
+    }
+
+    private ApiException readFailure(long id, Exception failure) {
+        // 两种分发方式都只暴露业务错误，避免 SDK 异常中的对象键或签名进入日志。
+        if (failure instanceof ObjectNotFoundException) {
+            return new ApiException(ApiErrorCode.NOT_FOUND, AssetMessageConstants.FILE_CONTENT_NOT_FOUND);
+        }
+        LOG.warn("Asset read failed, assetId={}, failureType={}", id, failure.getClass().getSimpleName());
+        return new ApiException(ApiErrorCode.INTERNAL_ERROR, AssetMessageConstants.FILE_READ_FAILED);
     }
 
     private AssetFileContent openContent(MediaAssetDO asset) throws IOException {
