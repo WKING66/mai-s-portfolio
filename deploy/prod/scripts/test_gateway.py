@@ -144,6 +144,19 @@ class GatewayTest(unittest.TestCase):
         self.assertIn(OSS, self.request("/")[1]["content-security-policy"])
         self.assertEqual(self.request("/healthz")[0::2], (200, b'{"status":"ok"}'))
 
+    def test_image_csp_allows_external_https_in_both_media_modes(self):
+        (self.gateway / "live").touch()
+        for mode in ("proxy", "direct"):
+            with self.subTest(mode=mode):
+                if mode == "direct":
+                    (self.gateway / "media-direct").touch()
+                status, headers, _ = self.request("/")
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    headers["content-security-policy"],
+                    f"img-src 'self' data: blob: https:; media-src 'self' blob: {OSS}; connect-src 'self' {OSS}",
+                )
+
     def test_public_cache_and_direct_switch(self):
         (self.gateway / "live").touch()
         status, headers, body = self.request(PUBLIC, headers={"Cookie": "auth=owner", "Authorization": "Bearer fixture"})

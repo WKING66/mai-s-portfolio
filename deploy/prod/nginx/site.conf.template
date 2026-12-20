@@ -116,8 +116,8 @@ server {
     }
     location / {
         if (!-f /srv/mai-portfolio/gateway/live) { return 503; }
-        # 直连用实际的签名 origin，涵盖图片、媒体与需要 fetch 的导出。
-        add_header Content-Security-Policy "img-src 'self' data: blob: ${MEDIA_OSS_BROWSER_ORIGIN}; media-src 'self' blob: ${MEDIA_OSS_BROWSER_ORIGIN}; connect-src 'self' ${MEDIA_OSS_BROWSER_ORIGIN}" always;
+        # 博客图片支持外部 HTTPS 来源。媒体播放和跨域 fetch 仍只额外放行签名 origin。
+        add_header Content-Security-Policy "img-src 'self' data: blob: https:; media-src 'self' blob: ${MEDIA_OSS_BROWSER_ORIGIN}; connect-src 'self' ${MEDIA_OSS_BROWSER_ORIGIN}" always;
         proxy_pass http://127.0.0.1:3000;
     }
 }
