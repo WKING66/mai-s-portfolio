@@ -210,7 +210,6 @@ def test_scope_and_persona_migration(
     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
     config.set_main_option("path_separator", "os")
     migration = import_module("migrations.versions.0021_codify_scope_policy_and_persona_guidance")
-    assert migration.UPDATED_SCOPE_POLICY == DEFAULT_SCOPE_POLICY
 
     with Connection.connect(TEST_DATABASE, autocommit=True) as connection:
         connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
@@ -226,7 +225,7 @@ def test_scope_and_persona_migration(
             command.upgrade(config, "0020")
             slots = (
                 ("persona", persona_state, migration.UPDATED_PERSONA, 300, 332),
-                ("scope_policy", scope_state, DEFAULT_SCOPE_POLICY, 278, 453),
+                ("scope_policy", scope_state, migration.UPDATED_SCOPE_POLICY, 278, 453),
             )
             for prompt_key, state, updated, old_length, new_length in slots:
                 assert len(next(row[2] for row in versions(prompt_key) if row[3])) == old_length
@@ -247,6 +246,72 @@ def test_scope_and_persona_migration(
                     assert migrated[prompt_key] == before[prompt_key]
 
             command.downgrade(config, "0020")
+            for prompt_key, state, *_ in slots:
+                expected = before[prompt_key]
+                if state == "default":
+                    version_id, version_no, content, _ = migrated[prompt_key][-1]
+                    expected = [*expected, (version_id, version_no, content, False)]
+                assert versions(prompt_key) == expected
+        finally:
+            connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+
+
+@pytest.mark.skipif(not TEST_DATABASE, reason="Requires isolated PostgreSQL.")
+@pytest.mark.parametrize(("persona_state", "scope_state"), [
+    ("default", "default"),
+    ("custom", "default"),
+    ("default", "preheated"),
+    ("custom", "preheated"),
+    ("preheated", "custom"),
+])
+def test_mermaid_and_plain_language_prompt_migration(
+    persona_state: str, scope_state: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert TEST_DATABASE
+    schema = f"mermaid_migration_{uuid4().hex}"
+    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE)
+    monkeypatch.setenv("AI_DB_SCHEMA", schema)
+    monkeypatch.setenv("AI_SERVER_TOKEN", "migration-test-only-aaaaaaaaaaaaaaaa")
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    config.set_main_option("path_separator", "os")
+    migration = import_module("migrations.versions.0022_relax_prompt_and_mermaid_guidance")
+    assert migration.UPDATED_SCOPE_POLICY == DEFAULT_SCOPE_POLICY
+
+    with Connection.connect(TEST_DATABASE, autocommit=True) as connection:
+        connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+
+        def versions(prompt_key: str) -> list[tuple]:
+            return connection.execute("""
+                SELECT version.id, version.version_no, version.content, version.id = config.active_version_id
+                FROM prompt_version AS version JOIN prompt_config AS config ON config.id = version.prompt_config_id
+                WHERE config.prompt_key = %s ORDER BY version.version_no
+            """, (prompt_key,)).fetchall()
+
+        try:
+            command.upgrade(config, "0021")
+            slots = (
+                ("persona", persona_state, migration.UPDATED_PERSONA, 332, 510),
+                ("scope_policy", scope_state, DEFAULT_SCOPE_POLICY, 453, 641),
+            )
+            for prompt_key, state, updated, old_length, new_length in slots:
+                assert len(next(row[2] for row in versions(prompt_key) if row[3])) == old_length
+                assert len(updated) == new_length
+                _configure_guide_slot(connection, prompt_key, state, updated)
+            before = {prompt_key: versions(prompt_key) for prompt_key, *_ in slots}
+
+            command.upgrade(config, "0022")
+            migrated = {prompt_key: versions(prompt_key) for prompt_key, *_ in slots}
+            for prompt_key, state, updated, *_ in slots:
+                if state == "default":
+                    assert migrated[prompt_key][:-1] == [
+                        (version_id, version_no, content, False)
+                        for version_id, version_no, content, _ in before[prompt_key]
+                    ]
+                    assert migrated[prompt_key][-1][1:] == (before[prompt_key][-1][1] + 1, updated, True)
+                else:
+                    assert migrated[prompt_key] == before[prompt_key]
+
+            command.downgrade(config, "0021")
             for prompt_key, state, *_ in slots:
                 expected = before[prompt_key]
                 if state == "default":
@@ -370,7 +435,7 @@ def test_execution_lease_migration_from_empty_or_0013(prior_revision: str | None
                            (%s, 'fixture', 2, '终态', 5, 4, 1, 1, now(), true, '[]')
                 """, (uuid4(), uuid4()))
             upgrade("head")
-            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0021",)
+            assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == ("0022",)
             prompt_keys = connection.execute(
                 "SELECT prompt_key FROM prompt_config WHERE active_version_id IS NOT NULL ORDER BY prompt_key"
             ).fetchall()

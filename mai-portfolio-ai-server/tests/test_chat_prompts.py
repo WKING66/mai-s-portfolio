@@ -46,9 +46,29 @@ from app.workflow.portfolio_mcp import PortfolioToolResult
 
 
 def test_default_scope_policy_covers_code_writing_boundary() -> None:
-    assert len(DEFAULT_SCOPE_POLICY) == 453
-    assert "导读尺度" in DEFAULT_SCOPE_POLICY
+    assert len(DEFAULT_SCOPE_POLICY) == 641
+    assert "导读尺度与图表例外" in DEFAULT_SCOPE_POLICY
     assert "不得顺着写代码" in DEFAULT_SCOPE_POLICY
+    assert "续写代码" in DEFAULT_SCOPE_POLICY
+    assert "严禁大段照搬原文或完整源码" in DEFAULT_SCOPE_POLICY
+    assert "```mermaid" in DEFAULT_SCOPE_POLICY
+    assert "图表只表达流程或结构，不承载原文代码" in DEFAULT_SCOPE_POLICY
+    assert "放在图表外的正文句尾，不要写进 Mermaid 图表内部" in DEFAULT_SCOPE_POLICY
+    assert "AGENTS.md" not in DEFAULT_SCOPE_POLICY
+
+
+def test_prompt_migration_0022_aligns_with_0021_and_defaults_without_leaking_internal_rules() -> None:
+    previous = import_module("migrations.versions.0021_codify_scope_policy_and_persona_guidance")
+    current = import_module("migrations.versions.0022_relax_prompt_and_mermaid_guidance")
+    assert current.PREVIOUS_PERSONA == previous.UPDATED_PERSONA
+    assert current.PREVIOUS_SCOPE_POLICY == previous.UPDATED_SCOPE_POLICY
+    assert current.UPDATED_SCOPE_POLICY == DEFAULT_SCOPE_POLICY
+    assert "```mermaid" in current.UPDATED_PERSONA
+    assert "说人话" in current.UPDATED_PERSONA
+    assert "图表只表达流程或结构，不承载原文代码" in current.UPDATED_PERSONA
+    assert "放在图表外的正文句尾，不要写进 Mermaid 图表内部" in current.UPDATED_PERSONA
+    assert "AGENTS.md" not in current.UPDATED_PERSONA
+    assert "AGENTS.md" not in current.UPDATED_SCOPE_POLICY
 
 
 @pytest.mark.parametrize("persona", [
@@ -127,7 +147,8 @@ def test_citations_follow_kept_public_sources_and_reuse_slugs_for_chunks() -> No
     ]
     assert "句尾单独紧跟" in system_prompt
     assert "禁止写成 Markdown 链接 [标题]({{cite:<slug>}})" in system_prompt
-    assert "禁止编造 slug 或输出 [1]、[2] 等引用编号" in system_prompt
+    assert "禁止编造 slug 或输出 [1]、[2] 等引用编号、博客文章的原始 URL 或 /blog/... 链接" in system_prompt
+    assert "保留完整协议地址（如 https://）或写成 Markdown 链接" in system_prompt
     assert "cut-by-budget" not in system_prompt + human_prompt
     assert all("slug" not in row for row in rows)
     assert [(message.type, message.text) for message in messages[1:-1]] == [
