@@ -53,6 +53,7 @@ sequenceDiagram
 - [assistantMarkdown.ts](../mai-portfolio-frontend/app/utils/site/assistantMarkdown.ts) 在 `DOMPurify` 消毒与 DOM 转换后的非代码、非链接文本节点中识别合法无协议头域名（如 `github.com/WKING66`、`zh.wikipedia.org/wiki/人工智能`）：采用常见公开顶级域名白名单（排除 `.cc` 等源码后缀；`.app`/`.dev`/`.io`/`.net` 要求显式带路径以避免误伤 `ASP.NET`、`java.io`、`com.example.app`），支持 Unicode 路径并在空白、中英文句末标点与未配对右括号处截断，最终统一经 `sanitizeAnswerHref` 校验后输出带 `target="_blank" rel="noopener noreferrer"` 的外链。
 - 异步回答组件首次挂载完成（`@vue:mounted`）时，仅当侧边栏处于打开态且滚动处于底部跟随态（`follow`）才在 `nextTick` 后滚动到最新回复，不打断用户向上回看历史记录。
 - 若静态 ESM 分块加载失败（例如弱网命中浏览器失败缓存或站点发版后旧哈希 404），`onError` 会将 `answerRendererFailed` 置为 `true` 并结束本次异步加载，界面自动降级为纯文本展示当前轮次正文，同时在状态栏提供“刷新页面恢复”按钮；点击后执行 `window.location.reload()` 拉取最新构建清单与分块资源以恢复富文本渲染。
+- **Mermaid 流式图表按需渲染（方案 A）**：[assistantMarkdown.ts](../mai-portfolio-frontend/app/utils/site/assistantMarkdown.ts) 在 `marked` 围栏代码 token 层以本次解析独有的高熵占位符提取 ` ```mermaid ` 围栏，区分流式未闭合与已闭合状态并保持源码不被 HTML 实体改写，同时隔离非 `mermaid` 代码与正文伪造占位符。仅当回答包含 Mermaid 节点时，[AssistantTurnAnswer.vue](../mai-portfolio-frontend/app/components/site/AssistantTurnAnswer.vue) 才通过 `defineAsyncComponent` 按需加载 [AssistantMermaidCard.vue](../mai-portfolio-frontend/app/components/site/AssistantMermaidCard.vue) 并以稳定序列 key 挂载，普通回答保持零额外分包开销，后续文本或第二张图继续流式输出时已渲染图表不销毁、不闪烁。卡片挂载即后台静默调用 [blogMermaid.ts](../mai-portfolio-frontend/app/utils/markdown/blogMermaid.ts) 的 `preloadBlogMermaid` 预载分包；围栏闭合后复用全局串行 `renderQueue`、`validateMermaidSource`、`safeSvg` 与 `cloneMermaidSvg` 输出安全 SVG，并以 260ms 平滑高度补间（遵循 `prefers-reduced-motion`）与轻位移淡入替换预览态，同时保留用户中途点开的源码抽屉。渲染或分包失败时原位降级为源码与「重试渲染」入口（跳过旧失败缓存重新入队）；全屏查看复用 [BlogMermaidCanvas.vue](../mai-portfolio-frontend/app/components/blog/BlogMermaidCanvas.vue)，通过 [mermaidFullscreen.ts](../mai-portfolio-frontend/app/utils/markdown/mermaidFullscreen.ts) 与文章正文 `BlogMermaid` 互斥，桌面端遵守 `--site-assistant-offset` 避让侧边栏且不拦截侧栏内 `Esc`，移动端全屏独立消费 `Esc`/`Tab` 防止双关底抽屉。
 
 ## 并排推挤侧边栏、历史菜单与联动交互
 
@@ -70,4 +71,4 @@ sequenceDiagram
 
 ## 排障演练 · 首段正文后网络断开
 
-保留浏览器网络记录，短暂断网再恢复。先查 accepted 的执行编号和续订 GET，确认快照覆盖旧文本且没有新 requestId。若续订失败，刷新并对比详情与网站 `agent_turn`。库中完成而页面重复，查 `runTurn` 事件应用。网站仍活动则按执行编号查 Python 快照和 Java `recoverTurn`。若 Python 也已失败，转查[供应商断流](model-execution.md)。前端目录运行 `pnpm test tests/unit/site/agentChat.test.ts tests/unit/site/siteAssistant.test.ts tests/unit/site/assistantAsyncAnswer.test.ts`。真实代理重连和 Cookie 归属另按上述步骤验证。
+保留浏览器网络记录，短暂断网再恢复。先查 accepted 的执行编号和续订 GET，确认快照覆盖旧文本且没有新 requestId。若续订失败，刷新并对比详情与网站 `agent_turn`。库中完成而页面重复，查 `runTurn` 事件应用。网站仍活动则按执行编号查 Python 快照和 Java `recoverTurn`。若 Python 也已失败，转查[供应商断流](model-execution.md)。前端目录运行 `pnpm test tests/unit/site/agentChat.test.ts tests/unit/site/siteAssistant.test.ts tests/unit/site/assistantAsyncAnswer.test.ts tests/unit/site/assistantMermaid.test.ts`。真实代理重连和 Cookie 归属另按上述步骤验证。

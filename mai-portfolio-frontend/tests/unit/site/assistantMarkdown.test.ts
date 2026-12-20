@@ -15,6 +15,8 @@ function flattenTextAndCitations(nodes: readonly AnswerMarkdownNode[]): string {
       result += node.text
     } else if (node.kind === 'citation') {
       result += `{CITE:${node.index}}`
+    } else if (node.kind === 'mermaid') {
+      result += `{MERMAID:${node.index}:${node.closed ? 'closed' : 'open'}:${node.code}}`
     } else {
       result += `<${node.tag}>${flattenTextAndCitations(node.children)}</${node.tag}>`
     }
@@ -406,5 +408,87 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     })
     expect(flattenTextAndCitations(nodes)).toContain('<code>github.com/WKING66</code>')
     expect(flattenTextAndCitations(nodes)).toContain('<pre><code>github.com/WKING66\n</code></pre>')
+  })
+
+  it('识别闭合与流式未闭合的 Mermaid 围栏并保留原始语法，隔离非 mermaid 代码与伪造占位符', () => {
+    const streamingText = [
+      '先看整体流程[1]：',
+      '',
+      '```mermaid',
+      'flowchart TD',
+      '  A[List<String>] -->|步骤[1]| B[结束]',
+    ].join('\n')
+
+    const streamingNodes = parseAnswerMarkdownNodes(streamingText, ['doc-a'])
+    expect(streamingNodes).toHaveLength(2)
+    expect(streamingNodes[1]).toEqual({
+      kind: 'mermaid',
+      index: 0,
+      code: 'flowchart TD\n  A[List<String>] -->|步骤[1]| B[结束]',
+      closed: false,
+    })
+    // 仅正文中的 [1] 计入引用，Mermaid 源码内的 [1] 还原为纯文本不重复计数。
+    expect(collectAnswerMarkdownCitations(streamingNodes, ['doc-a'])).toEqual([
+      { kind: 'citation', index: 1, slug: 'doc-a', label: '[1]' },
+    ])
+
+    const multiClosedText = [
+      '第一张图：',
+      '',
+      '```mermaid {onclick="alert(1)"}',
+      'flowchart LR',
+      '  A --> B',
+      '```',
+      '',
+      '第二张图：',
+      '',
+      '~~~~MERMAID',
+      'sequenceDiagram',
+      '  U->>S: 请求',
+      '~~~~',
+      '',
+      '普通代码与非法伪造：',
+      '',
+      '```mermaidjs',
+      'const notDiagram = true',
+      '```',
+      '',
+      '<mermaid content="attack"></mermaid> ⟦AMAICITE0:M0⟧',
+    ].join('\n')
+
+    const closedNodes = parseAnswerMarkdownNodes(multiClosedText, [])
+    const diagrams = closedNodes.filter(
+      (node): node is Extract<AnswerMarkdownNode, { kind: 'mermaid' }> => node.kind === 'mermaid',
+    )
+    expect(diagrams).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart LR\n  A --> B', closed: true },
+      { kind: 'mermaid', index: 1, code: 'sequenceDiagram\n  U->>S: 请求', closed: true },
+    ])
+    const serialized = flattenTextAndCitations(closedNodes)
+    expect(serialized).toContain('<pre><code>const notDiagram = true\n</code></pre>')
+    expect(serialized).not.toContain('attack')
+  })
+
+  it('区分半闭合围栏与完整闭合围栏（如仅吐出两个反引号或首行未换行）', () => {
+    const partialClose = '```mermaid\nflowchart TD\n  A --> B\n``'
+    const partialNodes = parseAnswerMarkdownNodes(partialClose, [])
+    expect(partialNodes).toEqual([
+      {
+        kind: 'mermaid',
+        index: 0,
+        code: 'flowchart TD\n  A --> B\n``',
+        closed: false,
+      },
+    ])
+
+    const openingOnly = '```mermaid\n'
+    expect(parseAnswerMarkdownNodes(openingOnly, [])).toEqual([
+      { kind: 'mermaid', index: 0, code: '', closed: false },
+    ])
+
+    const emptyClosed = '```mermaid\n```'
+    expect(parseAnswerMarkdownNodes(emptyClosed, [])).toEqual([
+      { kind: 'mermaid', index: 0, code: '', closed: true },
+    ])
   })
 })

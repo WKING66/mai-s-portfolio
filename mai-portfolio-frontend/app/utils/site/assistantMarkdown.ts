@@ -40,6 +40,7 @@ export type AnswerMarkdownTag =
 export type AnswerMarkdownNode =
   | { kind: 'text'; text: string }
   | { kind: 'citation'; index: number; label: string }
+  | { kind: 'mermaid'; index: number; code: string; closed: boolean }
   | {
       kind: 'element'
       tag: AnswerMarkdownTag
@@ -202,11 +203,61 @@ function restorePlaceholdersToText(value: string, placeholderRegex: RegExp): str
   return value.replace(placeholderRegex, (_match, rawIndex: string) => `[${rawIndex}]`)
 }
 
-/** 在链接 token 的原始目标上识别精确包装，随后照常解析标题的内联格式。 */
+/** 当前解析提取出的 Mermaid 围栏块记录，仅通过本次随机占位符映射回 AST。 */
+interface ParsedMermaidBlock {
+  readonly index: number
+  readonly code: string
+  readonly closed: boolean
+}
+
+function formatMermaidPlaceholder(marker: string, index: number): string {
+  return `${PLACEHOLDER_OPEN}${marker}:M${index}${PLACEHOLDER_CLOSE}`
+}
+
+function isMermaidCodeToken(token: { lang?: string; codeBlockStyle?: string }): boolean {
+  if (token.codeBlockStyle === 'indented' || typeof token.lang !== 'string') {
+    return false
+  }
+  return /^mermaid(?:\s|$)/i.test(token.lang.trim())
+}
+
+function isMatchingClosingFence(line: string, fenceChar: string, fenceLength: number): boolean {
+  const trimmedEnd = line.replace(/[ \t]+$/, '')
+  const body = trimmedEnd.replace(/^ {0,3}/, '')
+  if (body.length < fenceLength || body.startsWith(' ')) {
+    return false
+  }
+  return [...body].every((char) => char === fenceChar)
+}
+
+/**
+ * 判断 marked 词法分析出的 Mermaid 围栏是否已接收到完整的闭合围栏行。
+ * 流式输出期间未闭合围栏只展示源码预览并预载分包，闭合后再触发安全 SVG 渲染，避免中途反复报错。
+ */
+function isClosedMermaidFence(raw: string): boolean {
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n')
+  const openingMatch = lines[0]?.match(/^ {0,3}(`{3,}|~{3,})/)
+  if (!openingMatch) {
+    return false
+  }
+  let lastLineIndex = lines.length - 1
+  while (lastLineIndex > 0 && lines[lastLineIndex]!.trim() === '') {
+    lastLineIndex--
+  }
+  if (lastLineIndex <= 0) {
+    return false
+  }
+  const fence = openingMatch[1]!
+  return isMatchingClosingFence(lines[lastLineIndex]!, fence[0]!, fence.length)
+}
+
+/** 在链接与围栏代码 token 层处理精确引用包装与 Mermaid 块提取，保留原始源码不被 HTML 实体改写。 */
 function renderCitationMarkdown(
   markdown: string,
+  marker: string,
   placeholders: ReadonlySet<string>,
   placeholderRegex: RegExp,
+  mermaidBlocks: Map<string, ParsedMermaidBlock>,
 ): string {
   const renderer = new Renderer()
   renderer.link = function (token) {
@@ -226,6 +277,19 @@ function renderCitationMarkdown(
       ...token,
       href: restorePlaceholdersToText(token.href, placeholderRegex),
     })
+  }
+  renderer.code = function (token) {
+    if (!isMermaidCodeToken(token)) {
+      return Renderer.prototype.code.call(this, token)
+    }
+    const index = mermaidBlocks.size
+    const placeholder = formatMermaidPlaceholder(marker, index)
+    mermaidBlocks.set(placeholder, {
+      index,
+      code: restorePlaceholdersToText(token.text, placeholderRegex),
+      closed: isClosedMermaidFence(token.raw),
+    })
+    return `<p>${placeholder}</p>\n`
   }
   return answerMarked.parse(markdown, { async: false, renderer })
 }
@@ -618,11 +682,38 @@ function convertDomNodes(
   return output
 }
 
+/** 将本次签发的 Mermaid 占位段落还原为结构化 mermaid AST 节点；无 Mermaid 块时直接跳过。 */
+function hydrateMermaidNodes(
+  nodes: readonly AnswerMarkdownNode[],
+  mermaidBlocks: ReadonlyMap<string, ParsedMermaidBlock>,
+): AnswerMarkdownNode[] {
+  return nodes.map((node) => {
+    if (node.kind !== 'element') {
+      return node
+    }
+    if (node.tag === 'p' && node.children.length === 1 && node.children[0]?.kind === 'text') {
+      const matched = mermaidBlocks.get(node.children[0].text.trim())
+      if (matched) {
+        return {
+          kind: 'mermaid',
+          index: matched.index,
+          code: matched.code,
+          closed: matched.closed,
+        }
+      }
+    }
+    return {
+      ...node,
+      children: hydrateMermaidNodes(node.children, mermaidBlocks),
+    }
+  })
+}
+
 /**
- * 将 AI 回答正文解析为安全的 Markdown + 脚注渲染树：
- * 1. 用本次解析独有的占位符保护已签发的角标，避免分段打断 Markdown 排版；
- * 2. 在 `marked` 链接 token 层解包精确目标，再生成 HTML 并执行 `DOMPurify` 消毒；
- * 3. 再由白名单 DOM 转换器生成纯数据渲染树并还原脚注节点，兼顾 SSR/CSR 安全与 Vue 交互。
+ * 将 AI 回答正文解析为安全的 Markdown + 脚注 + Mermaid 渲染树：
+ * 1. 用本次解析独有的占位符保护已签发的角标与 Mermaid 围栏，避免分段或 HTML 消毒破坏原始语法；
+ * 2. 在 `marked` token 层解包精确链接目标并提取 Mermaid 块，再生成 HTML 并执行 `DOMPurify` 消毒；
+ * 3. 再由白名单 DOM 转换器生成纯数据渲染树并还原脚注与 Mermaid 节点，兼顾 SSR/CSR 安全与 Vue 交互。
  */
 export function parseAnswerMarkdownNodes(
   text: string,
@@ -639,6 +730,7 @@ export function parseAnswerMarkdownNodes(
   const marker = createCollisionFreeMarker(text)
   const signedIndices = new Set<number>()
   const placeholders = new Set<string>()
+  const mermaidBlocks = new Map<string, ParsedMermaidBlock>()
   const placeholderRegex = createPlaceholderRegex(marker)
   const markdownWithPlaceholders = segments
     .map((segment) => {
@@ -652,12 +744,19 @@ export function parseAnswerMarkdownNodes(
     })
     .join('')
 
-  const rawHtml = renderCitationMarkdown(markdownWithPlaceholders, placeholders, placeholderRegex)
+  const rawHtml = renderCitationMarkdown(
+    markdownWithPlaceholders,
+    marker,
+    placeholders,
+    placeholderRegex,
+    mermaidBlocks,
+  )
   const sanitizedHtml = sanitizeAnswerHtml(rawHtml, options.purifier)
   const document = parseDocument(sanitizedHtml)
-  return convertDomNodes(
+  const converted = convertDomNodes(
     document.children,
     { placeholderRegex, signedIndices },
     { inCode: false, inLink: false, stripBlankText: true },
   )
+  return mermaidBlocks.size ? hydrateMermaidNodes(converted, mermaidBlocks) : converted
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, onBeforeUnmount, ref, watch } from 'vue'
-import type { ComponentPublicInstance, VNodeChild } from 'vue'
+import { computed, defineAsyncComponent, defineComponent, h, onBeforeUnmount, ref, watch } from 'vue'
+import type { Component, ComponentPublicInstance, FunctionalComponent, VNodeChild } from 'vue'
 import {
   filterReferencedCitations,
   formatCitationIndex,
@@ -29,7 +29,44 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   navigate: []
+  layoutChange: []
 }>()
+
+// 仅在回答实际包含 Mermaid 围栏块时按需加载图表卡片与绘图引擎，普通文本回答保持零额外分包开销。
+const MermaidCardLoading: FunctionalComponent<{ code: string }> = (loadingProps) =>
+  h(
+    'figure',
+    { class: 'assistant-mermaid-boot', 'aria-busy': 'true', 'aria-label': 'Mermaid 图表加载中' },
+    [
+      h('figcaption', { class: 'assistant-mermaid-boot-head' }, '正在准备图表…'),
+      h('pre', { class: 'assistant-mermaid-boot-code' }, [
+        h('code', {}, loadingProps.code || 'mermaid ...'),
+      ]),
+    ],
+  )
+
+const MermaidCardFallback: FunctionalComponent<{ code: string }> = (fallbackProps) =>
+  h('figure', { class: 'assistant-mermaid-boot', 'aria-label': 'Mermaid 源码' }, [
+    h('figcaption', { class: 'assistant-mermaid-boot-head' }, 'Mermaid · 已降级为源码'),
+    h('pre', { class: 'assistant-mermaid-boot-code' }, [h('code', {}, fallbackProps.code)]),
+    h(
+      'p',
+      { class: 'assistant-mermaid-boot-note', role: 'status' },
+      '图表组件加载失败，已展示 Mermaid 源码。',
+    ),
+  ])
+
+const AssistantMermaidCard = defineAsyncComponent<Component>({
+  loader: async () => {
+    try {
+      return await import('./AssistantMermaidCard.vue')
+    } catch {
+      return MermaidCardFallback
+    }
+  },
+  loadingComponent: MermaidCardLoading,
+  delay: 0,
+})
 
 const HIGHLIGHT_DURATION_MS = 1_400
 const INLINE_CARET_CONTAINERS = new Set<AnswerMarkdownTag>([
@@ -147,6 +184,20 @@ function findLastNonBlankIndex(nodes: readonly AnswerMarkdownNode[]): number {
   return -1
 }
 
+function notifyLayoutChange() {
+  emit('layoutChange')
+}
+
+function renderMermaidNode(node: Extract<AnswerMarkdownNode, { kind: 'mermaid' }>): VNodeChild {
+  return h(AssistantMermaidCard, {
+    key: `mermaid-${node.index}`,
+    code: node.code,
+    closed: node.closed,
+    streaming: Boolean(props.streaming),
+    onLayoutChange: notifyLayoutChange,
+  })
+}
+
 function renderMarkdownNode(
   node: AnswerMarkdownNode,
   key: number,
@@ -154,6 +205,9 @@ function renderMarkdownNode(
 ): VNodeChild {
   if (node.kind === 'text') {
     return node.text
+  }
+  if (node.kind === 'mermaid') {
+    return renderMermaidNode(node)
   }
   if (node.kind === 'citation') {
     const item = interactiveCitation(node.index)
@@ -181,6 +235,10 @@ function renderMarkdownNode(
   return h(node.tag, { key: `el-${key}-${node.tag}`, ...node.attrs }, children)
 }
 
+function shouldSuppressTrailingCaret(lastNode: AnswerMarkdownNode | undefined): boolean {
+  return lastNode?.kind === 'mermaid' && !lastNode.closed
+}
+
 function renderMarkdownNodeList(
   nodes: readonly AnswerMarkdownNode[],
   attachCaret: boolean,
@@ -194,7 +252,9 @@ function renderMarkdownNodeList(
     return nodes.map((node, index) => renderMarkdownNode(node, index, index === lastIndex))
   }
   const rendered = nodes.map((node, index) => renderMarkdownNode(node, index, false))
-  rendered.push(createCaretVNode())
+  if (!shouldSuppressTrailingCaret(lastNode)) {
+    rendered.push(createCaretVNode())
+  }
   return rendered
 }
 
@@ -428,6 +488,40 @@ onBeforeUnmount(() => {
 .stream-content :deep(button.cite-ref:focus-visible) {
   outline: 2px solid var(--site-cite);
   outline-offset: 1px;
+}
+
+.stream-content :deep(.assistant-mermaid-boot) {
+  margin: 12px 0;
+  border-radius: 11px;
+  border: 1px solid var(--site-line);
+  background: var(--site-surface);
+  overflow: hidden;
+}
+
+.stream-content :deep(.assistant-mermaid-boot-head) {
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--site-line);
+  background: color-mix(in srgb, var(--site-bg-muted) 55%, var(--site-surface));
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--site-text);
+}
+
+.stream-content :deep(.assistant-mermaid-boot-code) {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--site-bg-muted);
+  max-height: 180px;
+  font-size: 11.5px;
+}
+
+.stream-content :deep(.assistant-mermaid-boot-note) {
+  margin: 0;
+  padding: 8px 12px;
+  border-top: 1px solid var(--site-line);
+  font-size: 11.5px;
+  color: var(--site-muted);
 }
 
 .source-section {

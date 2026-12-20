@@ -148,7 +148,7 @@ function mountAssistantAnswer(options: {
 
   const vm = runInNewContext(
     assistantScript +
-      '\n;({ AssistantTurnAnswer, answerRendererFailed, reloadAnswerRenderer, onAnswerMounted, onSourceNavigate, follow, drawerOpen, citationTitles, progress, close })',
+      '\n;({ AssistantTurnAnswer, answerRendererFailed, reloadAnswerRenderer, onAnswerMounted, onAnswerLayoutChange, onSourceNavigate, follow, drawerOpen, citationTitles, progress, close })',
     {
       ...Vue,
       __loadAnswerModule: options.loadAnswerModule,
@@ -242,6 +242,7 @@ function mountAssistantAnswer(options: {
     answerRendererFailed: Vue.Ref<boolean>
     reloadAnswerRenderer: () => void
     onAnswerMounted: () => void
+    onAnswerLayoutChange: () => void
     onSourceNavigate: () => void
     follow: Vue.Ref<boolean>
     drawerOpen: Vue.Ref<boolean>
@@ -268,6 +269,7 @@ function mountAssistantAnswer(options: {
           isActiveTurnStatus: () => false,
           hasVisibleBody,
           onAnswerMounted: vm.onAnswerMounted,
+          onAnswerLayoutChange: vm.onAnswerLayoutChange,
           onSourceNavigate: vm.onSourceNavigate,
           close: vm.close,
           reloadAnswerRenderer: vm.reloadAnswerRenderer,

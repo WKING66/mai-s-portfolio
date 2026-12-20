@@ -5,6 +5,10 @@ import {
   cloneMermaidSvg,
   type MermaidPalette,
 } from '../../utils/markdown/blogMermaid'
+import {
+  claimMermaidFullscreen,
+  releaseMermaidFullscreen,
+} from '../../utils/markdown/mermaidFullscreen'
 import BlogMermaidCanvas from './BlogMermaidCanvas.vue'
 defineOptions({ inheritAttrs: false })
 const props = defineProps<{ content: string }>()
@@ -48,18 +52,23 @@ function onFullscreenKeydown(event: KeyboardEvent) {
 }
 function openFullscreen() {
   previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  claimMermaidFullscreen(instanceId, () => closeFullscreen(false))
   fullscreen.value = true
   void nextTick(() => {
     fullscreenCanvas.value?.focus()
   })
 }
-function closeFullscreen() {
+function closeFullscreen(restoreFocus = true) {
   if (!fullscreen.value) {
     return
   }
   fullscreen.value = false
+  releaseMermaidFullscreen(instanceId)
   const fallback = previousFocus
   previousFocus = null
+  if (!restoreFocus) {
+    return
+  }
   void nextTick(() => {
     if (inlineCanvas.value) {
       inlineCanvas.value.focus()
@@ -167,6 +176,7 @@ onBeforeUnmount(() => {
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', onFullscreenKeydown)
   }
+  releaseMermaidFullscreen(instanceId)
 })
 </script>
 
@@ -234,7 +244,7 @@ onBeforeUnmount(() => {
             size="sm"
             icon="i-lucide-x"
             aria-label="关闭全屏图表"
-            @click="closeFullscreen"
+            @click="closeFullscreen()"
           />
         </header>
         <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
