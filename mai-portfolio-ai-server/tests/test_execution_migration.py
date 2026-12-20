@@ -290,8 +290,8 @@ def test_mermaid_and_plain_language_prompt_migration(
         try:
             command.upgrade(config, "0021")
             slots = (
-                ("persona", persona_state, migration.UPDATED_PERSONA, 332, 439),
-                ("scope_policy", scope_state, DEFAULT_SCOPE_POLICY, 453, 570),
+                ("persona", persona_state, migration.UPDATED_PERSONA, 332, 510),
+                ("scope_policy", scope_state, DEFAULT_SCOPE_POLICY, 453, 641),
             )
             for prompt_key, state, updated, old_length, new_length in slots:
                 assert len(next(row[2] for row in versions(prompt_key) if row[3])) == old_length
