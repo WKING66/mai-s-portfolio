@@ -713,7 +713,7 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
                     .extracting(AgentTurn::getRequestId).containsExactly(model);
             assertThat(agentTurnMapper.quotaHistorySince(cutoff))
                     .extracting(AgentTurn::getRequestId).contains(model).doesNotContain(requestId);
-            assertThat(agentTurnMapper.countOwnerQuotaSince(owner, cutoff)).isEqualTo(2);
+            assertThat(agentTurnMapper.countOwnerQuota(owner, cutoff.plusHours(24), 24)).isEqualTo(2);
             mvc.perform(asyncDispatch(submit(conversation, UUID.randomUUID().toString())))
                     .andExpect(status().isTooManyRequests())
                     .andExpect(jsonPath("$.message").value("站点对话额度暂已用完，请稍后再试。"));
@@ -722,6 +722,17 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
             MvcResult atQuota = startTurn(conversation, UUID.randomUUID().toString(), "alpha phrase");
             mvc.perform(asyncDispatch(atQuota)).andExpect(status().isTooManyRequests())
                     .andExpect(jsonPath("$.message").value("你的对话额度暂已用完，请稍后再试。"));
+
+            mvc.perform(get(API_PATH + "/status").cookie(conversation.cookie()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.dailyQuota.used").value(3))
+                    .andExpect(jsonPath("$.data.dailyQuota.remaining").value(0));
+            jdbc.update("UPDATE agent_turn SET quota_at = clock_timestamp() - INTERVAL '25 hours' WHERE request_id = ?",
+                    model);
+            mvc.perform(get(API_PATH + "/status").cookie(conversation.cookie()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.dailyQuota.used").value(2))
+                    .andExpect(jsonPath("$.data.dailyQuota.remaining").value(1));
 
             Conversation blocked = createConversation();
             String blockedId = UUID.randomUUID().toString();

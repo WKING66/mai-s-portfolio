@@ -52,7 +52,8 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
                 .eq(AgentTurn::getResponseKind, AgentResponseKind.MODEL.getCode()));
     }
 
-    long countOwnerQuotaSince(@Param("owner") String owner, @Param("cutoff") OffsetDateTime cutoff);
+    long countOwnerQuota(@Param("owner") String owner, @Param("asOf") OffsetDateTime asOf,
+            @Param("windowHours") int windowHours);
 
     default List<AgentTurn> turns(Long conversationId, Long before, int limit) {
         // 沿用会话顺序索引，游标为排他上界，已清空轮次始终排除。

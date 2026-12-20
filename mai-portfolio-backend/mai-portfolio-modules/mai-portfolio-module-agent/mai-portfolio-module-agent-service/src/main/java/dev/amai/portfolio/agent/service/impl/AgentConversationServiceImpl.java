@@ -128,13 +128,14 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         this.nanoTime = nanoTime;
     }
 
-    public boolean enabled() {
-        return agentSiteSettingsService.read().agentEnabled();
-    }
-
     @Override
-    public String offlineText() {
-        return agentProtectionService.offlineText();
+    public AgentStatus status(String owner, boolean anonymous) {
+        var settings = agentSiteSettingsService.read();
+        int limit = personalLimit(anonymous, settings);
+        // 没有既有访客身份时用量为零，无需建会话或查询轮次。
+        long used = owner == null ? 0 : personalUsage(owner, null);
+        var dailyQuota = new DailyQuota(anonymous, limit, used, Math.max(0, limit - used));
+        return new AgentStatus(settings.agentEnabled(), agentProtectionService.offlineText(), dailyQuota);
     }
 
     public String create(String owner, boolean anonymous) {
@@ -478,10 +479,17 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         return new ApiException(ApiErrorCode.AGENT_UNAVAILABLE, "暂时无法确认发送结果，正在等待确认。");
     }
 
+    private static int personalLimit(boolean anonymous, AgentSiteSettings settings) {
+        return anonymous ? settings.visitorDailyTurnLimit() : settings.accountDailyTurnLimit();
+    }
+
+    /** 共用数据库时钟与统计窗口：受理沿用取锁时间，状态查询用当前语句时间。 */
+    private long personalUsage(String owner, OffsetDateTime asOf) {
+        return agentTurnMapper.countOwnerQuota(owner, asOf, PERSONAL_QUOTA_WINDOW_HOURS);
+    }
+
     private void checkPersonalQuota(String owner, boolean anonymous, AgentSiteSettings settings, OffsetDateTime now) {
-        int personalLimit = anonymous ? settings.visitorDailyTurnLimit() : settings.accountDailyTurnLimit();
-        if (agentTurnMapper.countOwnerQuotaSince(owner, now.minusHours(PERSONAL_QUOTA_WINDOW_HOURS))
-                >= personalLimit) {
+        if (personalUsage(owner, now) >= personalLimit(anonymous, settings)) {
             throw new ApiException(ApiErrorCode.RATE_LIMITED, "你的对话额度暂已用完，请稍后再试。");
         }
     }

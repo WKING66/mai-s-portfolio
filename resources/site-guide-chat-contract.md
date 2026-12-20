@@ -8,7 +8,7 @@
 
 | 方法和路径 | 请求或响应 |
 | --- | --- |
-| GET /status | 读取 `enabled` 和 `offlineText`。 |
+| GET /status | 读取 `enabled`、`offlineText` 和当前请求身份的 `dailyQuota`（`anonymous`、`limit`、`used`、`remaining`）。响应为 `Cache-Control: no-store`，首次匿名查询无 Cookie 时按零用量返回，仍由创建会话签发 Cookie。 |
 | POST /conversations | 登录用户新建会话。匿名身份首次调用时初始化当前会话，后续重复调用返回同一有效会话。返回 `conversationId`。 |
 | GET /conversations | 按最近活动时间列出登录账号的会话，使用有界游标分页。 |
 | POST /conversations/claim | 登录成功后由前端自动调用。Spring 用 HttpOnly 访客 Cookie 把仍属于访客的原会话移交当前账号。无需提交正文或访客编号。返回 `conversationId`，没有可转移会话时为空。 |

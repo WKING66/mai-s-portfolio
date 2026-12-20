@@ -199,6 +199,13 @@ function normalizeSnapshot<T extends ChatSnapshot>(
   } as T
 }
 
+export interface AgentDailyQuota {
+  anonymous: boolean
+  limit: number
+  used: number
+  remaining: number
+}
+
 /** 站内助手请求与流式异常，携带 HTTP 状态、业务错误码及后端建议的重试等待毫秒数（Retry-After）。 */
 export class AgentChatError extends Error {
   constructor(
@@ -376,7 +383,8 @@ export function createAgentChatApi(csrfToken: () => string) {
   }
 
   return {
-    status: () => json<{ enabled: boolean; offlineText?: string }>('/status'),
+    status: () =>
+      json<{ enabled: boolean; offlineText?: string; dailyQuota?: AgentDailyQuota }>('/status'),
     claim: () => json<{ conversationId: string | null }>('/conversations/claim', 'POST', {}),
     create: (signal?: AbortSignal) =>
       json<{ conversationId: string }>('/conversations', 'POST', {}, signal),

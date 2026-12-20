@@ -153,6 +153,7 @@ const feedback = useFeedback()
 const {
   enabled,
   statusLoaded,
+  dailyQuota,
   offlineText,
   welcomePlayed,
   turns,
@@ -1260,6 +1261,9 @@ onBeforeUnmount(() => {
               ↑
             </button>
           </form>
+          <p v-if="dailyQuota" role="status">
+            每日对话额度剩余 {{ dailyQuota.remaining }} / {{ dailyQuota.limit }} 次（滚动 24 小时）
+          </p>
           <p>{{ loggedIn ? '已登录 · 会话可在顶部历史菜单切换' : '匿名模式保留当前会话' }}</p>
         </div>
       </div>

@@ -11,6 +11,7 @@ import {
   isOfflineFallbackCode,
 } from '../api/agentChat'
 import type {
+  AgentDailyQuota,
   ChatProgressKind,
   ChatPublicProgress,
   ChatSnapshot,
@@ -138,6 +139,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const api = createAgentChatApi(() => auth.state.value.csrfToken || '')
   const enabled = ref(false)
   const statusLoaded = ref(false)
+  const dailyQuota = ref<AgentDailyQuota>()
   const offlineText = ref(DEFAULT_ASSISTANT_OFFLINE_TEXT)
   const turns = ref<SavedTurn[]>([])
   const generating = ref(false)
@@ -186,6 +188,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
 
   let activeRun: ActiveRun | undefined
   let drawerHost: AssistantDrawerHost | undefined
+  let quotaRequest = 0
   let statusPromise: Promise<void> | undefined
   let restorePromise: Promise<void> | undefined
   let claimPromise: Promise<string | null> | undefined
@@ -320,7 +323,15 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     if (!conversation) {
       return
     }
-    void api.cancel(conversation, requestId).catch(() => undefined)
+    const identity = key.value
+    void api
+      .cancel(conversation, requestId)
+      .catch(() => undefined)
+      .then(() => {
+        if (scope.active && identity === key.value) {
+          void refreshDailyQuota()
+        }
+      })
   }
 
   function forgetAccountConversation(id: string | undefined) {
@@ -427,6 +438,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       }
       switch (event.kind) {
         case 'accepted':
+          // 受理收据确认轮次已登记，长回答期间也应显示扣减后的额度。
+          void refreshDailyQuota()
           receivedReceipt = true
           turn.executionId = event.value.executionId
           // 收据可以带终态名称，但正文和失败原因由后续快照与 terminal 提供。
@@ -511,6 +524,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
     activeRun = undefined
     generating.value = false
+    // 结算时重新读取额度，覆盖终态、限额拒绝及未收到收据的断流。
+    void refreshDailyQuota()
 
     // 1. 服务端已返回明确终态（completed / interrupted / failed）。
     if (!isActiveTurnStatus(turn.status)) {
@@ -846,6 +861,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         await api.stop(turn.executionId)
       } catch {
         // 前端已立刻停止追加并解锁提交，停止通知失败不阻塞或干扰后续提问。
+      } finally {
+        void refreshDailyQuota()
       }
       return
     }
@@ -999,6 +1016,10 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       finishAnonymousClaim(account)
       if (owner === generation) {
         rememberAnonymousConversation()
+        // 认领迁移会话整体归属，其中已登记的用量也随之计入账号。
+        if (claimed) {
+          void refreshDailyQuota()
+        }
       }
       return claimed
     })
@@ -1074,7 +1095,35 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
-  /** 普通页面只探测助手开关；打开面板前无需读取会话或正文。 */
+  async function readStatus() {
+    const request = ++quotaRequest
+    try {
+      const status = await api.status()
+      // 只接受最新读取，避免旧身份或受理前的快照覆盖新额度。
+      if (scope.active && request === quotaRequest) {
+        dailyQuota.value = status.dailyQuota
+      }
+      return status
+    } catch (failure) {
+      if (scope.active && request === quotaRequest) {
+        dailyQuota.value = undefined
+      }
+      throw failure
+    }
+  }
+
+  async function refreshDailyQuota() {
+    if (!scope.active) {
+      return
+    }
+    try {
+      await readStatus()
+    } catch {
+      // 额度查询失败只隐藏额度提示，保留助手和当前会话的交互能力。
+    }
+  }
+
+  /** 普通页面探测助手开关及个人额度；打开面板前无需读取会话正文。 */
   function loadStatus(): Promise<void> {
     if (statusLoaded.value) {
       return Promise.resolve()
@@ -1089,7 +1138,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         if (scope.active) {
           void claimForCurrentAccount()
         }
-        const status = await api.status()
+        const status = await readStatus()
         if (!scope.active) {
           return
         }
@@ -1111,7 +1160,12 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
 
   /** 打开面板后按当前身份恢复，成功后复用，失败可在重开时重试。 */
   async function bootstrap() {
+    const refreshOnOpen = !historyRequested && statusLoaded.value
     historyRequested = true
+    if (refreshOnOpen) {
+      // 重新打开时刷新滚动窗口内自然过期的用量。
+      void refreshDailyQuota()
+    }
     await loadStatus()
     if (!scope.active || !historyRequested || historyRestored) {
       return
@@ -1178,6 +1232,9 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         return
       }
       generation++
+      // 同步清除前一身份的额度，下一次响应到达前避免展示旧用量。
+      dailyQuota.value = undefined
+      void refreshDailyQuota()
       historyRestored = false
       restorePromise = undefined
       claimPromise = undefined
@@ -1211,6 +1268,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     enabled,
     offlineText,
     statusLoaded,
+    dailyQuota,
     welcomePlayed,
     restoring: computed(() => restoring.value || opening.value),
     turns,
