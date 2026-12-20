@@ -4,9 +4,13 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 load_config
 lock_state
 [[ ! -e state/pending ]] || die "Recovery pending. Preserve all rollback assets."
-active=$(cat state/gateway/live 2>/dev/null || true)
+active=$(cat "$GATEWAY_DIR/live" 2>/dev/null || true)
 [[ $active =~ ^[a-f0-9]{40}$ ]] || die "Active image could not be determined."
 previous=$(cat state/previous-release 2>/dev/null || true)
+rollback_pair=""
+if [[ -f state/rollback ]]; then
+    rollback_pair=$(sed -n 's/^backup=//p' state/rollback)
+fi
 
 # 保留最新七对备份及其校验和。只删除本目录下符合命名规则的配对。
 shopt -s nullglob
@@ -14,6 +18,7 @@ pairs=(state/backups/pair-*)
 for ((i=0; i<${#pairs[@]}-7; i++)); do
     pair=${pairs[i]}
     [[ $pair =~ ^state/backups/pair-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{8}$ && ! -L $pair ]] || continue
+    [[ ${pair##*/} != "$rollback_pair" ]] || continue
     printf '[prod] Prune backup %s\n' "${pair##*/}"
     [[ ${1:-} != --dry-run ]] || continue
     rm -f -- "$pair"/{site.dump,ai.dump,SHA256SUMS,databases}

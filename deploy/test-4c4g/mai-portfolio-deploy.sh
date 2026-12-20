@@ -26,6 +26,39 @@ compose() {
     docker compose --project-name mai-portfolio --env-file /dev/null -f "$config/docker-compose.yml" "$@"
 }
 
+check_spring_media_config() {
+  # 验证 Compose 实际注入的原样值，避免在停写后才发现 prod profile 无法启动。
+  # 配置包含凭据，完整模型只经过管道，错误只报告配置键。
+  compose "$1" config --format json 2>/dev/null | python3 -c '
+import json
+import re
+import sys
+from urllib.parse import urlsplit
+
+def reject(key):
+    sys.exit(f"[deploy] Invalid or missing Spring media setting: {key}.")
+
+try:
+    env = json.load(sys.stdin)["services"]["spring"]["environment"]
+except (ValueError, KeyError, TypeError):
+    sys.exit("[deploy] Could not read effective Spring configuration.")
+
+secret = env.get("MEDIA_PATH_SECRET") or ""
+if not re.fullmatch(r"[a-f0-9]{64}", secret) or secret == "0" * 64:
+    reject("MEDIA_PATH_SECRET")
+
+origin = env.get("SITE_ORIGIN") or ""
+label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+host = rf"(?:{label}(?:\.{label})*\.?|\[[0-9A-Fa-f:.]+\])"
+try:
+    if not re.fullmatch(rf"https://{host}(?::[0-9]+)?", origin):
+        reject("SITE_ORIGIN")
+    _ = urlsplit(origin).port  # 校验 IPv6 地址与端口范围。
+except ValueError:
+    reject("SITE_ORIGIN")
+' || die "Check spring.env before deploying."
+}
+
 wait_http() {
   local url=$1 timeout_seconds=$2
   local deadline=$((SECONDS + timeout_seconds))
@@ -198,6 +231,7 @@ deploy() {
     wait_stack "$tag"
     return
   fi
+  check_spring_media_config "$tag"
   stage=$(mktemp -d "$state/staging/$tag.XXXXXXXX")
   trap 'rm -rf -- '"$(printf '%q' "$stage")" EXIT
   stage_release "$tag" "$stage"

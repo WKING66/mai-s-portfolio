@@ -77,9 +77,9 @@ def verify(java, ai):
 
 
 READY = {
-    "spring": ("http://spring:9333", "/health/ready"),
-    "ai": ("http://ai:9344", "/internal/v1/health/ready"),
-    "web": ("http://web:3000", "/health/ready"),
+    "spring": ("http://127.0.0.1:9333", "/health/ready"),
+    "ai": ("http://127.0.0.1:9344", "/internal/v1/health/ready"),
+    "web": ("http://127.0.0.1:3000", "/health/ready"),
 }
 
 
