@@ -49,6 +49,7 @@ const mobileItems = computed<DropdownMenuItem[]>(() =>
 
 function restoreHeaderSession() {
   if (props.restoreSession && !authState.displayReady.value) {
+    // 在反馈层统一忽略切号或登出后过期的恢复请求，只提示当前会话的真实失败。
     void authState
       .ensureSession()
       .catch((cause) => feedback.error(cause, LOGIN_MESSAGES.sessionFailed))

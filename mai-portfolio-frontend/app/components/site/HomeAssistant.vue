@@ -1267,6 +1267,7 @@ onBeforeUnmount(() => {
 }
 @keyframes launch-welcome {
   0% {
+    /* 开关确认时才播放邀请动画，第一帧保持可见，避免再次隐藏已绘制的入口。 */
     opacity: 1;
     transform: translateY(18px) scale(0.96);
   }
