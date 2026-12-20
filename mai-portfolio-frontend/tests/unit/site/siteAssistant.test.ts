@@ -2116,9 +2116,15 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     }
     const FakeElement = function FakeElement() {}
 
+    const inputStub = {
+      focus: vi.fn(),
+      scrollHeight: 32,
+      style: { height: '', overflowY: '' },
+    }
+
     const vm = runInNewContext(
       compiled +
-        ';({ submit, manage, draft, quote, actionError, close, inviting, onWelcomeAnimationStart });',
+        ';({ submit, manage, draft, quote, actionError, close, inviting, onWelcomeAnimationStart, onInputKeydown, syncInputHeight, isInputComposing });',
       {
         computed,
         ref,
@@ -2130,10 +2136,15 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
         useNuxtApp: () => ({ payload: {}, static: {} }),
         useFeedback: () => ({ error: feedbackError, info: vi.fn(), success: vi.fn() }),
-        useTemplateRef: (name: string) => ({
-          value:
-            name === 'drawer' ? dialogStub : { focus: vi.fn(), scrollTo: vi.fn(), close: vi.fn() },
-        }),
+        useTemplateRef: (name: string) => {
+          if (name === 'drawer') {
+            return { value: dialogStub }
+          }
+          if (name === 'input') {
+            return { value: inputStub }
+          }
+          return { value: { focus: vi.fn(), scrollTo: vi.fn(), close: vi.fn() } }
+        },
         onMounted: (cb: () => void) => cb(),
         onBeforeUnmount: vi.fn(),
         requestAnimationFrame: vi.fn(),
@@ -2209,7 +2220,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
       },
     )
 
-    return { vm, generating, accountKey, welcomePlayed, feedbackError }
+    return { vm, generating, accountKey, welcomePlayed, feedbackError, inputStub }
   }
 
   function mountHomeAskScript(accountKey: Ref<string>, initiallyReady = true) {
@@ -2427,6 +2438,78 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     expect(vm.actionError.value).toBe('')
   })
 
+  it('AI 侧边栏输入框支持动态高度增长/封顶滚动/清空收缩，并正确处理 IME 组合输入与 Shift+Enter 换行', async () => {
+    const sendMock = vi.fn().mockResolvedValue({ status: 'completed' })
+    const { vm, inputStub } = mountHomeAssistantScript(sendMock)
+
+    // 1. 回退高度同步：随 scrollHeight 增长，超过 144px 封顶并开启内部滚动，清空后收缩复位。
+    inputStub.scrollHeight = 84
+    vm.draft.value = '第一行\n第二行\n第三行'
+    await nextTick()
+    expect(inputStub.style.height).toBe('84px')
+    expect(inputStub.style.overflowY).toBe('hidden')
+
+    inputStub.scrollHeight = 240
+    vm.draft.value = '很长的多行提问\n'.repeat(10)
+    await nextTick()
+    expect(inputStub.style.height).toBe('144px')
+    expect(inputStub.style.overflowY).toBe('auto')
+
+    inputStub.scrollHeight = 32
+    vm.draft.value = ''
+    await nextTick()
+    expect(inputStub.style.height).toBe('32px')
+    expect(inputStub.style.overflowY).toBe('hidden')
+
+    // 2. Shift+Enter 换行不发送；IME 组合态（isComposing / compositionstart / keyCode 229）按 Enter 不误发送。
+    vm.draft.value = '正在输入中文'
+    const shiftPrevent = vi.fn()
+    vm.onInputKeydown({
+      key: 'Enter',
+      shiftKey: true,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: shiftPrevent,
+    })
+    expect(shiftPrevent).not.toHaveBeenCalled()
+    expect(sendMock).not.toHaveBeenCalled()
+
+    const imePrevent = vi.fn()
+    vm.onInputKeydown({
+      key: 'Enter',
+      shiftKey: false,
+      isComposing: true,
+      keyCode: 229,
+      preventDefault: imePrevent,
+    })
+    expect(imePrevent).not.toHaveBeenCalled()
+    expect(sendMock).not.toHaveBeenCalled()
+
+    vm.isInputComposing.value = true
+    vm.onInputKeydown({
+      key: 'Enter',
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: imePrevent,
+    })
+    expect(sendMock).not.toHaveBeenCalled()
+    vm.isInputComposing.value = false
+
+    // 3. 普通 Enter 阻止默认换行并发送，发送后自动清空草稿。
+    const enterPrevent = vi.fn()
+    vm.onInputKeydown({
+      key: 'Enter',
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: enterPrevent,
+    })
+    expect(enterPrevent).toHaveBeenCalledOnce()
+    expect(sendMock).toHaveBeenCalledOnce()
+    expect(vm.draft.value).toBe('')
+  })
+
   it('助手模板移除旧恢复按钮与输入框禁用，且全局收敛到 app.vue', () => {
     const assistantSource = readFileSync(
       new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url),
@@ -2435,6 +2518,9 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     expect(assistantSource).toContain('停止生成')
     expect(assistantSource).toContain('取消等待')
     expect(assistantSource).toContain('你中止了本次回答')
+    expect(assistantSource).toContain('<textarea')
+    expect(assistantSource).toContain('field-sizing: content;')
+    expect(assistantSource).toContain(':maxlength="ASSISTANT_QUESTION_LIMIT"')
     expect(assistantSource).not.toContain('重新确认状态')
     expect(assistantSource).not.toContain('canRetryRecovery')
     expect(assistantSource).not.toContain('recoverable')

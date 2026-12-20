@@ -287,4 +287,75 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(config?.FORBID_TAGS).toContain('iframe')
     expect(config?.FORBID_TAGS).toContain('img')
   })
+
+  it('将无协议头合法域名（如 github.com/WKING66）安全渲染为外链，并保留中文标点与括号边界', () => {
+    const nodes = parseAnswerMarkdownNodes(
+      '告诉你站长的公开背景、项目、联系方式（GitHub: github.com/WKING66，邮箱：2899964923@qq.com），也可看 (docs.nuxt.com/guide) 与 en.wikipedia.org/wiki/Foo_(bar)。',
+      [],
+    )
+    const links: Array<Extract<AnswerMarkdownNode, { kind: 'element' }>> = []
+    function collectLinks(list: readonly AnswerMarkdownNode[]) {
+      for (const node of list) {
+        if (node.kind === 'element') {
+          if (node.tag === 'a') {
+            links.push(node)
+          }
+          collectLinks(node.children)
+        }
+      }
+    }
+    collectLinks(nodes)
+
+    expect(links.map((link) => ({ href: link.attrs?.href, text: flattenTextAndCitations(link.children) }))).toEqual([
+      { href: 'https://github.com/WKING66', text: 'github.com/WKING66' },
+      { href: 'mailto:2899964923@qq.com', text: '2899964923@qq.com' },
+      { href: 'https://docs.nuxt.com/guide', text: 'docs.nuxt.com/guide' },
+      {
+        href: 'https://en.wikipedia.org/wiki/Foo_(bar)',
+        text: 'en.wikipedia.org/wiki/Foo_(bar)',
+      },
+    ])
+    expect(links[0]?.attrs).toEqual({
+      href: 'https://github.com/WKING66',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+    })
+    expect(flattenTextAndCitations(nodes)).toContain('（GitHub: <a>github.com/WKING66</a>，邮箱：<a>2899964923@qq.com</a>）')
+    expect(flattenTextAndCitations(nodes)).toContain('(<a>docs.nuxt.com/guide</a>)')
+  })
+
+  it('裸域名识别不误伤代码块、行内代码、已有链接、文件名、版本号或伪协议', () => {
+    const markdown = [
+      '行内代码 `github.com/WKING66`、文件 README.md、index.ts、app.vue、package.json、AgentChat.java、main.py、版本号 v2.4.1 与小数 3.14、未知词 example.company、伪协议 javascript:github.com。',
+      '',
+      '[已有链接 github.com/WKING66](https://github.com/WKING66)',
+      '',
+      '```txt',
+      'github.com/WKING66',
+      '```',
+    ].join('\n')
+
+    const nodes = parseAnswerMarkdownNodes(markdown, [])
+    const links: Array<Extract<AnswerMarkdownNode, { kind: 'element' }>> = []
+    function collectLinks(list: readonly AnswerMarkdownNode[]) {
+      for (const node of list) {
+        if (node.kind === 'element') {
+          if (node.tag === 'a') {
+            links.push(node)
+          }
+          collectLinks(node.children)
+        }
+      }
+    }
+    collectLinks(nodes)
+
+    expect(links).toHaveLength(1)
+    expect(links[0]?.attrs).toEqual({
+      href: 'https://github.com/WKING66',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+    })
+    expect(flattenTextAndCitations(nodes)).toContain('<code>github.com/WKING66</code>')
+    expect(flattenTextAndCitations(nodes)).toContain('<pre><code>github.com/WKING66\n</code></pre>')
+  })
 })

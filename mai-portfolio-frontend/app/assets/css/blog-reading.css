@@ -125,12 +125,31 @@
   height: 100%;
   max-width: none !important;
 }
+/* 放大层固定在主内容可用视口内，随桌面端 AI 侧边栏推挤宽度实时联动，不抢占或遮挡右侧 AI 空间。 */
 .blog-mermaid-modal {
+  position: fixed;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inset-inline-end: var(--site-assistant-offset, 0px);
+  z-index: 34;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   height: 100vh;
   height: 100dvh;
   color: var(--ui-text);
   background: var(--ui-bg);
+  overscroll-behavior: contain;
   padding-bottom: env(safe-area-inset-bottom, 0px);
+  transition: inset-inline-end 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+:root[data-assistant-resizing='true'] .blog-mermaid-modal {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .blog-mermaid-modal {
+    transition: none;
+  }
 }
 .blog-mermaid-frame {
   position: relative;

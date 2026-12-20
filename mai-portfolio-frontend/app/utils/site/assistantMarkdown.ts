@@ -154,6 +154,10 @@ const STRUCTURAL_CONTAINER_TAGS = new Set<AnswerMarkdownTag>([
 const INTERNAL_LINK_ORIGIN = 'https://assistant-link.invalid'
 const SAFE_EXTERNAL_URL_PREFIX = /^https?:\/\//i
 const SAFE_MAILTO_PROTOCOL = /^mailto:/i
+// 仅识别常见公开顶级域名，避免将代码/配置文件名（如 README.md、index.ts、app.vue）或版本号误判为链接。
+const BARE_DOMAIN_REGEX =
+  /\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:com|org|net|edu|gov|io|dev|app|cn|me|co|ai|cc|xyz|site|tech|info|top|pro|gg|tv|uk|jp|de|fr|ca|au|hk|tw|sg)(?:(?:[/?#][A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]*)|(?=$|[^A-Za-z0-9_.-]))/gi
+const BARE_DOMAIN_INVALID_PREFIX = /[A-Za-z0-9_./@:\\-]/
 
 // 使用 Unicode 数学白方括号（Ps/Pe 标点类别）包裹占位符，既无 Markdown 语法含义，
 // 又能保持 CommonMark 对标点后加粗闭合（如 **能吃辣。**[1]）的 flanking 判定。
@@ -338,11 +342,101 @@ function isAllowedTag(tag: string): tag is AnswerMarkdownTag {
   return ALLOWED_TAGS.has(tag as AnswerMarkdownTag)
 }
 
+function countChar(value: string, target: string): number {
+  let total = 0
+  for (const ch of value) {
+    if (ch === target) {
+      total++
+    }
+  }
+  return total
+}
+
+/** 剥离裸域名尾部不属于 URL 本体的句末标点与未配对右括号。 */
+function trimBareLinkTail(raw: string): string {
+  let value = raw.replace(/[.,;:!?'"\]}>]+$/, '')
+  while (value.endsWith(')') && countChar(value, ')') > countChar(value, '(')) {
+    value = value.slice(0, -1)
+  }
+  return value
+}
+
+/** 校验单个正则命中是否满足前置边界与外链安全协议，合法时返回展示文案与规范化链接。 */
+function resolveBareLinkMatch(
+  text: string,
+  start: number,
+  rawMatch: string,
+): { candidate: string; href: string } | null {
+  if (start > 0 && BARE_DOMAIN_INVALID_PREFIX.test(text[start - 1]!)) {
+    return null
+  }
+  const candidate = trimBareLinkTail(rawMatch)
+  if (!candidate) {
+    return null
+  }
+  const safeLink = sanitizeAnswerHref(`https://${candidate}`)
+  return safeLink?.external ? { candidate, href: safeLink.href } : null
+}
+
+/**
+ * 将普通文本中的合法无协议头域名（如 `github.com/WKING66`）安全提升为外链节点。
+ * 仅在非代码且非链接上下文中调用，最终仍经 `sanitizeAnswerHref` 走统一协议白名单校验。
+ */
+function splitTextWithBareLinks(text: string): AnswerMarkdownNode[] {
+  if (!text.includes('.')) {
+    return [{ kind: 'text', text }]
+  }
+  const nodes: AnswerMarkdownNode[] = []
+  BARE_DOMAIN_REGEX.lastIndex = 0
+  let cursor = 0
+  let match: RegExpExecArray | null
+  while ((match = BARE_DOMAIN_REGEX.exec(text)) !== null) {
+    const resolved = resolveBareLinkMatch(text, match.index, match[0])
+    if (!resolved) {
+      continue
+    }
+    if (match.index > cursor) {
+      nodes.push({ kind: 'text', text: text.slice(cursor, match.index) })
+    }
+    nodes.push({
+      kind: 'element',
+      tag: 'a',
+      attrs: {
+        href: resolved.href,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+      },
+      children: [{ kind: 'text', text: resolved.candidate }],
+    })
+    cursor = match.index + resolved.candidate.length
+  }
+  if (cursor < text.length) {
+    nodes.push({ kind: 'text', text: text.slice(cursor) })
+  }
+  return nodes
+}
+
+function pushPlainTextNodes(
+  nodes: AnswerMarkdownNode[],
+  text: string,
+  allowBareLinks: boolean,
+): void {
+  if (!text) {
+    return
+  }
+  if (allowBareLinks) {
+    nodes.push(...splitTextWithBareLinks(text))
+    return
+  }
+  nodes.push({ kind: 'text', text })
+}
+
 /** 仅将本次签发的占位符还原为角标，代码容器内仍按普通文本显示。 */
 function splitTextWithCitations(
   text: string,
   citations: MarkdownCitations,
   inCode: boolean,
+  inLink: boolean,
 ): AnswerMarkdownNode[] {
   const { placeholderRegex, signedIndices } = citations
   if (!text) {
@@ -351,14 +445,13 @@ function splitTextWithCitations(
   if (inCode) {
     return [{ kind: 'text', text: restorePlaceholdersToText(text, placeholderRegex) }]
   }
+  const allowBareLinks = !inLink
   const nodes: AnswerMarkdownNode[] = []
   placeholderRegex.lastIndex = 0
   let cursor = 0
   let match: RegExpExecArray | null
   while ((match = placeholderRegex.exec(text)) !== null) {
-    if (match.index > cursor) {
-      nodes.push({ kind: 'text', text: text.slice(cursor, match.index) })
-    }
+    pushPlainTextNodes(nodes, text.slice(cursor, match.index), allowBareLinks)
     const index = Number(match[1])
     if (signedIndices.has(index)) {
       nodes.push({ kind: 'citation', index, label: `[${index}]` })
@@ -367,9 +460,7 @@ function splitTextWithCitations(
     }
     cursor = match.index + match[0].length
   }
-  if (cursor < text.length) {
-    nodes.push({ kind: 'text', text: text.slice(cursor) })
-  }
+  pushPlainTextNodes(nodes, text.slice(cursor), allowBareLinks)
   return nodes
 }
 
@@ -461,23 +552,37 @@ function hasLinkLabel(nodes: readonly AnswerMarkdownNode[]): boolean {
   })
 }
 
+interface ConvertDomContext {
+  inCode: boolean
+  inLink: boolean
+  stripBlankText: boolean
+}
+
+function nextElementContext(
+  tag: AnswerMarkdownTag,
+  context: ConvertDomContext,
+): ConvertDomContext {
+  return {
+    inCode: context.inCode || CODE_CONTAINER_TAGS.has(tag),
+    inLink: context.inLink || tag === 'a',
+    stripBlankText: STRUCTURAL_CONTAINER_TAGS.has(tag),
+  }
+}
+
 /** 转换一个已解析节点，链接中的角标始终作为链接的后继节点。 */
 function convertElement(
   node: ParsedHtmlElement,
   citations: MarkdownCitations,
-  inCode: boolean,
-  stripBlankText: boolean,
+  context: ConvertDomContext,
 ): AnswerMarkdownNode[] {
   const tag = node.name.toLowerCase()
   if (DROP_CONTENT_TAGS.has(tag)) {
     return []
   }
   if (!isAllowedTag(tag)) {
-    return convertDomNodes(node.children, citations, inCode, stripBlankText)
+    return convertDomNodes(node.children, citations, context)
   }
-  const nextInCode = inCode || CODE_CONTAINER_TAGS.has(tag)
-  const nextStripBlank = STRUCTURAL_CONTAINER_TAGS.has(tag)
-  const children = convertDomNodes(node.children, citations, nextInCode, nextStripBlank)
+  const children = convertDomNodes(node.children, citations, nextElementContext(tag, context))
   const { attrs, unwrap } = sanitizeElementAttrs(tag, node.attribs, citations.placeholderRegex)
   if (unwrap) {
     return children
@@ -495,18 +600,17 @@ function convertElement(
 function convertDomNodes(
   domNodes: readonly ParsedHtmlNode[],
   citations: MarkdownCitations,
-  inCode: boolean,
-  stripBlankText: boolean,
+  context: ConvertDomContext,
 ): AnswerMarkdownNode[] {
   const output: AnswerMarkdownNode[] = []
-  const omitBlank = stripBlankText && !inCode
+  const omitBlank = context.stripBlankText && !context.inCode
   for (const node of domNodes) {
     if (node.type === ElementType.Text) {
       if (!omitBlank || node.data.trim()) {
-        output.push(...splitTextWithCitations(node.data, citations, inCode))
+        output.push(...splitTextWithCitations(node.data, citations, context.inCode, context.inLink))
       }
     } else if (node.type === ElementType.Tag) {
-      output.push(...convertElement(node, citations, inCode, stripBlankText))
+      output.push(...convertElement(node, citations, context))
     }
   }
   return output
@@ -552,7 +656,6 @@ export function parseAnswerMarkdownNodes(
   return convertDomNodes(
     document.children,
     { placeholderRegex, signedIndices },
-    false,
-    true,
+    { inCode: false, inLink: false, stripBlankText: true },
   )
 }

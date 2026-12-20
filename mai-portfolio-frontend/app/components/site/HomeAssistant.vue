@@ -215,10 +215,48 @@ const historyMenu = useTemplateRef<{ close: () => void }>('historyMenu')
 const launchButton = useTemplateRef<HTMLButtonElement>('launchButton')
 const panel = useTemplateRef<HTMLElement>('panel')
 const log = useTemplateRef<HTMLElement>('log')
-const input = useTemplateRef<HTMLInputElement>('input')
+const input = useTemplateRef<HTMLTextAreaElement>('input')
 const selectionToolsElement = useTemplateRef<HTMLElement>('selectionTools')
 const draft = ref('')
+const isInputComposing = ref(false)
 const inviting = ref(false)
+const ASSISTANT_INPUT_MAX_HEIGHT = 144
+
+function supportsNativeFieldSizing(): boolean {
+  return (
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('field-sizing', 'content')
+  )
+}
+
+// 现代浏览器优先使用原生 CSS field-sizing: content 自动伸缩；不支持时按 scrollHeight 回退并限制最大高度。
+function syncInputHeight() {
+  const el = input.value
+  if (!el?.style || supportsNativeFieldSizing()) {
+    return
+  }
+  el.style.height = 'auto'
+  const nextHeight = Math.min(el.scrollHeight, ASSISTANT_INPUT_MAX_HEIGHT)
+  el.style.height = nextHeight > 0 ? `${nextHeight}px` : ''
+  el.style.overflowY = el.scrollHeight > ASSISTANT_INPUT_MAX_HEIGHT ? 'auto' : 'hidden'
+}
+
+// Enter 发送、Shift+Enter 换行；中文等 IME 组合输入确认候选词时不误触发送。
+function onInputKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Enter' || event.shiftKey) {
+    return
+  }
+  if (event.isComposing || isInputComposing.value || event.keyCode === 229) {
+    return
+  }
+  event.preventDefault()
+  void submit(draft.value, 'draft')
+}
+
+watch(draft, () => {
+  void nextTick(syncInputHeight)
+})
 
 watch(conversationId, () => {
   clearTarget.value = undefined
@@ -501,7 +539,12 @@ function syncResizingAttr(active: boolean) {
   }
 }
 
-watch([drawerOpen, drawerWidth, isMobileViewport], syncLayoutOffset)
+watch([drawerOpen, drawerWidth, isMobileViewport], () => {
+  syncLayoutOffset()
+  if (drawerOpen.value) {
+    void nextTick(syncInputHeight)
+  }
+})
 
 function open() {
   if (!sessionReady.value) {
@@ -889,6 +932,7 @@ onMounted(() => {
     dismissInvitation,
   })
   void loadStatus()
+  void nextTick(syncInputHeight)
   // 浮动入口整个会话仅短暂邀请一次；待按钮实际渲染并开始播放 launch-welcome 动画时写入已播标记。
   inviting.value = !welcomePlayed.value && !matchMedia('(prefers-reduced-motion: reduce)').matches
   document.addEventListener('pointerup', onPointerUp)
@@ -1230,13 +1274,17 @@ onBeforeUnmount(() => {
             {{ actionError || error }}
           </p>
           <form class="assistant-form" @submit.prevent="submit(draft, 'draft')">
-            <input
+            <textarea
               ref="input"
               v-model="draft"
+              rows="1"
               aria-label="继续提问"
               :placeholder="quote ? '关于所选内容，你想了解什么？' : '继续提问，或在左侧划词追问…'"
               :maxlength="ASSISTANT_QUESTION_LIMIT"
               required
+              @keydown="onInputKeydown"
+              @compositionstart="isInputComposing = true"
+              @compositionend="isInputComposing = false"
             />
             <button
               v-if="canAbortReply"
@@ -1652,7 +1700,7 @@ onBeforeUnmount(() => {
 
 .assistant-form {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 6px;
   border: 1px solid var(--site-border-accented);
   padding: 5px 6px 5px 12px;
@@ -1666,16 +1714,26 @@ onBeforeUnmount(() => {
   border-color: var(--site-accent);
   box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--site-accent) 18%, transparent);
 }
-.assistant-form input {
+.assistant-form textarea {
   flex: 1;
   min-width: 0;
+  width: 100%;
   background: none;
   border: 0;
   padding: 6px 0;
+  margin: 0;
   font: inherit;
   font-size: 13px;
+  line-height: 1.55;
   outline: none;
   color: var(--site-text);
+  resize: none;
+  field-sizing: content;
+  height: auto;
+  min-height: 32px;
+  max-height: 144px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .assistant-form button {
   width: 32px;
