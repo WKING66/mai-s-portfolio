@@ -1,6 +1,46 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="dev.amai.portfolio.asset.mapper.MediaAssetMapper">
+    <!-- 资格只认公开业务槽位，草稿与账号引用仅用于下方的生命周期保护。 -->
+    <select id="isPublic" resultType="boolean">
+        <bind name="ready" value="@dev.amai.portfolio.asset.enums.MediaStatus@READY.code()"/>
+        <bind name="image" value="@dev.amai.portfolio.asset.enums.MediaAssetType@IMAGE.code()"/>
+        <bind name="document" value="@dev.amai.portfolio.asset.enums.MediaAssetType@DOCUMENT.code()"/>
+        <bind name="file" value="@dev.amai.portfolio.asset.enums.MediaAssetType@FILE.code()"/>
+        <bind name="imageUsage" value="@dev.amai.portfolio.asset.api.AssetUsage@IMAGE.code()"/>
+        <bind name="attachmentUsage" value="@dev.amai.portfolio.asset.api.AssetUsage@ATTACHMENT.code()"/>
+        <bind name="cover" value="@dev.amai.portfolio.portfolio.constant.ProjectConstants@COVER_ROLE"/>
+        <bind name="projectPublished" value="@dev.amai.portfolio.portfolio.enums.ProjectStatus@PUBLISHED.code()"/>
+        <bind name="publishedStage" value="@dev.amai.portfolio.document.enums.ContentStage@PUBLISHED.code()"/>
+        <bind name="documentPublished" value="@dev.amai.portfolio.document.enums.DocumentPublishStatus@PUBLISHED.code()"/>
+        <bind name="publicVisibility" value="@dev.amai.portfolio.document.enums.DocumentVisibilityLevel@L1.code()"/>
+        <bind name="resourceReady" value="@dev.amai.portfolio.document.enums.ResourceStatus@READY.code()"/>
+        <bind name="imageResource" value="@dev.amai.portfolio.document.enums.ResourceType@IMAGE.code()"/>
+        <bind name="attachmentResource" value="@dev.amai.portfolio.document.enums.ResourceType@ATTACHMENT.code()"/>
+        SELECT EXISTS (
+            SELECT 1 FROM media_asset a
+            WHERE a.id = #{id} AND a.status = #{ready} AND a.storage_key IS NOT NULL
+              AND (
+                EXISTS (SELECT 1 FROM site_config s
+                        WHERE (s.avatar_media_id = a.id AND a.asset_type = #{image})
+                           OR (s.resume_media_id = a.id AND a.asset_type = #{document}))
+                OR EXISTS (SELECT 1 FROM project_media m JOIN project p ON p.id = m.project_id
+                           WHERE m.media_id = a.id AND m.role = #{cover} AND p.status = #{projectPublished}
+                             AND a.asset_type = #{image} AND a.usage = #{imageUsage})
+                OR EXISTS (SELECT 1 FROM document_resource r
+                           JOIN document_content c ON c.id = r.content_id
+                           JOIN document d ON d.id = c.document_id
+                           WHERE r.asset_id = a.id AND r.status = #{resourceReady}
+                             AND c.stage = #{publishedStage} AND d.publish_status = #{documentPublished}
+                             AND d.visibility_level = #{publicVisibility}
+                             AND ((r.resource_type = #{imageResource} AND a.asset_type = #{image}
+                                   AND a.usage = #{imageUsage})
+                               OR (r.resource_type = #{attachmentResource} AND a.asset_type = #{file}
+                                   AND a.usage = #{attachmentUsage})))
+              )
+        )
+    </select>
+
     <!-- 任何文档、项目、账号头像或站点资料仍在使用的文件，都不能被失败清理误删。 -->
     <select id="isReferenced" resultType="boolean">
         SELECT EXISTS (SELECT 1 FROM document_resource WHERE asset_id = #{id})

@@ -8,6 +8,6 @@ import java.util.List;
 public interface DocumentResourceViewService {
     List<DocumentResourceVo> resources(Document document, boolean manage);
 
-    /** 管理预览暂不可用时返回既有资源状态，不生成签名地址。 */
+    /** 管理预览暂不可用时返回既有资源状态，不生成媒体路径。 */
     List<DocumentResourceVo> resourcesWithoutPreview(Document document);
 }

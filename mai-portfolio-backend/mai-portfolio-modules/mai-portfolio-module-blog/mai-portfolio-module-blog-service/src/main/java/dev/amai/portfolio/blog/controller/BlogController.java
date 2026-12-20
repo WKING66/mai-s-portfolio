@@ -83,7 +83,7 @@ public class BlogController {
     }
 
     @GetMapping("/by-slug/{slug}")
-    @Operation(summary = "读取公开文章", description = "下架文章返回 404；普通图片直接返回 OSS URL。")
+    @Operation(summary = "读取公开文章", description = "下架文章返回 404；普通图片直接返回 同源媒体路径。")
     public ResponseEntity<R<BlogVo>> article(@PathVariable String slug) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
@@ -255,7 +255,7 @@ public class BlogController {
         // Sa-Token 请求上下文由 Security starter 为 REQUEST/ASYNC 绑定，不跨线程复制上下文。
         var exportPlan =
                 documentExportService.prepare(
-                        blogService.exportDocument(id, view), includeResources);
+                        blogService.exportDocument(id, view), includeResources, "MANAGE".equals(view));
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .contentType(MediaType.parseMediaType(exportPlan.contentType()))
