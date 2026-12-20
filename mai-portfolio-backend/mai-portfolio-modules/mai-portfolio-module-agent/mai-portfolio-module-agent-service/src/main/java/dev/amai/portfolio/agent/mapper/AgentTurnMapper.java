@@ -54,10 +54,12 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
 
     long countOwnerQuotaSince(@Param("owner") String owner, @Param("cutoff") OffsetDateTime cutoff);
 
-    default List<AgentTurn> turns(Long conversationId, int limit) {
+    default List<AgentTurn> turns(Long conversationId, Long before, int limit) {
+        // 沿用会话顺序索引，游标为排他上界，已清空轮次始终排除。
         return selectList(new Page<>(1, limit, false), Wrappers.lambdaQuery(AgentTurn.class)
                 .eq(AgentTurn::getConversationId, conversationId)
                 .eq(AgentTurn::isDeleted, false)
+                .lt(before != null, AgentTurn::getId, before)
                 .orderByDesc(AgentTurn::getId));
     }
 

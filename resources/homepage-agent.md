@@ -43,7 +43,7 @@ sequenceDiagram
 
 ## 断流、刷新与主动停止
 
-- `runTurn` 处理 accepted，snapshot 覆盖旧正文，progress 只解释首字前阶段，sources 替换来源，delta 追加。Java `events` 通过 `reconcile/saveTerminal` 提交正式结果再发 terminal。浏览器失联时 Java 还可通过 `recoverTurn` 对账。刷新先读 `GET /conversations/{id}`，已完成的直接回填，活动执行按编号续订。
+- `runTurn` 处理 accepted，snapshot 覆盖旧正文，progress 只解释首字前阶段，sources 替换来源，delta 追加。Java `events` 通过 `reconcile/saveTerminal` 提交正式结果再发 terminal。浏览器失联时 Java 还可通过 `recoverTurn` 对账。打开面板后才读 `GET /conversations/{id}` 恢复最近一页，已完成的直接回填，活动执行按编号续订。
 - `streamWithRetry` 每次重试重新检查是否已收到执行编号。有则 `GET /executions/{id}/events`，否则保留原请求体重发。缺 terminal 的 EOF 按断线处理。收到收据但未收到终态且未超时时，`restoreAfterReceipt` 限时 3 秒查一次详情，按 requestId 找终态。仍无法确认且已有正文时保留文本并提示中断。
 - 首字预算从发送算 10 秒，及时收到 thinking 或 tool 可延至总计 20 秒，queued 不延期。首字前超时或网络失败会撤回临时气泡并尝试取消。主动 `stop` 先中止本地读取，未出字用 `POST /conversations/{id}/turns/{requestId}/cancel`，已有正文和执行编号则 `POST /executions/{id}/stop`。通知失败时以后续详情为准。
 
@@ -61,6 +61,9 @@ sequenceDiagram
 
 - **桌面端并排推挤 / 移动端底部抽屉**：[HomeAssistant.vue](../mai-portfolio-frontend/app/components/site/HomeAssistant.vue) 在视口宽度 `>= 900px` 时以非阻塞 `<aside>` 停靠右侧并通过 `--site-assistant-offset` 协同 [app.vue](../mai-portfolio-frontend/app/app.vue) 的 `.site-stage`（`container: site / inline-size`）推挤主站宽度，不锁 `document.body` 滚动，支持左缘拖拽调宽（330–640px，双击恢复 420px）；用户拖拽偏好宽度与当前视口限宽分离维护并持久化到 `localStorage`，临时缩窄再放宽窗口自动恢复原偏好宽度。视口 `< 900px` 时自动切换为底部 82dvh 模态抽屉（`role="dialog"`、`aria-modal="true"`），打开期间锁定滚动并将 `#__nuxt` 置为 `inert`、在抽屉内循环 `Tab` 焦点，关闭时先解除 `inert` 再还原焦点。
 - **历史会话菜单**：已登录态由 [AssistantHistoryMenu.vue](../mai-portfolio-frontend/app/components/site/AssistantHistoryMenu.vue) 与 [assistantHistory.ts](../mai-portfolio-frontend/app/utils/site/assistantHistory.ts) 提供原生 Popover 下拉菜单，支持关键词筛选、上海时区时间分桶（今天 / 昨天 / 最近 7 天 / 更早）、当前项勾选、展开更早条目、游标分页加载更多及新建会话；清空当前对话仍经二次确认条调用 `POST /conversations/{id}/clear`。
+- **单会话正文分页**。登录身份确认后立即用访客 Cookie 认领，服务端尚未确认结果时仅原账号可以重试。打开面板或发起快捷提问才读取会话正文，失败后重开可重试。列表每页 20 个会话。详情按轮次 ID 的逆序读取最新 10 轮，响应内按正序展示。向上滚动接近顶部或点击「加载更早的对话」时，将 `olderCursor` 作为排他 `before` 参数发送，直至读完已保留且未删除的轮次。数据库沿用会话轮次索引，仍按当前身份检查会话归属。
+- 前端按请求号去重并将更早页面追加到当前显示内容上方，用原第一轮的 DOM 位置保持阅读位置。标题采用会话元信息，翻页时保持稳定。切换会话、清空或切换账号会取消旧分页请求。面板关闭时已在途的回答仍继续接收，重新打开复用当前会话。显示分页与模型上下文采用各自的查询和限制。
+- 收到收据后断流时，`GET /conversations/{id}/turns/{requestId}` 单独读取该轮的落库结果。这样即使其他标签页已经追加多轮，原轮次仍可按请求号确认。归属检查和逻辑删除过滤同样适用。
 - **来源跳转与划词放开**：桌面并排模式下点击回答来源链接（`/blog/<slug>`）在左侧主站跳转且保持右侧侧边栏展开不中断，行内脚注仍定位高亮对应来源行；移动端跳转时收起底部抽屉。桌面并排展开期间同步放开左侧主内容区划词引用，沿用 [assistantSelection.ts](../mai-portfolio-frontend/app/utils/site/assistantSelection.ts) 与 [assistantQuestion.ts](../mai-portfolio-frontend/app/utils/site/assistantQuestion.ts) 全栈校验与结构化摘录协议，并按左侧可用宽度钳制划词工具栏防止越界覆盖侧边栏。
 
 ## 排障演练 · 首段正文后网络断开

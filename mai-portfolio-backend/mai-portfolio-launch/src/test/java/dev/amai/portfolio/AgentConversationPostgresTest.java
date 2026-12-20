@@ -49,6 +49,7 @@ import jakarta.servlet.http.Cookie;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,6 +60,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -274,6 +276,67 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
         assertThat(jdbc.queryForMap("SELECT status, usage_status FROM agent_turn WHERE request_id = ?", expired))
                 .containsEntry("status", 4)
                 .containsEntry("usage_status", 3);
+    }
+
+    @Test
+    void pagesTenTurnsWithinOwnedConversationRetentionAndClearBoundary() throws Exception {
+        Conversation conversation = createConversation();
+        long id = Long.parseLong(conversation.id());
+        String oldestRequestId = UUID.randomUUID().toString();
+        for (int index = 0; index < 105; index++) {
+            String requestId = index == 0 ? oldestRequestId : UUID.randomUUID().toString();
+            insertHistoryTurn(id, requestId, "question-" + index, "answer-" + index,
+                    3, 0, index == 102, false);
+        }
+
+        // 从最新页逐次读到最早保留轮次，跨过旧接口单次 100 轮的读取上限。
+        List<String> questions = new ArrayList<>();
+        String before = null;
+        String firstCursor = null;
+        for (int page = 0; page < 11; page++) {
+            var request = get(CONVERSATIONS + "/{id}", id).cookie(conversation.cookie());
+            if (before != null) {
+                request.param("before", before);
+            }
+            String response = mvc.perform(request).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.turns.length()").value(page < 10 ? 10 : 4))
+                    .andReturn().getResponse().getContentAsString();
+            JsonNode details = jsonMapper.readTree(response).path("data");
+            List<String> pageQuestions = details.path("turns").valueStream()
+                    .map(turn -> turn.path("question").asString()).toList();
+            questions.addAll(0, pageQuestions);
+            JsonNode olderCursor = details.path("olderCursor");
+            before = olderCursor.isString() ? olderCursor.asString() : null;
+            if (page == 0) {
+                firstCursor = before;
+            }
+            if (page < 10) {
+                assertThat(before).isNotBlank();
+            }
+        }
+        List<String> expected = IntStream.range(0, 105)
+                .filter(index -> index != 102).mapToObj(index -> "question-" + index).toList();
+        assertThat(questions).containsExactlyElementsOf(expected);
+        assertThat(before).isNull();
+
+        Cookie otherVisitor = createConversation().cookie();
+        mvc.perform(get(CONVERSATIONS + "/{id}", id).param("before", firstCursor).cookie(otherVisitor))
+                .andExpect(status().isNotFound());
+        String turnsPath = CONVERSATIONS + "/{id}/turns/{requestId}";
+        mvc.perform(get(turnsPath, id, oldestRequestId).cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.text").value("answer-0"));
+        mvc.perform(get(turnsPath, id, oldestRequestId).cookie(otherVisitor))
+                .andExpect(status().isNotFound());
+        mvc.perform(post(CONVERSATIONS + "/{id}/clear", id).cookie(conversation.cookie())
+                        .header("Sec-Fetch-Site", "same-origin"))
+                .andExpect(status().isOk());
+        mvc.perform(get(CONVERSATIONS + "/{id}", id).param("before", firstCursor)
+                        .cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.turns").isEmpty());
+        mvc.perform(get(turnsPath, id, oldestRequestId).cookie(conversation.cookie()))
+                .andExpect(status().isNotFound());
     }
 
     @Test
@@ -756,13 +819,19 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
 
     private void insertHistoryTurn(long conversationId, String requestId, String question, String answer,
             int status, int responseKind, boolean deleted) {
+        insertHistoryTurn(conversationId, requestId, question, answer, status, responseKind, deleted, true);
+    }
+
+    private void insertHistoryTurn(long conversationId, String requestId, String question, String answer,
+            int status, int responseKind, boolean deleted, boolean counted) {
         boolean staticTurn = responseKind != 0;
         jdbc.update("""
                 INSERT INTO agent_turn (request_id, conversation_id, question, answer, status, response_kind,
                                         accept_before, quota_at, usage_status, input_tokens, output_tokens, is_deleted)
-                VALUES (?, ?, ?, ?, CAST(? AS smallint), CAST(? AS smallint), clock_timestamp(), clock_timestamp(),
+                VALUES (?, ?, ?, ?, CAST(? AS smallint), CAST(? AS smallint), clock_timestamp(),
+                        CASE WHEN ? THEN clock_timestamp() END,
                         ?, ?, ?, ?)
-                """, requestId, conversationId, question, answer, status, responseKind,
+                """, requestId, conversationId, question, answer, status, responseKind, counted,
                 staticTurn ? 1 : 3, staticTurn ? 0L : null, staticTurn ? 0L : null, deleted);
     }
 
