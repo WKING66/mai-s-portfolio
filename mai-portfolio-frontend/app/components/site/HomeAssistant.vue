@@ -49,11 +49,15 @@ const props = withDefaults(
     name?: string
     githubUrl?: string | null
     email?: string | null
+    showPendingLauncher?: boolean
+    launcherSessionReady?: boolean
   }>(),
   {
     name: '站长',
     githubUrl: null,
     email: null,
+    showPendingLauncher: false,
+    launcherSessionReady: true,
   },
 )
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
@@ -147,6 +151,7 @@ const { titles: citationTitles, ensureTitles: ensureCitationTitles } = useAssist
 const feedback = useFeedback()
 const {
   enabled,
+  statusLoaded,
   offlineText,
   welcomePlayed,
   turns,
@@ -174,7 +179,11 @@ const {
   loadHistory,
   registerDrawerHost,
 } = useSiteAssistant()
-const submitLocked = computed(() => generating.value || restoring.value || clearing.value)
+const sessionReady = computed(() => props.launcherSessionReady !== false)
+const canLaunch = computed(() => enabled.value && sessionReady.value)
+const submitLocked = computed(
+  () => !sessionReady.value || generating.value || restoring.value || clearing.value,
+)
 const stoppingRequestId = ref<string>()
 const canAbortReply = computed(() => canStop.value || canCancelWait.value)
 const isStoppingCurrent = computed(
@@ -272,7 +281,8 @@ const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
 
 const canShowSelectionTools = computed(
-  () => Boolean(tools.value) && (!drawerOpen.value || !isMobileViewport.value),
+  () =>
+    sessionReady.value && Boolean(tools.value) && (!drawerOpen.value || !isMobileViewport.value),
 )
 
 const moreMenuItems = computed<DropdownMenuItem[]>(() => {
@@ -455,6 +465,9 @@ function syncResizingAttr(active: boolean) {
 watch([drawerOpen, drawerWidth, isMobileViewport], syncLayoutOffset)
 
 function open() {
+  if (!sessionReady.value) {
+    return
+  }
   dismissInvitation()
   if (!drawerOpen.value) {
     const active = document.activeElement
@@ -846,19 +859,24 @@ onBeforeUnmount(() => {
 
 <template>
   <button
-    v-if="enabled"
+    v-if="enabled || (showPendingLauncher && !statusLoaded)"
     ref="launchButton"
     type="button"
     class="assistant-launch"
-    :class="{ 'is-inviting': inviting, 'is-hidden': drawerOpen }"
+    :class="{ 'is-inviting': canLaunch && inviting, 'is-hidden': drawerOpen }"
     :aria-hidden="drawerOpen || undefined"
     :tabindex="drawerOpen ? -1 : undefined"
+    :disabled="!canLaunch"
+    :aria-label="!canLaunch ? '正在确认 AI 向导是否可用' : undefined"
     data-assistant-selection-ignore
     @click="open"
     @animationstart.self="onWelcomeAnimationStart"
     @animationend.self="$event.animationName.startsWith('launch-welcome') && dismissInvitation()"
   >
-    <span v-if="inviting && !drawerOpen" class="assistant-launch-hint" aria-hidden="true"
+    <span
+      v-if="canLaunch && inviting && !drawerOpen"
+      class="assistant-launch-hint"
+      aria-hidden="true"
       >想了解我？从这里问问</span
     >
     <span class="assistant-launch-icon" aria-hidden="true"><UIcon name="i-lucide-sparkles" /></span>
@@ -1242,14 +1260,14 @@ onBeforeUnmount(() => {
   pointer-events: none;
   animation: launch-hint 8s ease both;
 }
-.assistant-launch:hover,
+.assistant-launch:hover:not(:disabled),
 .assistant-launch:focus-visible {
   transform: translateY(-2px);
   box-shadow: 0 7px 24px color-mix(in srgb, var(--site-accent) 25%, transparent);
 }
 @keyframes launch-welcome {
   0% {
-    opacity: 0;
+    opacity: 1;
     transform: translateY(18px) scale(0.96);
   }
   8%,

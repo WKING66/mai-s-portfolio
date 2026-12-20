@@ -20,6 +20,7 @@ onMounted(() => {
   isMounted.value = true
 })
 const isLoggedIn = computed(() => authState.canAccess(AUTH_ACCESS.AUTHENTICATED))
+const showAccountIdentity = computed(() => isMounted.value && authState.displayReady.value)
 const displayName = computed(
   () =>
     accountProfile.state.value?.nickname ||
@@ -31,10 +32,10 @@ const avatarUrl = computed(() => accountProfile.state.value?.avatarUrl ?? undefi
 // 菜单和个人中心共享同一份当前账号资料，加载失败只显示用户名，不能把资料失败误当退出。
 // 1. 账号世代变化先关闭菜单，再通过共享资料状态加载当前账号信息。
 watch(
-  () => [authState.ready.value, authState.state.value.loggedIn, authState.state.value.username],
+  () => [showAccountIdentity.value, authState.state.value.loggedIn, authState.state.value.username],
   () => {
     isMenuOpen.value = false
-    if (import.meta.client && isLoggedIn.value) {
+    if (showAccountIdentity.value && isLoggedIn.value) {
       // 共享资料能力只提示当前世代错误，菜单不再重复维护或渲染错误状态。
       void accountProfile.load().catch(() => {
         /* 共享资料能力已弹出错误；个人中心保留重试。 */
@@ -112,20 +113,20 @@ const menuItems = computed<DropdownMenuItem[][]>(() => {
 </script>
 
 <template>
-  <div class="relative w-10 shrink-0 sm:w-36">
-    <!-- 首次恢复时保持稳定的账户按钮，避免先闪现登录/管理入口后又替换。 -->
+  <div class="relative w-20 shrink-0 sm:w-36">
+    <!-- 确认前显示中性账户入口，SSR 和客户端首帧都不带个人信息。 -->
     <UButton
-      v-if="!isMounted || !authState.ready.value"
+      v-if="!showAccountIdentity"
       data-account-entry
       color="neutral"
       variant="outline"
       size="lg"
-      class="account-entry h-10 w-full rounded-lg"
+      class="account-entry h-10 w-full justify-center rounded-lg px-2 sm:justify-start sm:px-3"
       disabled
       icon="i-lucide-user-round"
       :aria-label="ACCOUNT_MENU_MESSAGES.verifying"
     >
-      <USkeleton class="hidden h-3 w-16 sm:inline-block" />
+      {{ ACCOUNT_MENU_MESSAGES.account }}
     </UButton>
     <UDropdownMenu
       v-else-if="isLoggedIn"
@@ -141,7 +142,7 @@ const menuItems = computed<DropdownMenuItem[][]>(() => {
         color="neutral"
         variant="outline"
         size="lg"
-        class="account-entry h-10 w-full rounded-lg"
+        class="account-entry h-10 w-full justify-center rounded-lg px-2 sm:justify-start sm:px-3"
         :disabled="isSigningOut"
         :loading="isSigningOut"
         :ui="{ trailingIcon: 'hidden sm:block' }"
@@ -152,6 +153,7 @@ const menuItems = computed<DropdownMenuItem[][]>(() => {
           ><UAvatar :src="avatarUrl" :alt="displayName" size="2xs" class="account-avatar"
         /></template>
         <span class="hidden max-w-20 truncate sm:inline">{{ displayName }}</span>
+        <span class="sm:hidden">{{ ACCOUNT_MENU_MESSAGES.account }}</span>
       </UButton>
     </UDropdownMenu>
     <UButton
@@ -165,7 +167,7 @@ const menuItems = computed<DropdownMenuItem[][]>(() => {
       class="account-entry h-10 w-full justify-center rounded-lg"
       :aria-label="ACCOUNT_MENU_MESSAGES.login"
     >
-      <span class="hidden sm:inline">{{ ACCOUNT_MENU_MESSAGES.login }}</span>
+      {{ ACCOUNT_MENU_MESSAGES.login }}
     </UButton>
   </div>
 </template>

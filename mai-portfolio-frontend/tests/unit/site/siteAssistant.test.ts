@@ -1990,7 +1990,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     return { vm, generating, accountKey, welcomePlayed, feedbackError }
   }
 
-  function mountHomeAskScript(accountKey: Ref<string>) {
+  function mountHomeAskScript(accountKey: Ref<string>, initiallyReady = true) {
     const source = readFileSync(
       new URL('../../../app/components/site/HomeAsk.vue', import.meta.url),
       'utf8',
@@ -1998,23 +1998,64 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     const rawScript = source.split('<script setup lang="ts">')[1]!.split('</script>')[0]!
     const scriptBody = rawScript.replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '').trim()
     const compiled = transpileModule(scriptBody, {}).outputText
-    return runInNewContext(compiled + ';({ homeQuestion, isCollapsed });', {
-      computed,
-      ref,
-      watch,
-      ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
-      useSiteAssistant: () => ({
-        enabled: ref(true),
-        statusLoaded: ref(true),
-        generating: ref(false),
-        restoring: ref(false),
-        clearing: ref(false),
-        accountKey,
-        submitFromEntry: vi.fn(),
-        dismissInvitation: vi.fn(),
-      }),
-    })
+    const enabled = ref(initiallyReady)
+    const statusLoaded = ref(initiallyReady)
+    const displayReady = ref(initiallyReady)
+    const submitFromEntry = vi.fn()
+    const form = runInNewContext(
+      compiled + ';({ homeQuestion, submitHomeQuestion, askSuggestion, lead });',
+      {
+        computed,
+        ref,
+        watch,
+        ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
+        useAuthState: () => ({ displayReady }),
+        useSiteAssistant: () => ({
+          enabled,
+          statusLoaded,
+          offlineText: ref('向导暂不可用，请浏览站内栏目'),
+          generating: ref(false),
+          restoring: ref(false),
+          clearing: ref(false),
+          accountKey,
+          submitFromEntry,
+          dismissInvitation: vi.fn(),
+        }),
+      },
+    )
+    return { ...form, enabled, statusLoaded, displayReady, submitFromEntry }
   }
+
+  it('首页在开关和身份确认前保留输入且不提交，确认后才发送', async () => {
+    const accountKey = ref('anonymous')
+    const homeAsk = mountHomeAskScript(accountKey, false)
+    homeAsk.homeQuestion.value = '首帧先写的问题'
+    homeAsk.submitHomeQuestion()
+    homeAsk.askSuggestion('做过哪些项目？')
+    expect(homeAsk.submitFromEntry).not.toHaveBeenCalled()
+
+    homeAsk.statusLoaded.value = true
+    homeAsk.enabled.value = true
+    homeAsk.submitHomeQuestion()
+    expect(homeAsk.submitFromEntry).not.toHaveBeenCalled()
+    accountKey.value = 'account:alice'
+    homeAsk.displayReady.value = true
+    await nextTick()
+    expect(homeAsk.homeQuestion.value).toBe('首帧先写的问题')
+    homeAsk.submitHomeQuestion()
+    expect(homeAsk.submitFromEntry).toHaveBeenCalledExactlyOnceWith('首帧先写的问题')
+  })
+
+  it('向导关闭时显示站内浏览提示并保留已输入的问题', () => {
+    const homeAsk = mountHomeAskScript(ref('anonymous'), false)
+    homeAsk.homeQuestion.value = '待发送问题'
+    homeAsk.statusLoaded.value = true
+    expect(homeAsk.lead.value).toBe('向导暂不可用，请浏览站内栏目')
+    homeAsk.submitHomeQuestion()
+    homeAsk.askSuggestion('推荐一篇文章')
+    expect(homeAsk.submitFromEntry).not.toHaveBeenCalled()
+    expect(homeAsk.homeQuestion.value).toBe('待发送问题')
+  })
 
   it('ATDD #1 & #4：发送即清空输入框、等待期允许预写且锁提交；回退时仅空框回填，有新草稿绝不覆盖', async () => {
     let resolveFirst!: (outcome: { status: 'rolled_back'; reason: 'timeout' }) => void

@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { useSiteTheme } from './composables/useSiteTheme'
+import { useAuthState } from './composables/useAuthState'
 import { usePortfolioStore } from './stores/portfolio'
 import { SEO_SITE_NAME } from '#shared/utils/seo'
 
 const route = useRoute()
+const auth = useAuthState()
 const { theme, initialize } = useSiteTheme()
 const portfolioStore = usePortfolioStore()
 const isAuthPage = computed(() => ['/login', '/register', '/admin/login'].includes(route.path))
@@ -51,6 +53,8 @@ onMounted(initialize)
       <!-- AI 向导提升为全局单实例，跨公开页跳转不中断流式回复、历史与引用标题缓存。 -->
       <SiteHomeAssistant
         v-if="showAssistant"
+        :show-pending-launcher="route.path === '/'"
+        :launcher-session-ready="route.path !== '/' || auth.displayReady.value"
         :name="assistantDisplayName"
         :github-url="portfolioStore.profile?.data?.githubUrl"
         :email="portfolioStore.profile?.data?.email"
