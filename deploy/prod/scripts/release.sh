@@ -55,15 +55,59 @@ gateway_health_is() {
     [[ $actual == "$body"$'\n'"$status" ]]
 }
 
-[[ $# == 0 || ($# == 1 && $1 == --dry-run) ]] || die "Usage: release.sh [--dry-run]"
+check_contracts() {
+    # Java 的实际 PID 1 配置走管道，AI 的配置从其 PID 1 读取。只输出验收结果。
+    compose exec -T spring cat /proc/1/environ |
+        compose exec -T ai python -c "$(cat scripts/probe.py)" contracts
+}
+require_maintenance() {
+    local deadline=$((SECONDS + 20))
+    until [[ $(gateway_status /) == 503 ]] && gateway_health_is 503 '{"status":"unavailable"}'; do
+        (( SECONDS < deadline )) || die "Gateway did not enter maintenance mode."
+        sleep 1
+    done
+}
+start_candidate() {
+    compose up -d spring
+    wait_ready spring
+    if [[ ${1:-} == --bootstrap ]]; then
+        # 空库缺少模型路由和公开资料，只在维护窗口允许 AI 引导配置与存活检查。
+        compose -f compose.bootstrap.yml up -d ai web
+        wait_ready ai-bootstrap
+        wait_ready web-bootstrap
+        return
+    fi
+    compose up -d ai web
+    for service in ai web; do wait_ready "$service"; done
+}
+
+mode=${1:-}
+[[ $# -le 1 ]] || die "Pass one release mode."
+case "$mode" in
+    ""|--dry-run|--no-cutover|--bootstrap|--cutover) ;;
+    *) die "Usage: release.sh [--dry-run|--no-cutover|--bootstrap|--cutover]" ;;
+esac
 load_config
-assets || die "Release artifacts missing or checksums differ."
-if [[ ${1:-} == --dry-run ]]; then
+if [[ $mode != --cutover ]]; then
+    assets || die "Release artifacts missing or checksums differ."
+fi
+if [[ $mode == --dry-run ]]; then
     printf '[prod] Configuration, key material, Compose and release asset checks passed.\n'
     exit
 fi
 lock_state
-[[ ! -e state/pending ]] || die "Previous release requires operator recovery."
+if [[ $mode == --cutover ]]; then
+    [[ ! -e $GATEWAY_DIR/live && ! -L $GATEWAY_DIR/live && -f state/pending ]] ||
+        die "Cutover requires a staged release in maintenance."
+    grep -Fxq "candidate=$RELEASE" state/pending && grep -Fxq 'staged=1' state/pending ||
+        die "No staged candidate matches RELEASE."
+else
+    [[ ! -e state/pending ]] || die "Previous release requires operator recovery or cutover."
+    if [[ $mode == --bootstrap ]]; then
+        [[ ! -e state/active-release && ! -e $GATEWAY_DIR/live && ! -L $GATEWAY_DIR/live ]] ||
+            die "Bootstrap requires a first release in maintenance."
+    fi
+fi
 [[ -d $GATEWAY_DIR && -r $GATEWAY_DIR/maintenance.html ]] || die "Host gateway is not installed."
 nginx -t >/dev/null 2>&1 || die "Host Nginx configuration rejected."
 verify_databases
@@ -74,35 +118,40 @@ check_old_targets
 setpriv --reuid "$SPRING_UID" --regid "$SPRING_GID" --clear-groups \
     test -r "$AUTH_RSA_PRIVATE_KEY_PATH" || die "Spring cannot read its mounted private key."
 
-# 进入维护后任何错误都撤回放行标记。保留配对备份与候选记录供恢复。
+# 接管放行标记后，任何失败都保留维护与候选备份。
 trap 'status=$?; if (( status != 0 )); then rm -f "$GATEWAY_DIR/live"; printf "[prod] Maintenance retained. Inspect state/pending.\n" >&2; fi' EXIT
 trap 'exit 1' HUP INT TERM
-previous=$(cat state/active-release 2>/dev/null || true)
-printf 'candidate=%s\nprevious=%s\n' "$RELEASE" "$previous" > state/pending
-rm -f -- "$GATEWAY_DIR/live"
-deadline=$((SECONDS + 20))
-until [[ $(gateway_status /) == 503 ]] && gateway_health_is 503 '{"status":"unavailable"}'; do
-    (( SECONDS < deadline )) || die "Gateway did not enter maintenance mode."
-    sleep 1
-done
-compose stop -t 45 spring ai web
-check_writers_stopped
-pair=$(backup_pair) || die "Stopped-writer backup failed. No migrations were attempted."
-printf 'backup=%s\n' "${pair##*/}" >> state/pending
-printf '[prod] Complete stopped-writer backup %s\n' "$pair"
-build_images
+if [[ $mode == --cutover ]]; then
+    require_maintenance
+    previous=$(sed -n 's/^previous=//p' state/pending)
+    # 用标准 Compose 配置收口临时初始化覆盖，再验实际运行配置与业务契约。
+    start_candidate
+else
+    previous=$(cat state/active-release 2>/dev/null || true)
+    printf 'candidate=%s\nprevious=%s\n' "$RELEASE" "$previous" > state/pending
+    rm -f -- "$GATEWAY_DIR/live"
+    require_maintenance
+    compose stop -t 45 spring ai web
+    check_writers_stopped
+    pair=$(backup_pair) || die "Stopped-writer backup failed. No migrations were attempted."
+    printf 'backup=%s\n' "${pair##*/}" >> state/pending
+    printf '[prod] Complete stopped-writer backup %s\n' "$pair"
+    build_images
 
-# Alembic 先升级 AI 库。Flyway 随 Java 启动、在其 readiness 放行前完成。
-compose run --rm --no-deps -T ai python -m alembic upgrade head >/dev/null 2>&1 ||
-    die "AI migration failed."
-compose up -d spring
-wait_ready spring
-compose up -d ai web
-for service in ai web; do wait_ready "$service"; done
-
-# Java 的实际 PID 1 配置走管道，AI 的配置从其 PID 1 读取。只输出验收结果。
-compose exec -T spring cat /proc/1/environ |
-    compose exec -T ai python -c "$(cat scripts/probe.py)" contracts
+    # Alembic 先升级 AI 库。Flyway 随 Java 启动、在其 readiness 放行前完成。
+    compose run --rm --no-deps -T ai python -m alembic upgrade head >/dev/null 2>&1 ||
+        die "AI migration failed."
+    start_candidate "$mode"
+    if [[ $mode == --bootstrap || $mode == --no-cutover ]]; then
+        # 空库先完成迁移与 readiness，业务契约延后到显式切流。
+        if [[ $mode == --no-cutover ]]; then check_contracts; fi
+        require_maintenance
+        printf 'staged=1\n' >> state/pending
+        printf '[prod] Release %s staged in maintenance. Run release.sh --cutover when ready.\n' "$RELEASE"
+        exit
+    fi
+fi
+check_contracts
 # 网关放行前先匹配媒体交付模式，避免直连部署意外命中旧缓存。
 touch "$GATEWAY_DIR/media-direct"
 if [[ $MEDIA_DELIVERY_MODE == proxy ]]; then

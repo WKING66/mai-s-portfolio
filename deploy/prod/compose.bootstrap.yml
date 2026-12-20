@@ -1,0 +1,5 @@
+# 仅 release.sh --bootstrap 在维护隔离内使用。生产模式要求模型路由已存在。
+services:
+  ai:
+    environment:
+      AI_ENVIRONMENT: test

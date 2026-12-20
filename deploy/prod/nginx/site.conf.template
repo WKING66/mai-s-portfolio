@@ -5,21 +5,26 @@ include mai-media/media-http.conf;
 limit_req_zone $binary_remote_addr zone=public_health:1m rate=6r/m;
 server {
     listen 80 default_server;
+    ${IPV6_HTTP}
     access_log /var/log/nginx/mai-portfolio.access.log mai_public;
     error_log /dev/null;
-    server_name ${SITE_HOST};
+    server_name ${SERVER_NAMES};
     location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }
     location / { return 308 https://${SITE_HOST}$request_uri; }
 }
 server {
     listen 443 ssl default_server;
-    server_name ${SITE_HOST};
+    ${IPV6_HTTPS}
+    http2 on;
+    server_name ${SERVER_NAMES};
     ssl_certificate ${TLS_CERT_PATH};
     ssl_certificate_key ${TLS_KEY_PATH};
     ssl_protocols TLSv1.2 TLSv1.3;
     server_tokens off;
     access_log /var/log/nginx/mai-portfolio.access.log mai_public;
     error_log /dev/null;
+    include mai-media/media-security-headers.conf;
+    ${ALIAS_REDIRECT}
     client_max_body_size 128m;
 
     gzip on;
@@ -65,11 +70,13 @@ server {
     }
     location @healthy {
         default_type application/json;
+        include mai-media/media-security-headers.conf;
         add_header Cache-Control no-store always;
         return 200 '{"status":"ok"}';
     }
     location @unavailable {
         default_type application/json;
+        include mai-media/media-security-headers.conf;
         add_header Cache-Control no-store always;
         return 503 '{"status":"unavailable"}';
     }
@@ -78,6 +85,7 @@ server {
     location = /maintenance.html {
         internal;
         root /srv/mai-portfolio/gateway;
+        include mai-media/media-security-headers.conf;
         add_header Retry-After 300 always;
         add_header Cache-Control no-store always;
     }
@@ -117,6 +125,7 @@ server {
     location / {
         if (!-f /srv/mai-portfolio/gateway/live) { return 503; }
         # 博客图片支持外部 HTTPS 来源。媒体播放和跨域 fetch 仍只额外放行签名 origin。
+        include mai-media/media-security-headers.conf;
         add_header Content-Security-Policy "img-src 'self' data: blob: https:; media-src 'self' blob: ${MEDIA_OSS_BROWSER_ORIGIN}; connect-src 'self' ${MEDIA_OSS_BROWSER_ORIGIN}" always;
         proxy_pass http://127.0.0.1:3000;
     }

@@ -14,6 +14,7 @@ OSS_ENDPOINT OSS_BUCKET_NAME OSS_KEY_PREFIX OSS_ACCESS_KEY_ID OSS_ACCESS_KEY_SEC
 AI_SERVER_TOKEN SITE_GUIDE_AI_TOKEN CONFIG_ENCRYPTION_KEY NUXT_PUBLIC_SITE_URL ADMIN_ALLOWED_ORIGINS
 AUTH_RSA_PRIVATE_KEY_PATH AUTH_RSA_PUBLIC_KEY_PATH TLS_CERT_PATH TLS_KEY_PATH
 """.split()
+GATEWAY_FIELDS = ("GATEWAY_ALIAS_ORIGIN", "GATEWAY_IPV6")
 PATH_FIELDS = [name for name in FIELDS if name.endswith("_PATH")]
 ORIGIN = r"https://(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
 PLACEHOLDER = r"(?:change.?me|replace.?me|example|placeholder|your[_-]|dummy|todo|^secret$|^password$|^<)"
@@ -32,7 +33,7 @@ def read_env(path):
         if not line or line.startswith("#"):
             continue
         key, separator, value = line.partition("=")
-        require(separator and key in FIELDS and key not in values, ".env field or duplicate")
+        require(separator and key in (*FIELDS, *GATEWAY_FIELDS) and key not in values, ".env field or duplicate")
         values[key] = value
     return values
 
@@ -66,6 +67,7 @@ def validate(values):
             "CONFIG_ENCRYPTION_KEY")
     for name in ("OSS_ENDPOINT", "NUXT_PUBLIC_SITE_URL", "MEDIA_OSS_BROWSER_ORIGIN"):
         require(re.fullmatch(ORIGIN, values[name]), name)
+    validate_gateway(values)
     origins = values["ADMIN_ALLOWED_ORIGINS"].split(",")
     require(all(re.fullmatch(ORIGIN, origin) for origin in origins)
             and values["NUXT_PUBLIC_SITE_URL"] in origins, "ADMIN_ALLOWED_ORIGINS")
@@ -73,6 +75,13 @@ def validate(values):
     require(re.fullmatch("(?:[A-Za-z0-9_-]+/)+", values["OSS_KEY_PREFIX"]), "OSS_KEY_PREFIX")
     for name in ("OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET"):
         require(re.fullmatch("[A-Za-z0-9_-]{12,128}", values[name]), name)
+
+
+def validate_gateway(values):
+    alias = values.get("GATEWAY_ALIAS_ORIGIN", "")
+    require(not alias or (re.fullmatch(ORIGIN, alias) and not re.search(PLACEHOLDER, alias, re.I)
+                          and alias != values["NUXT_PUBLIC_SITE_URL"]), "GATEWAY_ALIAS_ORIGIN")
+    require(values.get("GATEWAY_IPV6", "off") in ("on", "off"), "GATEWAY_IPV6")
 
 
 def openssl(*args):
@@ -94,23 +103,31 @@ def validate_files(values):
         require(re.fullmatch(r"/[A-Za-z0-9_./-]+", values[name]) and path.is_file(), name)
     validate_rsa(values["AUTH_RSA_PRIVATE_KEY_PATH"], values["AUTH_RSA_PUBLIC_KEY_PATH"])
     cert = values["TLS_CERT_PATH"]
-    hostname = values["NUXT_PUBLIC_SITE_URL"].removeprefix("https://")
     openssl("x509", "-in", cert, "-noout", "-checkend", "86400")
-    openssl("verify", "-verify_hostname", hostname, "-untrusted", cert, cert)
+    for origin in (values["NUXT_PUBLIC_SITE_URL"], values.get("GATEWAY_ALIAS_ORIGIN")):
+        if origin:
+            openssl("verify", "-verify_hostname", origin.removeprefix("https://"), "-untrusted", cert, cert)
     require(openssl("x509", "-in", cert, "-noout", "-pubkey") ==
             openssl("pkey", "-in", values["TLS_KEY_PATH"], "-pubout"), "TLS key pair")
 
 
 def render_gateway(values):
     # 只替换已校验的 origin、主机名与 PEM 路径，保留 Nginx 自身变量。
+    host = values["NUXT_PUBLIC_SITE_URL"].removeprefix("https://")
+    alias = values.get("GATEWAY_ALIAS_ORIGIN", "").removeprefix("https://")
+    ipv6 = values.get("GATEWAY_IPV6") == "on"
     replacements = {
-        "SITE_HOST": values["NUXT_PUBLIC_SITE_URL"].removeprefix("https://"),
+        "SITE_HOST": host,
+        "SERVER_NAMES": " ".join(filter(None, (host, alias))),
+        "ALIAS_REDIRECT": f"if ($host = {alias}) {{ return 308 https://{host}$request_uri; }}" if alias else "",
+        "IPV6_HTTP": "listen [::]:80 default_server;" if ipv6 else "",
+        "IPV6_HTTPS": "listen [::]:443 ssl default_server;" if ipv6 else "",
         "TLS_CERT_PATH": values["TLS_CERT_PATH"],
         "TLS_KEY_PATH": values["TLS_KEY_PATH"],
         "MEDIA_OSS_BROWSER_ORIGIN": values["MEDIA_OSS_BROWSER_ORIGIN"],
     }
     template = (Path(__file__).resolve().parents[1] / "nginx/site.conf.template").read_text(encoding="utf-8")
-    return re.sub(r"\$\{([A-Z_]+)\}", lambda match: replacements[match[1]], template)
+    return re.sub(r"\$\{([A-Z0-9_]+)\}", lambda match: replacements[match[1]], template)
 
 
 def main():

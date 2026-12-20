@@ -23,6 +23,12 @@ class ChatCapacityProbeTest(unittest.TestCase):
                     self.assert_rejected()
                 environment[key] = expected
 
+    def test_rejects_bootstrap_ai_environment_before_http_checks(self):
+        with patch.object(probe, "get") as get:
+            with self.assertRaisesRegex(ValueError, "AI production environment"):
+                probe.verify(self.java, dict(self.ai, AI_ENVIRONMENT="test"))
+            get.assert_not_called()
+
     def assert_rejected(self):
         with patch.object(probe, "get") as get:
             with self.assertRaisesRegex(SystemExit, r"failed \(chat capacity\)"):

@@ -62,7 +62,7 @@ verify_postgres() {
 }
 probe_ready() {
     local target=$1
-    if [[ $target == ai ]]; then
+    if [[ $target == ai || $target == ai-bootstrap ]]; then
         compose exec -T ai python -c "$(cat scripts/probe.py)" "$target"
     else
         python3 scripts/probe.py "$target"
@@ -82,9 +82,12 @@ redis_local() {
     REDISCLI_AUTH=$REDIS_PASSWORD timeout 5 redis-cli --raw -h 127.0.0.1 -p 6379 "$@"
 }
 check_redis() {
+    local info version
     [[ $(env -u REDISCLI_AUTH timeout 5 redis-cli --raw PING) == NOAUTH* &&
         $(redis_local PING 2>/dev/null) == PONG ]] || die "Redis authentication failed."
-    [[ $(redis_local INFO server) =~ redis_version:7\. ]] || die "Redis 7 required."
+    info=$(redis_local INFO server) || die "Redis version unavailable."
+    version=$(sed -n 's/^redis_version:\([0-9][0-9]*\)\..*/\1/p' <<< "$info")
+    [[ $version =~ ^([7-9]|[1-9][0-9]+)$ ]] || die "Redis 7 or later required."
     [[ $(redis_local CONFIG GET appendonly) == $'appendonly\nyes' &&
         $(redis_local CONFIG GET maxmemory-policy) == $'maxmemory-policy\nnoeviction' ]] ||
         die "Redis AOF and noeviction required."

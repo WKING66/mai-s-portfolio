@@ -50,6 +50,9 @@ def verify_capacity(java, ai):
 
 def verify(java, ai):
     verify_capacity(java, ai)
+    # 隔离引导的 AI 配置不得通过正式切流检查。
+    if ai.get("AI_ENVIRONMENT") != "prod":
+        raise ValueError("AI production environment")
     catalog = protected(java["SITE_GUIDE_AI_BASE_URL"], "/internal/v1/settings/catalog",
                         java["SITE_GUIDE_AI_TOKEN"])
     # 按接口枚举值核对有效路由，确保聊天（1）和向量化（2）均有模型。
@@ -80,6 +83,8 @@ READY = {
     "spring": ("http://127.0.0.1:9333", "/health/ready"),
     "ai": ("http://127.0.0.1:9344", "/internal/v1/health/ready"),
     "web": ("http://127.0.0.1:3000", "/health/ready"),
+    "ai-bootstrap": ("http://127.0.0.1:9344", "/internal/v1/health/live"),
+    "web-bootstrap": ("http://127.0.0.1:3000", "/health/live"),
 }
 
 
@@ -89,7 +94,9 @@ def main(mode):
             verify(environment(sys.stdin.buffer.read()), environment(Path("/proc/1/environ").read_bytes()))
         else:
             origin, path = READY[mode]
-            token = environment(Path("/proc/1/environ").read_bytes())["AI_SERVER_TOKEN"] if mode == "ai" else None
+            token = None
+            if mode in ("ai", "ai-bootstrap"):
+                token = environment(Path("/proc/1/environ").read_bytes())["AI_SERVER_TOKEN"]
             if get(origin, path, token)[0] != 200:
                 raise ValueError("readiness")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):

@@ -49,6 +49,7 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name, value)
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
@@ -89,12 +90,14 @@ class GatewayTest(unittest.TestCase):
             config = self.sandbox_config(fragment.read_text(encoding="utf-8"))
             (root / "mai-media" / fragment.name).write_text(config, encoding="utf-8")
         site = render_gateway({"NUXT_PUBLIC_SITE_URL": "https://localhost",
-                               "TLS_CERT_PATH": cert, "TLS_KEY_PATH": key, "MEDIA_OSS_BROWSER_ORIGIN": OSS})
+                               "TLS_CERT_PATH": cert, "TLS_KEY_PATH": key, "MEDIA_OSS_BROWSER_ORIGIN": OSS,
+                               "GATEWAY_ALIAS_ORIGIN": "https://alias.invalid", "GATEWAY_IPV6": "on"})
         # 保持生产 TLS server 的 location 指令，替换监听端口、日志和运行路径。
         start = site.index("server {")
         end = site.index("server {", start + 1)
         site = site[:start] + site[end:]
         site = site.replace("listen 443 ssl", f"listen 127.0.0.1:{self.port} ssl")
+        site = site.replace("listen [::]:443 ssl", f"listen [::1]:{self.port} ssl")
         site = site.replace("/var/log/nginx/mai-portfolio.access.log", "logs/access.log")
         site = site.replace("error_log /dev/null;", "error_log logs/error.log;")
         path = root / "nginx.conf"
@@ -130,7 +133,7 @@ class GatewayTest(unittest.TestCase):
         try:
             connection.request(method, path, headers=headers or {})
             response = connection.getresponse()
-            return response.status, dict((k.lower(), v) for k, v in response.getheaders()), response.read()
+            return response.status, response.headers, response.read()
         finally:
             connection.close()
 
@@ -143,6 +146,38 @@ class GatewayTest(unittest.TestCase):
         (self.gateway / "live").touch()
         self.assertIn(OSS, self.request("/")[1]["content-security-policy"])
         self.assertEqual(self.request("/healthz")[0::2], (200, b'{"status":"ok"}'))
+
+    def test_https_security_headers_including_location_overrides(self):
+        expected = {
+            "strict-transport-security": "max-age=31536000",
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "strict-origin-when-cross-origin",
+        }
+
+        def check(path, expected_status):
+            status, headers, _ = self.request(path)
+            self.assertEqual(status, expected_status)
+            self.assertEqual({name: headers.get_all(name) for name in expected},
+                             {name: [value] for name, value in expected.items()})
+
+        check("/", 503)
+        check("/healthz", 503)
+        check("/health/ready", 404)
+        (self.gateway / "live").touch()
+        for path, status in (("/", 200), ("/healthz", 200), (PUBLIC, 200), (PRIVATE, 403)):
+            with self.subTest(path=path):
+                check(path, status)
+
+    def test_alias_redirect_and_http2_negotiation(self):
+        status, headers, _ = self.request("/blog?tag=test", headers={"Host": "alias.invalid"})
+        self.assertEqual((status, headers["location"]), (308, "https://localhost/blog?tag=test"))
+        self.assertEqual(self.web.requests, [])
+        self.tls.set_alpn_protocols(["h2"])
+        for host in ("127.0.0.1", "::1"):
+            with self.subTest(host=host):
+                with socket.create_connection((host, self.port), timeout=5) as connection:
+                    with self.tls.wrap_socket(connection, server_hostname="localhost") as secured:
+                        self.assertEqual(secured.selected_alpn_protocol(), "h2")
 
     def test_image_csp_allows_external_https_in_both_media_modes(self):
         (self.gateway / "live").touch()
