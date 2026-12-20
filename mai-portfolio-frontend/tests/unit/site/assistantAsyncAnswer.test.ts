@@ -396,4 +396,47 @@ describe('HomeAssistant 异步回答真实 loader、纯文本回退与按钮刷�
 
     app.unmount()
   })
+
+  it('父组件真实链路：layout-change 仅在 follow 为 true 时跟底，reload-renderer 触发整页刷新恢复', async () => {
+    let emitLayoutChange!: () => void
+    let emitReloadRenderer!: () => void
+    const loadAnswerModule = vi.fn().mockResolvedValue({
+      [Symbol.toStringTag]: 'Module',
+      default: Vue.defineComponent({
+        name: 'InteractiveAnswerStub',
+        emits: ['layoutChange', 'reloadRenderer'],
+        setup(_props, { emit }) {
+          emitLayoutChange = () => emit('layoutChange')
+          emitReloadRenderer = () => emit('reloadRenderer')
+          return () => Vue.h('div', { class: 'assistant-rich-loaded' }, '含 Mermaid 回答')
+        },
+      }),
+    })
+
+    const { app, vm, logElement, reload } = mountAssistantAnswer({
+      loadAnswerModule,
+      turnText: '含 Mermaid 回答',
+      followInitial: true,
+    })
+    await flushAsyncMount()
+    logElement.scrollTo.mockClear()
+
+    // 贴底态下图表高度变化持续跟底。
+    logElement.scrollHeight = 1240
+    emitLayoutChange()
+    expect(logElement.scrollTo).toHaveBeenCalledTimes(1)
+    expect(logElement.scrollTo).toHaveBeenLastCalledWith({ top: 1240 })
+
+    // 用户上翻脱离底部（follow = false）后，高度变化不再强拉滚底。
+    vm.follow.value = false
+    logElement.scrollHeight = 1480
+    emitLayoutChange()
+    expect(logElement.scrollTo).toHaveBeenCalledTimes(1)
+
+    // 卡片分块失败触发 reload-renderer 时复用宿主整页刷新恢复路径。
+    emitReloadRenderer()
+    expect(reload).toHaveBeenCalledTimes(1)
+
+    app.unmount()
+  })
 })

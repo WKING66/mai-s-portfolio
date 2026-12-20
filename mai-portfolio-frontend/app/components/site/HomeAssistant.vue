@@ -1201,6 +1201,7 @@ onBeforeUnmount(() => {
                 @vue:mounted="onAnswerMounted"
                 @navigate="onSourceNavigate"
                 @layout-change="onAnswerLayoutChange"
+                @reload-renderer="reloadAnswerRenderer"
               />
               <div v-else-if="drawerOpen && answerRendererFailed" class="assistant-answer-fallback">
                 <p v-if="hasVisibleBody(turn.text)" class="assistant-answer-plain">

@@ -62,6 +62,8 @@ export interface AnswerHtmlPurifier {
 export interface ParseAnswerMarkdownOptions {
   segments?: readonly AnswerSegment[]
   purifier?: AnswerHtmlPurifier
+  /** 标识当前正文是否仍处于 SSE 流式输出中；为 true 时未以换行结束的尾行围栏不提前判为闭合。 */
+  streaming?: boolean
 }
 
 const ALLOWED_TAGS = new Set<AnswerMarkdownTag>([
@@ -232,9 +234,12 @@ function isMatchingClosingFence(line: string, fenceChar: string, fenceLength: nu
 
 /**
  * 判断 marked 词法分析出的 Mermaid 围栏是否已接收到完整的闭合围栏行。
- * 流式输出期间未闭合围栏只展示源码预览并预载分包，闭合后再触发安全 SVG 渲染，避免中途反复报错。
+ * 流式输出期间未以换行结束的尾行（如刚好停在 ```）仍可能继续补写字符，须等换行到达或流结束后再判定闭合。
  */
-function isClosedMermaidFence(raw: string): boolean {
+function isClosedMermaidFence(raw: string, allowUnfinishedTail: boolean): boolean {
+  if (!allowUnfinishedTail && !/\r?\n$/.test(raw)) {
+    return false
+  }
   const lines = raw.replace(/\r\n?/g, '\n').split('\n')
   const openingMatch = lines[0]?.match(/^ {0,3}(`{3,}|~{3,})/)
   if (!openingMatch) {
@@ -258,6 +263,7 @@ function renderCitationMarkdown(
   placeholders: ReadonlySet<string>,
   placeholderRegex: RegExp,
   mermaidBlocks: Map<string, ParsedMermaidBlock>,
+  allowUnfinishedTail: boolean,
 ): string {
   const renderer = new Renderer()
   renderer.link = function (token) {
@@ -287,7 +293,7 @@ function renderCitationMarkdown(
     mermaidBlocks.set(placeholder, {
       index,
       code: restorePlaceholdersToText(token.text, placeholderRegex),
-      closed: isClosedMermaidFence(token.raw),
+      closed: isClosedMermaidFence(token.raw, allowUnfinishedTail),
     })
     return `<p>${placeholder}</p>\n`
   }
@@ -750,6 +756,7 @@ export function parseAnswerMarkdownNodes(
     placeholders,
     placeholderRegex,
     mermaidBlocks,
+    !options.streaming,
   )
   const sanitizedHtml = sanitizeAnswerHtml(rawHtml, options.purifier)
   const document = parseDocument(sanitizedHtml)

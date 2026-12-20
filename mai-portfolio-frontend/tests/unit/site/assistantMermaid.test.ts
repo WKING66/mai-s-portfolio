@@ -161,6 +161,19 @@ const cardSfc = compileSfcModule(
   { BlogMermaidCanvas: 'setup-const' },
 )
 
+const blogMermaidScript = (() => {
+  const descriptor = parse(
+    readFileSync(new URL('../../../app/components/blog/BlogMermaid.vue', import.meta.url), 'utf8'),
+  ).descriptor
+  const stripped = descriptor.scriptSetup!.content.replace(
+    /^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\r?\n/gm,
+    '',
+  )
+  return transpileModule(stripped, {
+    compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 },
+  }).outputText
+})()
+
 function mountAnswerWithRealPipeline(options: {
   initialText: string
   streaming?: boolean
@@ -169,6 +182,7 @@ function mountAnswerWithRealPipeline(options: {
   const text = Vue.ref(options.initialText)
   const streaming = Vue.ref(options.streaming ?? true)
   const layoutChanges = vi.fn()
+  const reloadRequests = vi.fn()
   const { renderer, createRoot } = createHeadlessRenderer()
   const root = createRoot()
 
@@ -181,7 +195,7 @@ function mountAnswerWithRealPipeline(options: {
       streaming: { type: Boolean, default: false },
       showCaret: { type: Boolean, default: undefined },
     },
-    emits: ['navigate', 'layoutChange'],
+    emits: ['navigate', 'layoutChange', 'reloadRenderer'],
     setup(props, { emit }) {
       return runInNewContext(
         answerSfc.script +
@@ -209,6 +223,7 @@ function mountAnswerWithRealPipeline(options: {
             titles: {},
             streaming: streaming.value,
             onLayoutChange: layoutChanges,
+            onReloadRenderer: reloadRequests,
           })
       },
     }),
@@ -223,7 +238,7 @@ function mountAnswerWithRealPipeline(options: {
     }),
   )
   app.mount(root)
-  return { app, root, text, streaming, layoutChanges }
+  return { app, root, text, streaming, layoutChanges, reloadRequests }
 }
 
 function mountMermaidCard(options: {
@@ -231,6 +246,8 @@ function mountMermaidCard(options: {
   closed: boolean
   streaming?: boolean
   innerWidth?: number
+  reducedMotion?: boolean
+  measureStageHeight?: (styleHeight: string) => number
   renderBlogMermaid: ReturnType<typeof vi.fn>
   preloadBlogMermaid?: ReturnType<typeof vi.fn>
 }) {
@@ -244,13 +261,50 @@ function mountMermaidCard(options: {
     options.preloadBlogMermaid ?? vi.fn().mockResolvedValue({ mermaid: {}, purify: {} })
   const documentListeners = new Map<string, Set<EventListener>>()
   const windowListeners = new Map<string, Set<EventListener>>()
+  const stageListeners = new Map<string, Set<EventListener>>()
+  let rafSeq = 0
+  const rafCallbacks = new Map<number, FrameRequestCallback>()
+  const requestAnimationFrameMock = vi.fn((cb: FrameRequestCallback) => {
+    const id = ++rafSeq
+    rafCallbacks.set(id, cb)
+    return id
+  })
+  const cancelAnimationFrameMock = vi.fn((id: number) => {
+    rafCallbacks.delete(id)
+  })
+  const flushAnimationFrames = (maxSteps = 1) => {
+    for (let step = 0; step < maxSteps; step++) {
+      const batch = [...rafCallbacks.entries()]
+      rafCallbacks.clear()
+      for (const [, cb] of batch) {
+        cb(step * 16)
+      }
+    }
+  }
 
   const fakeRoot = {
-    getBoundingClientRect: () => ({ height: 140 }),
     style: { height: '' },
     offsetHeight: 140,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
+    getBoundingClientRect() {
+      const measured = options.measureStageHeight
+        ? options.measureStageHeight(this.style.height)
+        : 140
+      return { height: measured }
+    },
+    addEventListener: vi.fn((type: string, fn: EventListener) => {
+      const bucket = stageListeners.get(type) ?? new Set<EventListener>()
+      bucket.add(fn)
+      stageListeners.set(type, bucket)
+    }),
+    removeEventListener: vi.fn((type: string, fn: EventListener) => {
+      stageListeners.get(type)?.delete(fn)
+    }),
+  }
+  const dispatchStageTransitionEnd = (propertyName = 'height') => {
+    const event = { target: fakeRoot, propertyName } as unknown as Event
+    for (const listener of [...(stageListeners.get('transitionend') ?? [])]) {
+      listener(event)
+    }
   }
   const canvasFocus = vi.fn()
   const svgBoxFocus = vi.fn()
@@ -270,7 +324,7 @@ function mountMermaidCard(options: {
   }
   const fakeWindow = {
     innerWidth: options.innerWidth ?? 1280,
-    matchMedia: () => ({ matches: true }),
+    matchMedia: () => ({ matches: options.reducedMotion ?? true }),
     addEventListener: vi.fn((type: string, fn: EventListener) => {
       const bucket = windowListeners.get(type) ?? new Set<EventListener>()
       bucket.add(fn)
@@ -286,6 +340,9 @@ function mountMermaidCard(options: {
     svg: Vue.Ref<string>
     errorMessage: Vue.Ref<string>
     showSource: Vue.Ref<boolean>
+    stageStyle: Vue.ComputedRef<{ height: string } | undefined>
+    isTweening: Vue.Ref<boolean>
+    svgEntering: Vue.Ref<boolean>
     fullscreen: Vue.Ref<boolean>
     openFullscreen: () => void
     closeFullscreen: (restore: boolean) => void
@@ -330,16 +387,29 @@ function mountMermaidCard(options: {
           releaseMermaidFullscreen,
           ASSISTANT_MOBILE_BREAKPOINT: 900,
           formatMermaidFailure,
-          prefersReducedMotion: () => true,
+          prefersReducedMotion: () => options.reducedMotion ?? true,
           readMermaidFullscreenStyle: () => ({ '--ui-bg': '#ffffff' }),
-          readMermaidThemePalette: () => ({
-            background: '#f4f7f6',
-            surface: '#ffffff',
-            text: '#1f2d2b',
-            primary: '#36776d',
-            border: '#d8e2dd',
-          }),
+          readMermaidThemePalette: () =>
+            theme.value === 'dark'
+              ? {
+                  background: '#101010',
+                  surface: '#181818',
+                  text: '#ededed',
+                  primary: '#b4c9bb',
+                  border: '#333333',
+                }
+              : {
+                  background: '#f4f7f6',
+                  surface: '#ffffff',
+                  text: '#1f2d2b',
+                  primary: '#36776d',
+                  border: '#d8e2dd',
+                },
           shouldIgnoreDesktopMermaidEscape,
+          requestAnimationFrame: requestAnimationFrameMock,
+          cancelAnimationFrame: cancelAnimationFrameMock,
+          setTimeout,
+          clearTimeout,
           document: fakeDocument,
           window: fakeWindow,
           HTMLElement: function HTMLElement() {},
@@ -434,6 +504,10 @@ function mountMermaidCard(options: {
     canvasFocus,
     fakeWindow,
     dispatchDocumentKeydown,
+    dispatchStageTransitionEnd,
+    flushAnimationFrames,
+    rafCallbacks,
+    cancelAnimationFrameMock,
   }
 }
 
@@ -477,6 +551,58 @@ describe('AI 助手 Mermaid 辅助规则与全屏互斥协调', () => {
 
     releaseMermaidFullscreen('assistant-1')
     expect(isMermaidFullscreenOwner('assistant-1')).toBe(false)
+  })
+
+  it('文章 BlogMermaid 正常关闭恢复正文画布焦点，被 AI 图表互斥替换时不抢回焦点', async () => {
+    const inlineFocus = vi.fn()
+    const vm = runInNewContext(
+      blogMermaidScript + '\n;({ fullscreen, openFullscreen, restoreFocus })',
+      {
+        ...Vue,
+        defineOptions: vi.fn(),
+        defineProps: () => ({ content: 'flowchart TD\nA-->B' }),
+        useSiteTheme: () => ({ theme: Vue.ref('light') }),
+        useTemplateRef: (name: string) => ({
+          value: name === 'inlineCanvas' ? { focus: inlineFocus } : null,
+        }),
+        useId: () => 'article-diagram',
+        useClipboard: () => ({ copy: vi.fn(), copied: Vue.ref(false) }),
+        renderBlogMermaid: vi.fn(),
+        cloneMermaidSvg: vi.fn(),
+        claimMermaidFullscreen,
+        releaseMermaidFullscreen,
+        BlogMermaidCanvas: {},
+        onMounted: vi.fn(),
+        onBeforeUnmount: vi.fn(),
+      },
+    ) as {
+      fullscreen: Vue.Ref<boolean>
+      openFullscreen: () => void
+      restoreFocus: (event: Event) => void
+    }
+
+    // 1. 正常打开再由用户主动关闭（Esc/关闭按钮）：watcher 释放持有权后 restoreFocus 仍恢复原画布焦点。
+    vm.openFullscreen()
+    await Vue.nextTick()
+    inlineFocus.mockClear()
+
+    vm.fullscreen.value = false
+    await Vue.nextTick()
+    const normalCloseEvent = { preventDefault: vi.fn() } as unknown as Event
+    vm.restoreFocus(normalCloseEvent)
+    expect(inlineFocus).toHaveBeenCalledTimes(1)
+
+    // 2. 再次打开后被 AI 图表全屏互斥接管关闭：restoreFocus 不再抢回焦点。
+    vm.openFullscreen()
+    await Vue.nextTick()
+    inlineFocus.mockClear()
+
+    claimMermaidFullscreen('assistant-diagram-2', vi.fn())
+    await Vue.nextTick()
+    expect(vm.fullscreen.value).toBe(false)
+    vm.restoreFocus({ preventDefault: vi.fn() } as unknown as Event)
+    expect(inlineFocus).not.toHaveBeenCalled()
+    releaseMermaidFullscreen('assistant-diagram-2')
   })
 
   it('桌面端 Esc 保护识别 AI 侧边栏与弹出菜单作用域', () => {
@@ -571,9 +697,9 @@ describe('AssistantTurnAnswer 按需加载与多图表实例稳定性', () => {
     app.unmount()
   })
 
-  it('图表卡片分块加载失败时优雅降级为源码展示且不破坏正文', async () => {
+  it('图表卡片分块加载失败时优雅降级为源码展示且提供「刷新页面恢复」入口，不破坏正文', async () => {
     const loadMermaidCard = vi.fn(() => Promise.reject(new Error('ChunkLoadError')))
-    const { app, root } = mountAnswerWithRealPipeline({
+    const { app, root, reloadRequests } = mountAnswerWithRealPipeline({
       initialText: '正文保留。\n\n```mermaid\nflowchart TD\n  A --> B\n```',
       streaming: false,
       loadMermaidCard,
@@ -583,6 +709,14 @@ describe('AssistantTurnAnswer 按需加载与多图表实例稳定性', () => {
     expect(collectText(root)).toContain('正文保留。')
     expect(collectText(root)).toContain('flowchart TD')
     expect(collectText(root)).toContain('图表组件加载失败')
+
+    const reloadBtn = findNodes(
+      root,
+      (node) => node.tag === 'button' && collectText(node).trim() === '刷新页面恢复',
+    )[0]
+    expect(reloadBtn).toBeDefined()
+    ;(reloadBtn!.props.onClick as () => void)()
+    expect(reloadRequests).toHaveBeenCalledTimes(1)
     app.unmount()
   })
 })
@@ -632,6 +766,217 @@ describe('AssistantMermaidCard 方案 A 生命周期、降级重试与全屏键�
     expect(renderBlogMermaid).toHaveBeenCalledTimes(1)
 
     app.unmount()
+  })
+
+  it('非减弱动态效果下：同高切换正常完成 SVG 入场不卡透明；变高补间逐帧同步跟底并在结束/卸载时停止', async () => {
+    // 1. 同高切换（fromHeight === toHeight === 140）
+    const sameHeightRender = vi.fn().mockResolvedValue('<svg id="same-h"><rect /></svg>')
+    const sameCard = mountMermaidCard({
+      code: 'flowchart TD\n  A --> B',
+      closed: true,
+      streaming: false,
+      reducedMotion: false,
+      measureStageHeight: () => 140,
+      renderBlogMermaid: sameHeightRender,
+    })
+
+    await flushMicrotasks()
+    expect(sameCard.vm.phase.value).toBe('ready')
+    expect(sameCard.vm.isTweening.value).toBe(false)
+    expect(sameCard.vm.stageStyle.value).toBeUndefined()
+    // 同高切换保留入场帧，下一帧执行后 svgEntering 必须变为 false（绝不卡在 opacity: 0）。
+    sameCard.flushAnimationFrames(1)
+    expect(sameCard.vm.svgEntering.value).toBe(false)
+    sameCard.app.unmount()
+
+    // 2. 变高补间（140 -> 200 -> 280）
+    let currentMeasuredHeight = 140
+    const growRender = vi.fn().mockResolvedValue('<svg id="grow-h"><rect /></svg>')
+    const growCard = mountMermaidCard({
+      code: 'flowchart TD\n  A --> B',
+      closed: true,
+      streaming: false,
+      reducedMotion: false,
+      measureStageHeight: (styleHeight) => (styleHeight === 'auto' ? 280 : currentMeasuredHeight),
+      renderBlogMermaid: growRender,
+    })
+
+    await flushMicrotasks()
+    expect(growCard.vm.phase.value).toBe('ready')
+    expect(growCard.vm.isTweening.value).toBe(true)
+    expect(growCard.vm.stageStyle.value).toEqual({ height: '280px' })
+
+    // 补间中间帧高度变化触发连续 layoutChange 通知，SVG 同步完成入场。
+    growCard.layoutChanges.mockClear()
+    currentMeasuredHeight = 200
+    growCard.flushAnimationFrames(1)
+    expect(growCard.vm.svgEntering.value).toBe(false)
+    expect(growCard.layoutChanges).toHaveBeenCalledTimes(1)
+
+    currentMeasuredHeight = 280
+    growCard.flushAnimationFrames(1)
+    expect(growCard.layoutChanges).toHaveBeenCalledTimes(2)
+
+    // transitionend 触发后释放固定高度并停止跟随循环。
+    growCard.dispatchStageTransitionEnd('height')
+    expect(growCard.vm.isTweening.value).toBe(false)
+    expect(growCard.vm.stageStyle.value).toBeUndefined()
+    expect(growCard.rafCallbacks.size).toBe(0)
+    growCard.app.unmount()
+
+    // 3. 补间进行中组件卸载时立即取消跟随动画帧，避免泄漏。
+    const unmountCard = mountMermaidCard({
+      code: 'flowchart TD\n  A --> B',
+      closed: true,
+      streaming: false,
+      reducedMotion: false,
+      measureStageHeight: (styleHeight) => (styleHeight === 'auto' ? 280 : 140),
+      renderBlogMermaid: vi.fn().mockResolvedValue('<svg id="unmount-h"><rect /></svg>'),
+    })
+    await flushMicrotasks()
+    expect(unmountCard.vm.isTweening.value).toBe(true)
+    expect(unmountCard.rafCallbacks.size).toBeGreaterThan(0)
+    unmountCard.app.unmount()
+    expect(unmountCard.rafCallbacks.size).toBe(0)
+    expect(unmountCard.cancelAnimationFrameMock).toHaveBeenCalled()
+  })
+
+  it('卡片从已闭合回到未闭合流式态时作废在途旧渲染，迟到结果不覆盖当前预览', async () => {
+    let resolveFirst!: (svg: string) => void
+    let resolveSecond!: (svg: string) => void
+    const renderBlogMermaid = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveFirst = resolve
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveSecond = resolve
+          }),
+      )
+
+    const { app, code, closed, vm } = mountMermaidCard({
+      code: 'flowchart TD\n  A --> B',
+      closed: true,
+      streaming: true,
+      renderBlogMermaid,
+    })
+
+    await flushMicrotasks()
+    expect(vm.phase.value).toBe('rendering')
+
+    // 下一批流式内容令围栏重新变为未闭合，作废在途旧任务。
+    code.value = 'flowchart TD\n  A --> B\n  B --> C'
+    closed.value = false
+    await flushMicrotasks()
+    expect(vm.phase.value).toBe('streaming')
+
+    // 旧渲染迟到返回时被 revision 拦截，不能覆写流式预览态。
+    resolveFirst('<svg id="stale-svg" />')
+    await flushMicrotasks()
+    expect(vm.phase.value).toBe('streaming')
+    expect(vm.svg.value).toBe('')
+
+    // 真正闭合后渲染新源码并输出新图。
+    closed.value = true
+    await flushMicrotasks()
+    resolveSecond('<svg id="fresh-svg" />')
+    await flushMicrotasks()
+    expect(vm.phase.value).toBe('ready')
+    expect(vm.svg.value).toContain('fresh-svg')
+    app.unmount()
+  })
+
+  it('首次渲染与重试期间切换主题时作废旧配色任务，最终展示新主题 SVG', async () => {
+    // 1. 首次冷加载渲染期间从 light 切至 dark
+    const resolvers: Array<(svg: string) => void> = []
+    const renderInitial = vi.fn(
+      (_source: string, palette: { background: string }) =>
+        new Promise<string>((resolve) => {
+          resolvers.push((tag) => resolve(`<svg data-bg="${palette.background}" id="${tag}" />`))
+        }),
+    )
+    const firstCard = mountMermaidCard({
+      code: 'flowchart LR\n  A --> B',
+      closed: true,
+      streaming: true,
+      renderBlogMermaid: renderInitial,
+    })
+
+    await flushMicrotasks()
+    expect(renderInitial).toHaveBeenCalledTimes(1)
+    expect(firstCard.vm.phase.value).toBe('rendering')
+
+    // 首次渲染尚未结束时切换深色主题，应立即按深色配色重排渲染。
+    firstCard.theme.value = 'dark'
+    await flushMicrotasks()
+    expect(renderInitial).toHaveBeenCalledTimes(2)
+
+    // 即使旧 light 任务后返回或先返回，最终结果仍必须为 dark 配色。
+    resolvers[0]!('light-stale')
+    await flushMicrotasks()
+    expect(firstCard.vm.svg.value).toBe('')
+
+    resolvers[1]!('dark-fresh')
+    await flushMicrotasks()
+    expect(firstCard.vm.phase.value).toBe('ready')
+    expect(firstCard.vm.svg.value).toContain('data-bg="#101010"')
+
+    // 流式结束时复用已匹配当前主题的深色 SVG，不回退不重绘。
+    firstCard.streaming.value = false
+    await flushMicrotasks()
+    expect(renderInitial).toHaveBeenCalledTimes(2)
+    firstCard.app.unmount()
+
+    // 2. 失败后点击重试渲染期间切换主题
+    let resolveRetryLight!: (svg: string) => void
+    let resolveRetryDark!: (svg: string) => void
+    const renderRetry = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Failed to fetch dynamically imported module'))
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            resolveRetryLight = resolve
+          }),
+      )
+      .mockImplementationOnce(
+        (_source: string, palette: { background: string }) =>
+          new Promise<string>((resolve) => {
+            resolveRetryDark = (tag) =>
+              resolve(`<svg data-bg="${palette.background}" id="${tag}" />`)
+          }),
+      )
+
+    const retryCard = mountMermaidCard({
+      code: 'flowchart LR\n  A --> B',
+      closed: true,
+      streaming: false,
+      renderBlogMermaid: renderRetry,
+    })
+    await flushMicrotasks()
+    expect(retryCard.vm.phase.value).toBe('failed')
+
+    retryCard.vm.retryRender()
+    await flushMicrotasks()
+    retryCard.theme.value = 'dark'
+    await flushMicrotasks()
+    expect(renderRetry).toHaveBeenCalledTimes(3)
+    expect(renderRetry.mock.calls[2]?.[3]).toEqual({ bypassCache: true })
+
+    resolveRetryLight('<svg data-bg="#f4f7f6" id="stale-retry" />')
+    await flushMicrotasks()
+    expect(retryCard.vm.svg.value).toBe('')
+
+    resolveRetryDark('dark-retry')
+    await flushMicrotasks()
+    expect(retryCard.vm.phase.value).toBe('ready')
+    expect(retryCard.vm.svg.value).toContain('data-bg="#101010"')
+    retryCard.app.unmount()
   })
 
   it('渲染失败优雅降级为源码，点击重试渲染跳过失败缓存并成功恢复 SVG', async () => {

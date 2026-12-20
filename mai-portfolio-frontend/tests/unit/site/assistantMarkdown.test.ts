@@ -490,5 +490,22 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(parseAnswerMarkdownNodes(emptyClosed, [])).toEqual([
       { kind: 'mermaid', index: 0, code: '', closed: true },
     ])
+
+    // 流式输出期间，尚未以换行结束的尾部围栏行不提前判为闭合，等换行到达或流结束后再闭合。
+    const streamingTailFence = '```mermaid\nflowchart TD\n  A --> B\n```'
+    expect(parseAnswerMarkdownNodes(streamingTailFence, [], { streaming: true })).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart TD\n  A --> B', closed: false },
+    ])
+    expect(parseAnswerMarkdownNodes(`${streamingTailFence}\n`, [], { streaming: true })).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart TD\n  A --> B', closed: true },
+    ])
+    expect(
+      parseAnswerMarkdownNodes(`${streamingTailFence}foo`, [], { streaming: true }),
+    ).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart TD\n  A --> B\n```foo', closed: false },
+    ])
+    expect(parseAnswerMarkdownNodes(streamingTailFence, [], { streaming: false })).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart TD\n  A --> B', closed: true },
+    ])
   })
 })

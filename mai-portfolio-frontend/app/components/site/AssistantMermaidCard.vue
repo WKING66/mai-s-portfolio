@@ -87,21 +87,27 @@ const fullscreenSvg = computed(() =>
 
 let renderRevision = 0
 let lastRenderedCode = ''
+let lastRenderedTheme = ''
 let isDisposed = false
 let tweenToken = 0
 let tweenTimer: ReturnType<typeof setTimeout> | undefined
 let tweenRaf = 0
+let followRaf = 0
 let tweenListener: ((event: TransitionEvent) => void) | undefined
 let previousFocus: HTMLElement | null = null
 
-function clearStageTweenArtifacts() {
+function currentThemeKey(): string {
+  return theme.value ?? 'default'
+}
+
+function clearHeightTweenArtifacts() {
   if (tweenTimer) {
     clearTimeout(tweenTimer)
     tweenTimer = undefined
   }
-  if (tweenRaf && typeof cancelAnimationFrame === 'function') {
-    cancelAnimationFrame(tweenRaf)
-    tweenRaf = 0
+  if (followRaf && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(followRaf)
+    followRaf = 0
   }
   if (tweenListener && stage.value) {
     stage.value.removeEventListener('transitionend', tweenListener)
@@ -109,11 +115,20 @@ function clearStageTweenArtifacts() {
   tweenListener = undefined
 }
 
+function clearStageTweenArtifacts() {
+  clearHeightTweenArtifacts()
+  if (tweenRaf && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(tweenRaf)
+    tweenRaf = 0
+  }
+}
+
 function finishStageTween(token: number) {
   if (token !== tweenToken || isDisposed) {
     return
   }
-  clearStageTweenArtifacts()
+  // 仅清理高度补间监听与跟随循环，保留尚未触发的 SVG 淡入帧，避免同高/快结束时卡在透明态。
+  clearHeightTweenArtifacts()
   isTweening.value = false
   stageHeight.value = ''
   emit('layoutChange')
@@ -135,6 +150,27 @@ function scheduleSvgEntrance(token: number) {
   })
 }
 
+function scheduleTweenFollowLoop(token: number, initialHeight: number) {
+  if (typeof requestAnimationFrame !== 'function') {
+    return
+  }
+  let lastHeight = initialHeight
+  // 仅在 260ms 高度补间期间按帧同步高度变化，供外层在贴底态平滑跟底；过渡结束或卸载立即停止。
+  const step = () => {
+    followRaf = 0
+    if (!isStageTransitionActive(token) || !isTweening.value || !stage.value) {
+      return
+    }
+    const currentHeight = stage.value.getBoundingClientRect().height
+    if (Math.abs(currentHeight - lastHeight) >= 0.5) {
+      lastHeight = currentHeight
+      emit('layoutChange')
+    }
+    followRaf = requestAnimationFrame(step)
+  }
+  followRaf = requestAnimationFrame(step)
+}
+
 function measureNaturalHeight(stageElement: HTMLElement, fromHeight: number): number {
   // 临时切回 auto 读取新内容的自然高度，再从旧高度启动 CSS 高度补间。
   stageElement.style.height = 'auto'
@@ -147,13 +183,16 @@ function measureNaturalHeight(stageElement: HTMLElement, fromHeight: number): nu
 function startHeightTween(token: number, stageElement: HTMLElement, fromHeight: number) {
   const toHeight = measureNaturalHeight(stageElement, fromHeight)
   if (Math.abs(toHeight - fromHeight) < 1) {
+    isTweening.value = false
+    stageHeight.value = ''
     scheduleSvgEntrance(token)
-    finishStageTween(token)
+    emit('layoutChange')
     return
   }
   isTweening.value = true
   stageHeight.value = `${toHeight}px`
   scheduleSvgEntrance(token)
+  scheduleTweenFollowLoop(token, fromHeight)
   tweenListener = (event: TransitionEvent) => {
     if (event.target === stage.value && event.propertyName === 'height') {
       finishStageTween(token)
@@ -161,7 +200,6 @@ function startHeightTween(token: number, stageElement: HTMLElement, fromHeight: 
   }
   stageElement.addEventListener('transitionend', tweenListener)
   tweenTimer = setTimeout(() => finishStageTween(token), HEIGHT_TWEEN_FALLBACK_MS)
-  emit('layoutChange')
 }
 
 function isStageTransitionActive(token: number): boolean {
@@ -314,11 +352,23 @@ function closeFullscreen(restoreFocus: boolean) {
   })
 }
 
-async function applyRenderSuccess(revision: number, source: string, result: string, inPlace: boolean) {
+async function applyRenderSuccess(
+  revision: number,
+  source: string,
+  renderedTheme: string,
+  result: string,
+  inPlace: boolean,
+) {
   if (revision !== renderRevision || isDisposed) {
     return
   }
+  // 异步渲染返回前若站点主题已切换，丢弃旧配色产物并立即按新主题重绘。
+  if (renderedTheme !== currentThemeKey()) {
+    void runRender({ inPlace: phase.value === 'ready' })
+    return
+  }
   lastRenderedCode = source
+  lastRenderedTheme = renderedTheme
   retrying.value = false
   if (inPlace && phase.value === 'ready') {
     svg.value = result
@@ -347,12 +397,13 @@ async function applyRenderFailure(revision: number, cause: unknown) {
   }, false)
 }
 
-/** 执行安全 Mermaid 渲染；通过 revision 丢弃过期异步响应，失败时优雅降级为源码展示。 */
+/** 执行安全 Mermaid 渲染；通过 revision 与主题快照丢弃过期异步响应，失败时优雅降级为源码展示。 */
 async function runRender(options: { bypassCache?: boolean; inPlace?: boolean } = {}) {
   if (!root.value || isDisposed) {
     return
   }
   const source = props.code
+  const targetTheme = currentThemeKey()
   const revision = ++renderRevision
   if (!source.trim()) {
     await applyRenderFailure(revision, new Error('图表内容为空，已保留源码。'))
@@ -368,7 +419,7 @@ async function runRender(options: { bypassCache?: boolean; inPlace?: boolean } =
     const result = await renderBlogMermaid(source, palette, instanceId, {
       bypassCache: options.bypassCache,
     })
-    await applyRenderSuccess(revision, source, result, Boolean(options.inPlace))
+    await applyRenderSuccess(revision, source, targetTheme, result, Boolean(options.inPlace))
   } catch (cause) {
     await applyRenderFailure(revision, cause)
   }
@@ -382,30 +433,51 @@ function retryRender() {
   void runRender({ bypassCache: true })
 }
 
+function isRenderedCurrent(): boolean {
+  return (
+    phase.value === 'ready' &&
+    props.code === lastRenderedCode &&
+    currentThemeKey() === lastRenderedTheme
+  )
+}
+
 function syncLifecycle() {
   if (isDisposed || !root.value) {
     return
   }
   const canRenderNow = props.closed || !props.streaming
   if (!canRenderNow) {
+    // 围栏重新回到未闭合流式态时作废在途旧渲染，防止迟到结果覆盖当前预览。
+    renderRevision++
+    retrying.value = false
     phase.value = 'streaming'
     return
   }
-  // 同一代码块在后续正文继续流式或结束时保持已渲染 SVG 稳定，避免重复解析与视觉闪烁。
-  if (phase.value === 'ready' && props.code === lastRenderedCode) {
+  // 同一代码块且主题未变时保持已渲染 SVG 稳定，避免后续正文流式触发重复解析与闪烁。
+  if (isRenderedCurrent()) {
     return
   }
   void runRender()
 }
 
+function onThemeChange() {
+  if (isDisposed || !root.value) {
+    return
+  }
+  if (phase.value === 'ready') {
+    void runRender({ inPlace: true })
+    return
+  }
+  // 首次渲染或重试期间切换主题时立即作废旧配色任务，按当前主题重排渲染。
+  if (phase.value === 'rendering' || retrying.value) {
+    void runRender({ bypassCache: retrying.value })
+  }
+}
+
 watch([() => props.code, () => props.closed, () => props.streaming], syncLifecycle)
 
-// 明暗主题切换时原地重绘已就绪图表，不回退骨架态，保持阅读连贯。
-watch(theme, () => {
-  if (phase.value === 'ready' && root.value) {
-    void runRender({ inPlace: true })
-  }
-})
+// 明暗主题切换时原地重绘已就绪图表，或在首次渲染/重试期间立即切换至新配色。
+watch(theme, onThemeChange)
 
 onMounted(() => {
   // 流式阶段即后台静默预载 mermaid 与 dompurify 分包，与吐字并行缩短冷加载等待。

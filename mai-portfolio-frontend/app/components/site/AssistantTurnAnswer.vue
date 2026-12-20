@@ -30,6 +30,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   navigate: []
   layoutChange: []
+  reloadRenderer: []
 }>()
 
 // 仅在回答实际包含 Mermaid 围栏块时按需加载图表卡片与绘图引擎，普通文本回答保持零额外分包开销。
@@ -45,15 +46,26 @@ const MermaidCardLoading: FunctionalComponent<{ code: string }> = (loadingProps)
     ],
   )
 
-const MermaidCardFallback: FunctionalComponent<{ code: string }> = (fallbackProps) =>
+// 静态 ESM 卡片分块失败可能命中浏览器失败缓存或旧构建哈希 404，保留源码并提供整页刷新恢复入口。
+const MermaidCardFallback: FunctionalComponent<{
+  code: string
+  onReloadRenderer?: () => void
+}> = (fallbackProps) =>
   h('figure', { class: 'assistant-mermaid-boot', 'aria-label': 'Mermaid 源码' }, [
     h('figcaption', { class: 'assistant-mermaid-boot-head' }, 'Mermaid · 已降级为源码'),
     h('pre', { class: 'assistant-mermaid-boot-code' }, [h('code', {}, fallbackProps.code)]),
-    h(
-      'p',
-      { class: 'assistant-mermaid-boot-note', role: 'status' },
-      '图表组件加载失败，已展示 Mermaid 源码。',
-    ),
+    h('div', { class: 'assistant-mermaid-boot-bar', role: 'status' }, [
+      h('span', {}, '图表组件加载失败，已展示 Mermaid 源码。'),
+      h(
+        'button',
+        {
+          type: 'button',
+          class: 'assistant-mermaid-boot-retry',
+          onClick: () => fallbackProps.onReloadRenderer?.(),
+        },
+        '刷新页面恢复',
+      ),
+    ]),
   ])
 
 const AssistantMermaidCard = defineAsyncComponent<Component>({
@@ -85,7 +97,10 @@ const INLINE_CARET_CONTAINERS = new Set<AnswerMarkdownTag>([
 
 const segments = computed(() => parseAnswerCitationSegments(props.text, props.sources))
 const markdownNodes = computed(() =>
-  parseAnswerMarkdownNodes(props.text, props.sources, { segments: segments.value }),
+  parseAnswerMarkdownNodes(props.text, props.sources, {
+    segments: segments.value,
+    streaming: Boolean(props.streaming),
+  }),
 )
 const renderedCitationSegments = computed(() =>
   collectAnswerMarkdownCitations(markdownNodes.value, props.sources),
@@ -188,6 +203,10 @@ function notifyLayoutChange() {
   emit('layoutChange')
 }
 
+function notifyReloadRenderer() {
+  emit('reloadRenderer')
+}
+
 function renderMermaidNode(node: Extract<AnswerMarkdownNode, { kind: 'mermaid' }>): VNodeChild {
   return h(AssistantMermaidCard, {
     key: `mermaid-${node.index}`,
@@ -195,6 +214,7 @@ function renderMermaidNode(node: Extract<AnswerMarkdownNode, { kind: 'mermaid' }
     closed: node.closed,
     streaming: Boolean(props.streaming),
     onLayoutChange: notifyLayoutChange,
+    onReloadRenderer: notifyReloadRenderer,
   })
 }
 
@@ -516,12 +536,33 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
 }
 
-.stream-content :deep(.assistant-mermaid-boot-note) {
-  margin: 0;
+.stream-content :deep(.assistant-mermaid-boot-bar) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 8px 12px;
   border-top: 1px solid var(--site-line);
   font-size: 11.5px;
   color: var(--site-muted);
+}
+
+.stream-content :deep(.assistant-mermaid-boot-retry) {
+  padding: 3px 9px;
+  border: 1px solid var(--site-border-accented);
+  border-radius: 6px;
+  background: var(--site-surface);
+  color: var(--site-accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.stream-content :deep(.assistant-mermaid-boot-retry:hover),
+.stream-content :deep(.assistant-mermaid-boot-retry:focus-visible) {
+  border-color: var(--site-accent);
+  background: color-mix(in srgb, var(--site-accent) 10%, var(--site-surface));
 }
 
 .source-section {
