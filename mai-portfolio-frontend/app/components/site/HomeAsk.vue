@@ -1,24 +1,50 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useAuthState } from '../../composables/useAuthState'
 import { useSiteAssistant } from '../../composables/useSiteAssistant'
 import { ASSISTANT_QUESTION_LIMIT } from '../../utils/site/assistantQuestion'
 
 /**
  * 首页独立 AI 提问入口 CTA 区块，挂载于 app/pages/index.vue。
  * 复用 app.vue 持有的全局 useSiteAssistant() 单例；
- * 开关加载前保留透明等高占位避免开启态 CLS 跳动，确认关闭时通过网格行平滑收起不留空白空洞；
- * 原地切换账号/登出时自动清空草稿，等待/生成期间保持可预写、仅锁提交。
+ * 首帧提供可编辑的实际提问区，身份及开关确认后才放开提交。
  */
 const assistant = useSiteAssistant()
+const auth = useAuthState()
 const homeQuestion = ref('')
-const submitLocked = computed(
-  () => assistant.generating.value || assistant.restoring.value || assistant.clearing.value,
+const isOffline = computed(() => assistant.statusLoaded.value && !assistant.enabled.value)
+const canAsk = computed(
+  () => assistant.statusLoaded.value && assistant.enabled.value && auth.displayReady.value,
 )
-const isCollapsed = computed(() => assistant.statusLoaded.value && !assistant.enabled.value)
-
-watch(assistant.accountKey, () => {
-  homeQuestion.value = ''
+const submitLocked = computed(
+  () =>
+    !canAsk.value ||
+    assistant.generating.value ||
+    assistant.restoring.value ||
+    assistant.clearing.value,
+)
+const lead = computed(() => {
+  if (isOffline.value) {
+    return assistant.offlineText.value
+  }
+  return canAsk.value ? '问问我的项目、笔记和学习路线。' : '正在确认问答可用性，你可以先写下问题。'
 })
+
+let draftOwner: string | undefined
+watch(
+  () => (auth.displayReady.value ? assistant.accountKey.value : undefined),
+  (owner) => {
+    if (owner === undefined) {
+      return
+    }
+    // 首次确认身份承接首帧已输入的草稿；之后真正换号才隔离旧输入。
+    if (draftOwner !== undefined && draftOwner !== owner) {
+      homeQuestion.value = ''
+    }
+    draftOwner = owner
+  },
+  { immediate: true },
+)
 
 function submitHomeQuestion() {
   const question = homeQuestion.value.trim()
@@ -38,71 +64,52 @@ function askSuggestion(question: string) {
 </script>
 
 <template>
-  <div
-    class="home-ask-slot"
-    :class="{ 'is-collapsed': isCollapsed }"
-    :aria-hidden="!assistant.enabled.value || undefined"
-    data-assistant-selection-ignore
-  >
-    <div class="home-ask-slot-inner">
-      <section
-        v-if="assistant.statusLoaded.value && assistant.enabled.value"
-        class="home-ask"
-        aria-labelledby="home-ask-title"
-        @focusin="assistant.dismissInvitation"
-        @pointerdown="assistant.dismissInvitation"
-      >
-        <div>
-          <p class="assistant-kicker">站内 AI 向导</p>
-          <h2 id="home-ask-title">从一个问题开始，认识我。</h2>
-          <p class="assistant-lead">问问我的项目、笔记和学习路线。</p>
+  <div class="home-ask-slot" data-assistant-selection-ignore>
+    <section
+      class="home-ask"
+      :class="{ 'can-ask': canAsk }"
+      aria-labelledby="home-ask-title"
+      @focusin="assistant.dismissInvitation"
+      @pointerdown="assistant.dismissInvitation"
+    >
+      <div>
+        <p class="assistant-kicker">站内 AI 向导</p>
+        <h2 id="home-ask-title">从一个问题开始，认识我。</h2>
+        <p id="home-ask-status" class="assistant-lead" role="status">{{ lead }}</p>
+      </div>
+      <div>
+        <form class="assistant-form" @submit.prevent="submitHomeQuestion">
+          <input
+            v-model="homeQuestion"
+            aria-label="向 AI 提问"
+            aria-describedby="home-ask-status"
+            :placeholder="isOffline ? 'AI 问答暂不可用' : '这个个人站是怎么做出来的？'"
+            :readonly="isOffline"
+            :maxlength="ASSISTANT_QUESTION_LIMIT"
+            required
+          /><button aria-label="发送首页问题" :disabled="submitLocked">↗</button>
+        </form>
+        <div v-if="isOffline" class="assistant-suggestions">
+          <NuxtLink to="/projects">浏览项目</NuxtLink>
+          <NuxtLink to="/blog">阅读笔记</NuxtLink>
         </div>
-        <div>
-          <form class="assistant-form" @submit.prevent="submitHomeQuestion">
-            <input
-              v-model="homeQuestion"
-              aria-label="向 AI 提问"
-              placeholder="这个个人站是怎么做出来的？"
-              :maxlength="ASSISTANT_QUESTION_LIMIT"
-              required
-            /><button aria-label="发送首页问题" :disabled="submitLocked">↗</button>
-          </form>
-          <div class="assistant-suggestions">
-            <button
-              v-for="question in ['介绍一下站主', '做过哪些项目？', '推荐一篇文章']"
-              :key="question"
-              type="button"
-              :disabled="submitLocked"
-              @click="askSuggestion(question)"
-            >
-              {{ question }}
-            </button>
-          </div>
+        <div v-else class="assistant-suggestions">
+          <button
+            v-for="question in ['介绍一下站主', '做过哪些项目？', '推荐一篇文章']"
+            :key="question"
+            type="button"
+            :disabled="submitLocked"
+            @click="askSuggestion(question)"
+          >
+            {{ question }}
+          </button>
         </div>
-      </section>
-      <div v-else class="home-ask home-ask-placeholder" aria-hidden="true" />
-    </div>
+      </div>
+    </section>
   </div>
 </template>
 
 <style scoped>
-.home-ask-slot {
-  display: grid;
-  grid-template-rows: 1fr;
-  transition:
-    grid-template-rows 200ms ease,
-    opacity 180ms ease;
-}
-.home-ask-slot-inner {
-  min-height: 0;
-  overflow: hidden;
-}
-.home-ask-slot.is-collapsed {
-  grid-template-rows: 0fr;
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-}
 .home-ask {
   display: grid;
   grid-template-columns: 0.9fr 1.25fr;
@@ -115,11 +122,6 @@ function askSuggestion(question: string) {
   border-radius: 0;
   background: none;
   box-shadow: none;
-}
-.home-ask-placeholder {
-  border-color: transparent;
-  background: transparent;
-  pointer-events: none;
 }
 .home-ask h2 {
   font-size: 21px;
@@ -148,6 +150,9 @@ function askSuggestion(question: string) {
   height: 7px;
   margin-right: 10px;
   border-radius: 50%;
+  background: var(--site-muted);
+}
+.can-ask .assistant-kicker::before {
   background: var(--site-success);
   animation: home-ask-pulse 3s infinite;
 }
@@ -218,21 +223,24 @@ function askSuggestion(question: string) {
   gap: 8px;
   margin-top: 12px;
 }
-.assistant-suggestions button {
+.assistant-suggestions :is(button, a) {
   font-size: 12px;
   border: 1px solid var(--site-line);
   border-radius: 30px;
   padding: 3px 12px;
   color: var(--site-muted);
   background: var(--site-surface);
+  text-decoration: none;
   transition:
     color 160ms ease,
     border-color 160ms ease;
 }
-.assistant-suggestions button:hover,
-.assistant-suggestions button:focus-visible {
+.assistant-suggestions :is(button:not(:disabled), a):is(:hover, :focus-visible) {
   color: var(--site-accent);
   border-color: var(--site-accent);
+}
+.assistant-suggestions button:disabled {
+  cursor: not-allowed;
 }
 @media (max-width: 860px) {
   .home-ask {
@@ -247,7 +255,7 @@ function askSuggestion(question: string) {
   .assistant-suggestions {
     gap: 6px;
   }
-  .assistant-suggestions button {
+  .assistant-suggestions :is(button, a) {
     padding: 4px 10px;
   }
 }
@@ -263,10 +271,9 @@ function askSuggestion(question: string) {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .home-ask-slot,
   .assistant-form,
   .assistant-form button,
-  .assistant-suggestions button {
+  .assistant-suggestions :is(button, a) {
     transition: none;
   }
   .assistant-kicker::before {

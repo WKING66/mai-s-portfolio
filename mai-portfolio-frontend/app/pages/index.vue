@@ -86,9 +86,9 @@ const displayDate = useBlogDate()
         @click="profileRequest.refresh()"
         >重新读取资料</UButton
       >
-      <template v-else-if="siteProfile">
-        <ProfileHero :profile="siteProfile" />
-        <SiteHomeAsk />
+      <ProfileHero v-else-if="siteProfile" :profile="siteProfile" />
+      <SiteHomeAsk />
+      <template v-if="siteProfile">
         <div class="home-pair">
           <section id="projects" class="home-section" aria-labelledby="projects-title">
             <div class="home-section-head">

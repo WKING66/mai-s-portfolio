@@ -3,6 +3,9 @@ import { runInNewContext } from 'node:vm'
 import { transpileModule } from 'typescript'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed, effectScope, nextTick, ref, shallowRef, watch, type Ref } from 'vue'
+import { compileTemplate, parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
+import { ACCOUNT_MENU_MESSAGES } from '../../../app/constants/navigation'
 import {
   AgentChatError,
   isOfflineFallbackCode,
@@ -1990,7 +1993,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     return { vm, generating, accountKey, welcomePlayed, feedbackError }
   }
 
-  function mountHomeAskScript(accountKey: Ref<string>) {
+  function mountHomeAskScript(accountKey: Ref<string>, initiallyReady = true) {
     const source = readFileSync(
       new URL('../../../app/components/site/HomeAsk.vue', import.meta.url),
       'utf8',
@@ -1998,23 +2001,134 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     const rawScript = source.split('<script setup lang="ts">')[1]!.split('</script>')[0]!
     const scriptBody = rawScript.replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '').trim()
     const compiled = transpileModule(scriptBody, {}).outputText
-    return runInNewContext(compiled + ';({ homeQuestion, isCollapsed });', {
-      computed,
-      ref,
-      watch,
-      ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
-      useSiteAssistant: () => ({
-        enabled: ref(true),
-        statusLoaded: ref(true),
-        generating: ref(false),
-        restoring: ref(false),
-        clearing: ref(false),
-        accountKey,
-        submitFromEntry: vi.fn(),
-        dismissInvitation: vi.fn(),
-      }),
-    })
+    const enabled = ref(initiallyReady)
+    const statusLoaded = ref(initiallyReady)
+    const displayReady = ref(initiallyReady)
+    const submitFromEntry = vi.fn()
+    const form = runInNewContext(
+      compiled +
+        ';({ homeQuestion, submitHomeQuestion, askSuggestion, lead, isOffline, canAsk, submitLocked, assistant });',
+      {
+        computed,
+        ref,
+        watch,
+        ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
+        useAuthState: () => ({ displayReady }),
+        useSiteAssistant: () => ({
+          enabled,
+          statusLoaded,
+          offlineText: ref('向导暂不可用，请浏览站内栏目'),
+          generating: ref(false),
+          restoring: ref(false),
+          clearing: ref(false),
+          accountKey,
+          submitFromEntry,
+          dismissInvitation: vi.fn(),
+        }),
+      },
+    )
+    return { ...form, enabled, statusLoaded, displayReady, submitFromEntry }
   }
+
+  async function renderFirstPaint(
+    file: string,
+    bindings: Record<string, unknown>,
+    beforeTeleport = false,
+  ) {
+    const vue = await import('vue')
+    const descriptor = parse(
+      readFileSync(new URL('../../../app/components/' + file, import.meta.url), 'utf8'),
+    ).descriptor
+    const template = descriptor.template!.content
+    const { code, errors } = compileTemplate({
+      source: beforeTeleport ? template.split('<Teleport')[0]! : template,
+      filename: file,
+      id: 'home-first-paint',
+      compilerOptions: { mode: 'function' },
+    })
+    expect(errors).toEqual([])
+    const app = vue.createSSRApp({
+      render: new Function('Vue', code)(vue),
+      setup: () => bindings,
+    })
+    app.component('UButton', (_props, { attrs, slots }) =>
+      vue.h('button', attrs, slots.default?.()),
+    )
+    app.component('UIcon', () => vue.h('span'))
+    app.component('UAvatar', () => vue.h('span'))
+    app.component('UDropdownMenu', (_props, { slots }) => slots.default?.())
+    app.component('NuxtLink', (props: { to: string }, { slots }) =>
+      vue.h('a', { href: props.to }, slots.default?.()),
+    )
+    return renderToString(app)
+  }
+
+  it('账户首帧显示中性文案，待确认的浮动入口可见且禁用', async () => {
+    const account = await renderFirstPaint('account/AccountMenu.vue', {
+      showAccountIdentity: false,
+      isLoggedIn: true,
+      displayName: '敏感账号',
+      ACCOUNT_MENU_MESSAGES,
+    })
+    expect(account).toContain('账户</button>')
+    expect(account).toContain('disabled')
+    expect(account).not.toContain('敏感账号')
+
+    const launcher = await renderFirstPaint(
+      'site/HomeAssistant.vue',
+      {
+        enabled: false,
+        showPendingLauncher: true,
+        statusLoaded: false,
+        canLaunch: false,
+        inviting: true,
+        drawerOpen: false,
+        open: vi.fn(),
+        onWelcomeAnimationStart: vi.fn(),
+      },
+      true,
+    )
+    expect(launcher).toMatch(/<button[^>]*disabled[^>]*>/)
+    expect(launcher).toContain('问问 AI')
+    expect(launcher).not.toContain('is-inviting')
+  })
+
+  it('首页在开关和身份确认前保留输入且不提交，确认后才发送', async () => {
+    const accountKey = ref('anonymous')
+    const homeAsk = mountHomeAskScript(accountKey, false)
+    homeAsk.homeQuestion.value = '首帧先写的问题'
+    homeAsk.submitHomeQuestion()
+    homeAsk.askSuggestion('做过哪些项目？')
+    expect(homeAsk.submitFromEntry).not.toHaveBeenCalled()
+
+    homeAsk.statusLoaded.value = true
+    homeAsk.enabled.value = true
+    homeAsk.submitHomeQuestion()
+    expect(homeAsk.submitFromEntry).not.toHaveBeenCalled()
+    accountKey.value = 'account:alice'
+    homeAsk.displayReady.value = true
+    await nextTick()
+    expect(homeAsk.homeQuestion.value).toBe('首帧先写的问题')
+    homeAsk.submitHomeQuestion()
+    expect(homeAsk.submitFromEntry).toHaveBeenCalledExactlyOnceWith('首帧先写的问题')
+  })
+
+  it('向导关闭时显示站内浏览链接并保留已输入的问题', async () => {
+    const homeAsk = mountHomeAskScript(ref('anonymous'), false)
+    homeAsk.homeQuestion.value = '待发送问题'
+    homeAsk.statusLoaded.value = true
+    expect(homeAsk.lead.value).toBe('向导暂不可用，请浏览站内栏目')
+    homeAsk.submitHomeQuestion()
+    homeAsk.askSuggestion('推荐一篇文章')
+    expect(homeAsk.submitFromEntry).not.toHaveBeenCalled()
+    expect(homeAsk.homeQuestion.value).toBe('待发送问题')
+    const html = await renderFirstPaint('site/HomeAsk.vue', {
+      ...homeAsk,
+      ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
+    })
+    expect(html).toContain('href="/projects"')
+    expect(html).toContain('href="/blog"')
+  })
 
   it('ATDD #1 & #4：发送即清空输入框、等待期允许预写且锁提交；回退时仅空框回填，有新草稿绝不覆盖', async () => {
     let resolveFirst!: (outcome: { status: 'rolled_back'; reason: 'timeout' }) => void

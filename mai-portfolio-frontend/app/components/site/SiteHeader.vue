@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 import type { DropdownMenuItem } from '@nuxt/ui'
 import { useAuthState } from '../../composables/useAuthState'
 import { useSiteNavigation } from '../../composables/useSiteNavigation'
@@ -47,13 +47,17 @@ const mobileItems = computed<DropdownMenuItem[]>(() =>
   })),
 )
 
-// 3. 普通页面共用会话恢复；登录页自行初始化，避免重复请求。
-onMounted(() => {
-  if (props.restoreSession && !authState.ready.value) {
+function restoreHeaderSession() {
+  if (props.restoreSession && !authState.displayReady.value) {
+    // 在反馈层统一忽略切号或登出后过期的恢复请求，只提示当前会话的真实失败。
     void authState
       .ensureSession()
       .catch((cause) => feedback.error(cause, LOGIN_MESSAGES.sessionFailed))
   }
+}
+onMounted(() => {
+  // 普通页面共用同一个会话恢复；从其他页面返回首页时也确认展示快照对应的身份。
+  watch(() => headerRoute.path, restoreHeaderSession, { immediate: true })
 })
 </script>
 
