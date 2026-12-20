@@ -71,22 +71,14 @@ public class AgentConversationController {
     }
 
     @Operation(summary = "查询数字人访客入口状态",
-            description = "返回站内数字人总开关状态与已发布的离线导览文案。")
+            description = "返回数字人开关、离线导览文案及当前身份的滚动 24 小时个人额度。")
     @GetMapping("/status")
-    public R<AgentStatus> status() {
-        return R.success(new AgentStatus(agentConversationService.enabled(), agentConversationService.offlineText()));
+    public R<AgentConversationService.AgentStatus> status(HttpServletRequest request, HttpServletResponse response) {
+        // 响应包含请求身份的用量，浏览器和代理都不得缓存后复用于其他身份。
+        response.setHeader(HttpHeaders.CACHE_CONTROL, CacheControl.noStore().getHeaderValue());
+        var owner = agentConversationOwnerResolver.resolveExisting(request);
+        return R.success(agentConversationService.status(owner.key(), owner.anonymous()));
     }
-
-    /**
-     * 访客入口状态快照。
-     * 用于前端判断是否开放站内数字人交互及展示离线引导文案。
-     */
-    public record AgentStatus(
-            // 站内数字人当前是否启用
-            boolean enabled,
-
-            // 数字人关闭或不可用时向访客展示的离线导览文案
-            String offlineText) {}
 
     @Operation(summary = "创建或复用数字人会话",
             description = "登录账号创建新会话；匿名访客若已有归属会话则复用原会话，尚无身份 Cookie 时自动签发。")

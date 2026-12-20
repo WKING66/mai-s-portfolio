@@ -10,9 +10,25 @@ import java.util.List;
 import java.util.function.BiConsumer;
 
 public interface AgentConversationService {
-    boolean enabled();
+    AgentStatus status(String owner, boolean anonymous);
 
-    String offlineText();
+    /** 当前请求的助手状态，额度仅按请求身份统计。 */
+    record AgentStatus(
+            boolean enabled,
+
+            String offlineText,
+
+            DailyQuota dailyQuota) {}
+
+    /** 滚动 24 小时内的个人对话额度，匿名标记无需暴露身份键。 */
+    record DailyQuota(
+            boolean anonymous,
+
+            int limit,
+
+            long used,
+
+            long remaining) {}
 
     String create(String owner, boolean anonymous);
 

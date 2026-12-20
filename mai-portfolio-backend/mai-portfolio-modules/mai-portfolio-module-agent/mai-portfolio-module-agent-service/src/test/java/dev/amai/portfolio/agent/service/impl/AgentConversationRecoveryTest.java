@@ -13,18 +13,27 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import cn.dev33.satoken.stp.StpUtil;
 import cn.hutool.core.util.IdUtil;
+import dev.amai.portfolio.agent.component.AgentConversationOwnerResolver;
 import dev.amai.portfolio.agent.client.AgentAiClient;
 import dev.amai.portfolio.agent.component.AgentGlobalQuota;
 import dev.amai.portfolio.agent.component.AgentProtectionSnapshot;
+import dev.amai.portfolio.agent.controller.AgentConversationController;
 import dev.amai.portfolio.agent.entity.AgentConversation;
 import dev.amai.portfolio.agent.entity.AgentExecutionSnapshot;
 import dev.amai.portfolio.agent.entity.AgentSiteSettings;
@@ -38,8 +47,10 @@ import dev.amai.portfolio.agent.mapper.AgentTurnMapper;
 import dev.amai.portfolio.agent.service.AgentProtectionService;
 import dev.amai.portfolio.agent.service.AgentSiteSettingsService;
 import dev.amai.portfolio.redis.rate.RedisRateLimiter;
+import dev.amai.portfolio.security.context.AccountContext;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
+import jakarta.servlet.http.Cookie;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -55,6 +66,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.redisson.client.RedisException;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
@@ -91,6 +104,66 @@ class AgentConversationRecoveryTest {
         when(transactionTemplate.execute(any())).thenAnswer(invocation ->
                 invocation.<TransactionCallback<Object>>getArgument(0)
                         .doInTransaction(new SimpleTransactionStatus()));
+    }
+
+    @Test
+    void readsFreshVisitorQuotaWithoutCreatingIdentityOrCountingTurns() throws Exception {
+        try (var auth = mockStatic(StpUtil.class)) {
+            auth.when(StpUtil::isLogin).thenReturn(false);
+            statusMvc().perform(get("/api/agent/v1/status"))
+                    .andExpect(status().isOk())
+                    .andExpect(header().string("Cache-Control", "no-store"))
+                    .andExpect(header().doesNotExist("Set-Cookie"))
+                    .andExpect(jsonPath("$.data.enabled").value(true))
+                    .andExpect(jsonPath("$.data.dailyQuota.anonymous").value(true))
+                    .andExpect(jsonPath("$.data.dailyQuota.limit").value(1))
+                    .andExpect(jsonPath("$.data.dailyQuota.used").value(0))
+                    .andExpect(jsonPath("$.data.dailyQuota.remaining").value(1));
+        }
+        verify(agentTurnMapper, never()).countOwnerQuota(anyString(), any(), anyInt());
+        verify(transactionTemplate, never()).execute(any());
+    }
+
+    @Test
+    void readsOnlyVisitorUsageAndClampsRemainingWhenOverNewLimit() throws Exception {
+        String visitorId = "46abe276-08b6-4d59-8d3d-7822920dcfac";
+        when(agentTurnMapper.countOwnerQuota(eq("visitor:" + visitorId), isNull(), eq(24))).thenReturn(2L);
+        try (var auth = mockStatic(StpUtil.class)) {
+            auth.when(StpUtil::isLogin).thenReturn(false);
+            statusMvc().perform(get("/api/agent/v1/status")
+                            .cookie(new Cookie("portfolio_agent_visitor", visitorId)))
+                    .andExpect(status().isOk())
+                    .andExpect(header().doesNotExist("Set-Cookie"))
+                    .andExpect(jsonPath("$.data.dailyQuota.anonymous").value(true))
+                    .andExpect(jsonPath("$.data.dailyQuota.limit").value(1))
+                    .andExpect(jsonPath("$.data.dailyQuota.used").value(2))
+                    .andExpect(jsonPath("$.data.dailyQuota.remaining").value(0));
+        }
+        verify(agentTurnMapper).countOwnerQuota("visitor:" + visitorId, null, 24);
+        verify(transactionTemplate, never()).execute(any());
+    }
+
+    @Test
+    void readsAccountUsageInPreferenceToVisitorCookie() throws Exception {
+        when(agentTurnMapper.countOwnerQuota(eq("account:7"), isNull(), eq(24))).thenReturn(1L);
+        try (var auth = mockStatic(StpUtil.class); var accounts = mockStatic(AccountContext.class)) {
+            auth.when(StpUtil::isLogin).thenReturn(true);
+            accounts.when(AccountContext::currentAccount).thenReturn(new AccountContext.Account(7L, "alice", List.of()));
+            statusMvc().perform(get("/api/agent/v1/status")
+                            .cookie(new Cookie("portfolio_agent_visitor", "46abe276-08b6-4d59-8d3d-7822920dcfac")))
+                    .andExpect(status().isOk())
+                    .andExpect(header().doesNotExist("Set-Cookie"))
+                    .andExpect(jsonPath("$.data.dailyQuota.anonymous").value(false))
+                    .andExpect(jsonPath("$.data.dailyQuota.limit").value(2))
+                    .andExpect(jsonPath("$.data.dailyQuota.used").value(1))
+                    .andExpect(jsonPath("$.data.dailyQuota.remaining").value(1));
+        }
+        verify(agentTurnMapper).countOwnerQuota(eq("account:7"), isNull(), eq(24));
+    }
+
+    private MockMvc statusMvc() {
+        return MockMvcBuilders.standaloneSetup(new AgentConversationController(agentConversationService,
+                new AgentConversationOwnerResolver(), null, JsonMapper.builder().build(), false)).build();
     }
 
     @Test
@@ -185,7 +258,7 @@ class AgentConversationRecoveryTest {
                 stored.getConversationId(), owner, false,
                 new SubmitRequest(stored.getRequestId(), stored.getQuestion(), null, null)));
 
-        verify(agentTurnMapper, never()).countOwnerQuotaSince(anyString(), any());
+        verify(agentTurnMapper, never()).countOwnerQuota(anyString(), any(), anyInt());
         verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt(), anyLong());
         verify(agentTurnMapper, never()).insertPending(any());
     }
@@ -208,7 +281,7 @@ class AgentConversationRecoveryTest {
         assertEquals(ADMISSION_TIME, saved.getAcceptBefore());
         assertNull(saved.getExecutionId());
         verify(agentConversationMapper).applyFirstTitle(1L, "站内问答");
-        verify(agentTurnMapper).countOwnerQuotaSince(owner, ADMISSION_TIME.minusHours(24));
+        verify(agentTurnMapper).countOwnerQuota(owner, ADMISSION_TIME, 24);
         verify(redisRateLimiter, never()).acquireSlidingWindow(anyString(), anyString(), any(), anyInt(), anyLong());
         verify(agentAiClient, never()).submit(any(), any());
     }
@@ -225,7 +298,7 @@ class AgentConversationRecoveryTest {
         assertEquals("站点对话额度暂已用完，请稍后再试。", error.getMessage());
         var order = inOrder(agentTurnMapper, redisRateLimiter);
         order.verify(agentTurnMapper).lockOwner("visitor:7");
-        order.verify(agentTurnMapper).countOwnerQuotaSince("visitor:7", ADMISSION_TIME.minusHours(24));
+        order.verify(agentTurnMapper).countOwnerQuota("visitor:7", ADMISSION_TIME, 24);
         order.verify(redisRateLimiter).acquireSlidingWindow(eq("site-guide:chat"), eq("request"), eq(Duration.ofHours(2)), eq(3), anyLong());
         verify(agentTurnMapper, never()).insertPending(any());
         verify(agentAiClient, never()).submit(any(), any());
@@ -262,8 +335,8 @@ class AgentConversationRecoveryTest {
 
     @Test
     void visitorAndAccountUseIndependentLimitsAcrossMidnight() {
-        when(agentTurnMapper.countOwnerQuotaSince("visitor:7", ADMISSION_TIME.minusHours(24))).thenReturn(1L);
-        when(agentTurnMapper.countOwnerQuotaSince("account:7", ADMISSION_TIME.minusHours(24))).thenReturn(2L);
+        when(agentTurnMapper.countOwnerQuota("visitor:7", ADMISSION_TIME, 24)).thenReturn(1L);
+        when(agentTurnMapper.countOwnerQuota("account:7", ADMISSION_TIME, 24)).thenReturn(2L);
         for (String owner : List.of("visitor:7", "account:7")) {
             givenOwnedConversation(1L, owner);
             var error = assertThrows(ApiException.class, () -> agentConversationService.submit(

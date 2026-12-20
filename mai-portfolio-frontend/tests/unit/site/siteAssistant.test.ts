@@ -135,6 +135,59 @@ const cleared = {
   turns: [],
 }
 
+describe('个人对话额度', () => {
+  it('轮次受理和结算后刷新额度，限额拒绝后更新为零', async () => {
+    const chat = setup()
+    const submit = Promise.withResolvers<undefined>()
+    const available = { anonymous: true, limit: 3, used: 0, remaining: 3 }
+    const accepted = { ...available, used: 1, remaining: 2 }
+    const exhausted = { ...available, used: 3, remaining: 0 }
+    api.status.mockResolvedValue({ enabled: true, dailyQuota: available })
+    await chat.bootstrap()
+    expect(chat.dailyQuota.value).toEqual(available)
+
+    api.status.mockResolvedValue({ enabled: true, dailyQuota: accepted })
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'accepted',
+        value: { requestId: body.requestId, executionId: null, status: 'completed' },
+      })
+      await submit.promise
+      receive({ kind: 'terminal', value: { ...oldTurn, requestId: body.requestId } })
+    })
+    const sending = chat.send('普通问题')
+    await vi.waitFor(() => expect(chat.dailyQuota.value).toEqual(accepted))
+    submit.resolve(undefined)
+    expect(await sending).toEqual({ status: 'completed' })
+    expect(api.status).toHaveBeenCalledTimes(3)
+
+    api.status.mockResolvedValue({ enabled: true, dailyQuota: exhausted })
+    api.submit.mockRejectedValueOnce(new AgentChatError('额度暂已用完', 429, 'RATE_LIMITED'))
+    await chat.send('继续提问')
+    expect(chat.dailyQuota.value).toEqual(exhausted)
+  })
+
+  it('登录或退出立即清除旧身份额度，忽略延迟返回的账号额度', async () => {
+    const visitor = { anonymous: true, limit: 3, used: 1, remaining: 2 }
+    const account = { anonymous: false, limit: 9, used: 0, remaining: 9 }
+    const pending = Promise.withResolvers<Awaited<ReturnType<ChatApi['status']>>>()
+    const chat = setup()
+    api.status.mockResolvedValue({ enabled: true, dailyQuota: visitor })
+    await chat.loadStatus()
+    expect(chat.dailyQuota.value).toEqual(visitor)
+
+    api.status.mockReturnValueOnce(pending.promise)
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    expect(chat.dailyQuota.value).toBeUndefined()
+    session.value = { loggedIn: false, username: '', csrfToken: '' }
+    await vi.waitFor(() => expect(chat.dailyQuota.value).toEqual(visitor))
+
+    pending.resolve({ enabled: true, dailyQuota: account })
+    await pending.promise
+    expect(chat.dailyQuota.value).toEqual(visitor)
+  })
+})
+
 describe('会话正文按需恢复与向上分页', () => {
   it('登录先认领且不读取正文，打开后才读取最近页，重复打开复用结果', async () => {
     session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
@@ -142,7 +195,7 @@ describe('会话正文按需恢复与向上分页', () => {
     api.read.mockResolvedValue({ turns: [oldTurn], olderCursor: '27' })
     const chat = setup()
     await chat.loadStatus()
-    expect(api.status).toHaveBeenCalledOnce()
+    expect(api.status).toHaveBeenCalledTimes(2)
     expect(api.claim).toHaveBeenCalledOnce()
     expect(api.list).not.toHaveBeenCalled()
     expect(api.read).not.toHaveBeenCalled()

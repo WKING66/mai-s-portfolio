@@ -14,11 +14,13 @@
         WHERE turn.execution_id = #{id} AND conversation.owner_key = #{owner}
           AND turn.is_deleted = false
     </select>
-    <select id="countOwnerQuotaSince" resultType="long">
+    <select id="countOwnerQuota" resultType="long">
         SELECT count(*)
         FROM agent_turn turn
         JOIN agent_conversation conversation ON conversation.id = turn.conversation_id
-        WHERE conversation.owner_key = #{owner} AND turn.quota_at &gt; #{cutoff}
+        WHERE conversation.owner_key = #{owner}
+          AND turn.quota_at &gt; COALESCE(#{asOf,jdbcType=TIMESTAMP_WITH_TIMEZONE}, statement_timestamp())
+              - (#{windowHours} * INTERVAL '1 hour')
     </select>
     <select id="countModelQuotaSince" resultType="long">
         SELECT count(*)
