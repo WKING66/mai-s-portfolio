@@ -196,7 +196,10 @@ interface MarkedMathToken {
 
 interface AnswerCustomRenderer extends Renderer {
   renderAssistantMath?: (token: MarkedMathToken) => string
+  streamTailSentinel?: string
 }
+
+const BLOCK_FENCE_BOUNDARY_REGEX = /\n {0,3}(?:`{3,}|~{3,})/
 
 function countPrecedingBackslashes(value: string, index: number): number {
   let count = 0
@@ -204,6 +207,66 @@ function countPrecedingBackslashes(value: string, index: number): number {
     count++
   }
   return count
+}
+
+function countRunLength(value: string, start: number, target: string): number {
+  let end = start
+  while (end < value.length && value[end] === target) {
+    end++
+  }
+  return end - start
+}
+
+/** 按 CommonMark 规则查找与起始长度完全一致的闭合反引号串，判断是否存在真实行内代码跨度。 */
+function findClosingBacktickRun(value: string, fromIndex: number, tickLength: number): number {
+  let pos = fromIndex
+  while (pos < value.length) {
+    const tickStart = value.indexOf('`', pos)
+    if (tickStart === -1) {
+      return -1
+    }
+    const runLength = countRunLength(value, tickStart, '`')
+    if (runLength === tickLength) {
+      return tickStart
+    }
+    pos = tickStart + runLength
+  }
+  return -1
+}
+
+/** 检测候选公式区间内是否撞入真实反引号代码跨度，避免抢占行内代码中的 `$` 等分隔符。 */
+function overlapsInlineCodeSpan(src: string, fromIndex: number, toIndex: number): boolean {
+  let pos = fromIndex
+  while (pos < toIndex) {
+    const tickStart = src.indexOf('`', pos)
+    if (tickStart === -1 || tickStart >= toIndex) {
+      return false
+    }
+    const runLength = countRunLength(src, tickStart, '`')
+    const tickEnd = tickStart + runLength
+    if (
+      countPrecedingBackslashes(src, tickStart) % 2 === 0 &&
+      findClosingBacktickRun(src, tickEnd, runLength) !== -1
+    ) {
+      return true
+    }
+    pos = tickEnd
+  }
+  return false
+}
+
+/** 若未闭合块级公式后出现代码围栏起始行，将闭合搜索限制在围栏之前，避免吞掉后续代码块。 */
+function findBlockMathSearchLimit(src: string, contentStart: number): number {
+  const fenceOffset = src.slice(contentStart).search(BLOCK_FENCE_BOUNDARY_REGEX)
+  return fenceOffset === -1 ? src.length : contentStart + fenceOffset
+}
+
+/** 判断流式文本是否以未转义的单个 `$` 结尾（用于暂缓右边界尚未到达的行内单美元判定）。 */
+function endsWithUnescapedSingleDollar(value: string): boolean {
+  if (!value.endsWith('$') || value.endsWith('$$')) {
+    return false
+  }
+  return countPrecedingBackslashes(value, value.length - 1) % 2 === 0
 }
 
 /** 线性查找未被反斜线转义的公式闭合分隔符，避免正则在长反斜线串上产生回溯。 */
@@ -235,7 +298,7 @@ function hasUnescapedTrailingSpace(content: string): boolean {
   return countPrecedingBackslashes(content, content.length - 1) % 2 === 0
 }
 
-/** 匹配独立块级公式（$$...$$ 或 \[...\]），要求闭合符后仅余行尾空白与换行，防止吞并同行正文。 */
+/** 匹配独立块级公式（$$...$$ 或 \[...\]），要求闭合符后仅余行尾空白与换行，且不跨越后续围栏代码块。 */
 function matchBlockMathToken(src: string): MarkedMathToken | undefined {
   const lead = src.match(/^ {0,3}(\$\$|\\\[)/)
   if (!lead) {
@@ -244,7 +307,12 @@ function matchBlockMathToken(src: string): MarkedMathToken | undefined {
   const open = lead[1]!
   const close = open === '$$' ? '$$' : '\\]'
   const contentStart = lead[0].length
-  const closeIndex = findUnescapedDelimiter(src, close, contentStart)
+  const closeIndex = findUnescapedDelimiter(
+    src,
+    close,
+    contentStart,
+    findBlockMathSearchLimit(src, contentStart),
+  )
   if (closeIndex === -1) {
     return undefined
   }
@@ -275,7 +343,8 @@ function matchDelimitedInlineMath(
   block: boolean,
 ): MarkedMathToken | { type: 'text'; raw: string; text: string } | undefined {
   const closeIndex = findUnescapedDelimiter(src, close, open.length)
-  const content = closeIndex === -1 ? '' : src.slice(open.length, closeIndex).trim()
+  const validClose = closeIndex !== -1 && !overlapsInlineCodeSpan(src, open.length, closeIndex)
+  const content = validClose ? src.slice(open.length, closeIndex).trim() : ''
   if (!content) {
     return open === '$$' ? { type: 'text', raw: '$$', text: '$$' } : undefined
   }
@@ -289,26 +358,44 @@ function matchDelimitedInlineMath(
   }
 }
 
-function isValidSingleDollarBoundary(content: string, nextChar: string | undefined): boolean {
-  if (!content || hasUnescapedTrailingSpace(content) || nextChar === '$') {
-    return false
-  }
-  return !(nextChar && /\d/.test(nextChar))
+function isSingleDollarOpener(src: string): boolean {
+  return src.length >= 3 && src[1] !== '$' && !/\s/.test(src[1]!)
 }
 
-/** 匹配单美元行内公式（$...$），拒绝首尾空白与后接数字（如 $10 - $20）以防误伤货币金额。 */
-function matchSingleDollarInlineMath(src: string): MarkedMathToken | undefined {
-  if (src.length < 3 || src[1] === '$' || /\s/.test(src[1]!)) {
+function isValidSingleDollarBoundary(
+  src: string,
+  closeIndex: number,
+  content: string,
+  streamTailSentinel: string | undefined,
+): boolean {
+  if (!content || hasUnescapedTrailingSpace(content)) {
+    return false
+  }
+  const rest = src.slice(closeIndex + 1)
+  // 流式输出期间若闭合 `$` 位于整段回答最末尾（右边界尚未到达），暂缓判定，避免将 `$10-$`（后接 `20`）闪现为公式。
+  if (streamTailSentinel && rest.startsWith(streamTailSentinel)) {
+    return false
+  }
+  const nextChar = rest[0]
+  return nextChar !== '$' && !(nextChar && /\d/.test(nextChar))
+}
+
+/** 匹配单美元行内公式（$...$），拒绝首尾空白、跨代码跨度、流式未明尾边界与后接数字（如 $10 - $20）。 */
+function matchSingleDollarInlineMath(
+  src: string,
+  streamTailSentinel: string | undefined,
+): MarkedMathToken | undefined {
+  if (!isSingleDollarOpener(src)) {
     return undefined
   }
   const newlineIndex = src.indexOf('\n', 1)
   const limit = newlineIndex === -1 ? src.length : newlineIndex
   const closeIndex = findUnescapedDelimiter(src, '$', 1, limit)
-  if (closeIndex === -1) {
+  if (closeIndex === -1 || overlapsInlineCodeSpan(src, 1, closeIndex)) {
     return undefined
   }
   const content = src.slice(1, closeIndex)
-  if (!isValidSingleDollarBoundary(content, src[closeIndex + 1])) {
+  if (!isValidSingleDollarBoundary(src, closeIndex, content, streamTailSentinel)) {
     return undefined
   }
   const raw = src.slice(0, closeIndex + 1)
@@ -323,6 +410,7 @@ function matchSingleDollarInlineMath(src: string): MarkedMathToken | undefined {
 
 function matchInlineMathToken(
   src: string,
+  streamTailSentinel: string | undefined,
 ): MarkedMathToken | { type: 'text'; raw: string; text: string } | undefined {
   if (src.startsWith('$$')) {
     return matchDelimitedInlineMath(src, '$$', '$$', true)
@@ -333,7 +421,7 @@ function matchInlineMathToken(
   if (src.startsWith('\\[')) {
     return matchDelimitedInlineMath(src, '\\[', '\\]', true)
   }
-  return src.startsWith('$') ? matchSingleDollarInlineMath(src) : undefined
+  return src.startsWith('$') ? matchSingleDollarInlineMath(src, streamTailSentinel) : undefined
 }
 
 const answerMarked = new Marked({
@@ -367,7 +455,8 @@ answerMarked.use({
         return src.search(/\$|\\\(|\\\[/)
       },
       tokenizer(src) {
-        return matchInlineMathToken(src)
+        const customRenderer = this.lexer.options.renderer as AnswerCustomRenderer | undefined
+        return matchInlineMathToken(src, customRenderer?.streamTailSentinel)
       },
       renderer(token) {
         const customRenderer = this.parser.renderer as AnswerCustomRenderer
@@ -409,32 +498,46 @@ function formatMathPlaceholder(marker: string, index: number): string {
   return `${PLACEHOLDER_OPEN}${marker}:F${index}${PLACEHOLDER_CLOSE}`
 }
 
+function formatStreamTailSentinel(marker: string): string {
+  return `${PLACEHOLDER_OPEN}${marker}:TAIL${PLACEHOLDER_CLOSE}`
+}
+
 function createPlaceholderRegex(marker: string): RegExp {
-  return new RegExp(`${PLACEHOLDER_OPEN}${marker}:([1-9][0-9]*)${PLACEHOLDER_CLOSE}`, 'g')
+  return new RegExp(
+    `${PLACEHOLDER_OPEN}${marker}:(?:([1-9][0-9]*)|(TAIL))${PLACEHOLDER_CLOSE}`,
+    'g',
+  )
 }
 
 function createInlinePlaceholderRegex(marker: string): RegExp {
   return new RegExp(
-    `${PLACEHOLDER_OPEN}${marker}:(?:([1-9][0-9]*)|F([0-9]+))${PLACEHOLDER_CLOSE}`,
+    `${PLACEHOLDER_OPEN}${marker}:(?:([1-9][0-9]*)|F([0-9]+)|(TAIL))${PLACEHOLDER_CLOSE}`,
     'g',
   )
 }
 
 function restorePlaceholdersToText(value: string, placeholderRegex: RegExp): string {
-  return value.replace(placeholderRegex, (_match, rawIndex: string) => `[${rawIndex}]`)
+  return value.replace(placeholderRegex, (_match, rawIndex: string | undefined) =>
+    rawIndex ? `[${rawIndex}]` : '',
+  )
 }
 
 function restoreInlinePlaceholdersInCode(value: string, context: MarkdownPlaceholders): string {
   return value.replace(
     context.inlinePlaceholderRegex,
-    (match, rawCitation: string | undefined, rawMath: string | undefined) => {
+    (
+      match,
+      rawCitation: string | undefined,
+      rawMath: string | undefined,
+      rawTail: string | undefined,
+    ) => {
+      if (rawTail) {
+        return ''
+      }
       if (rawCitation) {
         return `[${rawCitation}]`
       }
-      if (rawMath !== undefined) {
-        return context.mathBlocks.get(Number(rawMath))?.raw ?? match
-      }
-      return match
+      return rawMath !== undefined ? (context.mathBlocks.get(Number(rawMath))?.raw ?? match) : match
     },
   )
 }
@@ -501,6 +604,12 @@ function renderCitationMarkdown(
   allowUnfinishedTail: boolean,
 ): string {
   const renderer = new Renderer() as AnswerCustomRenderer
+  const streamTailSentinel =
+    !allowUnfinishedTail && endsWithUnescapedSingleDollar(markdown)
+      ? formatStreamTailSentinel(marker)
+      : undefined
+  renderer.streamTailSentinel = streamTailSentinel
+  const markdownToParse = streamTailSentinel ? `${markdown}${streamTailSentinel}` : markdown
   renderer.link = function (token) {
     const href = token.href.trim()
     // marked 将空标题归一化为 null，核对行内链接目标的原文才能保留该区别。
@@ -544,7 +653,7 @@ function renderCitationMarkdown(
     })
     return token.type === 'assistantMathBlock' ? `<p>${placeholder}</p>\n` : placeholder
   }
-  return answerMarked.parse(markdown, { async: false, renderer })
+  return answerMarked.parse(markdownToParse, { async: false, renderer })
 }
 
 /**
@@ -773,7 +882,10 @@ function buildMathNode(
 function resolveInlinePlaceholderMatch(
   match: RegExpExecArray,
   placeholders: MarkdownPlaceholders,
-): AnswerMarkdownNode {
+): AnswerMarkdownNode | null {
+  if (match[3]) {
+    return null
+  }
   if (match[1]) {
     const index = Number(match[1])
     return placeholders.signedIndices.has(index)
@@ -805,7 +917,10 @@ function splitTextWithPlaceholders(
   let match: RegExpExecArray | null
   while ((match = inlinePlaceholderRegex.exec(text)) !== null) {
     pushPlainTextNodes(nodes, text.slice(cursor, match.index), allowBareLinks)
-    nodes.push(resolveInlinePlaceholderMatch(match, placeholders))
+    const resolved = resolveInlinePlaceholderMatch(match, placeholders)
+    if (resolved) {
+      nodes.push(resolved)
+    }
     cursor = match.index + match[0].length
   }
   pushPlainTextNodes(nodes, text.slice(cursor), allowBareLinks)

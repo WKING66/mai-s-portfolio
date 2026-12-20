@@ -692,4 +692,100 @@ describe('AI 助手 LaTeX/KaTeX 数学公式解析、安全边界与按需渲染
     expect(collectAllText(chunkFallback[0]!)).toBe('$B(t) = C - w$')
     failedChunkMount.app.unmount()
   })
+
+  it('行内公式不抢占行内代码跨度中的 `$`（保留 `$100` 原文与 `<code>$HOME</code>`）', () => {
+    const singleBacktick = parseAnswerMarkdownNodes('预算 $100，变量写作 `$HOME`。', [])
+    expect(collectMathNodes(singleBacktick)).toHaveLength(0)
+    expect(flattenNodes(singleBacktick)).toBe('<p>预算 $100，变量写作 <code>$HOME</code>。</p>')
+
+    // 双反引号代码跨度与紧随其后的合法公式共存，互不抢占。
+    const doubleBacktickAndMath = parseAnswerMarkdownNodes(
+      '预算 $100，变量写作 ``$HOME``，公式 $x + y$ 与左引号 $\\text{`quote\'}$。',
+      [],
+    )
+    const mathNodes = collectMathNodes(doubleBacktickAndMath)
+    expect(mathNodes.map((node) => node.source)).toEqual(['x + y', "\\text{`quote'}"])
+    expect(flattenNodes(doubleBacktickAndMath)).toContain('<code>$HOME</code>')
+  })
+
+  it('未闭合块级 `$$` 遇到围栏代码块边界时放弃匹配，完整保留后续围栏代码块', () => {
+    const markdown = [
+      '$$',
+      'x = 1',
+      '',
+      '示例源码如下：',
+      '',
+      '```tex',
+      '$$',
+      'y = 2',
+      '$$',
+      '```',
+    ].join('\n')
+
+    const nodes = parseAnswerMarkdownNodes(markdown, [])
+    expect(collectMathNodes(nodes)).toHaveLength(0)
+    const serialized = flattenNodes(nodes)
+    expect(serialized).toContain('<pre><code>$$\ny = 2\n$$\n</code></pre>')
+    expect(serialized).toContain('x = 1')
+
+    // 波浪线围栏同样阻断未闭合块级公式跨界吞并。
+    const tildeFence = ['$$', 'x = 1', '', '~~~markdown', '$$', 'y = 2', '$$', '~~~'].join('\n')
+    const tildeNodes = parseAnswerMarkdownNodes(tildeFence, [])
+    expect(collectMathNodes(tildeNodes)).toHaveLength(0)
+    expect(flattenNodes(tildeNodes)).toContain('<pre><code>$$\ny = 2\n$$\n</code></pre>')
+  })
+
+  it('SSE 流式尾部单 `$` 在右边界到达前暂缓识别，避免 `预算 $10-$` -> `$10-$20` 误触发 KaTeX 闪现', async () => {
+    // 1. 解析层验证：流式尾 `$` 暂缓；前文已完成段落中的 `$C$` 不受影响；流结束或右边界到达后按真实右边界决定。
+    const streamingRangeHalf = parseAnswerMarkdownNodes('第一段 $C$\n\n预算 $10-$', [], {
+      streaming: true,
+    })
+    expect(collectMathNodes(streamingRangeHalf).map((node) => node.source)).toEqual(['C'])
+    expect(flattenNodes(streamingRangeHalf)).toBe('<p>第一段 {MATH:0:I:OK:C}</p><p>预算 $10-$</p>')
+    expect(JSON.stringify(streamingRangeHalf)).not.toContain('TAIL')
+
+    const streamingRangeComplete = parseAnswerMarkdownNodes('第一段 $C$\n\n预算 $10-$20', [], {
+      streaming: true,
+    })
+    expect(collectMathNodes(streamingRangeComplete).map((node) => node.source)).toEqual(['C'])
+    expect(flattenNodes(streamingRangeComplete)).toBe(
+      '<p>第一段 {MATH:0:I:OK:C}</p><p>预算 $10-$20</p>',
+    )
+
+    // 真实流式结束（streaming: false）或后续非数字字符到达时，正常识别尾部公式。
+    const streamingFollowedByPunct = parseAnswerMarkdownNodes('结果是 $x$。', [], {
+      streaming: true,
+    })
+    expect(collectMathNodes(streamingFollowedByPunct).map((node) => node.source)).toEqual(['x'])
+    const finishedAtTail = parseAnswerMarkdownNodes('结果是 $x$', [], { streaming: false })
+    expect(collectMathNodes(finishedAtTail).map((node) => node.source)).toEqual(['x'])
+
+    // 流式末尾停在代码块内 `$` 时不泄漏内部哨兵。
+    const streamingCodeTail = parseAnswerMarkdownNodes('```sh\necho $', [], { streaming: true })
+    expect(flattenNodes(streamingCodeTail)).toBe('<pre><code>echo $\n</code></pre>')
+
+    // 2. 组件挂载链路验证：第一帧停在 `预算 $10-$` 不触发 AssistantMath 异步加载，下一帧补全 `20` 仍保持零加载。
+    const wrapModule = (comp: Vue.Component) => ({
+      [Symbol.toStringTag]: 'Module' as const,
+      default: comp,
+    })
+    const loader = vi.fn(() => Promise.resolve(wrapModule(createRealAssistantMathComponent())))
+    const mounted = mountAssistantTurnAnswer({
+      initialText: '预算 $10-$',
+      streaming: true,
+      loadMathComponent: loader,
+    })
+    await flushMicrotasks()
+    expect(loader).not.toHaveBeenCalled()
+
+    mounted.text.value = '预算 $10-$20'
+    await flushMicrotasks()
+    expect(loader).not.toHaveBeenCalled()
+
+    mounted.streaming.value = false
+    await flushMicrotasks()
+    expect(loader).not.toHaveBeenCalled()
+    expect(collectAllText(mounted.root)).toContain('预算 $10-$20')
+    mounted.app.unmount()
+  })
 })
