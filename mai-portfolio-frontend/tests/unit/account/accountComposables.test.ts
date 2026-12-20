@@ -11,7 +11,6 @@ vi.mock('#app', () => ({
   clearNuxtData: vi.fn(),
   navigateTo: vi.fn(),
 }))
-vi.mock('../../../app/composables/useAssetUrlRefresh', () => ({ useAssetUrlRefresh: vi.fn() }))
 vi.mock('../../../app/composables/useFeedback', () => ({ useFeedback: () => ({ error: vi.fn() }) }))
 
 function createApplication() {
@@ -22,7 +21,7 @@ function createApplication() {
   }
 }
 const owner = { loggedIn: true, username: 'alice', roles: ['OWNER'], csrfToken: 'test-only' }
-const profile = { username: 'alice', nickname: '昵称', avatarUrl: null, avatarExpiresAt: null }
+const profile = { username: 'alice', nickname: '昵称', avatarUrl: null }
 beforeEach(() => {
   context.application = createApplication()
 })

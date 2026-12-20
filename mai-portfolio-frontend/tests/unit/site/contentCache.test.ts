@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia, type Pinia } from 'pinia'
 import type { ApiResponse } from '../../../app/api/types'
 import { ref } from 'vue'
+import { HOME_PROJECT_LIMIT, PROJECT_PAGE_SIZE } from '../../../app/constants/projects'
 import { usePortfolioStore } from '../../../app/stores/portfolio'
 import { AUTH_ACCESS } from '../../../app/constants/auth'
 import { ApiRequestError } from '../../../app/api/request'
@@ -24,6 +25,7 @@ vi.mock('../../../app/composables/useAuthState', () => ({
 vi.mock('#app', () => {
   return {
     useFetch: mocks.useFetch,
+    createError: (message: string) => new Error(message),
     clearNuxtData: mocks.clearNuxtData,
     useNuxtApp: () => ({
       $pinia: mocks.pinia,
@@ -70,40 +72,28 @@ function publicRequest(value: unknown) {
 }
 
 describe('API-level Pinia cache behavior', () => {
-  it('writes completed SSR public profile into Pinia, not only a pre-fetch watcher', async () => {
+  it('reuses the completed public profile on client navigation', async () => {
     const value = envelope({ displayName: '公开昵称', techStack: [] })
     mocks.useFetch.mockReturnValue(publicRequest(value))
     await useSiteProfile()
     expect(usePortfolioStore().profile).toEqual(value)
     const options = mocks.useFetch.mock.calls[0]![1]
-    expect(options.getCachedData(PROFILE_PUBLIC_DATA_KEY, {})).toEqual(value)
+    expect(options.getCachedData(PROFILE_PUBLIC_DATA_KEY, {}, { cause: 'initial' })).toEqual(value)
   })
   it('falls back to the Nuxt SSR payload during hydration', async () => {
     mocks.useFetch.mockReturnValue(publicRequest(null))
     await useSiteProfile()
     const cached = envelope({ displayName: 'SSR' })
     expect(
-      mocks.useFetch.mock.calls[0]![1].getCachedData(PROFILE_PUBLIC_DATA_KEY, {
-        payload: { data: { [PROFILE_PUBLIC_DATA_KEY]: cached } },
-        static: { data: {} },
-      }),
+      mocks.useFetch.mock.calls[0]![1].getCachedData(
+        PROFILE_PUBLIC_DATA_KEY,
+        {
+          isHydrating: true,
+          payload: { data: { [PROFILE_PUBLIC_DATA_KEY]: cached } },
+        },
+        { cause: 'initial' },
+      ),
     ).toEqual(cached)
-  })
-  it('never caches a management page as PUBLIC', async () => {
-    mocks.useFetch.mockReturnValue(
-      publicRequest(envelope({ view: 'MANAGE', page: 1, size: 4, items: [project] })),
-    )
-    await usePublicProjects(1, 4)
-    expect(usePortfolioStore().projects).toEqual({})
-  })
-  it('does not refill public caches from a response started before a mutation', async () => {
-    mocks.useFetch.mockReturnValue(
-      publicRequest(envelope({ view: 'PUBLIC', page: 1, size: 4, total: 0, items: [] })),
-    )
-    const reading = usePublicProjects(1, 4)
-    usePortfolioStore().invalidateProjects()
-    await reading
-    expect(usePortfolioStore().projects).toEqual({})
   })
   it('does not re-fetch shared tags, details or managed lists on route reuse', async () => {
     mocks.request
@@ -124,20 +114,14 @@ describe('API-level Pinia cache behavior', () => {
   it('updates detail and invalidates public/list caches after a write', async () => {
     const store = useManagementStore()
     store.lists.all = { view: 'MANAGE', page: 1, size: 20, total: 1, items: [project] }
-    const publicStore = usePortfolioStore()
-    publicStore.projects.cached = envelope({
-      view: 'PUBLIC',
-      page: 1,
-      size: 4,
-      total: 0,
-      items: [],
-    })
     mocks.request.mockResolvedValue({ ...project, version: 1 })
     await useProjectApi().changeProjectStatus(1, 0, true)
     expect(store.projects[1]?.version).toBe(1)
     expect(store.lists).toEqual({})
-    expect(publicStore.projects).toEqual({})
-    expect(mocks.clearNuxtData).toHaveBeenCalled()
+    expect(mocks.clearNuxtData).toHaveBeenCalledOnce()
+    const isPublicProjectKey = mocks.clearNuxtData.mock.calls[0]![0]
+    expect(isPublicProjectKey('projects:PUBLIC:1:4')).toBe(true)
+    expect(isPublicProjectKey(PROFILE_PUBLIC_DATA_KEY)).toBe(false)
   })
   it('reuses public editor snapshots but invalidates the public profile only after successful update', async () => {
     const profile = {
@@ -149,8 +133,6 @@ describe('API-level Pinia cache behavior', () => {
       updatedAt: '2026-10-07T00:00:00',
       avatarUrl: null,
       resumeUrl: null,
-      avatarExpiresAt: null,
-      resumeExpiresAt: null,
     }
     mocks.request.mockResolvedValue(profile)
     const api = useSiteProfileApi()
@@ -163,26 +145,97 @@ describe('API-level Pinia cache behavior', () => {
     expect(mocks.clearNuxtData).toHaveBeenCalledTimes(1)
     expect(mocks.clearNuxtData).toHaveBeenCalledWith(PROFILE_PUBLIC_DATA_KEY)
   })
-  it('does not reuse expired OSS URLs from public or editor caches', async () => {
-    const expired = '2020-01-01T00:00:00Z'
+  it('reuses a saved project preview and lets an explicit public refresh bypass the snapshot', async () => {
     const store = useManagementStore()
-    store.projects[1] = {
+    const saved = {
       ...project,
-      cover: { assetId: 19, url: 'https://oss.test/old', alt: null, expiresAt: expired },
+      cover: { assetId: 19, url: '/api/v1/media/private/19', alt: null },
     }
-    mocks.request.mockResolvedValue(project)
-    await useProjectApi().getProject(1)
-    expect(mocks.request).toHaveBeenCalledTimes(1)
-    mocks.useFetch.mockReturnValue(publicRequest(null))
+    store.projects[1] = saved
+    expect(await useProjectApi().getProject(1)).toEqual(saved)
+    expect(mocks.request).not.toHaveBeenCalled()
+
+    const cached = envelope({ avatarUrl: '/api/v1/media/public/19/' + 'a'.repeat(32) })
+    mocks.useFetch.mockReturnValue(publicRequest(cached))
     await useSiteProfile()
-    const cached = envelope({ avatarUrl: 'https://oss.test/old', avatarExpiresAt: expired })
-    expect(
-      mocks.useFetch.mock.calls[0]![1].getCachedData(PROFILE_PUBLIC_DATA_KEY, {
-        payload: { data: { [PROFILE_PUBLIC_DATA_KEY]: cached } },
-        static: { data: {} },
-      }),
-    ).toBeUndefined()
+    const { getCachedData } = mocks.useFetch.mock.calls[0]![1]
+    expect(getCachedData(PROFILE_PUBLIC_DATA_KEY, {}, { cause: 'initial' })).toEqual(cached)
+    expect(getCachedData(PROFILE_PUBLIC_DATA_KEY, {}, { cause: 'refresh:manual' })).toBeUndefined()
   })
+})
+
+describe('public project visibility on navigation', () => {
+  it.each([HOME_PROJECT_LIMIT, PROJECT_PAGE_SIZE])(
+    'rechecks a visiting session after a separate management session unpublishes (size %s)',
+    async (size) => {
+      const visitor = mocks.pinia
+      const published = envelope({ view: 'PUBLIC', page: 1, size, total: 1, items: [project] })
+      const unpublished = envelope({ view: 'PUBLIC', page: 1, size, total: 0, items: [] })
+      let visiblePage = published
+      const readPublicPage = vi.fn(async () => visiblePage)
+      const nuxtApp = {
+        isHydrating: true,
+        payload: { data: { ['projects:PUBLIC:1:' + size]: published } },
+      }
+      mocks.useFetch.mockImplementation(async (_, options) => {
+        const cached = options.getCachedData(options.key(), nuxtApp, { cause: 'initial' })
+        return { data: ref(cached ?? (await readPublicPage())), status: ref('success') }
+      })
+      const hydrated = await usePublicProjects(1, size)
+      expect(hydrated.data.value).toEqual(published)
+      expect(readPublicPage).not.toHaveBeenCalled()
+
+      mocks.pinia = createPinia()
+      mocks.request.mockImplementationOnce(async () => {
+        visiblePage = unpublished
+        return project
+      })
+      await useProjectApi().changeProjectStatus(project.id, project.version, false)
+      expect(mocks.request.mock.calls[0]?.[0]).toBe('/api/v1/projects/1/unpublish')
+
+      mocks.pinia = visitor
+      nuxtApp.isHydrating = false
+      const revisited = await usePublicProjects(1, size)
+      expect(readPublicPage).toHaveBeenCalledOnce()
+      expect(revisited.data.value).toEqual(unpublished)
+    },
+  )
+
+  it.each([HOME_PROJECT_LIMIT, PROJECT_PAGE_SIZE])(
+    'reuses only initial hydration and hides the previous projection during and after a failed read (size %s)',
+    async (size) => {
+      const published = envelope({ view: 'PUBLIC', page: 1, size, total: 1, items: [project] })
+      const data = ref(published)
+      const status = ref('success')
+      mocks.useFetch.mockResolvedValue({ data, status })
+      const view = await usePublicProjects(1, size)
+      const options = mocks.useFetch.mock.calls[0]![1]
+      const key = options.key()
+      const payload = { data: { [key]: published } }
+      expect(
+        options.getCachedData(key, { isHydrating: true, payload }, { cause: 'initial' }),
+      ).toEqual(published)
+      expect(
+        options.getCachedData(key, { isHydrating: false, payload }, { cause: 'initial' }),
+      ).toBeUndefined()
+      expect(
+        options.getCachedData(key, { isHydrating: true, payload }, { cause: 'refresh:manual' }),
+      ).toBeUndefined()
+      expect(options.cache).toBe('no-store')
+      expect(options.credentials).toBe('omit')
+      expect(view.data.value).toEqual(published)
+
+      status.value = 'pending'
+      expect(view.data.value).toBeUndefined()
+      status.value = 'error'
+      expect(view.data.value).toBeUndefined()
+      const fresh = envelope({ view: 'PUBLIC', page: 1, size, total: 0, items: [] })
+      data.value = fresh
+      status.value = 'success'
+      expect(view.data.value).toEqual(fresh)
+      expect(() => options.transform(envelope({ ...published.data, view: 'MANAGE' }))).toThrow()
+    },
+  )
 })
 
 it('separates managed project caches by page size', async () => {

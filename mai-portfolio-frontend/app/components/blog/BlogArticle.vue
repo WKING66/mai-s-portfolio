@@ -13,7 +13,7 @@ withDefaults(
     updatedAt?: string | null
     markdown: string
     resources?: DocumentResource[]
-    cacheKey?: string
+    publicVersionKey?: string
     scrollRoot?: HTMLElement | null
     shareable?: boolean
   }>(),
@@ -26,7 +26,7 @@ withDefaults(
     viewCount: undefined,
     updatedAt: undefined,
     shareable: true,
-    cacheKey: undefined,
+    publicVersionKey: undefined,
     scrollRoot: undefined,
   },
 )
@@ -47,7 +47,7 @@ defineEmits<{ share: [] }>()
     />
     <BlogRenderer
       :article-title="title"
-      :cache-key="cacheKey"
+      :public-version-key="publicVersionKey"
       :markdown="markdown"
       :resources="resources"
       :scroll-root="scrollRoot"

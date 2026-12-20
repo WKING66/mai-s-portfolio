@@ -1,4 +1,3 @@
-import { assetUrlsFresh } from '../utils/assets/urls'
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { SiteProfileResponse } from '../api/profile'
@@ -20,8 +19,8 @@ export const useManagementStore = defineStore('management', () => {
     fetchValue: () => Promise<T>,
     rememberValue: (fetchedValue: T) => void,
   ): Promise<T> {
-    // 1. 复用地址仍有效的快照，或复用同一键的在途查询。
-    if (cachedValue != null && assetUrlsFresh(cachedValue)) {
+    // 1. 复用当前授权会话的快照，或复用同一键的在途查询。
+    if (cachedValue != null) {
       return cachedValue
     }
     if (pendingReads.has(key)) {

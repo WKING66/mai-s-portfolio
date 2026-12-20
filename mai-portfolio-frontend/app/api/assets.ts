@@ -6,7 +6,6 @@ export type AssetUsage = 'AVATAR' | 'IMAGE' | 'ATTACHMENT'
 export interface UploadedAsset {
   id: number
   resourceUrl: string
-  expiresAt: string
   contentType: string
   byteSize: number
   usage: AssetUsage
@@ -32,17 +31,5 @@ export function useAssetApi() {
     }
     return asset
   }
-  async function resource(id: number): Promise<UploadedAsset> {
-    const asset = await authState.request<UploadedAsset>(
-      '/api/v1/assets/' + id,
-      {},
-      AUTH_ACCESS.AUTHENTICATED,
-      '资源地址读取失败，请重试。',
-    )
-    if (!asset) {
-      throw new Error('资源地址读取失败，请重试。')
-    }
-    return asset
-  }
-  return { upload, resource }
+  return { upload }
 }

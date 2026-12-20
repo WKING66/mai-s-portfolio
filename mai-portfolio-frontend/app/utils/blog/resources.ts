@@ -15,7 +15,7 @@ export function safeBlogUrl(rawUrl: string | null | undefined, image = false): s
   try {
     decodedUrl = decodeURIComponent(rawUrl)
   } catch {
-    /* 签名 URL 的字面值不改写。 */
+    /* 保留原 URL 字面值，由浏览器处理可用地址。 */
   }
   decodedUrl = decodedUrl.trim()
   if (/^(?:https?:\/\/|\/(?!\/)|#)/i.test(decodedUrl) || (!image && /^mailto:/i.test(decodedUrl))) {

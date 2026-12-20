@@ -183,7 +183,7 @@ const highlightPlugin: ComarkPlugin = {
     }
   },
 }
-const markdownParser = createMarkdownParser({
+export const parseBlogMarkdown = createMarkdownParser({
   ...parserOptions,
   plugins: [
     literalDefinitionPlugin,
@@ -196,47 +196,6 @@ const markdownParser = createMarkdownParser({
     toc({ depth: 5 }),
   ],
 })
-// 缓存仅包含资源原始引用的安全 AST，不缓存签名 URL。版本正文相同才复用。
-export const BLOG_PARSE_CACHE_LIMITS = { entries: 4, characters: 200000 } as const
-const parseCache = new Map<string, ReturnType<typeof markdownParser>>()
-let cachedCharacters = 0
-export const parseBlogMarkdown: typeof markdownParser = (...args) => {
-  // 1. 读取正文；额外解析选项不参与共享缓存，避免不同方言参数复用错误结果。
-  const source = args[0]
-  if (
-    args.length > 1 ||
-    typeof source !== 'string' ||
-    source.length > BLOG_PARSE_CACHE_LIMITS.characters
-  ) {
-    return markdownParser(...args)
-  }
-  // 2. 命中时更新最近使用顺序；新结果按正文长度与条目数量淘汰旧缓存。
-  const cached = parseCache.get(source)
-  if (cached) {
-    parseCache.delete(source)
-    parseCache.set(source, cached)
-    return cached
-  }
-  const result = markdownParser(...args)
-  parseCache.set(source, result)
-  cachedCharacters += source.length
-  while (
-    parseCache.size > BLOG_PARSE_CACHE_LIMITS.entries ||
-    cachedCharacters > BLOG_PARSE_CACHE_LIMITS.characters
-  ) {
-    const first = parseCache.keys().next().value!
-    parseCache.delete(first)
-    cachedCharacters -= first.length
-  }
-  // 3. 失败结果及时出缓存，并核对 Promise 身份，避免删除较新的同正文结果。
-  void result.catch(() => {
-    if (parseCache.get(source) === result) {
-      parseCache.delete(source)
-      cachedCharacters -= source.length
-    }
-  })
-  return result
-}
 const signatureParser = createMarkdownParser({
   ...parserOptions,
   plugins: [literalDefinitionPlugin, taskList()],
