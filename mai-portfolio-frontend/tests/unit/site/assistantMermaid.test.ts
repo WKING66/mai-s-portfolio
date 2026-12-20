@@ -161,18 +161,11 @@ const cardSfc = compileSfcModule(
   { BlogMermaidCanvas: 'setup-const' },
 )
 
-const blogMermaidScript = (() => {
-  const descriptor = parse(
-    readFileSync(new URL('../../../app/components/blog/BlogMermaid.vue', import.meta.url), 'utf8'),
-  ).descriptor
-  const stripped = descriptor.scriptSetup!.content.replace(
-    /^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\r?\n/gm,
-    '',
-  )
-  return transpileModule(stripped, {
-    compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 },
-  }).outputText
-})()
+const blogMermaidSfc = compileSfcModule(
+  '../../../app/components/blog/BlogMermaid.vue',
+  (src) => src,
+  { BlogMermaidCanvas: 'setup-const' },
+)
 
 function mountAnswerWithRealPipeline(options: {
   initialText: string
@@ -553,56 +546,341 @@ describe('AI 助手 Mermaid 辅助规则与全屏互斥协调', () => {
     expect(isMermaidFullscreenOwner('assistant-1')).toBe(false)
   })
 
-  it('文章 BlogMermaid 正常关闭恢复正文画布焦点，被 AI 图表互斥替换时不抢回焦点', async () => {
-    const inlineFocus = vi.fn()
-    const vm = runInNewContext(
-      blogMermaidScript + '\n;({ fullscreen, openFullscreen, restoreFocus })',
-      {
-        ...Vue,
-        defineOptions: vi.fn(),
-        defineProps: () => ({ content: 'flowchart TD\nA-->B' }),
-        useSiteTheme: () => ({ theme: Vue.ref('light') }),
-        useTemplateRef: (name: string) => ({
-          value: name === 'inlineCanvas' ? { focus: inlineFocus } : null,
-        }),
-        useId: () => 'article-diagram',
-        useClipboard: () => ({ copy: vi.fn(), copied: Vue.ref(false) }),
-        renderBlogMermaid: vi.fn(),
-        cloneMermaidSvg: vi.fn(),
-        claimMermaidFullscreen,
-        releaseMermaidFullscreen,
-        BlogMermaidCanvas: {},
-        onMounted: vi.fn(),
-        onBeforeUnmount: vi.fn(),
-      },
-    ) as {
-      fullscreen: Vue.Ref<boolean>
-      openFullscreen: () => void
-      restoreFocus: (event: Event) => void
+  it('真实挂载 BlogMermaid + AssistantMermaidCard 双向全屏互斥、避让侧栏与 Esc/焦点恢复', async () => {
+    // 校验两侧非模态放大层样式均声明 --site-assistant-offset 桌面侧栏避让，确保文章放大后右侧助手仍可直接点击。
+    const blogCss = readFileSync(
+      new URL('../../../app/assets/css/blog-reading.css', import.meta.url),
+      'utf8',
+    )
+    const assistantCardSource = readFileSync(
+      new URL('../../../app/components/site/AssistantMermaidCard.vue', import.meta.url),
+      'utf8',
+    )
+    expect(blogCss).toMatch(/\.blog-mermaid-modal[\s\S]*?inset-inline-end:\s*var\(--site-assistant-offset,\s*0px\)/)
+    expect(assistantCardSource).toMatch(
+      /\.assistant-mermaid-modal[\s\S]*?inset-inline-end:\s*var\(--site-assistant-offset,\s*0px\)/,
+    )
+
+    const FakeElement = function FakeElement() {}
+    const originalElement = globalThis.Element
+    // @ts-expect-error -- 无 DOM 单测环境提供轻量 Element 供两侧组件 closest 检测。
+    globalThis.Element = FakeElement
+
+    const documentCaptureListeners = new Set<EventListener>()
+    const documentBubbleListeners = new Set<EventListener>()
+    const windowListeners = new Set<EventListener>()
+    const fakeDocument = {
+      activeElement: null as unknown,
+      addEventListener: vi.fn((type: string, fn: EventListener, opts?: { capture?: boolean } | boolean) => {
+        if (type !== 'keydown') {
+          return
+        }
+        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture)
+        ;(capture ? documentCaptureListeners : documentBubbleListeners).add(fn)
+      }),
+      removeEventListener: vi.fn((type: string, fn: EventListener, opts?: { capture?: boolean } | boolean) => {
+        if (type !== 'keydown') {
+          return
+        }
+        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture)
+        ;(capture ? documentCaptureListeners : documentBubbleListeners).delete(fn)
+      }),
+    }
+    const fakeWindow = {
+      innerWidth: 1280,
+      matchMedia: () => ({ matches: true }),
+      addEventListener: vi.fn((type: string, fn: EventListener) => {
+        if (type === 'keydown') {
+          windowListeners.add(fn)
+        }
+      }),
+      removeEventListener: vi.fn((type: string, fn: EventListener) => {
+        if (type === 'keydown') {
+          windowListeners.delete(fn)
+        }
+      }),
+    }
+    const dispatchEscape = (insideSidebar: boolean) => {
+      const target = Object.assign(Object.create(FakeElement.prototype), {
+        closest: (selector: string) =>
+          insideSidebar && selector.includes('.assistant-panel') ? {} : null,
+      })
+      let stopped = false
+      const eventObj = {
+        key: 'Escape',
+        defaultPrevented: false,
+        target,
+        preventDefault() {
+          this.defaultPrevented = true
+        },
+        stopPropagation() {
+          stopped = true
+        },
+      }
+      for (const listener of [...documentCaptureListeners]) {
+        listener(eventObj as unknown as Event)
+      }
+      if (!stopped) {
+        for (const listener of [...documentBubbleListeners]) {
+          listener(eventObj as unknown as Event)
+        }
+        for (const listener of [...windowListeners]) {
+          listener(eventObj as unknown as Event)
+        }
+      }
+      return eventObj
     }
 
-    // 1. 正常打开再由用户主动关闭（Esc/关闭按钮）：watcher 释放持有权后 restoreFocus 仍恢复原画布焦点。
-    vm.openFullscreen()
-    await Vue.nextTick()
-    inlineFocus.mockClear()
+    const blogInlineFocus = vi.fn()
+    const blogFullscreenFocus = vi.fn()
+    const assistantSvgBoxFocus = vi.fn()
+    const assistantFullscreenFocus = vi.fn()
+    const fakeElementBox = {
+      style: { height: '' },
+      offsetHeight: 160,
+      getBoundingClientRect: () => ({ height: 160 }),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+    const fakeComputedStyle = () => ({
+      getPropertyValue: (prop: string) => (prop.startsWith('--ui-') ? '#ffffff' : '#36776d'),
+    })
+    class ImmediateIntersectionObserver {
+      callback: IntersectionObserverCallback
+      constructor(cb: IntersectionObserverCallback) {
+        this.callback = cb
+      }
+      observe() {
+        this.callback([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver)
+      }
+      disconnect() {}
+    }
 
-    vm.fullscreen.value = false
-    await Vue.nextTick()
-    const normalCloseEvent = { preventDefault: vi.fn() } as unknown as Event
-    vm.restoreFocus(normalCloseEvent)
-    expect(inlineFocus).toHaveBeenCalledTimes(1)
+    const CanvasStub = Vue.defineComponent({
+      name: 'BlogMermaidCanvas',
+      props: { svg: String, fullscreen: Boolean },
+      setup(canvasProps) {
+        return () =>
+          Vue.h('div', {
+            class: canvasProps.fullscreen ? 'mock-canvas-full' : 'mock-canvas-inline',
+            'data-svg': canvasProps.svg,
+          })
+      },
+    })
 
-    // 2. 再次打开后被 AI 图表全屏互斥接管关闭：restoreFocus 不再抢回焦点。
-    vm.openFullscreen()
-    await Vue.nextTick()
-    inlineFocus.mockClear()
+    const RealBlogMermaid = Vue.defineComponent({
+      name: 'RealBlogMermaid',
+      props: { content: { type: String, required: true } },
+      setup(props) {
+        return runInNewContext(
+          blogMermaidSfc.script +
+            '\n;({ svg, error, loading, showSource, fullscreen, fullscreenStyle, fullscreenSvg, modalTitleId, copied, copy, openFullscreen, closeFullscreen, BlogMermaidCanvas })',
+          {
+            ...Vue,
+            defineOptions: vi.fn(),
+            defineProps: () => props,
+            useSiteTheme: () => ({ theme: Vue.ref('light') }),
+            useId: () => 'article-1',
+            useClipboard: () => ({ copy: vi.fn(), copied: Vue.ref(false) }),
+            useTemplateRef: (name: string) => {
+              const refs: Record<string, unknown> = {
+                inlineCanvas: { focus: blogInlineFocus },
+                fullscreenCanvas: { focus: blogFullscreenFocus },
+                root: fakeElementBox,
+              }
+              return { value: refs[name] ?? fakeElementBox }
+            },
+            renderBlogMermaid: vi.fn().mockResolvedValue('<svg id="article-svg"><g /></svg>'),
+            cloneMermaidSvg: (markup: string, prefix: string) =>
+              markup.replace('<svg', `<svg data-cloned="${prefix}"`),
+            claimMermaidFullscreen,
+            releaseMermaidFullscreen,
+            getComputedStyle: fakeComputedStyle,
+            IntersectionObserver: ImmediateIntersectionObserver,
+            document: fakeDocument,
+            window: fakeWindow,
+            HTMLElement: FakeElement,
+            Element: FakeElement,
+            BlogMermaidCanvas: CanvasStub,
+          },
+        ) as Record<string, unknown>
+      },
+      render: blogMermaidSfc.render,
+    })
 
-    claimMermaidFullscreen('assistant-diagram-2', vi.fn())
-    await Vue.nextTick()
-    expect(vm.fullscreen.value).toBe(false)
-    vm.restoreFocus({ preventDefault: vi.fn() } as unknown as Event)
-    expect(inlineFocus).not.toHaveBeenCalled()
-    releaseMermaidFullscreen('assistant-diagram-2')
+    const RealAssistantMermaidCard = Vue.defineComponent({
+      name: 'RealAssistantMermaidCard',
+      props: {
+        code: { type: String, required: true },
+        closed: { type: Boolean, required: true },
+        streaming: { type: Boolean, default: false },
+      },
+      emits: ['layoutChange'],
+      setup(props, { emit }) {
+        return runInNewContext(
+          cardSfc.script +
+            '\n;({ phase, svg, errorMessage, showSource, retrying, stageStyle, isTweening, svgEntering, fullscreen, isMobileFullscreen, fullscreenStyle, fullscreenSvg, diagramLabel, cardTitle, diagramAriaLabel, isBusy, modalTitleId, copied, copy, toggleSourceDrawer, openFullscreen, closeFullscreen, retryRender, BlogMermaidCanvas })',
+          {
+            ...Vue,
+            defineProps: () => props,
+            withDefaults: (p: object) => p,
+            defineEmits: () => emit,
+            useId: () => 'assistant-1',
+            useSiteTheme: () => ({ theme: Vue.ref('light') }),
+            useClipboard: () => ({ copy: vi.fn(), copied: Vue.ref(false) }),
+            useTemplateRef: (name: string) => {
+              const refs: Record<string, unknown> = {
+                fullscreenCanvas: { focus: assistantFullscreenFocus },
+                svgBox: { focus: assistantSvgBoxFocus },
+                modalRoot: { querySelectorAll: () => [] },
+              }
+              return { value: refs[name] ?? fakeElementBox }
+            },
+            cloneMermaidSvg: (markup: string, prefix: string) =>
+              markup.replace('<svg', `<svg data-cloned="${prefix}"`),
+            detectMermaidDiagramLabel,
+            preloadBlogMermaid: vi.fn().mockResolvedValue({ mermaid: {}, purify: {} }),
+            renderBlogMermaid: vi.fn().mockResolvedValue('<svg id="assistant-svg"><rect /></svg>'),
+            claimMermaidFullscreen,
+            releaseMermaidFullscreen,
+            ASSISTANT_MOBILE_BREAKPOINT: 900,
+            formatMermaidFailure,
+            prefersReducedMotion: () => true,
+            readMermaidFullscreenStyle: () => ({ '--ui-bg': '#ffffff' }),
+            readMermaidThemePalette: () => ({
+              background: '#f4f7f6',
+              surface: '#ffffff',
+              text: '#1f2d2b',
+              primary: '#36776d',
+              border: '#d8e2dd',
+            }),
+            shouldIgnoreDesktopMermaidEscape,
+            setTimeout,
+            clearTimeout,
+            document: fakeDocument,
+            window: fakeWindow,
+            HTMLElement: FakeElement,
+            Element: FakeElement,
+            BlogMermaidCanvas: CanvasStub,
+          },
+        ) as Record<string, unknown>
+      },
+      render: cardSfc.render,
+    })
+
+    const { renderer, createRoot, bodyNode } = createHeadlessRenderer()
+    const root = createRoot()
+    const app = renderer.createApp(
+      Vue.defineComponent({
+        setup() {
+          return () =>
+            Vue.h('div', { class: 'dual-mermaid-host' }, [
+              Vue.h(RealBlogMermaid, { content: 'flowchart LR\n  A --> B' }),
+              Vue.h(RealAssistantMermaidCard, {
+                code: 'sequenceDiagram\n  U->>S: ping',
+                closed: true,
+                streaming: false,
+              }),
+            ])
+        },
+      }),
+    )
+    app.component(
+      'UIcon',
+      Vue.defineComponent({
+        name: 'UIcon',
+        setup() {
+          return () => Vue.h('span')
+        },
+      }),
+    )
+    app.component(
+      'UButton',
+      Vue.defineComponent({
+        name: 'UButton',
+        props: { ariaLabel: String },
+        emits: ['click'],
+        setup(btnProps, { emit, slots }) {
+          return () =>
+            Vue.h(
+              'button',
+              { 'aria-label': btnProps.ariaLabel, onClick: () => emit('click') },
+              slots.default?.(),
+            )
+        },
+      }),
+    )
+    app.mount(root)
+
+    try {
+      await flushMicrotasks()
+
+      const findDialogs = () =>
+        findNodes(bodyNode, (node) => node.props.role === 'dialog')
+      const clickButtonByAriaLabel = (label: string) => {
+        const button = findNodes(
+          root,
+          (node) => node.tag === 'button' && node.props['aria-label'] === label,
+        )[0]
+        expect(button).toBeDefined()
+        ;(button!.props.onClick as () => void)()
+      }
+
+      // 1. 文章图表先放大：渲染单个非模态 .blog-mermaid-modal（不阻断右侧助手），侧栏内 Esc 不误关。
+      clickButtonByAriaLabel('全屏查看图表')
+      await flushMicrotasks()
+      expect(findDialogs()).toHaveLength(1)
+      expect(findDialogs()[0]!.props.class).toBe('blog-mermaid-modal')
+      expect(findDialogs()[0]!.props['aria-modal']).toBe('false')
+      expect(blogFullscreenFocus).toHaveBeenCalledTimes(1)
+
+      const sidebarEscOnArticle = dispatchEscape(true)
+      expect(sidebarEscOnArticle.defaultPrevented).toBe(false)
+      expect(findDialogs()).toHaveLength(1)
+
+      // 2. 正向切换（文章图表 → 对话图表）：直接点击右侧助手卡片放大按钮互斥接管，全程仅 1 个放大层，文章不抢焦。
+      blogInlineFocus.mockClear()
+      clickButtonByAriaLabel('放大查看图表')
+      await flushMicrotasks()
+      expect(findDialogs()).toHaveLength(1)
+      expect(findDialogs()[0]!.props.class).toBe('assistant-mermaid-modal')
+      expect(findDialogs()[0]!.props['aria-modal']).toBe('false')
+      expect(assistantFullscreenFocus).toHaveBeenCalledTimes(1)
+      expect(blogInlineFocus).not.toHaveBeenCalled()
+
+      // 对话图表放大期间，桌面侧栏内 Esc 同样不误关左侧放大层。
+      const sidebarEscOnAssistant = dispatchEscape(true)
+      expect(sidebarEscOnAssistant.defaultPrevented).toBe(false)
+      expect(findDialogs()).toHaveLength(1)
+
+      // 3. 反向切换（对话图表 → 文章图表）：再次点击文章放大按钮互斥接管，全程仅 1 个放大层，对话卡片不抢焦。
+      assistantSvgBoxFocus.mockClear()
+      clickButtonByAriaLabel('全屏查看图表')
+      await flushMicrotasks()
+      expect(findDialogs()).toHaveLength(1)
+      expect(findDialogs()[0]!.props.class).toBe('blog-mermaid-modal')
+      expect(assistantSvgBoxFocus).not.toHaveBeenCalled()
+
+      // 4. 文章图表正常 Esc 关闭：关闭放大层并恢复文章内联画布焦点。
+      const normalArticleEsc = dispatchEscape(false)
+      await flushMicrotasks()
+      expect(normalArticleEsc.defaultPrevented).toBe(true)
+      expect(findDialogs()).toHaveLength(0)
+      expect(blogInlineFocus).toHaveBeenCalledTimes(1)
+
+      // 5. 对话图表正常 Esc 关闭：关闭放大层并恢复对话卡片焦点。
+      clickButtonByAriaLabel('放大查看图表')
+      await flushMicrotasks()
+      expect(findDialogs()).toHaveLength(1)
+      const normalAssistantEsc = dispatchEscape(false)
+      await flushMicrotasks()
+      expect(normalAssistantEsc.defaultPrevented).toBe(true)
+      expect(findDialogs()).toHaveLength(0)
+      expect(assistantSvgBoxFocus).toHaveBeenCalledTimes(1)
+    } finally {
+      app.unmount()
+      globalThis.Element = originalElement
+    }
   })
 
   it('桌面端 Esc 保护识别 AI 侧边栏与弹出菜单作用域', () => {
