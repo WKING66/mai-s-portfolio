@@ -7,7 +7,12 @@ map $server_port $mai_live_file {
 log_format mai_public '$remote_addr [$time_local] $request_method $uri $status $body_bytes_sent '
                      '$request_time cache=$upstream_cache_status';
 include mai-media/media-http.conf;
-limit_req_zone $binary_remote_addr zone=public_health:1m rate=6r/m;
+# 回环运维探针共用两处 HTTPS 入口，空键让它们跳过公网限流。
+map $remote_addr $mai_health_limit_key {
+    127.0.0.1 "";
+    default $binary_remote_addr;
+}
+limit_req_zone $mai_health_limit_key zone=public_health:1m rate=6r/m;
 server {
     listen 80;
     ${IPV6_HTTP}

@@ -126,11 +126,13 @@ class GatewayTest(unittest.TestCase):
         process.terminate()
         process.wait(timeout=5)
 
-    def request(self, path, method="GET", headers=None, *, port=None):
+    def request(self, path, method="GET", headers=None, *, port=None, source_address=None):
         if port == self.http:
             connection = http.client.HTTPConnection("localhost", port, timeout=5)
         else:
-            connection = http.client.HTTPSConnection("localhost", port or self.port, context=self.tls, timeout=5)
+            connection = http.client.HTTPSConnection(
+                "localhost", port or self.port, context=self.tls, timeout=5, source_address=source_address,
+            )
         try:
             connection.request(method, path, headers=headers or {})
             response = connection.getresponse()
@@ -145,6 +147,32 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.request("/internal/v1/secret")[0], 404)
         self.assertEqual(self.spring.requests, [])
         (self.gateway / "live").touch()
+        self.assertEqual(self.request("/healthz")[0::2], (200, b'{"status":"ok"}'))
+
+    def test_local_health_probes_can_reopen_immediately(self):
+        live = self.gateway / "live"
+        healthy = (200, b'{"status":"ok"}')
+        unavailable = (503, b'{"status":"unavailable"}')
+
+        # 发版先验证候选，再复验候选及公网。紧接着关门并重新开放。
+        self.assertEqual(self.request("/healthz", port=self.stage)[0::2], healthy)
+        self.assertEqual(self.request("/healthz", port=self.stage)[0::2], healthy)
+        live.touch()
+        self.assertEqual(self.request("/healthz")[0::2], healthy)
+        live.unlink()
+        self.assertEqual(self.request("/healthz")[0::2], unavailable)
+        self.assertEqual(self.request("/healthz", port=self.stage)[0::2], healthy)
+        live.touch()
+        self.assertEqual(self.request("/healthz")[0::2], healthy)
+
+    def test_public_health_limits_non_operational_sources(self):
+        (self.gateway / "live").touch()
+        # 使用另一真实 TCP 源地址模拟外部客户端。伪造转发头也不能取得运维豁免。
+        source = ("127.0.0.2", 0)
+        headers = {"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"}
+        responses = [self.request("/healthz", headers=headers, source_address=source)[0::2] for _ in range(5)]
+        self.assertEqual(responses[:4], [(200, b'{"status":"ok"}')] * 4)
+        self.assertEqual(responses[4], (503, b'{"status":"unavailable"}'))
         self.assertEqual(self.request("/healthz")[0::2], (200, b'{"status":"ok"}'))
 
     def test_dual_domain_redirect_and_isolated_acceptance(self):
