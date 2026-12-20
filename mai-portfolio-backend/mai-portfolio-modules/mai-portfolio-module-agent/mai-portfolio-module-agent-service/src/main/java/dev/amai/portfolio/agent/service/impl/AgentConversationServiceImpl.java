@@ -451,13 +451,13 @@ public class AgentConversationServiceImpl implements AgentConversationService {
 
     private AgentTurn failSubmission(AgentTurn turn, ApiErrorCode code) {
         String message = code == ApiErrorCode.AGENT_OFFLINE ? "AI 向导暂时离线。" : UNAVAILABLE;
-        boolean saved = transactionTemplate.execute(transaction -> {
+        boolean saved = Boolean.TRUE.equals(transactionTemplate.execute(transaction -> {
             if (agentTurnMapper.finishUnbound(turn.getRequestId(), AgentTurnState.FAILED, message, code.name()) == 0) {
                 return false;
             }
             agentConversationMapper.touch(turn.getConversationId());
             return true;
-        });
+        }));
         if (saved) {
             throw new ApiException(code, message);
         }
