@@ -154,9 +154,10 @@ const STRUCTURAL_CONTAINER_TAGS = new Set<AnswerMarkdownTag>([
 const INTERNAL_LINK_ORIGIN = 'https://assistant-link.invalid'
 const SAFE_EXTERNAL_URL_PREFIX = /^https?:\/\//i
 const SAFE_MAILTO_PROTOCOL = /^mailto:/i
-// 仅识别常见公开顶级域名，避免将代码/配置文件名（如 README.md、index.ts、app.vue）或版本号误判为链接。
+// 仅识别常见公开顶级域名，移除 .cc 等源码后缀；对 .app/.dev/.io/.net 要求带路径，
+// 避免将 README.md、main.cc、ASP.NET、java.io、com.example.app 或版本号误判为外链。
 const BARE_DOMAIN_REGEX =
-  /\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:com|org|net|edu|gov|io|dev|app|cn|me|co|ai|cc|xyz|site|tech|info|top|pro|gg|tv|uk|jp|de|fr|ca|au|hk|tw|sg)(?:(?:[/?#][A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]*)|(?=$|[^A-Za-z0-9_.-]))/gi
+  /\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:(?:com|org|edu|gov|cn|me|co|ai|xyz|site|tech|info|top|pro|gg|tv|uk|jp|de|fr|ca|au|hk|tw|sg)(?:(?:[/?#][A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]*)|(?=$|[^A-Za-z0-9_.-]))|(?:app|dev|io|net)\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+)/gi
 const BARE_DOMAIN_INVALID_PREFIX = /[A-Za-z0-9_./@:\\-]/
 
 // 使用 Unicode 数学白方括号（Ps/Pe 标点类别）包裹占位符，既无 Markdown 语法含义，

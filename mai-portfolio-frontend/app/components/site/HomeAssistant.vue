@@ -892,8 +892,10 @@ function onSelectionChange() {
   }
   inspectSelection()
 }
-function handleEscapeKey() {
+function handleEscapeKey(event: KeyboardEvent) {
   if (tools.value) {
+    // 消费本次 Esc，避免同时关闭划词工具条与文章详情页的 Mermaid 放大层。
+    event.preventDefault()
     hideTools()
   } else if (drawerOpen.value && isMobileViewport.value) {
     close()
@@ -907,7 +909,7 @@ function onKeyDown(event: KeyboardEvent) {
     return
   }
   if (event.key === 'Escape' && !event.defaultPrevented) {
-    handleEscapeKey()
+    handleEscapeKey(event)
   }
 }
 function onKeyUp(event: KeyboardEvent) {

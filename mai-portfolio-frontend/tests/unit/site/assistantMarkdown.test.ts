@@ -324,9 +324,11 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(flattenTextAndCitations(nodes)).toContain('(<a>docs.nuxt.com/guide</a>)')
   })
 
-  it('裸域名识别不误伤代码块、行内代码、已有链接、文件名、版本号或伪协议', () => {
+  it('裸域名识别不误伤代码块、行内代码、已有链接、文件名、技术名词、版本号或伪协议', () => {
     const markdown = [
-      '行内代码 `github.com/WKING66`、文件 README.md、index.ts、app.vue、package.json、AgentChat.java、main.py、版本号 v2.4.1 与小数 3.14、未知词 example.company、伪协议 javascript:github.com。',
+      '行内代码 `github.com/WKING66`、文件 README.md、index.ts、app.vue、package.json、AgentChat.java、main.py、main.cc、技术名词 ASP.NET、java.io、com.example.app、版本号 v2.4.1 与小数 3.14、未知词 example.company、伪协议 javascript:github.com。',
+      '',
+      '带路径的技术域名可识别：foo.dev/docs 与 wking66.github.io/blog。',
       '',
       '[已有链接 github.com/WKING66](https://github.com/WKING66)',
       '',
@@ -349,8 +351,12 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     }
     collectLinks(nodes)
 
-    expect(links).toHaveLength(1)
-    expect(links[0]?.attrs).toEqual({
+    expect(links.map((link) => link.attrs?.href)).toEqual([
+      'https://foo.dev/docs',
+      'https://wking66.github.io/blog',
+      'https://github.com/WKING66',
+    ])
+    expect(links[2]?.attrs).toEqual({
       href: 'https://github.com/WKING66',
       target: '_blank',
       rel: 'noopener noreferrer',

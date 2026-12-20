@@ -140,7 +140,7 @@ watch(
   () => {
     renderRevision++
     svg.value = ''
-    fullscreen.value = false
+    closeFullscreen()
     void update()
   },
 )
