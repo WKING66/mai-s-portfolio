@@ -30,6 +30,9 @@ public class PrivateMediaController {
         this.writer = writer;
     }
 
+    // 路由模板中的 {id} 仅负责收敛到单段路径，故意不用 @PathVariable 取值：
+    // Spring 绑定会先解码 URI、剥离矩阵参数，并接受前导零/加号等形式，无法区分规范拼写与别名；
+    // 因此 ID 始终由 privateId 从原始 URI 严格解析，非规范路径一律返回空体 404 且不访问数据库。
     @GetMapping(MediaPathFactory.PRIVATE_PREFIX + "/{id}")
     @Operation(summary = "读取私有媒体",
             description = "仅上传者或 OWNER 可用。GET 返回整对象，HEAD 仅返回响应头；条件请求须先通过资产授权。",
