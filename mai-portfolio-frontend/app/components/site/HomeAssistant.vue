@@ -89,6 +89,12 @@ function onAnswerMounted() {
     })
   }
 }
+function onAnswerLayoutChange() {
+  // 仅在用户处于贴底跟底态时随图表补间高度同步滚底，上翻阅读历史时绝不强拉。
+  if (drawerOpen.value && follow.value) {
+    jumpToLatest()
+  }
+}
 
 function collectCachedPublicBlogTitles(): Record<string, string> {
   const titles = createCitationTitleMap()
@@ -1195,6 +1201,8 @@ onBeforeUnmount(() => {
                 "
                 @vue:mounted="onAnswerMounted"
                 @navigate="onSourceNavigate"
+                @layout-change="onAnswerLayoutChange"
+                @reload-renderer="reloadAnswerRenderer"
               />
               <div v-else-if="drawerOpen && answerRendererFailed" class="assistant-answer-fallback">
                 <p v-if="hasVisibleBody(turn.text)" class="assistant-answer-plain">

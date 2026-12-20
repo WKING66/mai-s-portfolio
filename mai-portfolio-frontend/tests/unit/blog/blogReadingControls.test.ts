@@ -3,6 +3,10 @@ import { runInNewContext } from 'node:vm'
 import { transpileModule } from 'typescript'
 import { computed, ref, shallowRef } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
+import {
+  claimMermaidFullscreen,
+  releaseMermaidFullscreen,
+} from '../../../app/utils/markdown/mermaidFullscreen'
 
 // 直接执行组件脚本，验证真实交互函数；不在测试中复制拖动和适配算法。
 function componentScript(name: string) {
@@ -243,6 +247,8 @@ describe('Mermaid fullscreen respects AI sidebar viewport and keyboard focus', (
         onBeforeUnmount() {},
         renderBlogMermaid: vi.fn(),
         cloneMermaidSvg: vi.fn((s: string) => s),
+        claimMermaidFullscreen,
+        releaseMermaidFullscreen,
         document: { activeElement: null },
         HTMLElement: FakeElement,
         Element: FakeElement,
