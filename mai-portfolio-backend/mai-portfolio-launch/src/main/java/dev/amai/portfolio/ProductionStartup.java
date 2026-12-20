@@ -42,7 +42,6 @@ final class ProductionStartup {
         REQUIRED.forEach(key -> required(environment, key));
         expect(environment, "portfolio.media.storage", "oss");
         expect(environment, "spring.flyway.enabled", "true", "true");
-        expect(environment, "portfolio.bootstrap.enabled", "false");
         validateDatabase(environment);
         validateUrl(environment, "portfolio.media.oss.endpoint", true);
         validateUrl(environment, "site-guide.ai-base-url", false);

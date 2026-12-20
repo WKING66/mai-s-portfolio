@@ -1,25 +1,48 @@
+# 只有实际监听端口能进入隔离验收，客户端请求头和参数不参与判断。
+map $server_port $mai_live_file {
+    default ${GATEWAY}/live;
+    8443 ${GATEWAY}/maintenance.html;
+}
 # 只记录规范化路径及响应元数据。错误日志可能包含原始请求行。
 log_format mai_public '$remote_addr [$time_local] $request_method $uri $status $body_bytes_sent '
                      '$request_time cache=$upstream_cache_status';
 include mai-media/media-http.conf;
 limit_req_zone $binary_remote_addr zone=public_health:1m rate=6r/m;
 server {
-    listen 80 default_server;
+    listen 80;
+    ${IPV6_HTTP}
     access_log /var/log/nginx/mai-portfolio.access.log mai_public;
     error_log /dev/null;
-    server_name ${SITE_HOST};
+    server_name ${SITE_HOST} ${SITE_ALIAS};
     location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }
     location / { return 308 https://${SITE_HOST}$request_uri; }
 }
 server {
-    listen 443 ssl default_server;
+    listen 443 ssl;
+    ${IPV6_HTTPS}
+    http2 on;
+    server_name ${SITE_ALIAS};
+    ssl_certificate ${TLS_CERT};
+    ssl_certificate_key ${TLS_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    access_log /var/log/nginx/mai-portfolio.access.log mai_public;
+    error_log /dev/null;
+    include mai-media/headers.conf;
+    return 308 https://${SITE_HOST}$request_uri;
+}
+server {
+    listen 443 ssl;
+    ${IPV6_HTTPS}
+    listen 127.0.0.1:8443 ssl;
+    http2 on;
     server_name ${SITE_HOST};
-    ssl_certificate ${TLS_CERT_PATH};
-    ssl_certificate_key ${TLS_KEY_PATH};
+    ssl_certificate ${TLS_CERT};
+    ssl_certificate_key ${TLS_KEY};
     ssl_protocols TLSv1.2 TLSv1.3;
     server_tokens off;
     access_log /var/log/nginx/mai-portfolio.access.log mai_public;
     error_log /dev/null;
+    include mai-media/headers.conf;
     client_max_body_size 128m;
 
     gzip on;
@@ -37,6 +60,7 @@ server {
     proxy_set_header Forwarded "";
 
     location ^~ /internal { return 404; }
+    location = /health { return 404; }
     location ^~ /health/ { return 404; }
     location ^~ /v3/api-docs { return 404; }
     location ^~ /swagger-ui { return 404; }
@@ -47,11 +71,11 @@ server {
         default_type application/json;
         error_page 401 403 429 500 502 503 504 = @unavailable;
         if ($request_method != GET) { return 503; }
-        if (!-f /srv/mai-portfolio/gateway/live) { return 503; }
+        if (!-f $mai_live_file) { return 503; }
         limit_req zone=public_health burst=3 nodelay;
         auth_request /_ready;
         # 在内网探针鉴权通过后返回固定响应，避免公开上游内容和静态文件缓存行为。
-        root /srv/mai-portfolio/gateway;
+        root ${GATEWAY};
         try_files /health-probe-no-file @healthy;
     }
     location = /_ready {
@@ -65,11 +89,13 @@ server {
     }
     location @healthy {
         default_type application/json;
+        include mai-media/headers.conf;
         add_header Cache-Control no-store always;
         return 200 '{"status":"ok"}';
     }
     location @unavailable {
         default_type application/json;
+        include mai-media/headers.conf;
         add_header Cache-Control no-store always;
         return 503 '{"status":"unavailable"}';
     }
@@ -77,12 +103,13 @@ server {
     error_page 503 /maintenance.html;
     location = /maintenance.html {
         internal;
-        root /srv/mai-portfolio/gateway;
+        root ${GATEWAY};
         add_header Retry-After 300 always;
+        include mai-media/headers.conf;
         add_header Cache-Control no-store always;
     }
     location ^~ /api/agent/v1/ {
-        if (!-f /srv/mai-portfolio/gateway/live) { return 503; }
+        if (!-f $mai_live_file) { return 503; }
         proxy_pass http://127.0.0.1:9333;
         # 两条 SSE 路径共用此入口，实时发送事件，避免压缩和缓冲延迟。
         gzip off;
@@ -99,25 +126,23 @@ server {
         proxy_read_timeout 300s;
     }
     location ^~ /api/_nuxt_icon/ {
-        if (!-f /srv/mai-portfolio/gateway/live) { return 503; }
+        if (!-f $mai_live_file) { return 503; }
         proxy_pass http://127.0.0.1:3000;
     }
     location ^~ /api/v1/media/public/ {
-        if (!-f /srv/mai-portfolio/gateway/live) { return 503; }
+        if (!-f $mai_live_file) { return 503; }
         include mai-media/media-public.conf;
     }
     location ^~ /api/v1/media/private/ {
-        if (!-f /srv/mai-portfolio/gateway/live) { return 503; }
+        if (!-f $mai_live_file) { return 503; }
         include mai-media/media-private.conf;
     }
     location /api/ {
-        if (!-f /srv/mai-portfolio/gateway/live) { return 503; }
+        if (!-f $mai_live_file) { return 503; }
         proxy_pass http://127.0.0.1:9333;
     }
     location / {
-        if (!-f /srv/mai-portfolio/gateway/live) { return 503; }
-        # 博客图片支持外部 HTTPS 来源。媒体播放和跨域 fetch 仍只额外放行签名 origin。
-        add_header Content-Security-Policy "img-src 'self' data: blob: https:; media-src 'self' blob: ${MEDIA_OSS_BROWSER_ORIGIN}; connect-src 'self' ${MEDIA_OSS_BROWSER_ORIGIN}" always;
+        if (!-f $mai_live_file) { return 503; }
         proxy_pass http://127.0.0.1:3000;
     }
 }

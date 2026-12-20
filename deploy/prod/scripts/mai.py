@@ -1,0 +1,328 @@
+"""部署入口。公网只看 live，候选凭据只在完整验活后存在。"""
+import argparse
+import contextlib
+import fcntl
+import getpass
+import json
+import os
+import re
+import shutil
+import signal
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+from artifacts import image, prepare
+from database import assert_stopped, backup_pair, clear_redis, restore, verified_target
+from runtime import (
+    BOOTSTRAP, CACHE, GATEWAY, NAMES, ROOT, SECRET_NAMES, STATE, TAG, Error,
+    atomic, clean, compose, config, gateway_code, read_env, ready_code, redactions, run, say, step, wait_ready,
+)
+from setup_host import KEYS, dedicated_user, setup
+
+LIVE = GATEWAY / "live"
+ACCEPTED = STATE / "accepted"
+HISTORY = STATE / "releases.json"
+
+
+def tag_arg(value):
+    if not re.fullmatch(TAG, value):
+        raise argparse.ArgumentTypeError("tag 只能含 ASCII 字母、数字、点、下划线和短横线")
+    return value
+
+
+def parser():
+    root = argparse.ArgumentParser(prog="mai")
+    commands = root.add_subparsers(dest="action", required=True)
+    for command in ("setup", "open", "close", "backup", "status"):
+        commands.add_parser(command)
+    commands.add_parser("init").add_argument("tag", type=tag_arg)
+    deploy = commands.add_parser("deploy")
+    deploy.add_argument("tag", type=tag_arg)
+    deploy.add_argument("--stage", action="store_true")
+    rollback = commands.add_parser("rollback")
+    rollback.add_argument("tag", nargs="?", type=tag_arg)
+    rollback.add_argument("--with-db", type=Path, metavar="BACKUP_DIR")
+    rollback.add_argument("--yes", action="store_true")
+    return root
+
+
+def marker(path):
+    return path.read_text(encoding="ascii").strip() if path.is_file() else None
+
+
+def history():
+    return json.loads(HISTORY.read_text(encoding="ascii")) if HISTORY.exists() else {}
+
+
+def current_images(cfg, tag, *, include_stopped=False):
+    options = ["--all"] if include_stopped else []
+    ids = compose(cfg, tag, "ps", *options, "-q", *NAMES).decode().split()
+    if not ids:
+        return set()
+    return set(run("docker", "inspect", "--format", "{{.Config.Image}}", *ids).decode().splitlines())
+
+
+def actual_tag(cfg):
+    refs = current_images(cfg, "inspect", include_stopped=True)
+    tags = {ref.rpartition(":")[2] for ref in refs}
+    if len(tags) == 1 and refs == {image(next(iter(tags)), target) for target in NAMES}:
+        return tags.pop()
+    return None
+
+
+def require_maintenance(cfg):
+    if gateway_code(cfg) != "503" or gateway_code(cfg, "/healthz") != "503":
+        raise Error("回环 HTTPS 未确认 503，检查证书和 Nginx 配置")
+
+
+def quiesce(cfg, tag):
+    # 先阻断新请求、撤销验收凭据，再停止容器和确认双库停写。
+    LIVE.unlink(missing_ok=True)
+    ACCEPTED.unlink(missing_ok=True)
+    require_maintenance(cfg)
+    compose(cfg, tag, "stop", "-t", "45", *NAMES)
+    if current_images(cfg, tag):
+        raise Error("应用容器尚未全部停止")
+    assert_stopped(cfg)
+
+
+@contextmanager
+def owner_bootstrap(password):
+    # 正常退出立即清除一次性配置。进程被强制终止后，下次启动也先清掉遗留文件。
+    files = {BOOTSTRAP / "portfolio.bootstrap.initial-password": password,
+             BOOTSTRAP / "portfolio.bootstrap.enabled": "true"}
+    with contextlib.ExitStack() as cleanup:
+        for path in files:
+            path.unlink(missing_ok=True)
+            cleanup.callback(path.unlink, missing_ok=True)
+        if password is not None:
+            redactions.add(password)
+            if not BOOTSTRAP.is_dir():
+                raise Error("引导目录未安装，请先完成 setup")
+            for path, value in files.items():
+                atomic(path, value.encode(), 0o640)
+                os.chown(path, 0, BOOTSTRAP.stat().st_gid)
+        yield
+
+
+def start(cfg, tag, *, migrate=False, password=None):
+    if migrate:
+        say("  执行 AI Alembic 迁移")
+        compose(cfg, tag, "run", "--rm", "--no-deps", "-T", "ai", "python", "-m", "alembic", "upgrade", "head")
+    # 首次 Spring 仍运行 prod，Flyway 完成后才创建 owner。清除引导配置后重建 Spring。
+    with owner_bootstrap(password):
+        compose(cfg, tag, "up", "-d", "--force-recreate", "spring")
+        wait_ready(cfg, tag, "spring")
+    if password is not None:
+        say("  使用日常配置重建 Spring")
+        compose(cfg, tag, "up", "-d", "--force-recreate", "spring")
+        wait_ready(cfg, tag, "spring")
+    compose(cfg, tag, "up", "-d", "ai", "web")
+    for service in ("ai", "web"):
+        wait_ready(cfg, tag, service)
+
+
+def validate_candidate(cfg, tag):
+    if current_images(cfg, tag) != {image(tag, name) for name in NAMES}:
+        raise Error("运行中的三端版本与候选不一致")
+    for service in NAMES:
+        wait_ready(cfg, tag, service)
+    for path in ("/", "/api/v1/profile", "/healthz"):
+        if gateway_code(cfg, path, port=8443) != "200":
+            raise Error(f"隔离 HTTPS 验收失败 {path}")
+
+
+def open_gate(cfg):
+    tag = marker(ACCEPTED)
+    if not tag:
+        raise Error("没有通过完整验收的候选，请先完成 init、deploy 或 rollback")
+    if marker(LIVE) == tag:
+        say(f"  {tag} 已开放")
+        return
+    require_maintenance(cfg)
+    validate_candidate(cfg, tag)
+    versions = history()
+    prior = versions.get("current")
+    if tag != prior:
+        versions = {"current": tag, "previous": prior}
+    # 原子放行后复核网关，失败立即关门。持久历史只记录通过复核的版本。
+    try:
+        atomic(LIVE, (tag + "\n").encode(), 0o644)
+        if gateway_code(cfg) != "200" or gateway_code(cfg, "/healthz") != "200":
+            raise Error("放行后的 HTTPS 首页或 healthz 未通过")
+        atomic(HISTORY, json.dumps(versions).encode())
+    except (Error, OSError, KeyboardInterrupt):
+        LIVE.unlink(missing_ok=True)
+        raise
+    say(f"  {tag} 已开放")
+
+
+def deploy(cfg, tag, *, staged, password=None):
+    with step(1, 6, f"准备并验证 {tag} 制品"):
+        prepare(cfg, tag)
+        old = actual_tag(cfg)
+        # 上一次没验活时单独留现场，不能让重试轮换掉最后成功版本的停写归档。
+        backup_kind = "release" if old == marker(ACCEPTED) else "rescue"
+    with step(2, 6, "切 503 并停止应用写入"):
+        quiesce(cfg, tag)
+    with step(3, 6, "归档发版前停写双库"):
+        backup_pair(cfg, backup_kind, old)
+    with step(4, 6, "迁移数据库并启动三端"):
+        start(cfg, tag, migrate=True, password=password)
+    with step(5, 6, "核验三端和隔离 HTTPS"):
+        validate_candidate(cfg, tag)
+        atomic(ACCEPTED, tag.encode())
+    with step(6, 6, "确认公网状态"):
+        if staged:
+            require_maintenance(cfg)
+            say("  公网保持 503，验收后执行 mai open")
+        else:
+            open_gate(cfg)
+
+
+def confirm_restore(meta, yes):
+    say(f"  目标 {meta['time']}（UTC），版本 {meta['version']}。此后双库写入将被覆盖。")
+    if not yes and input("  输入 restore 继续 > ") != "restore":
+        raise Error("已取消双库恢复")
+
+
+def rollback(cfg, args):
+    with validated_rollback(cfg, args) as (tag, pair):
+        rollback_from_target(cfg, tag, pair, actual_tag(cfg))
+
+
+@contextmanager
+def validated_rollback(cfg, args):
+    with contextlib.ExitStack() as resources:
+        with step(1, 5, "校验恢复目标及回退镜像"):
+            pair = None
+            if args.with_db:
+                pair, meta = resources.enter_context(verified_target(cfg, args.with_db))
+                tag = args.tag or meta["version"]
+                if not tag or tag != meta["version"] or not re.fullmatch(TAG, tag):
+                    raise Error("双库回滚必须匹配归档记录的版本")
+                prepare(cfg, tag, reuse=True)
+                confirm_restore(meta, args.yes)
+            else:
+                versions = history()
+                opened = versions.get("current")
+                tag = args.tag or versions.get("previous" if opened == marker(ACCEPTED) else "current")
+                if not tag:
+                    raise Error("没有可用的上一版，请指定 tag")
+                prepare(cfg, tag, reuse=True)
+        yield tag, pair
+
+
+def rollback_from_target(cfg, tag, pair, old):
+    with step(2, 5, "切 503 并确认停写"):
+        quiesce(cfg, tag)
+    with step(3, 5, "处理双库和本站缓存"):
+        if pair:
+            backup_pair(cfg, "rescue", old)
+            restore(cfg, pair)
+            clear_redis(cfg)
+            # 恢复旧记录可能改变公开性，移除本站专用缓存目录内的旧正文。
+            for path in CACHE.iterdir():
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+        else:
+            say("  仅回退代码，沿用现有数据库")
+    with step(4, 5, "启动目标版本并验活"):
+        start(cfg, tag)
+        validate_candidate(cfg, tag)
+        atomic(ACCEPTED, tag.encode())
+    with step(5, 5, "确认回退后的公网状态"):
+        if pair:
+            require_maintenance(cfg)
+            say("  公网保持 503，抽查恢复内容后执行 mai open")
+        else:
+            open_gate(cfg)
+
+
+def status(cfg):
+    live = marker(LIVE)
+    say(f"公网状态 {'开放 ' + live if live else '维护'}，HTTPS HTTP {gateway_code(cfg)}")
+    say(f"运行版本 {actual_tag(cfg) or '无完整三端'}，已验候选 {marker(ACCEPTED) or '无'}")
+    for service in NAMES:
+        try:
+            code = ready_code(service)
+        except Error:
+            code = "000"
+        say(f"{service}: {'ready' if code == '200' else '未就绪 HTTP ' + code}")
+    say(run("df", "-h", str(STATE), str(CACHE)).decode().strip())
+    say(run("openssl", "x509", "-enddate", "-noout", "-in", cfg["TLS_CERT"]).decode().strip())
+    for kind in ("daily", "release", "rescue"):
+        recent = max((STATE / "backups").glob(f"{kind}-*"), default=None)
+        say(f"最近 {kind} 备份 {recent.name if recent else '无'}（UTC）")
+
+
+def dispatch(cfg, args):
+    if args.action == "deploy":
+        deploy(cfg, args.tag, staged=args.stage)
+    elif args.action == "init":
+        if not sys.stdin.isatty():
+            raise Error("mai init 需要交互终端输入站长密码")
+        password = getpass.getpass("初始站长密码（隐藏输入）> ")
+        if len(password) < 12 or len(password.encode()) > 190:
+            raise Error("站长密码须至少 12 字符且最多 190 UTF-8 字节")
+        deploy(cfg, args.tag, staged=True, password=password)
+    elif args.action == "rollback":
+        if args.yes and not args.with_db:
+            raise Error("--yes 只用于确认 --with-db 恢复")
+        rollback(cfg, args)
+    elif args.action == "backup":
+        with step(1, 2, "读取备份来源版本"):
+            tag = marker(ACCEPTED)
+        with step(2, 2, "归档和校验每日双库备份"):
+            backup_pair(cfg, "daily", tag)
+    elif args.action == "open":
+        with step(1, 1, "复验候选并开放"):
+            open_gate(cfg)
+    else:
+        status(cfg)
+
+
+def main(args):
+    if os.geteuid() != 0:
+        raise Error("请使用 sudo mai")
+    os.umask(0o077)
+    STATE.mkdir(exist_ok=True)
+    # 一个锁覆盖操作、备份与候选凭据，避免并行发版破坏备份时点。
+    with (STATE / "operations.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Error("另一个 mai 操作正在执行") from None
+        if args.action == "close":
+            with step(1, 1, "关闭公网并验证 503"):
+                LIVE.unlink(missing_ok=True)
+                require_maintenance(config(read_env(ROOT / ".env")))
+            return
+        cfg = config(read_env(ROOT / ".env"))
+        saved = read_env(KEYS) if KEYS.exists() else {}
+        if args.action == "setup":
+            setup(cfg, saved)
+            return
+        if any(not saved.get(key) for key in SECRET_NAMES):
+            raise Error("请先完成 mai setup")
+        cfg = config(cfg | saved)
+        cfg.update(dedicated_user())
+        dispatch(cfg, args)
+
+
+def interrupted(*_):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        main(parser().parse_args())
+    except (Error, OSError, ValueError, KeyError, EOFError, KeyboardInterrupt) as error:
+        say("mai 失败 · " + (clean(str(error)) or "操作中断"))
+        if not LIVE.exists():
+            say("  公网放行标记不存在")
+        sys.exit(1)

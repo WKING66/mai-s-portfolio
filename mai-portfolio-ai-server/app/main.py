@@ -6,7 +6,7 @@ from random import uniform
 
 import httpx
 from fastapi import FastAPI
-from pydantic import AnyHttpUrl, ValidationError
+from pydantic import ValidationError
 from pydantic_settings import SettingsError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -15,7 +15,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.api.errors import EXCEPTION_HANDLERS
 from app.api.routes import router
 from app.config import Settings
-from app.contracts.model_catalog import ChatParameters, RouteType
+from app.contracts.model_catalog import RouteType
 from app.contracts.wire import ExecutionRejected
 from app.knowledge.client import KnowledgeClient
 from app.knowledge.maintenance import KnowledgeMaintenance
@@ -23,12 +23,11 @@ from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.rag import KnowledgeRag
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import KnowledgeWorker
-from app.provider.embedding import STRUCTURED_PREPROCESS_VERSION
 from app.provider.model_routing import Candidate, ModelRouting
 from app.provider.provider_http import provider_http_client
 from app.service.background import KNOWLEDGE_TASK, BackgroundHealth
 from app.service.execution import Executions
-from app.service.model_catalog import load_candidates, route_models
+from app.service.model_catalog import load_candidates
 from app.service.prompt_catalog import PromptSnapshot, active_prompts
 from app.storage.database import (
     Sessions,
@@ -100,7 +99,7 @@ def create_app(settings: Settings) -> FastAPI:
             production = settings.ai_environment == "prod"
             await wait_for_database(sessions, production=production)
             if production:
-                await verify_production_database(sessions, settings, routing)
+                await verify_production_database(sessions)
 
             health = BackgroundHealth(knowledge_enabled=settings.knowledge_sync_enabled)
             app.state.background_health = health
@@ -187,8 +186,8 @@ def create_app(settings: Settings) -> FastAPI:
     return app
 
 
-async def verify_production_database(sessions: Sessions, settings: Settings, routing: ModelRouting) -> None:
-    """真实验证扩展权限、活动指针与全部生效路由密钥，不向供应商发起调用。"""
+async def verify_production_database(sessions: Sessions) -> None:
+    """验证迁移提供的扩展、空间指针和提示词，模型配置留到调用时读取。"""
     try:
         async with short_transaction(sessions, "startup_configuration") as session:
             await session.execute(text("""
@@ -197,30 +196,8 @@ async def verify_production_database(sessions: Sessions, settings: Settings, rou
             """))
             (await session.execute(text("SELECT space_key FROM knowledge_space_pointer WHERE id = 1"))).one()
             await active_prompts(session)
-            chat = await load_candidates(session, settings, RouteType.CHAT_REPLY)
-            embedding = await load_candidates(session, settings, RouteType.EMBEDDING)
-            await validate_route_members(session, RouteType.CHAT_REPLY, chat)
-            await validate_route_members(session, RouteType.EMBEDDING, embedding)
-            validate_production_routes(chat, embedding, routing)
     except Exception as error:  # noqa: BLE001 - 启动异常不得携带 SQL、连接串或配置原文
         raise RuntimeError(f"AI_STARTUP_CONFIGURATION_INVALID: {type(error).__name__}") from None
-
-
-async def validate_route_members(session: AsyncSession, route: RouteType, candidates: list[Candidate]) -> None:
-    if len(candidates) != len(await route_models(session, route)):
-        raise ValueError("An active route is incomplete.")
-
-
-def validate_production_routes(chat: list[Candidate], embedding: list[Candidate], routing: ModelRouting) -> None:
-    options = routing.embedding_options(embedding, STRUCTURED_PREPROCESS_VERSION)
-    if not chat or not embedding or len(options) != len(embedding):
-        raise ValueError("Required route is missing.")
-    for candidate in chat:
-        ChatParameters.model_validate(candidate.config)
-    for candidate in [*chat, *embedding]:
-        url = AnyHttpUrl(candidate.base_url)
-        if url.username or url.password or url.query or url.fragment or not candidate.api_key.get_secret_value().strip():
-            raise ValueError("Invalid provider route.")
 
 
 def app_factory() -> FastAPI:

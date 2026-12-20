@@ -26,6 +26,13 @@ class ProductionStartupTest {
         assertThatCode(() -> ProductionStartup.validate(environment)).doesNotThrowAnyException();
     }
 
+    @Test
+    void acceptsExplicitOneTimeOwnerBootstrapInProduction() {
+        MockEnvironment environment = validProduction().withProperty("portfolio.bootstrap.enabled", "true");
+
+        assertThatCode(() -> ProductionStartup.validate(environment)).doesNotThrowAnyException();
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
         "http://example.test", "https://example.test/", "https://example.test/admin", "https://user@example.test",

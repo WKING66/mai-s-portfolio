@@ -16,7 +16,7 @@ class SystemBootstrapServiceImplTest {
     private SystemBootstrapServiceImpl service(String value) {
         return new SystemBootstrapServiceImpl(accounts, passwords, new BootstrapProperties(true, value));
     }
-    @Test void rejectsPasswordsWhoseUtf8EncodingCannotBeEncrypted() {
+    @Test void rejectsMissingShortAndOversizedInitialPasswords() {
         for (String value : new String[] {"a".repeat(191), "中".repeat(64)}) {
             assertThatThrownBy(() -> service(value).initialize()).isInstanceOf(IllegalStateException.class);
         }

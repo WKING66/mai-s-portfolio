@@ -56,6 +56,8 @@ Linux/macOS 用 `sh mvnw` 或已安装的 `mvn`，路径分隔符换为 `/`。�
 
 按[前端 README](../mai-portfolio-frontend/README.md) 配置公钥与代理，进入 `mai-portfolio-frontend` 执行 `pnpm install --frozen-lockfile` 和 `pnpm dev`。从 3000 的登录页以 `owner` 登录，检查 `GET /api/v1/auth/session` 返回站长身份。新建纯文本草稿、发布后在匿名窗口打开，确认读到正式正文。再按[助手联调](site-guide-ai-local.md)验证一轮对话。仅出现登录页不能证明数据库或模型可用。
 
+单机生产首次初始化使用 [生产部署手册](../deploy/prod/README.md) 的 `mai init`，在真实 `prod` 环境下短暂开启站长引导。已有同名账号不会被重置。引导完成后以默认关闭引导的配置启动。模型和文章都可在完成隔离验收并开放站点后添加。
+
 ## 接口速查
 
 后端 `prod` profile 关闭 Springdoc 文档路由、Knife4j UI 和默认静态资源映射。带 `@ApiLog` 的入口只记录 HTTP 方法、路由模板、耗时和异常类型，生产日志的异常格式也省略可能回显请求数据的异常消息与堆栈。开发环境仍可使用本地 API 文档和脱敏载荷日志。
