@@ -47,6 +47,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.stream.LongStream;
@@ -626,6 +627,33 @@ class AgentConversationRecoveryTest {
         assertEquals(ApiErrorCode.DATA_CONFLICT, error.code());
         verify(agentTurnMapper).finishUnbound(
                 pending.getRequestId(), AgentTurnState.FAILED, "这次发送未受理，请重新发送。");
+    }
+
+    @Test
+    void failSubmissionHandlesNullTransactionResultWithoutNpe() {
+        AgentTurn pending = pendingTurn();
+        AgentTurn savedTurn = boundTurn(11L);
+        givenExistingPending(pending);
+        when(agentAiClient.byRequest(pending.getRequestId(), pending.getAcceptBefore(), Duration.ofSeconds(6)))
+                .thenReturn(null);
+        when(agentAiClient.submit(any(), eq(Duration.ofSeconds(6))))
+                .thenThrow(new AgentAiClient.ModelUnavailable(new IllegalStateException("models unavailable")));
+        when(agentTurnMapper.byRequestId(pending.getRequestId())).thenReturn(pending, savedTurn);
+        AtomicInteger transactionCalls = new AtomicInteger();
+        // 首次事务完成准入，第二次模拟 failSubmission 的 transactionTemplate.execute 返回 null。
+        doAnswer(invocation -> {
+            if (transactionCalls.incrementAndGet() == 2) {
+                return null;
+            }
+            return invocation.<TransactionCallback<Object>>getArgument(0)
+                    .doInTransaction(new SimpleTransactionStatus());
+        }).when(transactionTemplate).execute(any());
+
+        AgentTurn result = submitExisting(pending);
+
+        assertSame(savedTurn, result);
+        assertEquals(2, transactionCalls.get());
+        verify(agentTurnMapper, times(2)).byRequestId(pending.getRequestId());
     }
 
     @Test
