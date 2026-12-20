@@ -162,8 +162,8 @@ def deploy(cfg, tag, *, staged, password=None):
     with step(1, 6, f"准备并验证 {tag} 制品"):
         prepare(cfg, tag)
         old = actual_tag(cfg)
-        # 上一次没验活时单独留现场，不能让重试轮换掉最后成功版本的停写归档。
-        backup_kind = "release" if old == marker(ACCEPTED) else "rescue"
+        # 仅为已验活的旧版本轮换发版归档，首次启动或部分失败的现场单独保留。
+        backup_kind = "release" if old and old == marker(ACCEPTED) else "rescue"
     with step(2, 6, "切 503 并停止应用写入"):
         quiesce(cfg, tag)
     with step(3, 6, "归档发版前停写双库"):

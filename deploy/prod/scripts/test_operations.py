@@ -313,10 +313,21 @@ class OperationTest(unittest.TestCase):
 
     def test_deploy_retry_cannot_rotate_last_stopped_release_backup(self):
         self.accepted.unlink()
-        hooks = self.stub_operation(("actual_tag", "prepare", "start", "backup_pair", "compose",
+        hooks = self.stub_operation(("actual_tag", "prepare", "start", "compose",
                                      "gateway_code", "current_images", "assert_stopped", "validate_candidate"))
-        mai.deploy(CFG, "v3", staged=True)
-        hooks.backup_pair.assert_called_once_with(CFG, "rescue", "v2")
+        self.patch(database, "postgres", self.fake_dump)
+        self.patch(database, "archive_db", Path.read_text)
+        for old in ("v2", None):
+            with self.subTest(old=old), tempfile.TemporaryDirectory(dir=self.temp) as directory:
+                self.accepted.unlink(missing_ok=True)
+                hooks.actual_tag.return_value = old
+                with patch.object(database, "STATE", Path(directory)):
+                    stable = database.backup_pair(CFG, "release", "v1")
+                    mai.deploy(CFG, "v3", staged=True)
+                    self.assertEqual(list(stable.parent.glob("release-*")), [stable])
+                    rescue, = stable.parent.glob("rescue-*")
+                    metadata = json.loads((rescue / "pair.json").read_text())
+                    self.assertEqual((metadata["kind"], metadata["version"]), ("rescue", old))
 
     def test_deploy_stage_and_automatic_open(self):
         for staged in (True, False):
