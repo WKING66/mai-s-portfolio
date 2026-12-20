@@ -50,6 +50,7 @@ sequenceDiagram
 ## 回答渲染与分块加载降级
 
 - [HomeAssistant.vue](../mai-portfolio-frontend/app/components/site/HomeAssistant.vue) 通过 `defineAsyncComponent` 延迟异步加载 [AssistantTurnAnswer.vue](../mai-portfolio-frontend/app/components/site/AssistantTurnAnswer.vue)，仅在侧边栏打开且渲染器未失败时挂载，避免未打开侧边栏时将 `marked`、`dompurify`、`htmlparser2` 等富文本渲染依赖拉入全站首屏。
+- [assistantMarkdown.ts](../mai-portfolio-frontend/app/utils/site/assistantMarkdown.ts) 在 `DOMPurify` 消毒与 DOM 转换后的非代码、非链接文本节点中识别合法无协议头域名（如 `github.com/WKING66`、`zh.wikipedia.org/wiki/人工智能`）：采用常见公开顶级域名白名单（排除 `.cc` 等源码后缀；`.app`/`.dev`/`.io`/`.net` 要求显式带路径以避免误伤 `ASP.NET`、`java.io`、`com.example.app`），支持 Unicode 路径并在空白、中英文句末标点与未配对右括号处截断，最终统一经 `sanitizeAnswerHref` 校验后输出带 `target="_blank" rel="noopener noreferrer"` 的外链。
 - 异步回答组件首次挂载完成（`@vue:mounted`）时，仅当侧边栏处于打开态且滚动处于底部跟随态（`follow`）才在 `nextTick` 后滚动到最新回复，不打断用户向上回看历史记录。
 - 若静态 ESM 分块加载失败（例如弱网命中浏览器失败缓存或站点发版后旧哈希 404），`onError` 会将 `answerRendererFailed` 置为 `true` 并结束本次异步加载，界面自动降级为纯文本展示当前轮次正文，同时在状态栏提供“刷新页面恢复”按钮；点击后执行 `window.location.reload()` 拉取最新构建清单与分块资源以恢复富文本渲染。
 
@@ -60,11 +61,12 @@ sequenceDiagram
 页头首帧用中性「账户」按钮占位。首页共享既有登录态请求确认 Cookie 后，才展示登录入口或个人账号；浏览器展示快照单独标记，避免旧昵称、头像或登录身份出现在确认前。认证和助手开关都在浏览器初始化，公开页面 SSR 不等待这两项。
 
 - **桌面端并排推挤 / 移动端底部抽屉**：[HomeAssistant.vue](../mai-portfolio-frontend/app/components/site/HomeAssistant.vue) 在视口宽度 `>= 900px` 时以非阻塞 `<aside>` 停靠右侧并通过 `--site-assistant-offset` 协同 [app.vue](../mai-portfolio-frontend/app/app.vue) 的 `.site-stage`（`container: site / inline-size`）推挤主站宽度，不锁 `document.body` 滚动，支持左缘拖拽调宽（330–640px，双击恢复 420px）；用户拖拽偏好宽度与当前视口限宽分离维护并持久化到 `localStorage`，临时缩窄再放宽窗口自动恢复原偏好宽度。视口 `< 900px` 时自动切换为底部 82dvh 模态抽屉（`role="dialog"`、`aria-modal="true"`），打开期间锁定滚动并将 `#__nuxt` 置为 `inert`、在抽屉内循环 `Tab` 焦点，关闭时先解除 `inert` 再还原焦点。
+- **动态高度输入框与快捷键**：侧边栏输入区使用 `<textarea>`，优先依赖 CSS `field-sizing: content`（`min-height: 32px`、`max-height: 144px`、超限内部滚动）并在不支持浏览器中以 `scrollHeight` 回退同步，随输入、粘贴、删减、清空发送及侧栏调宽自动伸缩；`Enter` 提交、`Shift+Enter` 换行，并结合 `isComposing`、`compositionstart/end` 与 `keyCode === 229` 防止中文等 IME 组合态误发送；既有 `ASSISTANT_QUESTION_LIMIT` 字数上限校验保持不变。
 - **历史会话菜单**：已登录态由 [AssistantHistoryMenu.vue](../mai-portfolio-frontend/app/components/site/AssistantHistoryMenu.vue) 与 [assistantHistory.ts](../mai-portfolio-frontend/app/utils/site/assistantHistory.ts) 提供原生 Popover 下拉菜单，支持关键词筛选、上海时区时间分桶（今天 / 昨天 / 最近 7 天 / 更早）、当前项勾选、展开更早条目、游标分页加载更多及新建会话；清空当前对话仍经二次确认条调用 `POST /conversations/{id}/clear`。
 - **单会话正文分页**。登录身份确认后立即用访客 Cookie 认领，服务端尚未确认结果时仅原账号可以重试。打开面板或发起快捷提问才读取会话正文，失败后重开可重试。列表每页 20 个会话。详情按轮次 ID 的逆序读取最新 10 轮，响应内按正序展示。向上滚动接近顶部或点击「加载更早的对话」时，将 `olderCursor` 作为排他 `before` 参数发送，直至读完已保留且未删除的轮次。数据库沿用会话轮次索引，仍按当前身份检查会话归属。
 - 前端按请求号去重并将更早页面追加到当前显示内容上方，用原第一轮的 DOM 位置保持阅读位置。标题采用会话元信息，翻页时保持稳定。切换会话、清空或切换账号会取消旧分页请求。面板关闭时已在途的回答仍继续接收，重新打开复用当前会话。显示分页与模型上下文采用各自的查询和限制。
 - 收到收据后断流时，`GET /conversations/{id}/turns/{requestId}` 单独读取该轮的落库结果。这样即使其他标签页已经追加多轮，原轮次仍可按请求号确认。归属检查和逻辑删除过滤同样适用。
-- **来源跳转与划词放开**：桌面并排模式下点击回答来源链接（`/blog/<slug>`）在左侧主站跳转且保持右侧侧边栏展开不中断，行内脚注仍定位高亮对应来源行；移动端跳转时收起底部抽屉。桌面并排展开期间同步放开左侧主内容区划词引用，沿用 [assistantSelection.ts](../mai-portfolio-frontend/app/utils/site/assistantSelection.ts) 与 [assistantQuestion.ts](../mai-portfolio-frontend/app/utils/site/assistantQuestion.ts) 全栈校验与结构化摘录协议，并按左侧可用宽度钳制划词工具栏防止越界覆盖侧边栏。
+- **来源跳转与划词放开**：桌面并排模式下点击回答来源链接（`/blog/<slug>`）在左侧主站跳转且保持右侧侧边栏展开不中断，行内脚注仍定位高亮对应来源行；移动端跳转时收起底部抽屉。桌面并排展开期间同步放开左侧主内容区划词引用，沿用 [assistantSelection.ts](../mai-portfolio-frontend/app/utils/site/assistantSelection.ts) 与 [assistantQuestion.ts](../mai-portfolio-frontend/app/utils/site/assistantQuestion.ts) 全栈校验与结构化摘录协议，并按左侧可用宽度钳制划词工具栏防止越界覆盖侧边栏；按 `Esc` 收起划词工具栏时调用 `event.preventDefault()` 消费事件，避免同时关闭文章详情页的 Mermaid 放大层。
 
 ## 排障演练 · 首段正文后网络断开
 

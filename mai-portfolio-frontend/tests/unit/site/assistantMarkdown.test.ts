@@ -324,6 +324,49 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(flattenTextAndCitations(nodes)).toContain('(<a>docs.nuxt.com/guide</a>)')
   })
 
+  it('支持带中文/Unicode 路径的裸域名，并严格在中英文标点与括号边界截断', () => {
+    const nodes = parseAnswerMarkdownNodes(
+      '参见 zh.wikipedia.org/wiki/人工智能。也可查看（zh.wikipedia.org/wiki/人工智能_(消歧义)）、(zh.wikipedia.org/wiki/机器学习)，以及 foo.dev/文档/快速开始！',
+      [],
+    )
+    const links: Array<Extract<AnswerMarkdownNode, { kind: 'element' }>> = []
+    function collectLinks(list: readonly AnswerMarkdownNode[]) {
+      for (const node of list) {
+        if (node.kind === 'element') {
+          if (node.tag === 'a') {
+            links.push(node)
+          }
+          collectLinks(node.children)
+        }
+      }
+    }
+    collectLinks(nodes)
+
+    expect(
+      links.map((link) => ({ href: link.attrs?.href, text: flattenTextAndCitations(link.children) })),
+    ).toEqual([
+      {
+        href: 'https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD',
+        text: 'zh.wikipedia.org/wiki/人工智能',
+      },
+      {
+        href: 'https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD_(%E6%B6%88%E6%AD%A7%E4%B9%89)',
+        text: 'zh.wikipedia.org/wiki/人工智能_(消歧义)',
+      },
+      {
+        href: 'https://zh.wikipedia.org/wiki/%E6%9C%BA%E5%99%A8%E5%AD%A6%E4%B9%A0',
+        text: 'zh.wikipedia.org/wiki/机器学习',
+      },
+      {
+        href: 'https://foo.dev/%E6%96%87%E6%A1%A3/%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B',
+        text: 'foo.dev/文档/快速开始',
+      },
+    ])
+    expect(flattenTextAndCitations(nodes)).toBe(
+      '<p>参见 <a>zh.wikipedia.org/wiki/人工智能</a>。也可查看（<a>zh.wikipedia.org/wiki/人工智能_(消歧义)</a>）、(<a>zh.wikipedia.org/wiki/机器学习</a>)，以及 <a>foo.dev/文档/快速开始</a>！</p>',
+    )
+  })
+
   it('裸域名识别不误伤代码块、行内代码、已有链接、文件名、技术名词、版本号或伪协议', () => {
     const markdown = [
       '行内代码 `github.com/WKING66`、文件 README.md、index.ts、app.vue、package.json、AgentChat.java、main.py、main.cc、技术名词 ASP.NET、java.io、com.example.app、版本号 v2.4.1 与小数 3.14、未知词 example.company、伪协议 javascript:github.com。',
