@@ -650,16 +650,25 @@ function onSourceNavigate() {
   }
 }
 
-function turnProgressFallbackLabel(turn: (typeof turns.value)[number]): string | null {
-  const active = progress.value?.requestId === turn.requestId ? progress.value : undefined
-  if (active?.current?.label) {
+function activeProgressFallbackLabel(requestId: string): string | null {
+  const active = progress.value
+  if (!active || active.requestId !== requestId) {
+    return null
+  }
+  if (active.current) {
     return active.current.label
   }
-  const hasStages = Boolean(active?.stages.length || finishedProgress.get(turn)?.length)
-  if (hasStages || isActiveTurnStatus(turn.status)) {
-    return '生成进度展示加载失败。'
+  return active.stages.length > 0 ? '生成进度展示加载失败。' : null
+}
+
+function turnProgressFallbackLabel(turn: (typeof turns.value)[number]): string | null {
+  const activeLabel = activeProgressFallbackLabel(turn.requestId)
+  if (activeLabel) {
+    return activeLabel
   }
-  return null
+  const saved = finishedProgress.get(turn)
+  const hasSaved = Boolean(saved && saved.length > 0)
+  return hasSaved || isActiveTurnStatus(turn.status) ? '生成进度展示加载失败。' : null
 }
 
 function jumpToLatest() {
