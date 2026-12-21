@@ -80,6 +80,39 @@ const AssistantMermaidCard = defineAsyncComponent<Component>({
   delay: 0,
 })
 
+// 仅在回答命中有效数学公式节点时按需加载公式组件与 KaTeX 样式，普通回答保持零额外分包开销。
+const MathLoadingFallback: FunctionalComponent<{ raw: string; block: boolean }> = (loadingProps) =>
+  h(
+    'span',
+    {
+      class: ['assistant-math-pending', loadingProps.block && 'assistant-math-pending-block'],
+      'aria-busy': 'true',
+    },
+    loadingProps.raw,
+  )
+
+const MathErrorFallback: FunctionalComponent<{ raw: string; block: boolean }> = (fallbackProps) =>
+  h(
+    'span',
+    {
+      class: ['assistant-math-fallback', fallbackProps.block && 'assistant-math-fallback-block'],
+      title: '公式渲染组件加载失败，保留 LaTeX 原文',
+    },
+    fallbackProps.raw,
+  )
+
+const AssistantMath = defineAsyncComponent<Component>({
+  loader: async () => {
+    try {
+      return await import('./AssistantMath.vue')
+    } catch {
+      return MathErrorFallback
+    }
+  },
+  loadingComponent: MathLoadingFallback,
+  delay: 0,
+})
+
 const HIGHLIGHT_DURATION_MS = 1_400
 const INLINE_CARET_CONTAINERS = new Set<AnswerMarkdownTag>([
   'p',
@@ -218,6 +251,28 @@ function renderMermaidNode(node: Extract<AnswerMarkdownNode, { kind: 'mermaid' }
   })
 }
 
+function renderMathNode(node: Extract<AnswerMarkdownNode, { kind: 'math' }>): VNodeChild {
+  // 触发单条或整条回答防 DoS 上限时直接降级为转义原文，避免继续触发 KaTeX 异步分包与运算。
+  if (node.overLimit) {
+    return h(
+      'span',
+      {
+        key: `math-limit-${node.index}`,
+        class: ['assistant-math-fallback', node.block && 'assistant-math-fallback-block'],
+        title: '公式超过安全渲染上限，保留 LaTeX 原文',
+      },
+      node.raw,
+    )
+  }
+  return h(AssistantMath, {
+    key: `math-${node.index}`,
+    source: node.source,
+    raw: node.raw,
+    block: node.block,
+    onLayoutChange: notifyLayoutChange,
+  })
+}
+
 function renderMarkdownNode(
   node: AnswerMarkdownNode,
   key: number,
@@ -228,6 +283,9 @@ function renderMarkdownNode(
   }
   if (node.kind === 'mermaid') {
     return renderMermaidNode(node)
+  }
+  if (node.kind === 'math') {
+    return renderMathNode(node)
   }
   if (node.kind === 'citation') {
     const item = interactiveCitation(node.index)
@@ -338,6 +396,8 @@ onBeforeUnmount(() => {
 .stream-content {
   line-height: 1.85;
   margin: 12px 0;
+  min-width: 0;
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 
@@ -563,6 +623,45 @@ onBeforeUnmount(() => {
 .stream-content :deep(.assistant-mermaid-boot-retry:focus-visible) {
   border-color: var(--site-accent);
   background: color-mix(in srgb, var(--site-accent) 10%, var(--site-surface));
+}
+
+/* 异步公式分包加载前或超限降级时复用一致的回退样式，不依赖 KaTeX 样式加载。 */
+.stream-content :deep(.assistant-math-pending) {
+  color: var(--site-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.875em;
+  overflow-wrap: anywhere;
+}
+
+.stream-content :deep(.assistant-math-pending-block) {
+  display: block;
+  margin: 0.65em 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--site-bg-muted);
+  border: 1px solid color-mix(in srgb, var(--site-line) 75%, transparent);
+  white-space: pre-wrap;
+  line-height: 1.6;
+}
+
+.stream-content :deep(.assistant-math-fallback) {
+  color: var(--site-muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.875em;
+  padding: 0.08em 0.35em;
+  border-radius: 4px;
+  background: var(--site-bg-muted);
+  border: 1px solid color-mix(in srgb, var(--site-line) 80%, transparent);
+  overflow-wrap: anywhere;
+}
+
+.stream-content :deep(.assistant-math-fallback-block) {
+  display: block;
+  margin: 0.65em 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  white-space: pre-wrap;
+  line-height: 1.6;
 }
 
 .source-section {

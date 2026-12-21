@@ -17,6 +17,8 @@ function flattenTextAndCitations(nodes: readonly AnswerMarkdownNode[]): string {
       result += `{CITE:${node.index}}`
     } else if (node.kind === 'mermaid') {
       result += `{MERMAID:${node.index}:${node.closed ? 'closed' : 'open'}:${node.code}}`
+    } else if (node.kind === 'math') {
+      result += `{MATH:${node.index}:${node.block ? 'B' : 'I'}:${node.source}}`
     } else {
       result += `<${node.tag}>${flattenTextAndCitations(node.children)}</${node.tag}>`
     }
