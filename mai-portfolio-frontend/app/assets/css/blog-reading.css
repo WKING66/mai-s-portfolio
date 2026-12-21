@@ -352,6 +352,17 @@
 .blog-chapter-heading > button {
   flex-shrink: 0;
 }
+.blog-chapter-chevron {
+  transition: transform 180ms ease;
+}
+.blog-chapter-toggle.is-collapsed .blog-chapter-chevron {
+  transform: rotate(-90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .blog-chapter-chevron {
+    transition: none;
+  }
+}
 .blog-chapter-leaf {
   display: flow-root;
 }

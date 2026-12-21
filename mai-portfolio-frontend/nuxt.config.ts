@@ -8,6 +8,9 @@ const require = createRequire(import.meta.url)
 export default defineNuxtConfig({
   compatibilityDate: '2026-09-26',
   devtools: { enabled: false },
+  // 关闭 SSR 内联样式：避免每次 no-store 文章响应重复内联约 65 KB 组件与 KaTeX <style>，
+  // 统一走 <head> 中阻塞渲染且带 1 年 immutable 缓存的外链样式表，消除冗余传输且不引入 FOUC。
+  features: { inlineStyles: false },
   modules: ['@comark/nuxt', '@nuxt/ui', '@pinia/nuxt', '@nuxt/eslint'],
   // 排版统一交给 Prettier；ESLint 保留业务质量与控制流程检查。
   eslint: { config: { stylistic: false } },

@@ -105,14 +105,51 @@ const assistantDescriptor = parse(
   readFileSync(new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url), 'utf8'),
 ).descriptor
 
-// 仅把动态 import('./AssistantTurnAnswer.vue') 指向测试注入的异步加载函数，
-// 其余 defineAsyncComponent、loader、onError、onAnswerMounted 与 reloadAnswerRenderer 均运行真实生产源码。
+// 仅把四个异步子组件的动态 import 指向测试注入函数，
+// 其余 defineAsyncComponent、loader、onError、降级与恢复逻辑均运行真实生产源码。
 const assistantScript = transpileModule(
   assistantDescriptor
-    .scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, '')
-    .replace("import('./AssistantTurnAnswer.vue')", '__loadAnswerModule()'),
+    .scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\r?\n?/gm, '')
+    .replace("import('./AssistantTurnAnswer.vue')", '__loadAnswerModule()')
+    .replace("import('./AssistantHistoryMenu.vue')", '__loadHistoryMenuModule()')
+    .replace("import('./AssistantReplyProgress.vue')", '__loadProgressModule()')
+    .replace("import('./AssistantTurnQuestion.vue')", '__loadQuestionModule()'),
   { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
 ).outputText
+
+const headBlockMatch = assistantDescriptor.template!.content.match(
+  /<header class="assistant-head">[\s\S]*?<\/div>\s*<div class="assistant-head-actions">/,
+)
+if (!headBlockMatch) {
+  throw new Error('未能从 HomeAssistant.vue 提取头部历史菜单与降级模板片段。')
+}
+const { code: compiledHeadCode, errors: headErrors } = compileTemplate({
+  source: headBlockMatch[0].replace(/<div class="assistant-head-actions">$/, '</header>'),
+  filename: 'HomeAssistant.vue',
+  id: 'assistant-async-history-real',
+  compilerOptions: { mode: 'function' },
+})
+if (headErrors.length) {
+  throw new Error('HomeAssistant.vue 头部模板编译失败: ' + headErrors.join('; '))
+}
+const renderHeadBlock = new Function('Vue', compiledHeadCode)(Vue) as Vue.RenderFunction
+
+const turnBlockMatch = assistantDescriptor.template!.content.match(
+  /<AssistantTurnQuestion[\s\S]*?<AssistantTurnAnswer/,
+)
+if (!turnBlockMatch) {
+  throw new Error('未能从 HomeAssistant.vue 提取提问与进度降级模板片段。')
+}
+const { code: compiledTurnCode, errors: turnErrors } = compileTemplate({
+  source: `<div>${turnBlockMatch[0].replace(/<AssistantTurnAnswer$/, '</div>')}</div>`,
+  filename: 'HomeAssistant.vue',
+  id: 'assistant-async-turn-real',
+  compilerOptions: { mode: 'function' },
+})
+if (turnErrors.length) {
+  throw new Error('HomeAssistant.vue 提问/进度模板编译失败: ' + turnErrors.join('; '))
+}
+const renderTurnMetaBlock = new Function('Vue', compiledTurnCode)(Vue) as Vue.RenderFunction
 
 const answerBlockMatch = assistantDescriptor.template!.content.match(
   /<AssistantTurnAnswer[\s\S]*?<\/div>\s*<\/div>/,
@@ -133,6 +170,9 @@ const renderAnswerBlock = new Function('Vue', compiledBlockCode)(Vue) as Vue.Ren
 
 function mountAssistantAnswer(options: {
   loadAnswerModule: () => Promise<unknown>
+  loadHistoryMenuModule?: () => Promise<unknown>
+  loadProgressModule?: () => Promise<unknown>
+  loadQuestionModule?: () => Promise<unknown>
   turnText: string
   followInitial?: boolean
 }) {
@@ -152,6 +192,12 @@ function mountAssistantAnswer(options: {
     {
       ...Vue,
       __loadAnswerModule: options.loadAnswerModule,
+      __loadHistoryMenuModule:
+        options.loadHistoryMenuModule ?? (() => Promise.resolve({ default: () => null })),
+      __loadProgressModule:
+        options.loadProgressModule ?? (() => Promise.resolve({ default: () => null })),
+      __loadQuestionModule:
+        options.loadQuestionModule ?? (() => Promise.resolve({ default: () => null })),
       defineProps: () => ({ name: '阿霾' }),
       withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
       useNuxtApp: () => ({ payload: {}, static: {} }),
@@ -436,6 +482,332 @@ describe('HomeAssistant 异步回答真实 loader、纯文本回退与按钮刷�
     // 卡片分块失败触发 reload-renderer 时复用宿主整页刷新恢复路径。
     emitReloadRenderer()
     expect(reload).toHaveBeenCalledTimes(1)
+
+    app.unmount()
+  })
+})
+
+function createAssistantVm(options: {
+  loggedIn?: boolean
+  loadHistoryMenuModule?: () => Promise<unknown>
+  loadProgressModule?: () => Promise<unknown>
+  loadQuestionModule?: () => Promise<unknown>
+  activeProgress?: {
+    requestId: string
+    current: { kind: string; label: string } | null
+    stages: Array<{ kind: string; label: string }>
+    outputStarted: boolean
+  }
+  finishedProgress?: WeakMap<object, Array<{ kind: string; label: string }>>
+}) {
+  const reload = vi.fn()
+  const FakeElement = function FakeElement() {}
+  const loggedIn = Vue.ref(options.loggedIn ?? true)
+  const progress = Vue.ref(options.activeProgress)
+  const finishedProgress = options.finishedProgress ?? new WeakMap()
+  const historyMenuRef = Vue.ref<{ close?: () => void } | null>(null)
+
+  const vm = runInNewContext(
+    assistantScript +
+      '\n;({ AssistantHistoryMenu, AssistantReplyProgress, AssistantTurnQuestion, historyMenuFailed, progressRendererFailed, questionRendererFailed, drawerOpen, drawerActivated, loggedIn, open, close, reloadAnswerRenderer, turnProgressFallbackLabel, assistantDisplayName, histories, conversationId, currentConversationTitle, nextCursor, submitLocked, onHistoryMenuOpen, onSelectConversation, onLoadMoreHistory, startConversation, progress, finishedProgress })',
+    {
+      ...Vue,
+      __loadAnswerModule: () => Promise.resolve({ default: () => null }),
+      __loadHistoryMenuModule:
+        options.loadHistoryMenuModule ?? (() => Promise.resolve({ default: () => null })),
+      __loadProgressModule:
+        options.loadProgressModule ?? (() => Promise.resolve({ default: () => null })),
+      __loadQuestionModule:
+        options.loadQuestionModule ?? (() => Promise.resolve({ default: () => null })),
+      defineProps: () => ({ name: '阿霾' }),
+      withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
+      useNuxtApp: () => ({ payload: {}, static: {} }),
+      useFeedback: () => ({ error: vi.fn(), info: vi.fn(), success: vi.fn() }),
+      useTemplateRef: (name: string) =>
+        name === 'historyMenu' ? historyMenuRef : Vue.ref({ focus: vi.fn() }),
+      onMounted: vi.fn(),
+      onBeforeUnmount: vi.fn(),
+      requestAnimationFrame: vi.fn(),
+      cancelAnimationFrame: vi.fn(),
+      matchMedia: () => ({ matches: false }),
+      window: {
+        innerWidth: 1280,
+        innerHeight: 800,
+        location: { reload },
+        getSelection: () => null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+      document: {
+        activeElement: null,
+        body: { style: { overflow: '' } },
+        documentElement: {
+          clientWidth: 1280,
+          clientHeight: 800,
+          style: { setProperty: vi.fn(), removeProperty: vi.fn() },
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+      HTMLElement: FakeElement,
+      Element: FakeElement,
+      Node: FakeElement,
+      useAssistantCitations: () => ({ titles: Vue.ref({}), ensureTitles: vi.fn() }),
+      useSiteAssistant: () => ({
+        enabled: Vue.ref(true),
+        welcomePlayed: Vue.ref(true),
+        turns: Vue.ref([]),
+        generating: Vue.ref(false),
+        progress,
+        finishedProgress,
+        restoring: Vue.ref(false),
+        latest: Vue.ref(undefined),
+        error: Vue.ref(''),
+        canStop: Vue.ref(false),
+        canCancelWait: Vue.ref(false),
+        clearing: Vue.ref(false),
+        canClearContent: Vue.ref(false),
+        histories: Vue.ref([]),
+        nextCursor: Vue.ref(null),
+        conversationId: Vue.ref('conv-1'),
+        loggedIn,
+        accountKey: Vue.ref('user:1'),
+        bootstrap: vi.fn().mockResolvedValue(undefined),
+        loadStatus: vi.fn().mockResolvedValue(undefined),
+        closeHistory: vi.fn(),
+        loadOlderTurns: vi.fn(),
+        conversationTitle: Vue.ref(undefined),
+        olderCursor: Vue.ref(null),
+        loadingOlder: Vue.ref(false),
+        sendWhenReady: vi.fn(),
+        stop: vi.fn(),
+        clearContent: vi.fn(),
+        newConversation: vi.fn(),
+        open: vi.fn(),
+        loadHistory: vi.fn(),
+        registerDrawerHost: () => () => undefined,
+      }),
+      isOfflineFallbackCode: () => false,
+      ASSISTANT_NETWORK_ERROR_MESSAGE: '网络错误',
+      ASSISTANT_TIMEOUT_ERROR_MESSAGE: '请求超时',
+      isActiveTurnStatus: (status: string) => status === 'running' || status === 'accepted',
+      BLOG_PUBLIC_CACHE_PREFIX: 'blog:public:',
+      createCitationTitleMap,
+      hasVisibleBody,
+      ...assistantHistoryModule,
+      ASSISTANT_QUESTION_LIMIT: 300,
+      ASSISTANT_QUOTE_LIMIT: 200,
+      prepareAssistantQuote: vi.fn(),
+      computeSelectionToolsPosition: vi.fn(),
+      DEFAULT_SELECTION_TOOLS_SIZE: { width: 220, height: 38 },
+      isEligibleSelectionRange: () => false,
+      resolveSelectionSource: () => undefined,
+      resolveSelectionViewport: () => ({ width: 1280, height: 800 }),
+    },
+  ) as Record<string, unknown>
+
+  return { vm, reload, historyMenuRef }
+}
+
+describe('HomeAssistant 历史菜单、提问与进度异步分包降级及抽屉重开状态保留', () => {
+  it('三个异步分包加载失败时不静默缺失：提问保留安全纯文本、历史与进度展示降级提示与刷新恢复入口', async () => {
+    const loadHistoryMenuModule = vi.fn(() => Promise.reject(new Error('ChunkLoadError')))
+    const loadQuestionModule = vi.fn(() => Promise.reject(new Error('ChunkLoadError')))
+    const loadProgressModule = vi.fn(() => Promise.reject(new Error('ChunkLoadError')))
+
+    const { vm, reload } = createAssistantVm({
+      loggedIn: true,
+      loadHistoryMenuModule,
+      loadQuestionModule,
+      loadProgressModule,
+      activeProgress: {
+        requestId: 'r-active',
+        current: { kind: 'tool', label: '正在检索站内文章' },
+        stages: [{ kind: 'tool', label: '正在检索站内文章' }],
+        outputStarted: false,
+      },
+    })
+
+    const { renderer, createRoot } = createHeadlessRenderer()
+    const headRoot = createRoot()
+    const headApp = renderer.createApp(
+      Vue.defineComponent({
+        components: {
+          AssistantHistoryMenu: vm.AssistantHistoryMenu as Vue.Component,
+          UIcon: Vue.defineComponent({ render: () => Vue.h('span') }),
+        },
+        setup() {
+          return vm
+        },
+        render: renderHeadBlock,
+      }),
+    )
+    headApp.mount(headRoot)
+
+    // 首次打开前不触发历史菜单分包加载。
+    expect(loadHistoryMenuModule).not.toHaveBeenCalled()
+
+    // 打开抽屉触发历史菜单加载并命中失败降级，提供刷新恢复入口，且关闭抽屉不抛异常。
+    ;(vm.open as () => void)()
+    await flushAsyncMount()
+    expect(loadHistoryMenuModule).toHaveBeenCalledTimes(1)
+    expect((vm.historyMenuFailed as Vue.Ref<boolean>).value).toBe(true)
+    const headFallback = findNodes(
+      headRoot,
+      (node) => node.props.class === 'assistant-head-fallback',
+    )
+    expect(headFallback).toHaveLength(1)
+    expect(collectText(headFallback[0]!)).toContain('历史菜单加载失败')
+    const headReloadBtn = findNodes(headFallback[0]!, (node) => node.tag === 'button')[0]
+    ;(headReloadBtn!.props.onClick as () => void)()
+    expect(reload).toHaveBeenCalledTimes(1)
+    expect(() => (vm.close as () => void)()).not.toThrow()
+    headApp.unmount()
+
+    // 提问与进度分包失败时，提问以安全纯文本保留，活跃轮次显示进度文案与刷新恢复入口。
+    const turnRoot = createRoot()
+    const unsafeQuestion = '如何排查 <script>alert(1)</script> 问题？'
+    const activeTurn = {
+      requestId: 'r-active',
+      question: unsafeQuestion,
+      text: '',
+      sources: [],
+      status: 'running',
+    }
+    const turnApp = renderer.createApp(
+      Vue.defineComponent({
+        components: {
+          AssistantTurnQuestion: vm.AssistantTurnQuestion as Vue.Component,
+          AssistantReplyProgress: vm.AssistantReplyProgress as Vue.Component,
+        },
+        setup() {
+          return { ...vm, turn: activeTurn }
+        },
+        render: renderTurnMetaBlock,
+      }),
+    )
+    turnApp.mount(turnRoot)
+    await flushAsyncMount()
+
+    expect(loadQuestionModule).toHaveBeenCalledTimes(1)
+    expect(loadProgressModule).toHaveBeenCalledTimes(1)
+    expect((vm.questionRendererFailed as Vue.Ref<boolean>).value).toBe(true)
+    expect((vm.progressRendererFailed as Vue.Ref<boolean>).value).toBe(true)
+
+    const questionFallback = findNodes(
+      turnRoot,
+      (node) => node.props.class === 'assistant-question-fallback',
+    )
+    expect(questionFallback).toHaveLength(1)
+    expect(collectText(questionFallback[0]!)).toContain(unsafeQuestion)
+    expect(findNodes(turnRoot, (node) => node.tag === 'script')).toHaveLength(0)
+
+    const progressFallback = findNodes(
+      turnRoot,
+      (node) =>
+        typeof node.props.class === 'string' &&
+        node.props.class.includes('assistant-progress-fallback'),
+    )
+    expect(progressFallback).toHaveLength(1)
+    expect(collectText(progressFallback[0]!)).toContain('正在检索站内文章')
+    const progressReloadBtn = findNodes(progressFallback[0]!, (node) => node.tag === 'button')[0]
+    ;(progressReloadBtn!.props.onClick as () => void)()
+    expect(reload).toHaveBeenCalledTimes(2)
+
+    // 无进度记录的已完成历史轮次不重复刷出多余进度错误条。
+    const completedTurn = {
+      requestId: 'r-old',
+      question: '旧问',
+      text: '旧答',
+      status: 'completed',
+    }
+    expect(
+      (vm.turnProgressFallbackLabel as (t: unknown) => string | null)(completedTurn),
+    ).toBeNull()
+    turnApp.unmount()
+  })
+
+  it('历史菜单在首次打开前不挂载，首次打开后关闭并重开抽屉时保留筛选与展开状态', async () => {
+    let mounts = 0
+    let unmounts = 0
+    const menuClose = vi.fn()
+    let searchState!: Vue.Ref<string>
+    let showAllState!: Vue.Ref<boolean>
+
+    const StatefulHistoryMenu = Vue.defineComponent({
+      name: 'StatefulHistoryMenuStub',
+      setup(_props, { expose }) {
+        searchState = Vue.ref('')
+        showAllState = Vue.ref(false)
+        mounts++
+        Vue.onUnmounted(() => {
+          unmounts++
+        })
+        expose({ close: menuClose })
+        return () =>
+          Vue.h(
+            'div',
+            { class: 'stateful-history-menu' },
+            `${searchState.value}|${String(showAllState.value)}`,
+          )
+      },
+    })
+
+    const loadHistoryMenuModule = vi.fn().mockResolvedValue({
+      [Symbol.toStringTag]: 'Module',
+      default: StatefulHistoryMenu,
+    })
+
+    const { vm, historyMenuRef } = createAssistantVm({
+      loggedIn: true,
+      loadHistoryMenuModule,
+    })
+
+    const { renderer, createRoot } = createHeadlessRenderer()
+    const root = createRoot()
+    const app = renderer.createApp(
+      Vue.defineComponent({
+        components: {
+          AssistantHistoryMenu: vm.AssistantHistoryMenu as Vue.Component,
+          UIcon: Vue.defineComponent({ render: () => Vue.h('span') }),
+        },
+        setup() {
+          return { ...vm, historyMenu: historyMenuRef }
+        },
+        render: renderHeadBlock,
+      }),
+    )
+    app.mount(root)
+
+    // 首次打开前不加载、不挂载历史菜单。
+    expect(loadHistoryMenuModule).not.toHaveBeenCalled()
+    expect(mounts).toBe(0)
+
+    // 首次打开抽屉后加载并挂载历史菜单。
+    ;(vm.open as () => void)()
+    await flushAsyncMount()
+    expect(loadHistoryMenuModule).toHaveBeenCalledTimes(1)
+    expect(mounts).toBe(1)
+    expect(unmounts).toBe(0)
+
+    // 模拟用户输入搜索词并展开更早会话，随后关闭抽屉再重新打开。
+    searchState.value = 'nuxt'
+    showAllState.value = true
+    await Vue.nextTick()
+
+    ;(vm.close as () => void)()
+    await Vue.nextTick()
+    expect(unmounts).toBe(0)
+    expect(menuClose).toHaveBeenCalledTimes(1)
+
+    ;(vm.open as () => void)()
+    await Vue.nextTick()
+    expect(loadHistoryMenuModule).toHaveBeenCalledTimes(1)
+    expect(mounts).toBe(1)
+    expect(unmounts).toBe(0)
+    expect(searchState.value).toBe('nuxt')
+    expect(showAllState.value).toBe(true)
+    expect(collectText(root)).toContain('nuxt|true')
 
     app.unmount()
   })
