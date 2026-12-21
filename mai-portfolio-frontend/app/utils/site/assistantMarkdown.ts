@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify'
 import { ElementType, parseDocument } from 'htmlparser2'
 import { Marked, Renderer } from 'marked'
+import { MATH_LIMITS } from '../markdown/katexRender'
 import { parseAnswerCitationSegments, type AnswerSegment } from './assistantCitations'
 
 /** 回答正文安全渲染允许输出的 HTML 标签白名单。 */
@@ -40,6 +41,15 @@ export type AnswerMarkdownTag =
 export type AnswerMarkdownNode =
   | { kind: 'text'; text: string }
   | { kind: 'citation'; index: number; label: string }
+  | { kind: 'mermaid'; index: number; code: string; closed: boolean }
+  | {
+      kind: 'math'
+      index: number
+      source: string
+      raw: string
+      block: boolean
+      overLimit: boolean
+    }
   | {
       kind: 'element'
       tag: AnswerMarkdownTag
@@ -61,6 +71,8 @@ export interface AnswerHtmlPurifier {
 export interface ParseAnswerMarkdownOptions {
   segments?: readonly AnswerSegment[]
   purifier?: AnswerHtmlPurifier
+  /** 标识当前正文是否仍处于 SSE 流式输出中；为 true 时未以换行结束的尾行围栏不提前判为闭合。 */
+  streaming?: boolean
 }
 
 const ALLOWED_TAGS = new Set<AnswerMarkdownTag>([
@@ -154,24 +166,318 @@ const STRUCTURAL_CONTAINER_TAGS = new Set<AnswerMarkdownTag>([
 const INTERNAL_LINK_ORIGIN = 'https://assistant-link.invalid'
 const SAFE_EXTERNAL_URL_PREFIX = /^https?:\/\//i
 const SAFE_MAILTO_PROTOCOL = /^mailto:/i
+// 仅识别常见公开顶级域名，移除 .cc 等源码后缀；对 .app/.dev/.io/.net 要求带路径，
+// 避免将 README.md、main.cc、ASP.NET、java.io、com.example.app 或版本号误判为外链；
+// 路径允许非空白 Unicode 字符（如中文百科路径），同时排除控制字符、中英文标点与引用占位符避免吞入正文。
+const BARE_DOMAIN_REGEX =
+  /\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:(?:com|org|edu|gov|cn|me|co|ai|xyz|site|tech|info|top|pro|gg|tv|uk|jp|de|fr|ca|au|hk|tw|sg)(?:(?:[/?#][^\s\p{Cc}<>"'`\u2014\u2018-\u201F\u2026\u27E6\u27E7\u3000-\u303F\uFF00-\uFFEF]*)|(?=$|[^A-Za-z0-9_.-]))|(?:app|dev|io|net)\/[^\s\p{Cc}<>"'`\u2014\u2018-\u201F\u2026\u27E6\u27E7\u3000-\u303F\uFF00-\uFFEF]+)/giu
+const BARE_DOMAIN_INVALID_PREFIX = /[A-Za-z0-9_./@:\\-]/
 
 // 使用 Unicode 数学白方括号（Ps/Pe 标点类别）包裹占位符，既无 Markdown 语法含义，
 // 又能保持 CommonMark 对标点后加粗闭合（如 **能吃辣。**[1]）的 flanking 判定。
 const PLACEHOLDER_OPEN = '\u27E6'
 const PLACEHOLDER_CLOSE = '\u27E7'
 
+/** 当前解析提取出的数学公式记录，仅通过本次随机占位符映射回 AST。 */
+interface ParsedMathBlock {
+  readonly index: number
+  readonly source: string
+  readonly raw: string
+  readonly block: boolean
+}
+
+interface MarkedMathToken {
+  type: 'assistantMathBlock' | 'assistantMathInline'
+  raw: string
+  source: string
+  rawSource: string
+  block: boolean
+}
+
+interface AnswerCustomRenderer extends Renderer {
+  renderAssistantMath?: (token: MarkedMathToken) => string
+  streamTailSentinel?: string
+}
+
+const BLOCK_FENCE_BOUNDARY_REGEX = /\n {0,3}(?:`{3,}|~{3,})/
+
+function countPrecedingBackslashes(value: string, index: number): number {
+  let count = 0
+  for (let i = index - 1; i >= 0 && value[i] === '\\'; i--) {
+    count++
+  }
+  return count
+}
+
+function countRunLength(value: string, start: number, target: string): number {
+  let end = start
+  while (end < value.length && value[end] === target) {
+    end++
+  }
+  return end - start
+}
+
+/** 按 CommonMark 规则查找与起始长度完全一致的闭合反引号串，判断是否存在真实行内代码跨度。 */
+function findClosingBacktickRun(value: string, fromIndex: number, tickLength: number): number {
+  let pos = fromIndex
+  while (pos < value.length) {
+    const tickStart = value.indexOf('`', pos)
+    if (tickStart === -1) {
+      return -1
+    }
+    const runLength = countRunLength(value, tickStart, '`')
+    if (runLength === tickLength) {
+      return tickStart
+    }
+    pos = tickStart + runLength
+  }
+  return -1
+}
+
+/** 检测候选公式区间内是否撞入真实反引号代码跨度，避免抢占行内代码中的 `$` 等分隔符。 */
+function overlapsInlineCodeSpan(src: string, fromIndex: number, toIndex: number): boolean {
+  let pos = fromIndex
+  while (pos < toIndex) {
+    const tickStart = src.indexOf('`', pos)
+    if (tickStart === -1 || tickStart >= toIndex) {
+      return false
+    }
+    const runLength = countRunLength(src, tickStart, '`')
+    const tickEnd = tickStart + runLength
+    if (
+      countPrecedingBackslashes(src, tickStart) % 2 === 0 &&
+      findClosingBacktickRun(src, tickEnd, runLength) !== -1
+    ) {
+      return true
+    }
+    pos = tickEnd
+  }
+  return false
+}
+
+/** 若未闭合块级公式后出现代码围栏起始行，将闭合搜索限制在围栏之前，避免吞掉后续代码块。 */
+function findBlockMathSearchLimit(src: string, contentStart: number): number {
+  const fenceOffset = src.slice(contentStart).search(BLOCK_FENCE_BOUNDARY_REGEX)
+  return fenceOffset === -1 ? src.length : contentStart + fenceOffset
+}
+
+/** 判断流式文本是否以未转义的单个 `$` 结尾（用于暂缓右边界尚未到达的行内单美元判定）。 */
+function endsWithUnescapedSingleDollar(value: string): boolean {
+  if (!value.endsWith('$') || value.endsWith('$$')) {
+    return false
+  }
+  return countPrecedingBackslashes(value, value.length - 1) % 2 === 0
+}
+
+/** 线性查找未被反斜线转义的公式闭合分隔符，避免正则在长反斜线串上产生回溯。 */
+function findUnescapedDelimiter(
+  value: string,
+  delimiter: string,
+  fromIndex: number,
+  maxIndex = value.length,
+): number {
+  let pos = fromIndex
+  while (pos < maxIndex) {
+    const found = value.indexOf(delimiter, pos)
+    if (found === -1 || found >= maxIndex) {
+      return -1
+    }
+    if (countPrecedingBackslashes(value, found) % 2 === 0) {
+      return found
+    }
+    pos = found + 1
+  }
+  return -1
+}
+
+function hasUnescapedTrailingSpace(content: string): boolean {
+  const last = content[content.length - 1]
+  if (!last || !/[ \t]/.test(last)) {
+    return false
+  }
+  return countPrecedingBackslashes(content, content.length - 1) % 2 === 0
+}
+
+/** 匹配独立块级公式（$$...$$ 或 \[...\]），要求闭合符后仅余行尾空白与换行，且不跨越后续围栏代码块。 */
+function matchBlockMathToken(src: string): MarkedMathToken | undefined {
+  const lead = src.match(/^ {0,3}(\$\$|\\\[)/)
+  if (!lead) {
+    return undefined
+  }
+  const open = lead[1]!
+  const close = open === '$$' ? '$$' : '\\]'
+  const contentStart = lead[0].length
+  const closeIndex = findUnescapedDelimiter(
+    src,
+    close,
+    contentStart,
+    findBlockMathSearchLimit(src, contentStart),
+  )
+  if (closeIndex === -1) {
+    return undefined
+  }
+  const afterClose = closeIndex + close.length
+  const tail = src.slice(afterClose).match(/^[ \t]*(?:\n|$)/)
+  if (!tail) {
+    return undefined
+  }
+  const content = src.slice(contentStart, closeIndex).trim()
+  if (!content) {
+    return undefined
+  }
+  const raw = src.slice(0, afterClose + tail[0].length)
+  return {
+    type: 'assistantMathBlock',
+    raw,
+    source: content,
+    rawSource: raw.trimEnd(),
+    block: true,
+  }
+}
+
+/** 匹配行内双字符分隔符公式（$$...$$、\(...\)、\[...\]）；未闭合 $$ 按普通文本消费，防止流式阶段误拆为单美元公式。 */
+function matchDelimitedInlineMath(
+  src: string,
+  open: string,
+  close: string,
+  block: boolean,
+): MarkedMathToken | { type: 'text'; raw: string; text: string } | undefined {
+  const closeIndex = findUnescapedDelimiter(src, close, open.length)
+  const validClose = closeIndex !== -1 && !overlapsInlineCodeSpan(src, open.length, closeIndex)
+  const content = validClose ? src.slice(open.length, closeIndex).trim() : ''
+  if (!content) {
+    return open === '$$' ? { type: 'text', raw: '$$', text: '$$' } : undefined
+  }
+  const raw = src.slice(0, closeIndex + close.length)
+  return {
+    type: 'assistantMathInline',
+    raw,
+    source: content,
+    rawSource: raw,
+    block,
+  }
+}
+
+function isSingleDollarOpener(src: string): boolean {
+  return src.length >= 3 && src[1] !== '$' && !/\s/.test(src[1]!)
+}
+
+function isValidSingleDollarBoundary(
+  src: string,
+  closeIndex: number,
+  content: string,
+  streamTailSentinel: string | undefined,
+): boolean {
+  if (!content || hasUnescapedTrailingSpace(content)) {
+    return false
+  }
+  const rest = src.slice(closeIndex + 1)
+  // 流式输出期间若闭合 `$` 位于整段回答最末尾（右边界尚未到达），暂缓判定，避免将 `$10-$`（后接 `20`）闪现为公式。
+  if (streamTailSentinel && rest.startsWith(streamTailSentinel)) {
+    return false
+  }
+  const nextChar = rest[0]
+  return nextChar !== '$' && !(nextChar && /\d/.test(nextChar))
+}
+
+/** 匹配单美元行内公式（$...$），拒绝首尾空白、跨代码跨度、流式未明尾边界与后接数字（如 $10 - $20）。 */
+function matchSingleDollarInlineMath(
+  src: string,
+  streamTailSentinel: string | undefined,
+): MarkedMathToken | undefined {
+  if (!isSingleDollarOpener(src)) {
+    return undefined
+  }
+  const newlineIndex = src.indexOf('\n', 1)
+  const limit = newlineIndex === -1 ? src.length : newlineIndex
+  const closeIndex = findUnescapedDelimiter(src, '$', 1, limit)
+  if (closeIndex === -1 || overlapsInlineCodeSpan(src, 1, closeIndex)) {
+    return undefined
+  }
+  const content = src.slice(1, closeIndex)
+  if (!isValidSingleDollarBoundary(src, closeIndex, content, streamTailSentinel)) {
+    return undefined
+  }
+  const raw = src.slice(0, closeIndex + 1)
+  return {
+    type: 'assistantMathInline',
+    raw,
+    source: content,
+    rawSource: raw,
+    block: false,
+  }
+}
+
+function matchInlineMathToken(
+  src: string,
+  streamTailSentinel: string | undefined,
+): MarkedMathToken | { type: 'text'; raw: string; text: string } | undefined {
+  if (src.startsWith('$$')) {
+    return matchDelimitedInlineMath(src, '$$', '$$', true)
+  }
+  if (src.startsWith('\\(')) {
+    return matchDelimitedInlineMath(src, '\\(', '\\)', false)
+  }
+  if (src.startsWith('\\[')) {
+    return matchDelimitedInlineMath(src, '\\[', '\\]', true)
+  }
+  return src.startsWith('$') ? matchSingleDollarInlineMath(src, streamTailSentinel) : undefined
+}
+
 const answerMarked = new Marked({
   gfm: true,
   breaks: true,
 })
 
+// 无状态数学词法扩展仅在模块初始化时注册一次；实际占位符由每次解析传入的 renderer 实例隔离签发。
+answerMarked.use({
+  extensions: [
+    {
+      name: 'assistantMathBlock',
+      level: 'block',
+      start(src) {
+        return src.search(/^ {0,3}(?:\$\$|\\\[)/m)
+      },
+      tokenizer(src) {
+        return matchBlockMathToken(src)
+      },
+      renderer(token) {
+        const customRenderer = this.parser.renderer as AnswerCustomRenderer
+        return customRenderer.renderAssistantMath
+          ? customRenderer.renderAssistantMath(token as MarkedMathToken)
+          : token.raw
+      },
+    },
+    {
+      name: 'assistantMathInline',
+      level: 'inline',
+      start(src) {
+        return src.search(/\$|\\\(|\\\[/)
+      },
+      tokenizer(src) {
+        const customRenderer = this.lexer.options.renderer as AnswerCustomRenderer | undefined
+        return matchInlineMathToken(src, customRenderer?.streamTailSentinel)
+      },
+      renderer(token) {
+        const customRenderer = this.parser.renderer as AnswerCustomRenderer
+        return customRenderer.renderAssistantMath
+          ? customRenderer.renderAssistantMath(token as MarkedMathToken)
+          : token.raw
+      },
+    },
+  ],
+})
+
 type ParsedHtmlNode = ReturnType<typeof parseDocument>['children'][number]
 type ParsedHtmlElement = Extract<ParsedHtmlNode, { attribs: Record<string, string> }>
 
-/** 当前解析的占位符和签发索引都只在本次渲染中有效。 */
-interface MarkdownCitations {
-  placeholderRegex: RegExp
+/** 当前解析的占位符、签发索引与整条回答公式限额计数器都只在本次渲染中有效。 */
+interface MarkdownPlaceholders {
+  citationRegex: RegExp
+  inlinePlaceholderRegex: RegExp
   signedIndices: ReadonlySet<number>
+  mathBlocks: ReadonlyMap<number, ParsedMathBlock>
+  mathQuota: { count: number; characters: number }
 }
 
 /** 每次解析生成独立的高熵标识，实体解码后的模型正文也无法预知该标识。 */
@@ -188,21 +494,122 @@ function formatPlaceholder(marker: string, index: number): string {
   return `${PLACEHOLDER_OPEN}${marker}:${index}${PLACEHOLDER_CLOSE}`
 }
 
+function formatMathPlaceholder(marker: string, index: number): string {
+  return `${PLACEHOLDER_OPEN}${marker}:F${index}${PLACEHOLDER_CLOSE}`
+}
+
+function formatStreamTailSentinel(marker: string): string {
+  return `${PLACEHOLDER_OPEN}${marker}:TAIL${PLACEHOLDER_CLOSE}`
+}
+
 function createPlaceholderRegex(marker: string): RegExp {
-  return new RegExp(`${PLACEHOLDER_OPEN}${marker}:([1-9][0-9]*)${PLACEHOLDER_CLOSE}`, 'g')
+  return new RegExp(
+    `${PLACEHOLDER_OPEN}${marker}:(?:([1-9][0-9]*)|(TAIL))${PLACEHOLDER_CLOSE}`,
+    'g',
+  )
+}
+
+function createInlinePlaceholderRegex(marker: string): RegExp {
+  return new RegExp(
+    `${PLACEHOLDER_OPEN}${marker}:(?:([1-9][0-9]*)|F([0-9]+)|(TAIL))${PLACEHOLDER_CLOSE}`,
+    'g',
+  )
 }
 
 function restorePlaceholdersToText(value: string, placeholderRegex: RegExp): string {
-  return value.replace(placeholderRegex, (_match, rawIndex: string) => `[${rawIndex}]`)
+  return value.replace(placeholderRegex, (_match, rawIndex: string | undefined) =>
+    rawIndex ? `[${rawIndex}]` : '',
+  )
 }
 
-/** 在链接 token 的原始目标上识别精确包装，随后照常解析标题的内联格式。 */
+function restoreInlinePlaceholdersInCode(value: string, context: MarkdownPlaceholders): string {
+  return value.replace(
+    context.inlinePlaceholderRegex,
+    (
+      match,
+      rawCitation: string | undefined,
+      rawMath: string | undefined,
+      rawTail: string | undefined,
+    ) => {
+      if (rawTail) {
+        return ''
+      }
+      if (rawCitation) {
+        return `[${rawCitation}]`
+      }
+      return rawMath !== undefined ? (context.mathBlocks.get(Number(rawMath))?.raw ?? match) : match
+    },
+  )
+}
+
+/** 当前解析提取出的 Mermaid 围栏块记录，仅通过本次随机占位符映射回 AST。 */
+interface ParsedMermaidBlock {
+  readonly index: number
+  readonly code: string
+  readonly closed: boolean
+}
+
+function formatMermaidPlaceholder(marker: string, index: number): string {
+  return `${PLACEHOLDER_OPEN}${marker}:M${index}${PLACEHOLDER_CLOSE}`
+}
+
+function isMermaidCodeToken(token: { lang?: string; codeBlockStyle?: string }): boolean {
+  if (token.codeBlockStyle === 'indented' || typeof token.lang !== 'string') {
+    return false
+  }
+  return /^mermaid(?:\s|$)/i.test(token.lang.trim())
+}
+
+function isMatchingClosingFence(line: string, fenceChar: string, fenceLength: number): boolean {
+  const trimmedEnd = line.replace(/[ \t]+$/, '')
+  const body = trimmedEnd.replace(/^ {0,3}/, '')
+  if (body.length < fenceLength || body.startsWith(' ')) {
+    return false
+  }
+  return [...body].every((char) => char === fenceChar)
+}
+
+/**
+ * 判断 marked 词法分析出的 Mermaid 围栏是否已接收到完整的闭合围栏行。
+ * 流式输出期间未以换行结束的尾行（如刚好停在 ```）仍可能继续补写字符，须等换行到达或流结束后再判定闭合。
+ */
+function isClosedMermaidFence(raw: string, allowUnfinishedTail: boolean): boolean {
+  if (!allowUnfinishedTail && !/\r?\n$/.test(raw)) {
+    return false
+  }
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n')
+  const openingMatch = lines[0]?.match(/^ {0,3}(`{3,}|~{3,})/)
+  if (!openingMatch) {
+    return false
+  }
+  let lastLineIndex = lines.length - 1
+  while (lastLineIndex > 0 && lines[lastLineIndex]!.trim() === '') {
+    lastLineIndex--
+  }
+  if (lastLineIndex <= 0) {
+    return false
+  }
+  const fence = openingMatch[1]!
+  return isMatchingClosingFence(lines[lastLineIndex]!, fence[0]!, fence.length)
+}
+
+/** 在链接、围栏代码与数学公式 token 层签发随机占位符，保留原始源码不被 Markdown 或 HTML 实体改写。 */
 function renderCitationMarkdown(
   markdown: string,
+  marker: string,
   placeholders: ReadonlySet<string>,
   placeholderRegex: RegExp,
+  mermaidBlocks: Map<string, ParsedMermaidBlock>,
+  mathBlocks: Map<number, ParsedMathBlock>,
+  allowUnfinishedTail: boolean,
 ): string {
-  const renderer = new Renderer()
+  const renderer = new Renderer() as AnswerCustomRenderer
+  const streamTailSentinel =
+    !allowUnfinishedTail && endsWithUnescapedSingleDollar(markdown)
+      ? formatStreamTailSentinel(marker)
+      : undefined
+  renderer.streamTailSentinel = streamTailSentinel
+  const markdownToParse = streamTailSentinel ? `${markdown}${streamTailSentinel}` : markdown
   renderer.link = function (token) {
     const href = token.href.trim()
     // marked 将空标题归一化为 null，核对行内链接目标的原文才能保留该区别。
@@ -221,7 +628,32 @@ function renderCitationMarkdown(
       href: restorePlaceholdersToText(token.href, placeholderRegex),
     })
   }
-  return answerMarked.parse(markdown, { async: false, renderer })
+  renderer.code = function (token) {
+    if (!isMermaidCodeToken(token)) {
+      return Renderer.prototype.code.call(this, token)
+    }
+    const index = mermaidBlocks.size
+    const placeholder = formatMermaidPlaceholder(marker, index)
+    mermaidBlocks.set(placeholder, {
+      index,
+      code: restorePlaceholdersToText(token.text, placeholderRegex),
+      closed: isClosedMermaidFence(token.raw, allowUnfinishedTail),
+    })
+    return `<p>${placeholder}</p>\n`
+  }
+  renderer.renderAssistantMath = function (token) {
+    const index = mathBlocks.size
+    const placeholder = formatMathPlaceholder(marker, index)
+    // 公式内部的 [1] 等标记还原为普通 LaTeX 文本，避免污染公式语法或误计为引用来源。
+    mathBlocks.set(index, {
+      index,
+      source: restorePlaceholdersToText(token.source, placeholderRegex),
+      raw: restorePlaceholdersToText(token.rawSource, placeholderRegex),
+      block: token.block,
+    })
+    return token.type === 'assistantMathBlock' ? `<p>${placeholder}</p>\n` : placeholder
+  }
+  return answerMarked.parse(markdownToParse, { async: false, renderer })
 }
 
 /**
@@ -338,38 +770,160 @@ function isAllowedTag(tag: string): tag is AnswerMarkdownTag {
   return ALLOWED_TAGS.has(tag as AnswerMarkdownTag)
 }
 
-/** 仅将本次签发的占位符还原为角标，代码容器内仍按普通文本显示。 */
-function splitTextWithCitations(
-  text: string,
-  citations: MarkdownCitations,
-  inCode: boolean,
-): AnswerMarkdownNode[] {
-  const { placeholderRegex, signedIndices } = citations
-  if (!text) {
-    return []
+function countChar(value: string, target: string): number {
+  let total = 0
+  for (const ch of value) {
+    if (ch === target) {
+      total++
+    }
   }
-  if (inCode) {
-    return [{ kind: 'text', text: restorePlaceholdersToText(text, placeholderRegex) }]
+  return total
+}
+
+/** 剥离裸域名尾部不属于 URL 本体的句末标点与未配对右括号。 */
+function trimBareLinkTail(raw: string): string {
+  let value = raw.replace(/[.,;:!?'"\]}>]+$/, '')
+  while (value.endsWith(')') && countChar(value, ')') > countChar(value, '(')) {
+    value = value.slice(0, -1)
+  }
+  return value
+}
+
+/** 校验单个正则命中是否满足前置边界与外链安全协议，合法时返回展示文案与规范化链接。 */
+function resolveBareLinkMatch(
+  text: string,
+  start: number,
+  rawMatch: string,
+): { candidate: string; href: string } | null {
+  if (start > 0 && BARE_DOMAIN_INVALID_PREFIX.test(text[start - 1]!)) {
+    return null
+  }
+  const candidate = trimBareLinkTail(rawMatch)
+  if (!candidate) {
+    return null
+  }
+  const safeLink = sanitizeAnswerHref(`https://${candidate}`)
+  return safeLink?.external ? { candidate, href: safeLink.href } : null
+}
+
+/**
+ * 将普通文本中的合法无协议头域名（如 `github.com/WKING66`）安全提升为外链节点。
+ * 仅在非代码且非链接上下文中调用，最终仍经 `sanitizeAnswerHref` 走统一协议白名单校验。
+ */
+function splitTextWithBareLinks(text: string): AnswerMarkdownNode[] {
+  if (!text.includes('.')) {
+    return [{ kind: 'text', text }]
   }
   const nodes: AnswerMarkdownNode[] = []
-  placeholderRegex.lastIndex = 0
+  BARE_DOMAIN_REGEX.lastIndex = 0
   let cursor = 0
   let match: RegExpExecArray | null
-  while ((match = placeholderRegex.exec(text)) !== null) {
+  while ((match = BARE_DOMAIN_REGEX.exec(text)) !== null) {
+    const resolved = resolveBareLinkMatch(text, match.index, match[0])
+    if (!resolved) {
+      continue
+    }
     if (match.index > cursor) {
       nodes.push({ kind: 'text', text: text.slice(cursor, match.index) })
     }
-    const index = Number(match[1])
-    if (signedIndices.has(index)) {
-      nodes.push({ kind: 'citation', index, label: `[${index}]` })
-    } else {
-      nodes.push({ kind: 'text', text: match[0] })
-    }
-    cursor = match.index + match[0].length
+    nodes.push({
+      kind: 'element',
+      tag: 'a',
+      attrs: {
+        href: resolved.href,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+      },
+      children: [{ kind: 'text', text: resolved.candidate }],
+    })
+    cursor = match.index + resolved.candidate.length
   }
   if (cursor < text.length) {
     nodes.push({ kind: 'text', text: text.slice(cursor) })
   }
+  return nodes
+}
+
+function pushPlainTextNodes(
+  nodes: AnswerMarkdownNode[],
+  text: string,
+  allowBareLinks: boolean,
+): void {
+  if (!text) {
+    return
+  }
+  if (allowBareLinks) {
+    nodes.push(...splitTextWithBareLinks(text))
+    return
+  }
+  nodes.push({ kind: 'text', text })
+}
+
+function buildMathNode(
+  entry: ParsedMathBlock,
+  mathQuota: { count: number; characters: number },
+): Extract<AnswerMarkdownNode, { kind: 'math' }> {
+  mathQuota.count += 1
+  mathQuota.characters += entry.source.length
+  const overLimit =
+    entry.source.length > MATH_LIMITS.characters ||
+    mathQuota.count > MATH_LIMITS.formulas ||
+    mathQuota.characters > MATH_LIMITS.documentCharacters
+  return {
+    kind: 'math',
+    index: entry.index,
+    source: entry.source,
+    raw: entry.raw,
+    block: entry.block,
+    overLimit,
+  }
+}
+
+function resolveInlinePlaceholderMatch(
+  match: RegExpExecArray,
+  placeholders: MarkdownPlaceholders,
+): AnswerMarkdownNode | null {
+  if (match[3]) {
+    return null
+  }
+  if (match[1]) {
+    const index = Number(match[1])
+    return placeholders.signedIndices.has(index)
+      ? { kind: 'citation', index, label: `[${index}]` }
+      : { kind: 'text', text: match[0] }
+  }
+  const mathEntry = match[2] !== undefined ? placeholders.mathBlocks.get(Number(match[2])) : undefined
+  return mathEntry ? buildMathNode(mathEntry, placeholders.mathQuota) : { kind: 'text', text: match[0] }
+}
+
+/** 仅将本次签发的占位符还原为角标或数学公式节点，代码容器内仍按普通文本显示。 */
+function splitTextWithPlaceholders(
+  text: string,
+  placeholders: MarkdownPlaceholders,
+  inCode: boolean,
+  inLink: boolean,
+): AnswerMarkdownNode[] {
+  if (!text) {
+    return []
+  }
+  if (inCode) {
+    return [{ kind: 'text', text: restoreInlinePlaceholdersInCode(text, placeholders) }]
+  }
+  const allowBareLinks = !inLink
+  const nodes: AnswerMarkdownNode[] = []
+  const { inlinePlaceholderRegex } = placeholders
+  inlinePlaceholderRegex.lastIndex = 0
+  let cursor = 0
+  let match: RegExpExecArray | null
+  while ((match = inlinePlaceholderRegex.exec(text)) !== null) {
+    pushPlainTextNodes(nodes, text.slice(cursor, match.index), allowBareLinks)
+    const resolved = resolveInlinePlaceholderMatch(match, placeholders)
+    if (resolved) {
+      nodes.push(resolved)
+    }
+    cursor = match.index + match[0].length
+  }
+  pushPlainTextNodes(nodes, text.slice(cursor), allowBareLinks)
   return nodes
 }
 
@@ -451,34 +1005,51 @@ function liftLinkCitations(
   })
 }
 
-/** 判断角标移出后是否还留有能为链接提供名称的正文。 */
+/** 判断角标移出后是否还留有能为链接提供名称的正文或公式。 */
 function hasLinkLabel(nodes: readonly AnswerMarkdownNode[]): boolean {
   return nodes.some((node) => {
     if (node.kind === 'text') {
       return node.text.trim().length > 0
     }
+    if (node.kind === 'math') {
+      return true
+    }
     return node.kind === 'element' && hasLinkLabel(node.children)
   })
+}
+
+interface ConvertDomContext {
+  inCode: boolean
+  inLink: boolean
+  stripBlankText: boolean
+}
+
+function nextElementContext(
+  tag: AnswerMarkdownTag,
+  context: ConvertDomContext,
+): ConvertDomContext {
+  return {
+    inCode: context.inCode || CODE_CONTAINER_TAGS.has(tag),
+    inLink: context.inLink || tag === 'a',
+    stripBlankText: STRUCTURAL_CONTAINER_TAGS.has(tag),
+  }
 }
 
 /** 转换一个已解析节点，链接中的角标始终作为链接的后继节点。 */
 function convertElement(
   node: ParsedHtmlElement,
-  citations: MarkdownCitations,
-  inCode: boolean,
-  stripBlankText: boolean,
+  placeholders: MarkdownPlaceholders,
+  context: ConvertDomContext,
 ): AnswerMarkdownNode[] {
   const tag = node.name.toLowerCase()
   if (DROP_CONTENT_TAGS.has(tag)) {
     return []
   }
   if (!isAllowedTag(tag)) {
-    return convertDomNodes(node.children, citations, inCode, stripBlankText)
+    return convertDomNodes(node.children, placeholders, context)
   }
-  const nextInCode = inCode || CODE_CONTAINER_TAGS.has(tag)
-  const nextStripBlank = STRUCTURAL_CONTAINER_TAGS.has(tag)
-  const children = convertDomNodes(node.children, citations, nextInCode, nextStripBlank)
-  const { attrs, unwrap } = sanitizeElementAttrs(tag, node.attribs, citations.placeholderRegex)
+  const children = convertDomNodes(node.children, placeholders, nextElementContext(tag, context))
+  const { attrs, unwrap } = sanitizeElementAttrs(tag, node.attribs, placeholders.citationRegex)
   if (unwrap) {
     return children
   }
@@ -494,29 +1065,75 @@ function convertElement(
 /** 转换消毒后的 DOM，删除结构容器中仅用于排版的空白节点。 */
 function convertDomNodes(
   domNodes: readonly ParsedHtmlNode[],
-  citations: MarkdownCitations,
-  inCode: boolean,
-  stripBlankText: boolean,
+  placeholders: MarkdownPlaceholders,
+  context: ConvertDomContext,
 ): AnswerMarkdownNode[] {
   const output: AnswerMarkdownNode[] = []
-  const omitBlank = stripBlankText && !inCode
+  const omitBlank = context.stripBlankText && !context.inCode
   for (const node of domNodes) {
     if (node.type === ElementType.Text) {
       if (!omitBlank || node.data.trim()) {
-        output.push(...splitTextWithCitations(node.data, citations, inCode))
+        output.push(
+          ...splitTextWithPlaceholders(node.data, placeholders, context.inCode, context.inLink),
+        )
       }
     } else if (node.type === ElementType.Tag) {
-      output.push(...convertElement(node, citations, inCode, stripBlankText))
+      output.push(...convertElement(node, placeholders, context))
     }
   }
   return output
 }
 
+function unwrapStandaloneBlockNode(
+  node: Extract<AnswerMarkdownNode, { kind: 'element' }>,
+  mermaidBlocks: ReadonlyMap<string, ParsedMermaidBlock>,
+): AnswerMarkdownNode | null {
+  if (node.tag !== 'p' || node.children.length !== 1) {
+    return null
+  }
+  const onlyChild = node.children[0]!
+  if (onlyChild.kind === 'math' && onlyChild.block) {
+    return onlyChild
+  }
+  if (onlyChild.kind === 'text') {
+    const matched = mermaidBlocks.get(onlyChild.text.trim())
+    if (matched) {
+      return {
+        kind: 'mermaid',
+        index: matched.index,
+        code: matched.code,
+        closed: matched.closed,
+      }
+    }
+  }
+  return null
+}
+
+/** 还原独占段落的 Mermaid 占位与块级数学公式节点，避免在块级展示容器外多包一层 <p>。 */
+function hydrateSpecialBlockNodes(
+  nodes: readonly AnswerMarkdownNode[],
+  mermaidBlocks: ReadonlyMap<string, ParsedMermaidBlock>,
+): AnswerMarkdownNode[] {
+  return nodes.map((node) => {
+    if (node.kind !== 'element') {
+      return node
+    }
+    const unwrapped = unwrapStandaloneBlockNode(node, mermaidBlocks)
+    if (unwrapped) {
+      return unwrapped
+    }
+    return {
+      ...node,
+      children: hydrateSpecialBlockNodes(node.children, mermaidBlocks),
+    }
+  })
+}
+
 /**
- * 将 AI 回答正文解析为安全的 Markdown + 脚注渲染树：
- * 1. 用本次解析独有的占位符保护已签发的角标，避免分段打断 Markdown 排版；
- * 2. 在 `marked` 链接 token 层解包精确目标，再生成 HTML 并执行 `DOMPurify` 消毒；
- * 3. 再由白名单 DOM 转换器生成纯数据渲染树并还原脚注节点，兼顾 SSR/CSR 安全与 Vue 交互。
+ * 将 AI 回答正文解析为安全的 Markdown + 脚注 + Mermaid + LaTeX 数学公式渲染树：
+ * 1. 用本次解析独有的占位符保护已签发的角标、Mermaid 围栏与数学公式，避免分段、emphasis 或 HTML 消毒破坏原始语法；
+ * 2. 在 `marked` token 层解包精确链接目标并提取 Mermaid/数学公式块，再生成 HTML 并执行 `DOMPurify` 消毒；
+ * 3. 再由白名单 DOM 转换器生成纯数据渲染树并按文档顺序还原脚注、公式（含 MATH_LIMITS 上限标记）与 Mermaid 节点，兼顾 SSR/CSR 安全与 Vue 交互。
  */
 export function parseAnswerMarkdownNodes(
   text: string,
@@ -533,7 +1150,10 @@ export function parseAnswerMarkdownNodes(
   const marker = createCollisionFreeMarker(text)
   const signedIndices = new Set<number>()
   const placeholders = new Set<string>()
-  const placeholderRegex = createPlaceholderRegex(marker)
+  const mermaidBlocks = new Map<string, ParsedMermaidBlock>()
+  const mathBlocks = new Map<number, ParsedMathBlock>()
+  const citationRegex = createPlaceholderRegex(marker)
+  const inlinePlaceholderRegex = createInlinePlaceholderRegex(marker)
   const markdownWithPlaceholders = segments
     .map((segment) => {
       if (segment.kind === 'text') {
@@ -546,13 +1166,29 @@ export function parseAnswerMarkdownNodes(
     })
     .join('')
 
-  const rawHtml = renderCitationMarkdown(markdownWithPlaceholders, placeholders, placeholderRegex)
+  const rawHtml = renderCitationMarkdown(
+    markdownWithPlaceholders,
+    marker,
+    placeholders,
+    citationRegex,
+    mermaidBlocks,
+    mathBlocks,
+    !options.streaming,
+  )
   const sanitizedHtml = sanitizeAnswerHtml(rawHtml, options.purifier)
   const document = parseDocument(sanitizedHtml)
-  return convertDomNodes(
+  const converted = convertDomNodes(
     document.children,
-    { placeholderRegex, signedIndices },
-    false,
-    true,
+    {
+      citationRegex,
+      inlinePlaceholderRegex,
+      signedIndices,
+      mathBlocks,
+      mathQuota: { count: 0, characters: 0 },
+    },
+    { inCode: false, inLink: false, stripBlankText: true },
   )
+  return mermaidBlocks.size || mathBlocks.size
+    ? hydrateSpecialBlockNodes(converted, mermaidBlocks)
+    : converted
 }

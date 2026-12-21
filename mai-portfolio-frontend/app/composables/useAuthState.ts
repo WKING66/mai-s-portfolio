@@ -1,5 +1,6 @@
 import { clearNuxtData, useNuxtApp, navigateTo, type NuxtApp } from '#app'
 import { storeToRefs } from 'pinia'
+import { computed } from 'vue'
 import { useAccountStore } from '../stores/account'
 import { useManagementStore } from '../stores/management'
 import { hasAccess } from '../api/permissions'
@@ -16,6 +17,10 @@ export function useAuthState() {
   const accountStore = useAccountStore(nuxtApp.$pinia)
   const managementStore = useManagementStore(nuxtApp.$pinia)
   const { session: sessionSnapshot, ready } = storeToRefs(accountStore)
+  const isHome = computed(() => nuxtApp.$router.currentRoute.value.path === '/')
+  const displayReady = computed(
+    () => ready.value && (!isHome.value || !accountStore.restoredSnapshot),
+  )
   let authInterceptor = authInterceptors.get(nuxtApp)
   // 2. 只创建一次拦截器；账号或角色变化时同步清理受保护缓存。
   if (!authInterceptor) {
@@ -44,11 +49,17 @@ export function useAuthState() {
     authInterceptors.set(nuxtApp, authInterceptor)
   }
   function ensureSession() {
-    // 3. 浏览器先恢复展示快照；真正未就绪时仍交给会话查询确认。
+    // 首页保留中性首帧，以同一个会话请求确认 Cookie，避免把历史快照或令牌交给首屏入口。
+    if (isHome.value) {
+      return accountStore.restoredSnapshot
+        ? authInterceptor!.refresh()
+        : authInterceptor!.ensureSession()
+    }
+    // 其他路由沿用既有展示快照；未就绪时交给会话查询确认。
     if (import.meta.client && !ready.value) {
       accountStore.restoreSnapshot()
     }
     return authInterceptor!.ensureSession()
   }
-  return { state: sessionSnapshot, ready, ...authInterceptor, ensureSession }
+  return { state: sessionSnapshot, ready, displayReady, ...authInterceptor, ensureSession }
 }

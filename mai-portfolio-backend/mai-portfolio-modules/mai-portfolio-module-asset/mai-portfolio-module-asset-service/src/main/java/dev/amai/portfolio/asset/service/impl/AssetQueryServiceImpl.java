@@ -5,15 +5,13 @@ import dev.amai.portfolio.asset.api.AssetMetadataData;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetResourceData;
 import dev.amai.portfolio.asset.api.AssetType;
-import dev.amai.portfolio.asset.constant.AssetMessageConstants;
+import dev.amai.portfolio.asset.api.AssetView;
+import dev.amai.portfolio.asset.component.MediaPathFactory;
 import dev.amai.portfolio.asset.convert.AssetConvert;
 import dev.amai.portfolio.asset.entity.domain.MediaAssetDO;
 import dev.amai.portfolio.asset.enums.MediaAssetType;
 import dev.amai.portfolio.asset.enums.MediaStatus;
 import dev.amai.portfolio.asset.mapper.MediaAssetMapper;
-import dev.amai.portfolio.storage.ObjectStorage;
-import dev.amai.portfolio.storage.StoredObjectAccessUrl;
-import dev.amai.portfolio.storage.exception.ObjectStorageException;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
 import java.util.HashMap;
@@ -21,8 +19,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,13 +26,12 @@ import org.springframework.transaction.annotation.Transactional;
 /** 元数据与位置归资产域，是否展示该引用归业务域；不从路径反推用途。 */
 @Service
 public class AssetQueryServiceImpl implements AssetQueryService {
-    private static final Logger LOG = LoggerFactory.getLogger(AssetQueryServiceImpl.class);
     private final MediaAssetMapper mediaAssetMapper;
-    private final ObjectStorage objectStorage;
+    private final MediaPathFactory paths;
 
-    public AssetQueryServiceImpl(MediaAssetMapper mediaAssetMapper, ObjectStorage objectStorage) {
+    public AssetQueryServiceImpl(MediaAssetMapper mediaAssetMapper, MediaPathFactory paths) {
         this.mediaAssetMapper = mediaAssetMapper;
-        this.objectStorage = objectStorage;
+        this.paths = paths;
     }
 
     @Override
@@ -72,28 +67,28 @@ public class AssetQueryServiceImpl implements AssetQueryService {
     }
 
     @Override
-    public Optional<AssetResourceData> findReady(Long assetId, AssetType expectedType) {
+    public Optional<AssetResourceData> findReady(Long assetId, AssetType expectedType, AssetView view) {
         if (assetId == null || assetId < 1) {
             return Optional.empty();
         }
-        return Optional.ofNullable(findReady(Set.of(assetId), expectedType).get(assetId));
+        return Optional.ofNullable(findReady(Set.of(assetId), expectedType, view).get(assetId));
     }
 
     @Override
-    public Map<Long, AssetResourceData> findReady(Set<Long> assetIds) {
-        return readyResources(assetIds, null);
+    public Map<Long, AssetResourceData> findReady(Set<Long> assetIds, AssetView view) {
+        return readyResources(assetIds, null, view);
     }
 
     @Override
-    public Map<Long, AssetResourceData> findReady(Set<Long> assetIds, AssetType expectedType) {
+    public Map<Long, AssetResourceData> findReady(Set<Long> assetIds, AssetType expectedType, AssetView view) {
         if (expectedType == null) {
             return Map.of();
         }
-        return readyResources(assetIds, expectedType);
+        return readyResources(assetIds, expectedType, view);
     }
 
-    private Map<Long, AssetResourceData> readyResources(Set<Long> assetIds, AssetType expectedType) {
-        // 1. 没有文件引用就不读库；图片和附件可以共用一批查询，但每条仍按实际类型签名。
+    private Map<Long, AssetResourceData> readyResources(Set<Long> assetIds, AssetType expectedType, AssetView view) {
+        // 1. 没有文件引用就不读库；图片和附件共用一批查询，路径由业务视图决定。
         if (assetIds == null || assetIds.isEmpty()) {
             return Map.of();
         }
@@ -114,37 +109,17 @@ public class AssetQueryServiceImpl implements AssetQueryService {
                                         expectedType == null ? null : MediaAssetType.from(expectedType).code()));
         var resourcesById = new HashMap<Long, AssetResourceData>();
         for (MediaAssetDO asset : mediaAssets) {
-            if (asset.getStorageKey() == null
-                    || asset.getStorageKey().isBlank()
-                    || asset.getUsage() == null
-                    || asset.getContentType() == null
-                    || asset.getByteSize() == null
-                    || asset.getByteSize() < 1) {
+            if (!hasFileMetadata(asset)) {
                 continue;
             }
-            StoredObjectAccessUrl storedObjectAccessUrl;
-            try {
-                // 3. 图片直接展示；文档与普通文件按原始文件名下载，不能用内部 .bin 对象键命名。
-                // 文件名来自资产元数据，旧附件也适用；只签名响应头，不读取或重新上传对象字节。
-                storedObjectAccessUrl = asset.getType() == MediaAssetType.IMAGE.code()
-                        ? objectStorage.accessUrl(asset.getStorageKey())
-                        : objectStorage.downloadUrl(asset.getStorageKey(), asset.getOriginalFilename());
-            } catch (ObjectStorageException error) {
-                LOG.warn(
-                        "Asset address generation failed, assetId={}, failureType={}",
-                        asset.getId(),
-                        error.getClass().getSimpleName());
-                var translated =
-                        new ApiException(
-                                ApiErrorCode.INTERNAL_ERROR,
-                                AssetMessageConstants.RESOURCE_ACCESS_FAILED);
-                translated.initCause(error);
-                throw translated;
-            }
-            resourcesById.put(
-                    asset.getId(),
-                    AssetConvert.MAPPER.to(asset, storedObjectAccessUrl));
+            resourcesById.put(asset.getId(), AssetConvert.MAPPER.to(asset, paths.path(asset.getId(), view)));
         }
         return Map.copyOf(resourcesById);
+    }
+
+    private boolean hasFileMetadata(MediaAssetDO asset) {
+        return asset.getStorageKey() != null && !asset.getStorageKey().isBlank()
+                && asset.getUsage() != null && asset.getContentType() != null
+                && asset.getByteSize() != null && asset.getByteSize() > 0;
     }
 }

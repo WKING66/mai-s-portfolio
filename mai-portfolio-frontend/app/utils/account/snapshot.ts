@@ -1,6 +1,5 @@
 import type { SessionResponse } from '../../api/session'
 import type { AccountProfileVo } from '../../api/account'
-import { assetUrlsFresh } from '../assets/urls'
 
 export const ACCOUNT_SNAPSHOT_KEY = 'portfolio:account:v1'
 interface AccountSnapshot {
@@ -40,10 +39,6 @@ function restoreSession(value: Record<string, unknown> | null): SessionResponse 
   return username && csrfToken ? { loggedIn, username, csrfToken, roles } : null
 }
 
-function hasFreshAvatar(profile: Record<string, unknown>): boolean {
-  return (profile.avatarUrl === null || profile.avatarExpiresAt !== null) && assetUrlsFresh(profile)
-}
-
 function restoreProfile(
   profile: Record<string, unknown> | null,
   username: string | null,
@@ -51,15 +46,15 @@ function restoreProfile(
   if (profile?.username !== username || username === null) {
     return null
   }
-  const { nickname, avatarUrl, avatarExpiresAt } = profile
-  if (
-    !isNullableString(nickname) ||
-    !isNullableString(avatarUrl) ||
-    !isNullableString(avatarExpiresAt)
-  ) {
+  const { nickname, avatarUrl } = profile
+  // 只恢复同源账号头像，旧快照中的直连地址在这里失效，登录展示状态仍可复用。
+  if (!isNullableString(nickname) || !isNullableString(avatarUrl)) {
     return null
   }
-  return hasFreshAvatar(profile) ? { username, nickname, avatarUrl, avatarExpiresAt } : null
+  if (avatarUrl !== null && !/^\/api\/v1\/media\/private\/[1-9][0-9]*$/.test(avatarUrl)) {
+    return null
+  }
+  return { username, nickname, avatarUrl }
 }
 
 /** 浏览器快照只恢复展示状态，不能替代服务端 Cookie、账号状态或角色校验。 */
@@ -109,7 +104,6 @@ export function persistAccountSnapshot(
             username: snapshotState.profile.username,
             nickname: snapshotState.profile.nickname,
             avatarUrl: snapshotState.profile.avatarUrl,
-            avatarExpiresAt: snapshotState.profile.avatarExpiresAt,
           }
         : null
     const snapshotJson = JSON.stringify({

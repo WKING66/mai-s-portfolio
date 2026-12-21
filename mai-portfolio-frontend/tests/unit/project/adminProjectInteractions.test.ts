@@ -177,12 +177,12 @@ describe('managed project list interactions', () => {
 
 describe('project editor interactions', () => {
   it('uploads a cover without binding it until save and does not delete the object on removal', async () => {
-    api.upload.mockResolvedValue({ id: 19, resourceUrl: 'https://oss.test/image?Signature=secret' })
+    api.upload.mockResolvedValue({ id: 19, resourceUrl: '/api/v1/media/private/19' })
     const editor = useProjectEditor(project.id)
     await editor.load()
     await editor.uploadCover(new File(['image'], 'cover.png', { type: 'image/png' }))
     expect(editor.form.coverMediaId).toBe(19)
-    expect(editor.coverPreview.value).toBe('https://oss.test/image?Signature=secret')
+    expect(editor.coverPreview.value).toBe('/api/v1/media/private/19')
     expect(editor.dirty.value).toBe(true)
     expect(api.saveProject).not.toHaveBeenCalled()
     await editor.save()
@@ -198,7 +198,7 @@ describe('project editor interactions', () => {
   it('retains the existing cover and dirty inputs when an upload fails', async () => {
     api.getProject.mockResolvedValueOnce({
       ...project,
-      cover: { assetId: 12, url: '/preview/12', alt: null, expiresAt: '2030-01-01T00:00:00Z' },
+      cover: { assetId: 12, url: '/api/v1/media/private/12', alt: null },
     })
     api.upload.mockRejectedValueOnce(new Error(PROJECT_MESSAGES.coverFailed))
     const editor = useProjectEditor(project.id)
@@ -206,7 +206,7 @@ describe('project editor interactions', () => {
     editor.form.title = '保留未保存标题'
     await editor.uploadCover(new File(['image'], 'cover.png', { type: 'image/png' }))
     expect(editor.form.coverMediaId).toBe(12)
-    expect(editor.coverPreview.value).toBe('/preview/12')
+    expect(editor.coverPreview.value).toBe('/api/v1/media/private/12')
     expect(editor.form.title).toBe('保留未保存标题')
     expect(editor.pending.value).toBe(false)
     expect(feedback.error).toHaveBeenCalledWith(

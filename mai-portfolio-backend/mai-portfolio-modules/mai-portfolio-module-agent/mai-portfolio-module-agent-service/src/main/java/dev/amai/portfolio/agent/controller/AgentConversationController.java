@@ -71,22 +71,14 @@ public class AgentConversationController {
     }
 
     @Operation(summary = "查询数字人访客入口状态",
-            description = "返回站内数字人总开关状态与已发布的离线导览文案。")
+            description = "返回数字人开关、离线导览文案及当前身份的滚动 24 小时个人额度。")
     @GetMapping("/status")
-    public R<AgentStatus> status() {
-        return R.success(new AgentStatus(agentConversationService.enabled(), agentConversationService.offlineText()));
+    public R<AgentConversationService.AgentStatus> status(HttpServletRequest request, HttpServletResponse response) {
+        // 响应包含请求身份的用量，浏览器和代理都不得缓存后复用于其他身份。
+        response.setHeader(HttpHeaders.CACHE_CONTROL, CacheControl.noStore().getHeaderValue());
+        var owner = agentConversationOwnerResolver.resolveExisting(request);
+        return R.success(agentConversationService.status(owner.key(), owner.anonymous()));
     }
-
-    /**
-     * 访客入口状态快照。
-     * 用于前端判断是否开放站内数字人交互及展示离线引导文案。
-     */
-    public record AgentStatus(
-            // 站内数字人当前是否启用
-            boolean enabled,
-
-            // 数字人关闭或不可用时向访客展示的离线导览文案
-            String offlineText) {}
 
     @Operation(summary = "创建或复用数字人会话",
             description = "登录账号创建新会话；匿名访客若已有归属会话则复用原会话，尚无身份 Cookie 时自动签发。")
@@ -117,12 +109,13 @@ public class AgentConversationController {
     }
 
     @Operation(summary = "读取会话详情与历史轮次",
-            description = "校验会话归属后返回标题、创建时间及最近最多 100 条未删除轮次（按时间正序）；编号无效或无权访问返回 404。")
+            description = "归属校验后返回最近 10 轮，传入 before 游标读取更早的 10 轮，直到读完已保留且未删除的轮次。编号无效或无权访问返回 404。")
     @GetMapping("/conversations/{id}")
     @AnonymousConversation
     public R<AgentConversationService.ConversationDetails> details(
-            @PathVariable String id, HttpServletRequest request) {
-        return R.success(agentConversationService.details(positiveId(id), agentConversationOwnerResolver.resolve(request, null).key()));
+            @PathVariable String id, @RequestParam(required = false) String before, HttpServletRequest request) {
+        return R.success(agentConversationService.details(positiveId(id),
+                agentConversationOwnerResolver.resolve(request, null).key(), before == null ? null : positiveId(before)));
     }
 
     @Operation(summary = "清空会话聊天内容",
@@ -151,6 +144,18 @@ public class AgentConversationController {
         // 专用线程可用后才开始受理。拒绝时响应尚未开流，可返回原业务状态码。
         return output -> streams.runSubmission(() -> stream(output, response, true, requestStart,
                 () -> agentConversationService.submit(conversationId, owner.key(), owner.anonymous(), input)));
+    }
+
+    @Operation(summary = "按请求号查询已保存轮次",
+            description = "用于断流后查证原请求，按会话归属及逻辑删除状态过滤；无权访问或不存在返回 404。")
+    @GetMapping("/conversations/{id}/turns/{requestId}")
+    @AnonymousConversation
+    public R<AgentConversationService.TurnView> readTurn(
+            @PathVariable String id, @PathVariable @Pattern(regexp = IDENTIFIER_PATTERN) String requestId,
+            HttpServletRequest request) {
+        AgentConversationOwnerResolver.Owner owner = agentConversationOwnerResolver.resolve(request, null);
+        return R.success(agentConversationService.readTurn(
+                positiveId(id), owner.key(), requestId.toLowerCase(Locale.ROOT)));
     }
 
     @Operation(summary = "按请求号取消本会话轮次",

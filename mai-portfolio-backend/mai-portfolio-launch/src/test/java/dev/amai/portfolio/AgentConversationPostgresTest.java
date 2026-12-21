@@ -1,6 +1,8 @@
 package dev.amai.portfolio;
 
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.API_PATH;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_EMPTY;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_SUFFIX;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.containsString;
@@ -47,6 +49,7 @@ import jakarta.servlet.http.Cookie;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +60,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -272,6 +276,67 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
         assertThat(jdbc.queryForMap("SELECT status, usage_status FROM agent_turn WHERE request_id = ?", expired))
                 .containsEntry("status", 4)
                 .containsEntry("usage_status", 3);
+    }
+
+    @Test
+    void pagesTenTurnsWithinOwnedConversationRetentionAndClearBoundary() throws Exception {
+        Conversation conversation = createConversation();
+        long id = Long.parseLong(conversation.id());
+        String oldestRequestId = UUID.randomUUID().toString();
+        for (int index = 0; index < 105; index++) {
+            String requestId = index == 0 ? oldestRequestId : UUID.randomUUID().toString();
+            insertHistoryTurn(id, requestId, "question-" + index, "answer-" + index,
+                    3, 0, index == 102, false);
+        }
+
+        // 从最新页逐次读到最早保留轮次，跨过旧接口单次 100 轮的读取上限。
+        List<String> questions = new ArrayList<>();
+        String before = null;
+        String firstCursor = null;
+        for (int page = 0; page < 11; page++) {
+            var request = get(CONVERSATIONS + "/{id}", id).cookie(conversation.cookie());
+            if (before != null) {
+                request.param("before", before);
+            }
+            String response = mvc.perform(request).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.turns.length()").value(page < 10 ? 10 : 4))
+                    .andReturn().getResponse().getContentAsString();
+            JsonNode details = jsonMapper.readTree(response).path("data");
+            List<String> pageQuestions = details.path("turns").valueStream()
+                    .map(turn -> turn.path("question").asString()).toList();
+            questions.addAll(0, pageQuestions);
+            JsonNode olderCursor = details.path("olderCursor");
+            before = olderCursor.isString() ? olderCursor.asString() : null;
+            if (page == 0) {
+                firstCursor = before;
+            }
+            if (page < 10) {
+                assertThat(before).isNotBlank();
+            }
+        }
+        List<String> expected = IntStream.range(0, 105)
+                .filter(index -> index != 102).mapToObj(index -> "question-" + index).toList();
+        assertThat(questions).containsExactlyElementsOf(expected);
+        assertThat(before).isNull();
+
+        Cookie otherVisitor = createConversation().cookie();
+        mvc.perform(get(CONVERSATIONS + "/{id}", id).param("before", firstCursor).cookie(otherVisitor))
+                .andExpect(status().isNotFound());
+        String turnsPath = CONVERSATIONS + "/{id}/turns/{requestId}";
+        mvc.perform(get(turnsPath, id, oldestRequestId).cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.text").value("answer-0"));
+        mvc.perform(get(turnsPath, id, oldestRequestId).cookie(otherVisitor))
+                .andExpect(status().isNotFound());
+        mvc.perform(post(CONVERSATIONS + "/{id}/clear", id).cookie(conversation.cookie())
+                        .header("Sec-Fetch-Site", "same-origin"))
+                .andExpect(status().isOk());
+        mvc.perform(get(CONVERSATIONS + "/{id}", id).param("before", firstCursor)
+                        .cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.turns").isEmpty());
+        mvc.perform(get(turnsPath, id, oldestRequestId).cookie(conversation.cookie()))
+                .andExpect(status().isNotFound());
     }
 
     @Test
@@ -644,11 +709,11 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
                     .hasMessageContaining("agent_turn_static_ck");
 
             OffsetDateTime cutoff = OffsetDateTime.now().minusMinutes(5);
-            assertThat(agentTurnMapper.recentCompleted(conversationId, 1))
+            assertThat(agentTurnMapper.recentHistory(conversationId, 1))
                     .extracting(AgentTurn::getRequestId).containsExactly(model);
             assertThat(agentTurnMapper.quotaHistorySince(cutoff))
                     .extracting(AgentTurn::getRequestId).contains(model).doesNotContain(requestId);
-            assertThat(agentTurnMapper.countOwnerQuotaSince(owner, cutoff)).isEqualTo(2);
+            assertThat(agentTurnMapper.countOwnerQuota(owner, cutoff.plusHours(24), 24)).isEqualTo(2);
             mvc.perform(asyncDispatch(submit(conversation, UUID.randomUUID().toString())))
                     .andExpect(status().isTooManyRequests())
                     .andExpect(jsonPath("$.message").value("站点对话额度暂已用完，请稍后再试。"));
@@ -657,6 +722,17 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
             MvcResult atQuota = startTurn(conversation, UUID.randomUUID().toString(), "alpha phrase");
             mvc.perform(asyncDispatch(atQuota)).andExpect(status().isTooManyRequests())
                     .andExpect(jsonPath("$.message").value("你的对话额度暂已用完，请稍后再试。"));
+
+            mvc.perform(get(API_PATH + "/status").cookie(conversation.cookie()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.dailyQuota.used").value(3))
+                    .andExpect(jsonPath("$.data.dailyQuota.remaining").value(0));
+            jdbc.update("UPDATE agent_turn SET quota_at = clock_timestamp() - INTERVAL '25 hours' WHERE request_id = ?",
+                    model);
+            mvc.perform(get(API_PATH + "/status").cookie(conversation.cookie()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.dailyQuota.used").value(2))
+                    .andExpect(jsonPath("$.data.dailyQuota.remaining").value(1));
 
             Conversation blocked = createConversation();
             String blockedId = UUID.randomUUID().toString();
@@ -697,6 +773,77 @@ class AgentConversationPostgresTest extends AuthKeyTestSupport {
         assertThat(jdbc.queryForMap("SELECT status, error_code FROM agent_turn WHERE request_id = ?", requestId))
                 .containsEntry("status", 0).containsEntry("error_code", null);
         verify(agentAiClient, times(2)).submit(any(), any());
+    }
+
+    @Test
+    void modelHistoryIncludesCompletedAndInterruptedTurnsWithoutTouchingPersistedContent() throws Exception {
+        Conversation conversation = createConversation();
+        long conversationId = Long.parseLong(conversation.id());
+        String completed = UUID.randomUUID().toString();
+        String interruptedPartial = UUID.randomUUID().toString();
+        String interruptedEmpty = UUID.randomUUID().toString();
+        String failed = UUID.randomUUID().toString();
+        String staticFaq = UUID.randomUUID().toString();
+        String cleared = UUID.randomUUID().toString();
+        String pending = UUID.randomUUID().toString();
+        insertHistoryTurn(conversationId, completed, "完整问题", "完整回答", 3, 0, false);
+        insertHistoryTurn(conversationId, interruptedPartial, "部分问题", "部分正文", 5, 0, false);
+        insertHistoryTurn(conversationId, interruptedEmpty, "空白问题", "", 5, 0, false);
+        insertHistoryTurn(conversationId, failed, "失败问题", "失败残留", 4, 0, false);
+        insertHistoryTurn(conversationId, staticFaq, "静态问题", "静态回答", 3, 2, false);
+        insertHistoryTurn(conversationId, cleared, "清空问题", "清空回答", 3, 0, true);
+        insertHistoryTurn(conversationId, pending, "待处理问题", "", 0, 0, false);
+
+        // 仅已完成与访客主动中止的未清空模型轮次可进入历史，按主键倒序读取后再由服务正序拼装。
+        assertThat(agentTurnMapper.recentHistory(conversationId, 10))
+                .extracting(AgentTurn::getRequestId)
+                .containsExactly(interruptedEmpty, interruptedPartial, completed);
+        jdbc.update("UPDATE agent_turn SET status = 1 WHERE request_id = ?", pending);
+        assertThat(agentTurnMapper.recentHistory(conversationId, 10))
+                .extracting(AgentTurn::getRequestId)
+                .containsExactly(interruptedEmpty, interruptedPartial, completed);
+        jdbc.update("DELETE FROM agent_turn WHERE request_id = ?", pending);
+
+        ArgumentCaptor<AgentAiClient.Submission> submission = ArgumentCaptor.forClass(AgentAiClient.Submission.class);
+        when(agentAiClient.submit(submission.capture(), any()))
+                .thenReturn(new AgentAiClient.Accepted(conversation.id(), "accepted"));
+        assertAccepted(conversation, UUID.randomUUID().toString());
+
+        assertThat(submission.getValue().history()).containsExactly(
+                new AgentAiClient.History("user", "完整问题"),
+                new AgentAiClient.History("assistant", "完整回答"),
+                new AgentAiClient.History("user", "部分问题"),
+                new AgentAiClient.History("assistant", "部分正文" + HISTORY_INTERRUPTED_SUFFIX),
+                new AgentAiClient.History("user", "空白问题"),
+                new AgentAiClient.History("assistant", HISTORY_INTERRUPTED_EMPTY));
+        assertThat(jdbc.queryForObject(
+                "SELECT answer FROM agent_turn WHERE request_id = ?", String.class, interruptedPartial))
+                .isEqualTo("部分正文");
+        mvc.perform(get(CONVERSATIONS + "/{id}", conversation.id()).cookie(conversation.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.turns[0].text").value("完整回答"))
+                .andExpect(jsonPath("$.data.turns[1].status").value("interrupted"))
+                .andExpect(jsonPath("$.data.turns[1].text").value("部分正文"))
+                .andExpect(jsonPath("$.data.turns[2].status").value("interrupted"))
+                .andExpect(jsonPath("$.data.turns[2].text").value(""));
+    }
+
+    private void insertHistoryTurn(long conversationId, String requestId, String question, String answer,
+            int status, int responseKind, boolean deleted) {
+        insertHistoryTurn(conversationId, requestId, question, answer, status, responseKind, deleted, true);
+    }
+
+    private void insertHistoryTurn(long conversationId, String requestId, String question, String answer,
+            int status, int responseKind, boolean deleted, boolean counted) {
+        boolean staticTurn = responseKind != 0;
+        jdbc.update("""
+                INSERT INTO agent_turn (request_id, conversation_id, question, answer, status, response_kind,
+                                        accept_before, quota_at, usage_status, input_tokens, output_tokens, is_deleted)
+                VALUES (?, ?, ?, ?, CAST(? AS smallint), CAST(? AS smallint), clock_timestamp(),
+                        CASE WHEN ? THEN clock_timestamp() END,
+                        ?, ?, ?, ?)
+                """, requestId, conversationId, question, answer, status, responseKind, counted,
+                staticTurn ? 1 : 3, staticTurn ? 0L : null, staticTurn ? 0L : null, deleted);
     }
 
     @Test

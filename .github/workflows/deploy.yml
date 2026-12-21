@@ -30,7 +30,7 @@ on:
         description: 'Full test candidate SHA with a successful integration gate'
         required: true
       note:
-        description: 'Candidate notes'
+        description: 'Public candidate notes (omit infrastructure details and secrets)'
         required: false
         default: ''
 
@@ -192,8 +192,8 @@ jobs:
           path: ${{ runner.temp }}/ai.tar.gz
           if-no-files-found: error
 
-  draft:
-    name: Stage verified test release assets
+  publish:
+    name: Publish verified test pre-release
     permissions:
       contents: write
     needs: [resolve, build-spring, build-web, build-ai]
@@ -218,7 +218,7 @@ jobs:
           sha256sum spring.jar web.tar.gz ai.tar.gz manifest.json > SHA256SUMS
           ls -l
           cat SHA256SUMS
-      - name: Upload candidate assets to draft
+      - name: Publish candidate assets for public test downloads
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.resolve.outputs.tag }}
@@ -230,13 +230,24 @@ jobs:
             echo "::error title=重名发布::Release $TAG 已存在，拒绝覆盖已发布产物。"
             exit 1
           fi
+          # GitHub ignores --target when the tag already exists. Check its resolved commit first.
+          existing_tag=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")
+          if [[ -n "$existing_tag" ]]; then
+            tagged_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+            if [[ "$tagged_sha" != "$SHA" ]]; then
+              echo "::error title=候选标签不匹配::Tag $TAG 未指向候选提交。"
+              exit 1
+            fi
+          fi
           summary=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq '.commit.message | split("\n")[0]')
           test -n "$summary"
-          printf '## 变更摘要\n\n%s\n\n候选提交：%s\n' "$summary" "$SHA" > "$RUNNER_TEMP/release-notes.md"
+          printf 'Testing pre-release for direct downloads by the 2C4G test host. For testing only. Not a production release.\n\n## 变更摘要\n\n%s\n\n候选提交：%s\n' "$summary" "$SHA" > "$RUNNER_TEMP/release-notes.md"
+          # With attached files, gh publishes only after all asset uploads succeed.
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --draft \
+            --prerelease \
+            --latest=false \
             --target "$SHA" \
-            --title "test-4c4g $SHA" \
+            --title "[Testing Pre-release] test-4c4g $SHA" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             spring.jar web.tar.gz ai.tar.gz manifest.json SHA256SUMS

@@ -5,6 +5,10 @@ import {
   cloneMermaidSvg,
   type MermaidPalette,
 } from '../../utils/markdown/blogMermaid'
+import {
+  claimMermaidFullscreen,
+  releaseMermaidFullscreen,
+} from '../../utils/markdown/mermaidFullscreen'
 import BlogMermaidCanvas from './BlogMermaidCanvas.vue'
 defineOptions({ inheritAttrs: false })
 const props = defineProps<{ content: string }>()
@@ -18,23 +22,73 @@ const svg = shallowRef(''),
   showSource = ref(false)
 const fullscreen = ref(false),
   fullscreenStyle = shallowRef<Record<string, string>>({})
-const fullscreenContent = computed(() => ({
-  style: fullscreenStyle.value,
-  onCloseAutoFocus: restoreFocus,
-}))
+const modalTitleId = instanceId + '-fullscreen-title'
 const inlineCanvas = useTemplateRef<InstanceType<typeof BlogMermaidCanvas>>('inlineCanvas')
+const fullscreenCanvas = useTemplateRef<InstanceType<typeof BlogMermaidCanvas>>('fullscreenCanvas')
+let previousFocus: HTMLElement | null = null
 // 全屏复用安全生成物，单独隔离 ID；不再次解析 Mermaid，不与正文 SVG 冲突。
 const fullscreenSvg = computed(() =>
   fullscreen.value && svg.value ? cloneMermaidSvg(svg.value, instanceId + '-fullscreen') : '',
 )
-function openFullscreen() {
-  inlineCanvas.value?.focus()
-  fullscreen.value = true
+function shouldIgnoreFullscreenEscape(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
+    return false
+  }
+  // 焦点位于 AI 侧边栏或其弹出菜单内时，保留 Esc 给侧边栏/菜单自身消费，避免误关图表。
+  return Boolean(
+    target.closest('.assistant-panel, .assistant-history-popover, [role="menu"], [role="listbox"]'),
+  )
 }
-function restoreFocus(event: Event) {
+function onFullscreenKeydown(event: KeyboardEvent) {
+  if (
+    event.key !== 'Escape' ||
+    event.defaultPrevented ||
+    shouldIgnoreFullscreenEscape(event.target)
+  ) {
+    return
+  }
   event.preventDefault()
-  inlineCanvas.value?.focus()
+  closeFullscreen()
 }
+function openFullscreen() {
+  previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  claimMermaidFullscreen(instanceId, () => closeFullscreen(false))
+  fullscreen.value = true
+  void nextTick(() => {
+    fullscreenCanvas.value?.focus()
+  })
+}
+function closeFullscreen(restoreFocus = true) {
+  if (!fullscreen.value) {
+    return
+  }
+  fullscreen.value = false
+  releaseMermaidFullscreen(instanceId)
+  const fallback = previousFocus
+  previousFocus = null
+  if (!restoreFocus) {
+    return
+  }
+  void nextTick(() => {
+    if (inlineCanvas.value) {
+      inlineCanvas.value.focus()
+      return
+    }
+    if (fallback?.isConnected) {
+      fallback.focus({ preventScroll: true })
+    }
+  })
+}
+watch(fullscreen, (open) => {
+  if (typeof window === 'undefined') {
+    return
+  }
+  if (open) {
+    window.addEventListener('keydown', onFullscreenKeydown)
+  } else {
+    window.removeEventListener('keydown', onFullscreenKeydown)
+  }
+})
 const { copy, copied } = useClipboard({ legacy: true })
 let renderRevision = 0,
   isDisposed = false,
@@ -95,7 +149,7 @@ watch(
   () => {
     renderRevision++
     svg.value = ''
-    fullscreen.value = false
+    closeFullscreen()
     void update()
   },
 )
@@ -119,6 +173,10 @@ onBeforeUnmount(() => {
   isDisposed = true
   renderRevision++
   visibilityObserver?.disconnect()
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', onFullscreenKeydown)
+  }
+  releaseMermaidFullscreen(instanceId)
 })
 </script>
 
@@ -165,21 +223,39 @@ onBeforeUnmount(() => {
     <p v-else class="blog-mermaid-placeholder px-4 py-8 text-sm text-muted" role="status">
       {{ error || (loading ? '正在绘制图表…' : '图表将在接近阅读位置时加载。') }}
     </p>
-    <UModal
-      v-model:open="fullscreen"
-      fullscreen
-      :transition="false"
-      title="Mermaid 图表"
-      :content="fullscreenContent"
-      :ui="{
-        overlay: 'z-50',
-        content: 'blog-mermaid-modal z-50 rounded-none shadow-none',
-        body: 'flex min-h-0 flex-col overflow-hidden p-0 sm:p-0',
-      }"
-    >
-      <template #body
-        ><BlogMermaidCanvas v-if="fullscreenSvg" :svg="fullscreenSvg" fullscreen
-      /></template>
-    </UModal>
+    <!-- 使用非模态 Teleport 放大层而非全屏 UModal，避免锁死/遮挡桌面端并排 AI 侧边栏。 -->
+    <Teleport to="body">
+      <div
+        v-if="fullscreen"
+        class="blog-mermaid-modal"
+        :style="fullscreenStyle"
+        role="dialog"
+        aria-modal="false"
+        :aria-labelledby="modalTitleId"
+        data-assistant-selection-ignore
+      >
+        <header
+          class="flex shrink-0 items-center justify-between gap-2 border-b border-default px-4 py-3"
+        >
+          <h2 :id="modalTitleId" class="text-base font-semibold">Mermaid 图表</h2>
+          <UButton
+            color="neutral"
+            variant="ghost"
+            size="sm"
+            icon="i-lucide-x"
+            aria-label="关闭全屏图表"
+            @click="closeFullscreen()"
+          />
+        </header>
+        <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <BlogMermaidCanvas
+            v-if="fullscreenSvg"
+            ref="fullscreenCanvas"
+            :svg="fullscreenSvg"
+            fullscreen
+          />
+        </div>
+      </div>
+    </Teleport>
   </figure>
 </template>

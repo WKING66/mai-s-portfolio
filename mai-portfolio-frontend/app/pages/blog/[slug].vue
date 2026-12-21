@@ -7,7 +7,6 @@ import {
   usePublicBlogArticle,
 } from '../../api/blogs'
 import { useSiteProfile } from '../../api/profile'
-import { useAssetUrlRefresh } from '../../composables/useAssetUrlRefresh'
 import BlogArticle from '../../components/blog/BlogArticle.vue'
 import {
   computeReadingProgress,
@@ -27,7 +26,7 @@ const [articleRequest, profileRequest] = await Promise.all([
   usePublicBlogArticle(articleSlug),
   useSiteProfile(),
 ])
-const { data: blogResponse, error: blogError, refresh: refreshBlogPost } = articleRequest
+const { data: blogResponse, error: blogError, status, refresh: refreshBlogPost } = articleRequest
 const siteProfile = computed(() =>
   profileRequest.data.value?.code === 'OK' ? profileRequest.data.value.data : null,
 )
@@ -43,7 +42,11 @@ watch(blogError, (currentError) => {
     showError(createError(visibilityError))
   }
 })
-const blogPost = computed(() => blogResponse.value?.data)
+// Nuxt 换键时可临时携带上一键数据；只渲染本路由完成可见性复核后的正文。
+const blogPost = computed(() => {
+  const post = blogResponse.value?.data
+  return status.value === 'success' && post?.slug === articleSlug.value ? post : undefined
+})
 const viewCount = computed(() => blogResponse.value?.data?.viewCount)
 if (import.meta.client) {
   const activeArticle = computed(() => (blogError.value ? null : blogPost.value))
@@ -82,8 +85,6 @@ const blogApi = useBlogApi()
 const includeResources = ref(false)
 const isDownloading = ref(false)
 useReadErrorFeedback(() => blogError.value, '文章读取失败，请重试。', refreshBlogPost)
-// 2. 复用资源地址续签调度和统一阅读器，不在页面重新解析 Markdown。
-useAssetUrlRefresh(() => blogResponse.value, refreshBlogPost)
 const articleDescription = computed(() => {
   const post = blogPost.value
   if (!post) {
@@ -276,7 +277,7 @@ async function downloadBlogPost() {
         :reading-minutes="readingMinutes"
         :view-count="viewCount"
         :updated-at="blogPost.updatedAt"
-        :cache-key="'public:' + blogPost.contentId"
+        :public-version-key="'public:' + blogPost.contentId"
         :markdown="blogPost.content"
         :resources="blogPost.resources"
         @share="copyArticleLink"
@@ -294,7 +295,9 @@ async function downloadBlogPost() {
           <UButton :loading="isDownloading" icon="i-lucide-download" @click="downloadBlogPost">{{
             includeResources && blogPost.resources.length ? '下载正文与资源' : '下载 Markdown 正文'
           }}</UButton>
-          <span class="text-xs text-muted">需要登录。仅正文中的资源链接有有效期。</span>
+          <span class="text-xs text-muted"
+            >需要登录。单独下载正文时，资源链接仍由网站校验访问权限。</span
+          >
         </div>
       </BlogArticle>
     </main>
@@ -311,12 +314,16 @@ async function downloadBlogPost() {
 }
 .blog-reading-meter {
   position: fixed;
-  inset: 0 0 auto;
+  inset: 0 var(--site-assistant-offset, 0px) auto 0;
   height: 2px;
   z-index: 60;
   background: var(--site-accent);
   transform-origin: left center;
   pointer-events: none;
+  transition: right 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+:global(:root[data-assistant-resizing='true']) .blog-reading-meter {
+  transition: none;
 }
 @media (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: scroll()) {

@@ -33,7 +33,9 @@ import org.springframework.web.bind.annotation.RestController;
     "portfolio.bootstrap.enabled=false",
     "portfolio.security.allowed-origins=https://example.test",
     "spring.data.redis.password=",
-    "portfolio.media.storage=local"
+    "portfolio.media.storage=local",
+    "portfolio.media.path-secret=0000000000000000000000000000000000000000000000000000000000000000",
+    "portfolio.site-origin=https://example.test"
 })
 @ActiveProfiles("prod")
 @AutoConfigureMockMvc

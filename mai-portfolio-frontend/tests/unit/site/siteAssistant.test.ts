@@ -3,6 +3,9 @@ import { runInNewContext } from 'node:vm'
 import { transpileModule } from 'typescript'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed, effectScope, nextTick, ref, shallowRef, watch, type Ref } from 'vue'
+import { compileTemplate, parse } from 'vue/compiler-sfc'
+import { renderToString } from 'vue/server-renderer'
+import { ACCOUNT_MENU_MESSAGES } from '../../../app/constants/navigation'
 import {
   AgentChatError,
   isOfflineFallbackCode,
@@ -20,6 +23,7 @@ import {
   type SiteAssistant,
 } from '../../../app/composables/useSiteAssistant'
 import * as assistantCitationsModule from '../../../app/utils/site/assistantCitations'
+import * as assistantHistoryModule from '../../../app/utils/site/assistantHistory'
 import * as assistantQuestionModule from '../../../app/utils/site/assistantQuestion'
 import * as assistantSelectionModule from '../../../app/utils/site/assistantSelection'
 import {
@@ -40,6 +44,7 @@ const api = vi.hoisted(() => ({
   clearContent: vi.fn<ChatApi['clearContent']>(),
   list: vi.fn<ChatApi['list']>(),
   read: vi.fn<ChatApi['read']>(),
+  readTurn: vi.fn<ChatApi['readTurn']>(),
   submit: vi.fn<ChatApi['submit']>(),
   cancel: vi.fn<ChatApi['cancel']>(),
   execution: vi.fn<ChatApi['execution']>(),
@@ -101,6 +106,7 @@ beforeEach(() => {
   api.create.mockResolvedValue({ conversationId: '12' })
   api.list.mockResolvedValue({ items: [], nextCursor: null })
   api.read.mockResolvedValue({ turns: [] })
+  api.readTurn.mockRejectedValue(new AgentChatError('轮次不存在', 404))
   api.cancel.mockResolvedValue(undefined)
 })
 
@@ -129,14 +135,276 @@ const cleared = {
   turns: [],
 }
 
+describe('个人对话额度', () => {
+  it('轮次受理和结算后刷新额度，限额拒绝后更新为零', async () => {
+    const chat = setup()
+    const submit = Promise.withResolvers<undefined>()
+    const available = { anonymous: true, limit: 3, used: 0, remaining: 3 }
+    const accepted = { ...available, used: 1, remaining: 2 }
+    const exhausted = { ...available, used: 3, remaining: 0 }
+    api.status.mockResolvedValue({ enabled: true, dailyQuota: available })
+    await chat.bootstrap()
+    expect(chat.dailyQuota.value).toEqual(available)
+
+    api.status.mockResolvedValue({ enabled: true, dailyQuota: accepted })
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'accepted',
+        value: { requestId: body.requestId, executionId: null, status: 'completed' },
+      })
+      await submit.promise
+      receive({ kind: 'terminal', value: { ...oldTurn, requestId: body.requestId } })
+    })
+    const sending = chat.send('普通问题')
+    await vi.waitFor(() => expect(chat.dailyQuota.value).toEqual(accepted))
+    submit.resolve(undefined)
+    expect(await sending).toEqual({ status: 'completed' })
+    expect(api.status).toHaveBeenCalledTimes(3)
+
+    api.status.mockResolvedValue({ enabled: true, dailyQuota: exhausted })
+    api.submit.mockRejectedValueOnce(new AgentChatError('额度暂已用完', 429, 'RATE_LIMITED'))
+    await chat.send('继续提问')
+    expect(chat.dailyQuota.value).toEqual(exhausted)
+  })
+
+  it('登录或退出立即清除旧身份额度，忽略延迟返回的账号额度', async () => {
+    const visitor = { anonymous: true, limit: 3, used: 1, remaining: 2 }
+    const account = { anonymous: false, limit: 9, used: 0, remaining: 9 }
+    const pending = Promise.withResolvers<Awaited<ReturnType<ChatApi['status']>>>()
+    const chat = setup()
+    api.status.mockResolvedValue({ enabled: true, dailyQuota: visitor })
+    await chat.loadStatus()
+    expect(chat.dailyQuota.value).toEqual(visitor)
+
+    api.status.mockReturnValueOnce(pending.promise)
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    expect(chat.dailyQuota.value).toBeUndefined()
+    session.value = { loggedIn: false, username: '', csrfToken: '' }
+    await vi.waitFor(() => expect(chat.dailyQuota.value).toEqual(visitor))
+
+    pending.resolve({ enabled: true, dailyQuota: account })
+    await pending.promise
+    expect(chat.dailyQuota.value).toEqual(visitor)
+  })
+})
+
+describe('会话正文按需恢复与向上分页', () => {
+  it('登录先认领且不读取正文，打开后才读取最近页，重复打开复用结果', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.claim.mockResolvedValue({ conversationId: '12' })
+    api.read.mockResolvedValue({ turns: [oldTurn], olderCursor: '27' })
+    const chat = setup()
+    await chat.loadStatus()
+    expect(api.status).toHaveBeenCalledTimes(2)
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(api.list).not.toHaveBeenCalled()
+    expect(api.read).not.toHaveBeenCalled()
+
+    await Promise.all([chat.bootstrap(), chat.bootstrap()])
+    chat.closeHistory()
+    await chat.bootstrap()
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(api.read).toHaveBeenCalledExactlyOnceWith('12')
+    expect(chat.turns.value).toEqual([oldTurn])
+    expect(chat.olderCursor.value).toBe('27')
+  })
+
+  it('面板关闭且开关仍在途时立即认领，后登录的账号不能接管原访客会话', async () => {
+    // 即使本地没有会话编号，服务端仍可凭访客 Cookie 认领。
+    const status = Promise.withResolvers<{ enabled: boolean }>()
+    const claim = Promise.withResolvers<{ conversationId: string }>()
+    const claimant = vi.fn(() => session.value.username)
+    api.status.mockReturnValue(status.promise)
+    api.claim.mockImplementationOnce(() => {
+      claimant()
+      return claim.promise
+    })
+    const chat = setup()
+    const loading = chat.loadStatus()
+    await vi.waitFor(() => expect(api.status).toHaveBeenCalledOnce())
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    expect(claimant).toHaveReturnedWith('alice')
+    expect(api.read).not.toHaveBeenCalled()
+    session.value = { loggedIn: false, username: '', csrfToken: '' }
+    session.value = { loggedIn: true, username: 'bob', csrfToken: 'bob-csrf' }
+    api.list.mockResolvedValue({
+      items: [{ conversationId: 'bob-history', updatedAt: cleared.createdAt }],
+      nextCursor: null,
+    })
+    api.read.mockRejectedValueOnce(new Error('读取暂不可用'))
+    status.resolve({ enabled: true })
+    await loading
+    await chat.bootstrap()
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(chat.error.value).toBe('读取暂不可用')
+    claim.resolve({ conversationId: 'alice-guest-history' })
+    await claim.promise
+    chat.closeHistory()
+    await chat.bootstrap()
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(api.read.mock.calls).toEqual([['bob-history'], ['bob-history']])
+    expect(chat.conversationId.value).toBe('bob-history')
+  })
+
+  it('认领结果未知时，同一账号可重开重试，另一个账号刷新也不能认领', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    api.claim.mockRejectedValueOnce(new Error('认领连接断开'))
+    const alice = setup()
+    await alice.bootstrap()
+    expect(alice.error.value).toBe('认领连接断开')
+    expect(api.read).not.toHaveBeenCalled()
+    alice.dispose()
+
+    session.value = { loggedIn: true, username: 'bob', csrfToken: 'bob-csrf' }
+    const bob = setup(true)
+    await bob.bootstrap()
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(api.read).not.toHaveBeenCalled()
+    bob.closeHistory()
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    api.claim.mockResolvedValue({ conversationId: null })
+    await bob.bootstrap()
+    expect(api.claim).toHaveBeenCalledTimes(2)
+    expect(bob.error.value).toBe('')
+  })
+
+  it('首个账号关闭面板时认领完成，后登录的账号只打开自己的历史', async () => {
+    values.set(ANONYMOUS_CONVERSATION_KEY, 'guest-history')
+    const chat = setup()
+    await chat.loadStatus()
+    api.claim.mockResolvedValueOnce({ conversationId: 'guest-history' })
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    await vi.waitFor(() => expect(values.has(ANONYMOUS_CONVERSATION_KEY)).toBe(false))
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(api.list).not.toHaveBeenCalled()
+    expect(api.read).not.toHaveBeenCalled()
+
+    session.value = { loggedIn: false, username: '', csrfToken: '' }
+    session.value = { loggedIn: true, username: 'bob', csrfToken: 'bob-csrf' }
+    api.list.mockResolvedValue({
+      items: [{ conversationId: 'bob-history', updatedAt: cleared.createdAt }],
+      nextCursor: null,
+    })
+    await chat.bootstrap()
+    expect(api.read).toHaveBeenCalledExactlyOnceWith('bob-history')
+    expect(chat.conversationId.value).toBe('bob-history')
+  })
+
+  it('正文恢复失败后重开重试，成功后重新打开不重复读取', async () => {
+    values.set(ANONYMOUS_CONVERSATION_KEY, '12')
+    api.read.mockRejectedValueOnce(new Error('读取失败')).mockResolvedValue({ turns: [oldTurn] })
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.error.value).toBe('读取失败')
+    chat.closeHistory()
+    await chat.bootstrap()
+    expect(chat.turns.value).toEqual([oldTurn])
+    expect(chat.error.value).toBe('')
+    chat.closeHistory()
+    await chat.bootstrap()
+    expect(api.read.mock.calls).toEqual([['12'], ['12']])
+  })
+
+  it('账号列表暂不可用时重开重试，并复用已完成的认领', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    api.list.mockRejectedValueOnce(new Error('列表暂不可用')).mockResolvedValueOnce({
+      items: [{ conversationId: 'alice-history', updatedAt: cleared.createdAt }],
+      nextCursor: null,
+    })
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.error.value).toBe('列表暂不可用')
+    expect(api.read).not.toHaveBeenCalled()
+    chat.closeHistory()
+    await chat.bootstrap()
+    expect(api.list).toHaveBeenCalledTimes(2)
+    expect(api.claim).toHaveBeenCalledOnce()
+    expect(api.read).toHaveBeenCalledExactlyOnceWith('alice-history')
+    expect(chat.error.value).toBe('')
+  })
+
+  it('没有会话列表标题时，读完 24 轮仍沿用详情标题', async () => {
+    const turns = Array.from({ length: 24 }, (_, index) => ({
+      ...oldTurn,
+      requestId: String(index + 1),
+      question: '问题 ' + (index + 1),
+    }))
+    api.read
+      .mockResolvedValueOnce({ title: '服务端标题', turns: turns.slice(14), olderCursor: '15' })
+      .mockResolvedValueOnce({ turns: turns.slice(4, 14), olderCursor: '5' })
+      .mockResolvedValueOnce({ turns: turns.slice(0, 4), olderCursor: null })
+    const chat = setup()
+    const title = () =>
+      assistantHistoryModule.resolveCurrentConversationTitle(
+        chat.histories.value,
+        chat.conversationId.value,
+        chat.turns.value,
+        chat.conversationTitle.value,
+      )
+    await chat.open('12')
+    expect(title()).toBe('服务端标题')
+    await chat.loadOlderTurns(vi.fn())
+    expect(title()).toBe('服务端标题')
+    await chat.loadOlderTurns(vi.fn())
+    expect(chat.turns.value).toEqual(turns)
+    expect(title()).toBe('服务端标题')
+    expect(api.list).not.toHaveBeenCalled()
+  })
+
+  it('原账号重开可重试失败的认领，确认无历史后清除错误', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'alice-csrf' }
+    api.claim.mockRejectedValueOnce(new Error('认领请求失败'))
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.error.value).toBe('认领请求失败')
+    expect(api.claim).toHaveBeenCalledOnce()
+    chat.closeHistory()
+    await chat.bootstrap()
+    expect(api.claim).toHaveBeenCalledTimes(2)
+    expect(chat.error.value).toBe('')
+    expect(api.read).not.toHaveBeenCalled()
+  })
+
+  it('合并更早页面、去重并忽略切换会话前发起的迟到页', async () => {
+    const chat = setup()
+    const older = { ...oldTurn, requestId: 'older', question: '与会话标题无关的早期问题' }
+    api.read.mockResolvedValueOnce({ turns: [oldTurn], olderCursor: '27', title: '已有标题' })
+    await chat.open('12')
+    api.read.mockResolvedValueOnce({ turns: [older, oldTurn, older], olderCursor: '17' })
+    const beforePrepend = vi.fn(() => expect(chat.turns.value).toEqual([oldTurn]))
+    await chat.loadOlderTurns(beforePrepend)
+    expect(api.read).toHaveBeenLastCalledWith('12', expect.any(AbortSignal), '27')
+    expect(beforePrepend).toHaveBeenCalledOnce()
+    expect(chat.turns.value).toEqual([older, oldTurn])
+    expect(chat.conversationTitle.value).toBe('已有标题')
+    expect(chat.olderCursor.value).toBe('17')
+
+    const pending = Promise.withResolvers<Awaited<ReturnType<ChatApi['read']>>>()
+    api.read.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ turns: [oldTurn] })
+    const staleAnchor = vi.fn()
+    const loading = chat.loadOlderTurns(staleAnchor)
+    await chat.loadOlderTurns(staleAnchor)
+    expect(api.read).toHaveBeenCalledTimes(3)
+    await chat.open('34')
+    pending.resolve({ turns: [older], olderCursor: '7' })
+    await loading
+    expect(staleAnchor).not.toHaveBeenCalled()
+    expect(chat.conversationId.value).toBe('34')
+    expect(chat.turns.value).toEqual([oldTurn])
+    expect(chat.olderCursor.value).toBeNull()
+    expect(chat.loadingOlder.value).toBe(false)
+  })
+})
+
 describe('离线导览与断流查证', () => {
   it('查证期间停止并重发，迟到的已保存终态不能改写旧气泡或解锁新轮', async () => {
     const chat = setup()
     await chat.bootstrap()
-    const lookup = Promise.withResolvers<Awaited<ReturnType<ChatApi['read']>>>()
+    const lookup = Promise.withResolvers<Awaited<ReturnType<ChatApi['readTurn']>>>()
     const reading = Promise.withResolvers<undefined>()
     const secondStream = Promise.withResolvers<undefined>()
-    api.read.mockImplementationOnce(() => {
+    api.readTurn.mockImplementationOnce(() => {
       reading.resolve(undefined)
       return lookup.promise
     })
@@ -161,7 +429,7 @@ describe('离线导览与断流查证', () => {
     const requestId = chat.latest.value!.requestId
     await chat.stop()
     const second = chat.send('第二问')
-    lookup.resolve({ turns: [{ ...oldTurn, requestId, text: '迟到的答复' }] })
+    lookup.resolve({ ...oldTurn, requestId, text: '迟到的答复' })
     expect(await first).toEqual({ status: 'interrupted' })
     expect(chat.turns.value[0]).toMatchObject({ status: 'interrupted', text: '' })
     expect(chat.latest.value).toMatchObject({ question: '第二问', text: '新正文' })
@@ -278,17 +546,12 @@ describe('离线导览与断流查证', () => {
         kind: 'accepted',
         value: { requestId: body.requestId, executionId: null, status: 'completed' },
       })
-      api.read.mockResolvedValueOnce({
-        turns: [
-          { ...oldTurn, requestId: 'different', text: '不相关' },
-          {
-            ...oldTurn,
-            requestId: body.requestId,
-            text: '静态答复',
-            executionId: null,
-            responseKind: 'FAQ',
-          },
-        ],
+      api.readTurn.mockResolvedValueOnce({
+        ...oldTurn,
+        requestId: body.requestId,
+        text: '静态答复',
+        executionId: null,
+        responseKind: 'FAQ',
       })
       throw new AgentChatError('回答连接已中断。', 0)
     })
@@ -296,7 +559,12 @@ describe('离线导览与断流查证', () => {
     await chat.bootstrap()
     expect(await chat.send('普通问题')).toEqual({ status: 'completed' })
     expect(chat.latest.value).toMatchObject({ text: '静态答复', responseKind: 'FAQ' })
-    expect(api.read).toHaveBeenCalledExactlyOnceWith('12', expect.any(AbortSignal))
+    expect(api.readTurn).toHaveBeenCalledExactlyOnceWith(
+      '12',
+      chat.latest.value!.requestId,
+      expect.any(AbortSignal),
+    )
+    expect(api.read).not.toHaveBeenCalled()
     expect(api.cancel).not.toHaveBeenCalled()
   })
 
@@ -312,7 +580,8 @@ describe('离线导览与断流查证', () => {
     await chat.bootstrap()
     expect(await chat.send('普通问题')).toEqual({ status: 'rolled_back', reason: 'network' })
     expect(chat.latest.value).toBeUndefined()
-    expect(api.read).toHaveBeenCalledTimes(1)
+    expect(api.readTurn).toHaveBeenCalledTimes(1)
+    expect(api.read).not.toHaveBeenCalled()
   })
 
   it('抽屉在失败状态区展示导览，收到受理后继续展示等待提示', () => {
@@ -892,6 +1161,125 @@ describe('站点聊天会话恢复', () => {
     expect(values.size).toBe(0)
   })
 
+  it('初始化拉取历史首屏期间并发调用 loadHistory 时复用在途请求，不跳过最近会话自动恢复', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    const listDeferred = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    api.list.mockReturnValue(listDeferred.promise)
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+
+    const chat = setup()
+    const booting = chat.bootstrap()
+    await vi.waitFor(() => expect(api.list).toHaveBeenCalledTimes(1))
+
+    // 模拟初始化在途时用户打开助手或历史菜单再次触发首屏 loadHistory。
+    const concurrentLoad = chat.loadHistory()
+    expect(api.list).toHaveBeenCalledTimes(1)
+
+    listDeferred.resolve({
+      items: [
+        { conversationId: 'conv-latest', title: '最近会话', updatedAt: '2026-12-16T10:00:00Z' },
+      ],
+      nextCursor: null,
+    })
+    await Promise.all([booting, concurrentLoad])
+
+    expect(chat.histories.value).toHaveLength(1)
+    expect(chat.conversationId.value).toBe('conv-latest')
+    expect(api.read).toHaveBeenCalledWith('conv-latest')
+  })
+
+  it('在途历史首屏请求未返回时新建会话，不复用创建前旧快照且丢弃迟到旧响应', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValueOnce({
+      items: [{ conversationId: 'conv-old', title: '旧会话', updatedAt: '2026-12-16T09:00:00Z' }],
+      nextCursor: null,
+    })
+    api.read.mockResolvedValue({ turns: [oldTurn] })
+
+    const chat = setup()
+    await chat.bootstrap()
+
+    const staleList = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    const freshList = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    api.list.mockReturnValueOnce(staleList.promise).mockReturnValueOnce(freshList.promise)
+    api.create.mockResolvedValueOnce({ conversationId: 'conv-new' })
+
+    // 1. 打开历史菜单触发首屏请求，在服务端返回前用户立即点击新建会话。
+    const staleLoad = chat.loadHistory()
+    const creating = chat.newConversation()
+    await vi.waitFor(() => expect(api.list).toHaveBeenCalledTimes(3))
+
+    // 2. 新建会话后的新历史请求先返回（包含刚创建的 conv-new）。
+    freshList.resolve({
+      items: [
+        { conversationId: 'conv-new', title: '新会话', updatedAt: '2026-12-16T10:05:00Z' },
+        { conversationId: 'conv-old', title: '旧会话', updatedAt: '2026-12-16T09:00:00Z' },
+      ],
+      nextCursor: null,
+    })
+    await creating
+
+    expect(chat.conversationId.value).toBe('conv-new')
+    expect(chat.histories.value.map((item) => item.conversationId)).toEqual([
+      'conv-new',
+      'conv-old',
+    ])
+
+    // 3. 创建前的旧历史快照迟到返回，应被序号丢弃而非覆盖刚创建的新会话。
+    staleList.resolve({
+      items: [{ conversationId: 'conv-old', title: '旧会话', updatedAt: '2026-12-16T09:00:00Z' }],
+      nextCursor: null,
+    })
+    await staleLoad
+
+    expect(chat.histories.value.map((item) => item.conversationId)).toEqual([
+      'conv-new',
+      'conv-old',
+    ])
+  })
+
+  it('首问创建新会话后，创建前仍在途的历史响应迟到返回会被序号丢弃而非覆盖列表', async () => {
+    session.value = { loggedIn: true, username: 'alice', csrfToken: 'csrf' }
+    api.list.mockResolvedValueOnce({ items: [], nextCursor: null })
+
+    const chat = setup()
+    await chat.bootstrap()
+    expect(chat.conversationId.value).toBeUndefined()
+
+    const staleList = Promise.withResolvers<Awaited<ReturnType<ChatApi['list']>>>()
+    api.list.mockReturnValueOnce(staleList.promise)
+    api.create.mockResolvedValueOnce({ conversationId: 'conv-first' })
+    api.submit.mockImplementationOnce(async (_id, body, receive) => {
+      receive({
+        kind: 'terminal',
+        value: {
+          requestId: body.requestId,
+          executionId: 'exec-first',
+          status: 'completed',
+          text: '首问回答完成',
+        },
+      })
+    })
+
+    // 1. 先触发历史列表拉取（请求在途），再发送首问自动创建会话 conv-first。
+    const staleLoad = chat.loadHistory()
+    const outcome = await chat.send('第一条问题')
+    expect(outcome).toEqual({ status: 'completed' })
+    expect(chat.conversationId.value).toBe('conv-first')
+
+    // 2. 下一次主动刷新前，首建之前发出的旧历史快照迟到返回，应被 historySequence 拦截丢弃。
+    staleList.resolve({
+      items: [
+        { conversationId: 'conv-stale', title: '过期快照', updatedAt: '2026-12-16T08:00:00Z' },
+      ],
+      nextCursor: 'cursor-stale',
+    })
+    await staleLoad
+
+    expect(chat.histories.value).toEqual([])
+    expect(chat.nextCursor.value).toBeNull()
+  })
+
   it('恢复中的点击不会提交新问答', async () => {
     values.set(ANONYMOUS_CONVERSATION_KEY, '12')
     let finish!: (value: { turns: [] }) => void
@@ -1469,7 +1857,8 @@ describe('方案 A（10s/20s）首字超时与首字后断流（ATDD #4 & #5）'
     const outcome = await chat.send('断网问题')
     expect(outcome).toEqual({ status: 'rolled_back', reason: 'network' })
     expect(api.cancel).toHaveBeenCalledTimes(1)
-    expect(api.read).toHaveBeenCalledTimes(firstDelta ? 1 : 0)
+    expect(api.readTurn).toHaveBeenCalledTimes(firstDelta ? 1 : 0)
+    expect(api.read).not.toHaveBeenCalled()
     expect(chat.turns.value).toEqual([])
     expect(chat.error.value).toBe(ASSISTANT_NETWORK_ERROR_MESSAGE)
     expect(chat.generating.value).toBe(false)
@@ -1780,9 +2169,15 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     }
     const FakeElement = function FakeElement() {}
 
+    const inputStub = {
+      focus: vi.fn(),
+      scrollHeight: 32,
+      style: { height: '', overflowY: '' },
+    }
+
     const vm = runInNewContext(
       compiled +
-        ';({ submit, manage, draft, quote, actionError, close, inviting, onWelcomeAnimationStart });',
+        ';({ submit, manage, draft, quote, actionError, close, inviting, onWelcomeAnimationStart, onInputKeydown, syncInputHeight, isInputComposing });',
       {
         computed,
         ref,
@@ -1794,9 +2189,15 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
         useNuxtApp: () => ({ payload: {}, static: {} }),
         useFeedback: () => ({ error: feedbackError, info: vi.fn(), success: vi.fn() }),
-        useTemplateRef: (name: string) => ({
-          value: name === 'drawer' ? dialogStub : { focus: vi.fn(), scrollTo: vi.fn() },
-        }),
+        useTemplateRef: (name: string) => {
+          if (name === 'drawer') {
+            return { value: dialogStub }
+          }
+          if (name === 'input') {
+            return { value: inputStub }
+          }
+          return { value: { focus: vi.fn(), scrollTo: vi.fn(), close: vi.fn() } }
+        },
         onMounted: (cb: () => void) => cb(),
         onBeforeUnmount: vi.fn(),
         requestAnimationFrame: vi.fn(),
@@ -1818,6 +2219,7 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         },
         HTMLElement: FakeElement,
         Element: FakeElement,
+        Node: FakeElement,
         useAssistantCitations: () => ({ titles: ref({}), ensureTitles: vi.fn() }),
         useSiteAssistant: () => ({
           enabled: ref(true),
@@ -1837,7 +2239,13 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
           loggedIn: ref(false),
           accountKey,
           bootstrap: vi.fn().mockResolvedValue(undefined),
-          send: sendMock,
+          loadStatus: vi.fn().mockResolvedValue(undefined),
+          closeHistory: vi.fn(),
+          loadOlderTurns: vi.fn(),
+          conversationTitle: ref(undefined),
+          olderCursor: ref(null),
+          loadingOlder: ref(false),
+          sendWhenReady: sendMock,
           stop: vi.fn(),
           clearing: ref(false),
           canClearContent: ref(false),
@@ -1852,6 +2260,8 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
         isActiveTurnStatus,
         BLOG_PUBLIC_CACHE_PREFIX: 'blog:PUBLIC:',
         createCitationTitleMap: assistantCitationsModule.createCitationTitleMap,
+        hasVisibleBody: assistantCitationsModule.hasVisibleBody,
+        ...assistantHistoryModule,
         ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
         ASSISTANT_QUOTE_LIMIT: assistantQuestionModule.ASSISTANT_QUOTE_LIMIT,
         prepareAssistantQuote: assistantQuestionModule.prepareAssistantQuote,
@@ -1863,10 +2273,10 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
       },
     )
 
-    return { vm, generating, accountKey, welcomePlayed, feedbackError }
+    return { vm, generating, accountKey, welcomePlayed, feedbackError, inputStub }
   }
 
-  function mountHomeAskScript(accountKey: Ref<string>) {
+  function mountHomeAskScript(accountKey: Ref<string>, initiallyReady = true) {
     const source = readFileSync(
       new URL('../../../app/components/site/HomeAsk.vue', import.meta.url),
       'utf8',
@@ -1874,23 +2284,134 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     const rawScript = source.split('<script setup lang="ts">')[1]!.split('</script>')[0]!
     const scriptBody = rawScript.replace(/^import[\s\S]*?from\s+['"][^'"]+['"]\s*$/gm, '').trim()
     const compiled = transpileModule(scriptBody, {}).outputText
-    return runInNewContext(compiled + ';({ homeQuestion, isCollapsed });', {
-      computed,
-      ref,
-      watch,
-      ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
-      useSiteAssistant: () => ({
-        enabled: ref(true),
-        statusLoaded: ref(true),
-        generating: ref(false),
-        restoring: ref(false),
-        clearing: ref(false),
-        accountKey,
-        submitFromEntry: vi.fn(),
-        dismissInvitation: vi.fn(),
-      }),
-    })
+    const enabled = ref(initiallyReady)
+    const statusLoaded = ref(initiallyReady)
+    const displayReady = ref(initiallyReady)
+    const submitFromEntry = vi.fn()
+    const form = runInNewContext(
+      compiled +
+        ';({ homeQuestion, submitHomeQuestion, askSuggestion, lead, isOffline, canAsk, submitLocked, assistant });',
+      {
+        computed,
+        ref,
+        watch,
+        ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
+        useAuthState: () => ({ displayReady }),
+        useSiteAssistant: () => ({
+          enabled,
+          statusLoaded,
+          offlineText: ref('向导暂不可用，请浏览站内栏目'),
+          generating: ref(false),
+          restoring: ref(false),
+          clearing: ref(false),
+          accountKey,
+          submitFromEntry,
+          dismissInvitation: vi.fn(),
+        }),
+      },
+    )
+    return { ...form, enabled, statusLoaded, displayReady, submitFromEntry }
   }
+
+  async function renderFirstPaint(
+    file: string,
+    bindings: Record<string, unknown>,
+    beforeTeleport = false,
+  ) {
+    const vue = await import('vue')
+    const descriptor = parse(
+      readFileSync(new URL('../../../app/components/' + file, import.meta.url), 'utf8'),
+    ).descriptor
+    const template = descriptor.template!.content
+    const { code, errors } = compileTemplate({
+      source: beforeTeleport ? template.split('<Teleport')[0]! : template,
+      filename: file,
+      id: 'home-first-paint',
+      compilerOptions: { mode: 'function' },
+    })
+    expect(errors).toEqual([])
+    const app = vue.createSSRApp({
+      render: new Function('Vue', code)(vue),
+      setup: () => bindings,
+    })
+    app.component('UButton', (_props, { attrs, slots }) =>
+      vue.h('button', attrs, slots.default?.()),
+    )
+    app.component('UIcon', () => vue.h('span'))
+    app.component('UAvatar', () => vue.h('span'))
+    app.component('UDropdownMenu', (_props, { slots }) => slots.default?.())
+    app.component('NuxtLink', (props: { to: string }, { slots }) =>
+      vue.h('a', { href: props.to }, slots.default?.()),
+    )
+    return renderToString(app)
+  }
+
+  it('账户首帧显示中性文案，待确认的浮动入口可见且禁用', async () => {
+    const account = await renderFirstPaint('account/AccountMenu.vue', {
+      showAccountIdentity: false,
+      isLoggedIn: true,
+      displayName: '敏感账号',
+      ACCOUNT_MENU_MESSAGES,
+    })
+    expect(account).toContain('账户</button>')
+    expect(account).toContain('disabled')
+    expect(account).not.toContain('敏感账号')
+
+    const launcher = await renderFirstPaint(
+      'site/HomeAssistant.vue',
+      {
+        enabled: false,
+        showPendingLauncher: true,
+        statusLoaded: false,
+        canLaunch: false,
+        inviting: true,
+        drawerOpen: false,
+        open: vi.fn(),
+        onWelcomeAnimationStart: vi.fn(),
+      },
+      true,
+    )
+    expect(launcher).toMatch(/<button[^>]*disabled[^>]*>/)
+    expect(launcher).toContain('问问 AI')
+    expect(launcher).not.toContain('is-inviting')
+  })
+
+  it('首页在开关和身份确认前保留输入且不提交，确认后才发送', async () => {
+    const accountKey = ref('anonymous')
+    const homeAsk = mountHomeAskScript(accountKey, false)
+    homeAsk.homeQuestion.value = '首帧先写的问题'
+    homeAsk.submitHomeQuestion()
+    homeAsk.askSuggestion('做过哪些项目？')
+    expect(homeAsk.submitFromEntry).not.toHaveBeenCalled()
+
+    homeAsk.statusLoaded.value = true
+    homeAsk.enabled.value = true
+    homeAsk.submitHomeQuestion()
+    expect(homeAsk.submitFromEntry).not.toHaveBeenCalled()
+    accountKey.value = 'account:alice'
+    homeAsk.displayReady.value = true
+    await nextTick()
+    expect(homeAsk.homeQuestion.value).toBe('首帧先写的问题')
+    homeAsk.submitHomeQuestion()
+    expect(homeAsk.submitFromEntry).toHaveBeenCalledExactlyOnceWith('首帧先写的问题')
+  })
+
+  it('向导关闭时显示站内浏览链接并保留已输入的问题', async () => {
+    const homeAsk = mountHomeAskScript(ref('anonymous'), false)
+    homeAsk.homeQuestion.value = '待发送问题'
+    homeAsk.statusLoaded.value = true
+    expect(homeAsk.lead.value).toBe('向导暂不可用，请浏览站内栏目')
+    homeAsk.submitHomeQuestion()
+    homeAsk.askSuggestion('推荐一篇文章')
+    expect(homeAsk.submitFromEntry).not.toHaveBeenCalled()
+    expect(homeAsk.homeQuestion.value).toBe('待发送问题')
+    const html = await renderFirstPaint('site/HomeAsk.vue', {
+      ...homeAsk,
+      ASSISTANT_QUESTION_LIMIT: assistantQuestionModule.ASSISTANT_QUESTION_LIMIT,
+    })
+    expect(html).toContain('href="/projects"')
+    expect(html).toContain('href="/blog"')
+  })
 
   it('ATDD #1 & #4：发送即清空输入框、等待期允许预写且锁提交；回退时仅空框回填，有新草稿绝不覆盖', async () => {
     let resolveFirst!: (outcome: { status: 'rolled_back'; reason: 'timeout' }) => void
@@ -1970,6 +2491,78 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     expect(vm.actionError.value).toBe('')
   })
 
+  it('AI 侧边栏输入框支持动态高度增长/封顶滚动/清空收缩，并正确处理 IME 组合输入与 Shift+Enter 换行', async () => {
+    const sendMock = vi.fn().mockResolvedValue({ status: 'completed' })
+    const { vm, inputStub } = mountHomeAssistantScript(sendMock)
+
+    // 1. 回退高度同步：随 scrollHeight 增长，超过 144px 封顶并开启内部滚动，清空后收缩复位。
+    inputStub.scrollHeight = 84
+    vm.draft.value = '第一行\n第二行\n第三行'
+    await nextTick()
+    expect(inputStub.style.height).toBe('84px')
+    expect(inputStub.style.overflowY).toBe('hidden')
+
+    inputStub.scrollHeight = 240
+    vm.draft.value = '很长的多行提问\n'.repeat(10)
+    await nextTick()
+    expect(inputStub.style.height).toBe('144px')
+    expect(inputStub.style.overflowY).toBe('auto')
+
+    inputStub.scrollHeight = 32
+    vm.draft.value = ''
+    await nextTick()
+    expect(inputStub.style.height).toBe('32px')
+    expect(inputStub.style.overflowY).toBe('hidden')
+
+    // 2. Shift+Enter 换行不发送；IME 组合态（isComposing / compositionstart / keyCode 229）按 Enter 不误发送。
+    vm.draft.value = '正在输入中文'
+    const shiftPrevent = vi.fn()
+    vm.onInputKeydown({
+      key: 'Enter',
+      shiftKey: true,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: shiftPrevent,
+    })
+    expect(shiftPrevent).not.toHaveBeenCalled()
+    expect(sendMock).not.toHaveBeenCalled()
+
+    const imePrevent = vi.fn()
+    vm.onInputKeydown({
+      key: 'Enter',
+      shiftKey: false,
+      isComposing: true,
+      keyCode: 229,
+      preventDefault: imePrevent,
+    })
+    expect(imePrevent).not.toHaveBeenCalled()
+    expect(sendMock).not.toHaveBeenCalled()
+
+    vm.isInputComposing.value = true
+    vm.onInputKeydown({
+      key: 'Enter',
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: imePrevent,
+    })
+    expect(sendMock).not.toHaveBeenCalled()
+    vm.isInputComposing.value = false
+
+    // 3. 普通 Enter 阻止默认换行并发送，发送后自动清空草稿。
+    const enterPrevent = vi.fn()
+    vm.onInputKeydown({
+      key: 'Enter',
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault: enterPrevent,
+    })
+    expect(enterPrevent).toHaveBeenCalledOnce()
+    expect(sendMock).toHaveBeenCalledOnce()
+    expect(vm.draft.value).toBe('')
+  })
+
   it('助手模板移除旧恢复按钮与输入框禁用，且全局收敛到 app.vue', () => {
     const assistantSource = readFileSync(
       new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url),
@@ -1978,6 +2571,9 @@ describe('HomeAssistant 交互回归（ATDD #1 & #4 回填 & 单实例挂载）'
     expect(assistantSource).toContain('停止生成')
     expect(assistantSource).toContain('取消等待')
     expect(assistantSource).toContain('你中止了本次回答')
+    expect(assistantSource).toContain('<textarea')
+    expect(assistantSource).toContain('field-sizing: content;')
+    expect(assistantSource).toContain(':maxlength="ASSISTANT_QUESTION_LIMIT"')
     expect(assistantSource).not.toContain('重新确认状态')
     expect(assistantSource).not.toContain('canRetryRecovery')
     expect(assistantSource).not.toContain('recoverable')

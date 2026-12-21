@@ -124,3 +124,19 @@ export function chapterAncestors(id: string, chapters: ReadonlyMap<string, { par
   }
   return ancestorIds
 }
+
+/** 统计每个目录分支包含的后代标题总数，用于折叠后在行尾展示子项数量徽标。 */
+export function countTocDescendants(items: TocLink[]): Map<string, number> {
+  const counts = new Map<string, number>()
+  function visit(nodes: TocLink[]): number {
+    let total = 0
+    for (const node of nodes) {
+      const childTotal = visit(node.children || [])
+      counts.set(node.id, childTotal)
+      total += 1 + childTotal
+    }
+    return total
+  }
+  visit(items)
+  return counts
+}

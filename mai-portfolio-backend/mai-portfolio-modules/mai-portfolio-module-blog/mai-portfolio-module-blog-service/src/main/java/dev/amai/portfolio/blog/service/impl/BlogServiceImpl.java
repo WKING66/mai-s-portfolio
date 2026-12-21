@@ -491,7 +491,7 @@ public class BlogServiceImpl implements BlogService {
             }
             throw failure;
         }
-        // 预览签名在提交后生成，不把已成功的导入误报成失败。
+        // 媒体预览投影在提交后生成，不把已成功的导入误报成失败。
         return project(saved.blog(), saved.document(), true);
     }
 
@@ -596,7 +596,7 @@ public class BlogServiceImpl implements BlogService {
     }
 
     private void unpublish(BlogPostDO blogPost, DocumentPublicationOptions publicationOptions) {
-        // 下架只关闭公开入口，正文和正在编辑的草稿都保留，已签发的静态资源地址不要求立即失效。
+        // 下架保留正式正文和草稿；文档发布状态变更在提交后触发公开数据缓存失效。
         if (blogPost.getPublishStatus() != DocumentPublishStatus.PUBLISHED.code()) {
             throw invalid("文章当前未上架");
         }
@@ -636,7 +636,7 @@ public class BlogServiceImpl implements BlogService {
                 .anyMatch(value -> value.status() != ResourceStatus.READY)) {
             throw invalid("请先解决全部图片和附件问题");
         }
-        // 写事务只校验/锁定元数据，不访问 OSS 签名或字节。
+        // 写事务只校验/锁定元数据，不访问存储字节。
         assetQueryService.lockReady(document.resources().stream()
                 .map(DocumentResource::assetId)
                 .collect(Collectors.toSet()));
@@ -665,7 +665,7 @@ public class BlogServiceImpl implements BlogService {
 
     /**
      * 管理导出读取站长当前编辑内容；公开导出只能读取已上架且允许下载的正式正文。
-     * 此处选定导出内容，文件生成交给 ExportService；普通图片仍由浏览器访问 OSS 地址。
+     * 此处选定导出内容，文件生成交给 ExportService；正文资源链接按已选业务视图投影。
      */
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)

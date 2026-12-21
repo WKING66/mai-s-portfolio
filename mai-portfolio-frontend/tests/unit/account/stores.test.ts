@@ -29,7 +29,7 @@ describe('Pinia account and content snapshots', () => {
   it('shares the account across callers and preserves profile on same-account confirmation', () => {
     const store = useAccountStore()
     store.setSession(owner)
-    store.profile = { username: 'owner', nickname: '昵称', avatarUrl: null, avatarExpiresAt: null }
+    store.profile = { username: 'owner', nickname: '昵称', avatarUrl: null }
     store.setSession({ ...owner, csrfToken: 'renewed' })
     expect(useAccountStore().profile?.nickname).toBe('昵称')
     expect(store.ready).toBe(true)
@@ -41,7 +41,6 @@ describe('Pinia account and content snapshots', () => {
       username: 'owner',
       nickname: '旧账号',
       avatarUrl: null,
-      avatarExpiresAt: null,
     }
     store.profilePending = true
     const revision = store.profileRevision
@@ -57,13 +56,13 @@ describe('Pinia account and content snapshots', () => {
     useManagementStore(first).acceptProject(project)
     expect(useAccountStore(second).session.loggedIn).toBe(false)
     expect(useManagementStore(second).projects).toEqual({})
-    usePortfolioStore(first).projects.test = {
+    usePortfolioStore(first).profile = {
       code: 'OK',
       message: '',
-      data: { view: 'PUBLIC', page: 1, size: 4, total: 0, items: [] },
+      data: null,
       details: [],
     }
-    expect(usePortfolioStore(second).projects).toEqual({})
+    expect(usePortfolioStore(second).profile).toBeNull()
   })
   it('reuses technical tags and deduplicates concurrent reads', async () => {
     const store = useManagementStore()

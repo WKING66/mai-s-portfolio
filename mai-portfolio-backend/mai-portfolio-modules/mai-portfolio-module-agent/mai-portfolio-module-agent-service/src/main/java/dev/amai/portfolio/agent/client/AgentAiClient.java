@@ -483,7 +483,7 @@ public class AgentAiClient implements AutoCloseable {
             @JsonInclude(JsonInclude.Include.NON_NULL)
             QuoteSource source,
 
-            // 按时间正序排列的近期已完成对话历史
+            // 按时间正序排列的近期已完成与访客主动中止对话历史
             List<History> history,
 
             // 本次提交的受理截止时间（UTC），超时后上游须拒绝受理

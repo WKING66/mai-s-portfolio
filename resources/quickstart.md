@@ -56,6 +56,8 @@ Linux/macOS 用 `sh mvnw` 或已安装的 `mvn`，路径分隔符换为 `/`。�
 
 按[前端 README](../mai-portfolio-frontend/README.md) 配置公钥与代理，进入 `mai-portfolio-frontend` 执行 `pnpm install --frozen-lockfile` 和 `pnpm dev`。从 3000 的登录页以 `owner` 登录，检查 `GET /api/v1/auth/session` 返回站长身份。新建纯文本草稿、发布后在匿名窗口打开，确认读到正式正文。再按[助手联调](site-guide-ai-local.md)验证一轮对话。仅出现登录页不能证明数据库或模型可用。
 
+单机生产首次初始化使用 [生产部署手册](../deploy/prod/README.md) 的 `mai init`，在真实 `prod` 环境下短暂开启站长引导。已有同名账号不会被重置。引导完成后以默认关闭引导的配置启动。模型和文章都可在完成隔离验收并开放站点后添加。
+
 ## 接口速查
 
 后端 `prod` profile 关闭 Springdoc 文档路由、Knife4j UI 和默认静态资源映射。带 `@ApiLog` 的入口只记录 HTTP 方法、路由模板、耗时和异常类型，生产日志的异常格式也省略可能回显请求数据的异常消息与堆栈。开发环境仍可使用本地 API 文档和脱敏载荷日志。
@@ -70,7 +72,7 @@ Linux/macOS 用 `sh mvnw` 或已安装的 `mvn`，路径分隔符换为 `/`。�
 
 网站资料：公开调用 `GET /api/v1/profile` 读取当前资料和 `updatedAt`；`PATCH /api/v1/profile` 仅限 OWNER，须提交全部五个可编辑文本字段、原样带回 `updatedAt`，并附上会话中的 `X-CSRF-Token`。GitHub、邮箱传 `null` 或空白可取消公开；过期的 `updatedAt` 返回 `409`，头像、简历和 SEO 配置不会被此接口修改。
 
-统一资产：`POST /api/v1/assets` 接收 multipart 的 `file`、`usage`；AVATAR 允许有效登录账号，IMAGE/ATTACHMENT 要求 OWNER。头像、封面、博客插图和附件共用一套上传链路，返回资产 ID、`resourceUrl`、`expiresAt`。头像通过 `PUT /api/v1/account/avatar {"assetId":...}` 绑定本人上传的头像资产；项目封面随项目快照的 `coverMediaId` 绑定。上传者或 OWNER 可 `GET /api/v1/assets/{id}` 刷新地址。网站资料和项目投影直接返回 OSS 地址；普通静态资源没有后端字节代理，项目下架不撤销已签发的地址。私有 Bucket 保持私有，签名默认 1 小时（`MEDIA_SIGNED_URL_TTL`），浏览器直连 OSS。元数据由 Flyway 完整迁移维护；local 存储只用于离线存储测试，不提供资源直连地址。
+统一资产：`POST /api/v1/assets` 接收 multipart 的 `file`、`usage`；AVATAR 允许有效登录账号，IMAGE/ATTACHMENT 要求 OWNER。头像、封面、博客插图和附件共用一套上传链路，返回资产 ID、`resourceUrl`。头像通过 `PUT /api/v1/account/avatar {"assetId":...}` 绑定本人上传的头像资产，项目封面随项目快照的 `coverMediaId` 绑定。浏览器直接使用同源路径，上传者或 OWNER 可读取私有文件。开发可用 local 走代理。生产设置 `SITE_ORIGIN` 和固定的 `MEDIA_PATH_SECRET`，详见[媒体分发与公开读取](api/media-delivery.md)。
 
 项目业务统一在 `/api/v1/projects`，标签在 `/api/v1/tags`；角色由操作权限体现。博客已接入统一 Document：支持 Markdown 导入、唯一工作草稿、显式发布/下架/恢复、草稿与文章删除、标签与导入追踪、资源直连展示及登录后的 MD/ZIP 导出。完整链路及流程图见 [文档导入导出说明](architecture/document-import-export.md)。
 

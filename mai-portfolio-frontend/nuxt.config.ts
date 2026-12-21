@@ -41,16 +41,40 @@ export default defineNuxtConfig({
     '/api/v1/**': {
       proxy: `${process.env.NUXT_BACKEND_URL || 'http://127.0.0.1:9333'}/api/v1/**`,
     },
+    '/api/v1/media/**': {
+      // 直连模式由浏览器跟随授权后的 302，开发备用代理也保留 Location 和 no-store。
+      proxy: {
+        to: `${process.env.NUXT_BACKEND_URL || 'http://127.0.0.1:9333'}/api/v1/media/**`,
+        fetchOptions: { redirect: 'manual' },
+      },
+    },
+    // 文章下架后每次访问须复核可见性，公开正文、SSR payload 和错误页均不进入 HTTP 缓存。
+    '/blog/**': { headers: { 'Cache-Control': 'no-store' } },
     '/admin/**': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
     '/account': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
     '/login': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
     '/register': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
     '/forbidden': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
   },
+  // Nuxt UI 默认把全部 Prose 组件注册为全局懒加载组件，入口预取会把未使用的 ProseImg
+  // （含 motion-v 图像动效）带上每个页面；正文通过显式映射使用所需 Prose，其余模板走自动导入。
+  hooks: {
+    'components:extend'(components) {
+      for (const component of components) {
+        if (
+          component.filePath.includes('@nuxt/ui') &&
+          component.filePath.includes('runtime/components/prose')
+        ) {
+          component.global = false
+        }
+      }
+    },
+  },
   app: {
     head: {
       htmlAttrs: { lang: 'zh-CN' },
       title: SEO_SITE_NAME,
+      link: [{ rel: 'icon', type: 'image/x-icon', href: '/favicon.ico', sizes: 'any' }],
       script: [
         // 1. 绘制前恢复用户主题；全站样式按该主题提供统一底色。
         { key: 'site-theme-bootstrap', innerHTML: THEME_BOOTSTRAP_SCRIPT, tagPriority: 'critical' },

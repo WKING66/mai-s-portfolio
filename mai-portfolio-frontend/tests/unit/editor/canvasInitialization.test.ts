@@ -69,7 +69,6 @@ describe('单画布长文首次初始化', () => {
         assetId: 1,
         originalUri: 'local.png',
         resourceUrl: null,
-        expiresAt: null,
       },
     ]
     const result = validateCanvasMarkdown({ kind: 'canvas-import', markdown, resources })

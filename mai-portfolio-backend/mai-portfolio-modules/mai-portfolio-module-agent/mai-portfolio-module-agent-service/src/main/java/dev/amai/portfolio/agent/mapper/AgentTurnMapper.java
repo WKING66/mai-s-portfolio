@@ -52,20 +52,24 @@ public interface AgentTurnMapper extends BaseMapper<AgentTurn> {
                 .eq(AgentTurn::getResponseKind, AgentResponseKind.MODEL.getCode()));
     }
 
-    long countOwnerQuotaSince(@Param("owner") String owner, @Param("cutoff") OffsetDateTime cutoff);
+    long countOwnerQuota(@Param("owner") String owner, @Param("asOf") OffsetDateTime asOf,
+            @Param("windowHours") int windowHours);
 
-    default List<AgentTurn> turns(Long conversationId, int limit) {
+    default List<AgentTurn> turns(Long conversationId, Long before, int limit) {
+        // 沿用会话顺序索引，游标为排他上界，已清空轮次始终排除。
         return selectList(new Page<>(1, limit, false), Wrappers.lambdaQuery(AgentTurn.class)
                 .eq(AgentTurn::getConversationId, conversationId)
                 .eq(AgentTurn::isDeleted, false)
+                .lt(before != null, AgentTurn::getId, before)
                 .orderByDesc(AgentTurn::getId));
     }
 
-    default List<AgentTurn> recentCompleted(Long conversationId, int limit) {
+    /** 读取最近可进入模型上下文的模型轮次：已完成与访客主动中止，排除清空和静态答复。 */
+    default List<AgentTurn> recentHistory(Long conversationId, int limit) {
         return selectList(new Page<>(1, limit, false), Wrappers.lambdaQuery(AgentTurn.class)
                 .eq(AgentTurn::getConversationId, conversationId)
                 .eq(AgentTurn::isDeleted, false)
-                .eq(AgentTurn::getStatus, AgentTurnState.COMPLETED.getCode())
+                .in(AgentTurn::getStatus, AgentTurnState.COMPLETED.getCode(), AgentTurnState.INTERRUPTED.getCode())
                 .eq(AgentTurn::getResponseKind, AgentResponseKind.MODEL.getCode())
                 .orderByDesc(AgentTurn::getId));
     }

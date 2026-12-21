@@ -3,7 +3,7 @@ package dev.amai.portfolio.agent.service.impl;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.ACCEPTANCE_WINDOW_SECONDS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.BUSY_RETRY_AFTER_SECONDS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.CONVERSATION_PAGE_SIZE;
-import static dev.amai.portfolio.agent.constant.AgentConversationConstants.CONVERSATION_TURN_LIMIT;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.CONVERSATION_TURN_PAGE_SIZE;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT_DELTA;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT_PROGRESS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT_SNAPSHOT;
@@ -12,6 +12,8 @@ import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EVENT
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_NOT_FOUND;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.EXECUTION_TEXT_EXPIRED;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_ASSISTANT_LENGTH_LIMIT;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_EMPTY;
+import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_INTERRUPTED_SUFFIX;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.HISTORY_TURN_LIMIT;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.MAX_RECOVERY_SKIP_ROUNDS;
 import static dev.amai.portfolio.agent.constant.AgentConversationConstants.RECOVERY_BATCH_SIZE;
@@ -126,13 +128,14 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         this.nanoTime = nanoTime;
     }
 
-    public boolean enabled() {
-        return agentSiteSettingsService.read().agentEnabled();
-    }
-
     @Override
-    public String offlineText() {
-        return agentProtectionService.offlineText();
+    public AgentStatus status(String owner, boolean anonymous) {
+        var settings = agentSiteSettingsService.read();
+        int limit = personalLimit(anonymous, settings);
+        // 没有既有访客身份时用量为零，无需建会话或查询轮次。
+        long used = owner == null ? 0 : personalUsage(owner, null);
+        var dailyQuota = new DailyQuota(anonymous, limit, used, Math.max(0, limit - used));
+        return new AgentStatus(settings.agentEnabled(), agentProtectionService.offlineText(), dailyQuota);
     }
 
     public String create(String owner, boolean anonymous) {
@@ -184,23 +187,39 @@ public class AgentConversationServiceImpl implements AgentConversationService {
      *
      * @param id 会话编号
      * @param owner 当前会话所有者
-     * @return 会话信息与最近轮次，未知编号与他人会话统一返回不存在
+     * @param before 更早一页的排他游标，空值表示从最新轮次起读
+     * @return 会话信息及当页轮次，未知编号与他人会话统一返回不存在
      */
-    public ConversationDetails details(Long id, String owner) {
+    public ConversationDetails details(Long id, String owner, Long before) {
         // 1. 先校验会话归属。
         AgentConversation conversation = agentConversationMapper.findOwned(id, owner);
         if (conversation == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "会话或执行不存在。");
         }
-        // 2. 按问答顺序返回已落库内容。历史来源保留发送时的结果。
-        List<AgentTurn> recentTurns = agentTurnMapper.turns(id, CONVERSATION_TURN_LIMIT);
-        List<TurnView> turns = recentTurns.reversed().stream()
-                .map(turn -> new TurnView(turn.getRequestId(), executionIdText(turn), turn.getQuestion(),
-                        turn.getAnswer(), turn.getSources(), turn.getStatus().getApiValue(), turn.getErrorMes(),
-                        turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus(),
-                        turn.getResponseKind(), turn.getErrorCode()))
+        // 2. 多读一轮判断是否还有更早页面；先截断再反转，正文仍按会话顺序展示。
+        List<AgentTurn> recentTurns = agentTurnMapper.turns(id, before, CONVERSATION_TURN_PAGE_SIZE + 1);
+        boolean hasOlder = recentTurns.size() > CONVERSATION_TURN_PAGE_SIZE;
+        List<AgentTurn> page = hasOlder ? recentTurns.subList(0, CONVERSATION_TURN_PAGE_SIZE) : recentTurns;
+        List<TurnView> turns = page.reversed().stream()
+                .map(AgentConversationServiceImpl::turnView)
                 .toList();
-        return new ConversationDetails(id.toString(), conversation.getTitle(), conversation.getCreatedAt(), turns);
+        String olderCursor = hasOlder ? page.getLast().getId().toString() : null;
+        return new ConversationDetails(id.toString(), conversation.getTitle(), conversation.getCreatedAt(), turns,
+                olderCursor);
+    }
+
+    /** 按请求号读取已落库轮次，供收到收据后断流的客户端查证，独立于最近页的位置。 */
+    @Override
+    public TurnView readTurn(Long conversationId, String owner, String requestId) {
+        requireFound(agentConversationMapper.findOwned(conversationId, owner));
+        return turnView(requireFound(agentTurnMapper.byRequestId(conversationId, requestId)));
+    }
+
+    private static TurnView turnView(AgentTurn turn) {
+        return new TurnView(turn.getRequestId(), executionIdText(turn), turn.getQuestion(),
+                turn.getAnswer(), turn.getSources(), turn.getStatus().getApiValue(), turn.getErrorMes(),
+                turn.getInputTokens(), turn.getOutputTokens(), turn.getUsageStatus(),
+                turn.getResponseKind(), turn.getErrorCode());
     }
 
     /** 清空当前所有者的会话内容，保留会话及已计轮次。 */
@@ -218,7 +237,7 @@ public class AgentConversationServiceImpl implements AgentConversationService {
                 title = "新会话 " + DEFAULT_TITLE_TIME.format(conversation.getCreatedAt());
                 agentConversationMapper.resetTitle(id, title);
             }
-            return new ConversationDetails(id.toString(), title, conversation.getCreatedAt(), List.of());
+            return new ConversationDetails(id.toString(), title, conversation.getCreatedAt(), List.of(), null);
         });
     }
 
@@ -398,15 +417,37 @@ public class AgentConversationServiceImpl implements AgentConversationService {
 
     private List<AgentAiClient.History> submissionHistory(AgentTurn turn) {
         List<AgentAiClient.History> history = new ArrayList<>();
-        List<AgentTurn> completedTurns =
-                agentTurnMapper.recentCompleted(turn.getConversationId(), HISTORY_TURN_LIMIT);
-        for (AgentTurn completedTurn : completedTurns.reversed()) {
-            history.add(new AgentAiClient.History(ROLE_USER, completedTurn.getQuestion()));
-            if (!completedTurn.getAnswer().isBlank()) {
-                history.add(new AgentAiClient.History(ROLE_ASSISTANT, boundedHistory(completedTurn.getAnswer())));
+        // 已完成与访客主动中止的最近模型轮次共同进入上下文，与页面聊天记录保持一致。
+        List<AgentTurn> recentTurns = agentTurnMapper.recentHistory(turn.getConversationId(), HISTORY_TURN_LIMIT);
+        for (AgentTurn recentTurn : recentTurns.reversed()) {
+            history.add(new AgentAiClient.History(ROLE_USER, recentTurn.getQuestion()));
+            String answerText = historyAssistantText(recentTurn);
+            if (answerText != null) {
+                history.add(new AgentAiClient.History(ROLE_ASSISTANT, answerText));
             }
         }
         return history;
+    }
+
+    private static String historyAssistantText(AgentTurn turn) {
+        String answer = turn.getAnswer();
+        if (turn.getStatus() == AgentTurnState.INTERRUPTED) {
+            // 中止轮次也须给出成对的助手消息，避免模型误以为漏答并在后续轮次擅自补答。
+            if (answer == null || answer.isBlank()) {
+                return HISTORY_INTERRUPTED_EMPTY;
+            }
+            return boundedInterruptedHistory(answer);
+        }
+        if (answer == null || answer.isBlank()) {
+            return null;
+        }
+        return boundedHistory(answer);
+    }
+
+    private static String boundedInterruptedHistory(String text) {
+        // 截断部分正文时先为中止说明留出预算，确保说明完整保留且总长不超助手历史上限。
+        int suffixLength = HISTORY_INTERRUPTED_SUFFIX.codePointCount(0, HISTORY_INTERRUPTED_SUFFIX.length());
+        return boundedHistory(text, HISTORY_ASSISTANT_LENGTH_LIMIT - suffixLength) + HISTORY_INTERRUPTED_SUFFIX;
     }
 
     private AgentTurn failSubmission(AgentTurn turn, ApiErrorCode code) {
@@ -438,10 +479,17 @@ public class AgentConversationServiceImpl implements AgentConversationService {
         return new ApiException(ApiErrorCode.AGENT_UNAVAILABLE, "暂时无法确认发送结果，正在等待确认。");
     }
 
+    private static int personalLimit(boolean anonymous, AgentSiteSettings settings) {
+        return anonymous ? settings.visitorDailyTurnLimit() : settings.accountDailyTurnLimit();
+    }
+
+    /** 共用数据库时钟与统计窗口：受理沿用取锁时间，状态查询用当前语句时间。 */
+    private long personalUsage(String owner, OffsetDateTime asOf) {
+        return agentTurnMapper.countOwnerQuota(owner, asOf, PERSONAL_QUOTA_WINDOW_HOURS);
+    }
+
     private void checkPersonalQuota(String owner, boolean anonymous, AgentSiteSettings settings, OffsetDateTime now) {
-        int personalLimit = anonymous ? settings.visitorDailyTurnLimit() : settings.accountDailyTurnLimit();
-        if (agentTurnMapper.countOwnerQuotaSince(owner, now.minusHours(PERSONAL_QUOTA_WINDOW_HOURS))
-                >= personalLimit) {
+        if (personalUsage(owner, now) >= personalLimit(anonymous, settings)) {
             throw new ApiException(ApiErrorCode.RATE_LIMITED, "你的对话额度暂已用完，请稍后再试。");
         }
     }
@@ -803,10 +851,14 @@ public class AgentConversationServiceImpl implements AgentConversationService {
             boolean firstAttempt) {}
 
     private static String boundedHistory(String text) {
+        return boundedHistory(text, HISTORY_ASSISTANT_LENGTH_LIMIT);
+    }
+
+    private static String boundedHistory(String text, int limit) {
         int characters = text.codePointCount(0, text.length());
-        if (characters <= HISTORY_ASSISTANT_LENGTH_LIMIT) {
+        if (characters <= limit) {
             return text;
         }
-        return text.substring(0, text.offsetByCodePoints(0, HISTORY_ASSISTANT_LENGTH_LIMIT));
+        return text.substring(0, text.offsetByCodePoints(0, limit));
     }
 }

@@ -29,153 +29,20 @@ const profileIntro = computed(() => resolveProfileIntro(props.profile))
         >
       </div>
     </div>
-    <!-- 装饰性枝叶插画，随明暗主题自动复用全站语义 token，不参与读屏朗读。 -->
-    <svg
-      class="hero-art"
-      aria-hidden="true"
-      viewBox="0 0 440 300"
-      fill="none"
-      stroke="currentColor"
-    >
-      <circle cx="218" cy="146" r="130" fill="var(--site-surface)" stroke="var(--site-line)" />
-      <circle cx="167" cy="105" r="42" stroke="none" fill="var(--site-cite)" opacity=".74" />
-      <path
-        d="M42 270Q260 274 380 32M95 263Q152 222 148 166M192 229Q275 232 358 176M264 188Q288 135 272 72"
-        stroke-width="2"
-        stroke-linecap="round"
+    <!-- 站主头像与旁白：无外框与卡片底色，保留留白呼吸感。 -->
+    <aside class="profile-note">
+      <img
+        :src="profile.avatarUrl || '/images/home/avatar.jpg'"
+        :alt="profile.displayName + '的头像'"
+        width="144"
+        height="144"
+        decoding="async"
       />
-      <path
-        transform="translate(99 261) rotate(-70) scale(0.62)"
-        fill="currentColor"
-        opacity="0.43"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(115 246) rotate(-18) scale(0.75)"
-        fill="currentColor"
-        opacity="0.54"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(140 216) rotate(-130) scale(0.88)"
-        fill="currentColor"
-        opacity="0.65"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(146 192) rotate(-45) scale(1.01)"
-        fill="currentColor"
-        opacity="0.76"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(155 247) rotate(22) scale(0.62)"
-        fill="currentColor"
-        opacity="0.87"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(190 231) rotate(-87) scale(0.75)"
-        fill="currentColor"
-        opacity="0.43"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(228 222) rotate(31) scale(0.88)"
-        fill="currentColor"
-        opacity="0.54"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(260 213) rotate(-38) scale(1.01)"
-        fill="currentColor"
-        opacity="0.65"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(294 202) rotate(8) scale(0.62)"
-        fill="currentColor"
-        opacity="0.76"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(319 193) rotate(-54) scale(0.75)"
-        fill="currentColor"
-        opacity="0.87"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(272 174) rotate(-115) scale(0.88)"
-        fill="currentColor"
-        opacity="0.43"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(280 145) rotate(-53) scale(1.01)"
-        fill="currentColor"
-        opacity="0.54"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(277 111) rotate(-118) scale(0.62)"
-        fill="currentColor"
-        opacity="0.65"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(293 157) rotate(-10) scale(0.75)"
-        fill="currentColor"
-        opacity="0.76"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(319 124) rotate(-83) scale(0.88)"
-        fill="currentColor"
-        opacity="0.87"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(345 92) rotate(-14) scale(1.01)"
-        fill="currentColor"
-        opacity="0.43"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(363 62) rotate(-88) scale(0.62)"
-        fill="currentColor"
-        opacity="0.54"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <path
-        transform="translate(377 39) rotate(-19) scale(0.75)"
-        fill="currentColor"
-        opacity="0.65"
-        stroke="none"
-        d="M0 0Q22-21 78-4Q31 11 0 0"
-      />
-      <rect x="65" y="116" width="20" height="39" rx="3" stroke="var(--site-cite)" />
-      <text x="69" y="131" fill="var(--site-cite)" stroke="none" font-size="12">
-        手
-        <tspan x="69" dy="16">记</tspan>
-      </text>
-    </svg>
+      <div class="profile-meta">
+        <p class="profile-name">{{ profile.displayName }}</p>
+        <p class="profile-caption">写一点代码，记一些笔记。<br />屏幕之外，也会弹电吉他。</p>
+      </div>
+    </aside>
   </section>
 </template>
 
@@ -185,7 +52,7 @@ const profileIntro = computed(() => resolveProfileIntro(props.profile))
   grid-template-columns: 1.36fr 1fr;
   gap: 4%;
   align-items: center;
-  padding-block: clamp(46px, 5vw, 76px);
+  padding: clamp(38px, 4.2vw, 62px) 0 clamp(22px, 2.6vw, 34px);
 }
 .home-eyebrow {
   font-family: var(--font-mono);
@@ -262,10 +129,28 @@ h1 em {
 .hero-link:focus-visible {
   color: var(--site-accent);
 }
-.hero-art {
-  width: 100%;
+.profile-note {
+  text-align: center;
+}
+.profile-note img {
+  width: 144px;
+  height: 144px;
+  border-radius: 50%;
+  object-fit: cover;
   display: block;
-  color: var(--site-accent);
+  margin: 0 auto 16px;
+}
+.profile-name {
+  font-size: 21px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--site-text);
+}
+.profile-caption {
+  font-size: 13px;
+  color: var(--site-muted);
+  margin-top: 8px;
+  line-height: 1.85;
 }
 @media (max-width: 860px) {
   .home-hero {
@@ -273,13 +158,30 @@ h1 em {
     flex-direction: column;
     align-items: stretch;
     gap: 22px;
-    padding: 36px 0 24px;
+    padding: 32px 0 22px;
   }
   h1 {
     font-size: clamp(28px, 7.6vw, 40px);
   }
-  .hero-art {
-    height: 176px;
+  .profile-note {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    text-align: left;
+  }
+  .profile-note img {
+    width: 72px;
+    height: 72px;
+    margin: 0;
+    flex-shrink: 0;
+  }
+  .profile-name {
+    font-size: 18px;
+  }
+  .profile-caption {
+    margin-top: 4px;
+    font-size: 12.5px;
+    line-height: 1.65;
   }
   .hero-actions {
     gap: 12px 16px;
@@ -287,6 +189,35 @@ h1 em {
   }
   .hero-primary {
     padding: 9px 15px;
+  }
+}
+@container site (max-width: 760px) {
+  .home-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 22px;
+    padding: 28px 0 20px;
+  }
+  .profile-note {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    text-align: left;
+  }
+  .profile-note img {
+    width: 72px;
+    height: 72px;
+    margin: 0;
+    flex-shrink: 0;
+  }
+  .profile-name {
+    font-size: 18px;
+  }
+  .profile-caption {
+    margin-top: 4px;
+    font-size: 12.5px;
+    line-height: 1.65;
   }
 }
 @media (prefers-reduced-motion: reduce) {

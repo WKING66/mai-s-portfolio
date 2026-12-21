@@ -33,6 +33,11 @@ public final class RedisKeys {
         return subjectKey(RATE_KEY_NAMESPACE_PREFIX + namespace, subject);
     }
 
+    /** 固定 256 个槽位，值内再核对完整查询身份，冲突只会导致未命中。 */
+    public String publicRead(String identity) {
+        return keyPrefix + ":public:read:" + Math.floorMod(identity.hashCode(), 256);
+    }
+
     public String blogView(long blogPostId, String subject) {
         return keyPrefix + ":blog:view:" + blogPostId + ":" + subject;
     }

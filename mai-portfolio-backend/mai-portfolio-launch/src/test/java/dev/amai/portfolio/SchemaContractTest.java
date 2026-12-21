@@ -68,7 +68,7 @@ class SchemaContractTest extends AuthKeyTestSupport {
         assertThat(saved.getAnswer()).isEqualTo(answer);
         assertThat(saved.getSources()).containsExactlyElementsOf(sources);
         assertThat(agentConversationService.snapshot(saved).sources()).containsExactlyElementsOf(sources);
-        TurnView historyTurn = agentConversationService.details(conversationId, owner).turns().getFirst();
+        TurnView historyTurn = agentConversationService.details(conversationId, owner, null).turns().getFirst();
         assertThat(historyTurn.text()).isEqualTo(answer);
         assertThat(historyTurn.sources()).containsExactlyElementsOf(sources);
         List<String> events = new ArrayList<>();

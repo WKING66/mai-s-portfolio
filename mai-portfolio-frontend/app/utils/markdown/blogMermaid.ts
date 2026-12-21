@@ -13,6 +13,39 @@ export type MermaidPalette = {
   border: string
 }
 
+const MERMAID_DIAGRAM_LABELS: readonly (readonly [RegExp, string])[] = [
+  [/^(?:flowchart|graph)\b/i, '流程图'],
+  [/^sequenceDiagram\b/i, '时序图'],
+  [/^stateDiagram(?:-v2)?\b/i, '状态图'],
+  [/^classDiagram\b/i, '类图'],
+  [/^erDiagram\b/i, '关系图'],
+  [/^gantt\b/i, '甘特图'],
+  [/^pie\b/i, '饼图'],
+  [/^mindmap\b/i, '思维导图'],
+  [/^timeline\b/i, '时间线'],
+  [/^gitGraph\b/i, '提交图'],
+  [/^journey\b/i, '旅程图'],
+  [/^quadrantChart\b/i, '象限图'],
+  [/^architecture(?:-beta)?\b/i, '架构图'],
+]
+
+/** 根据 Mermaid 首条非注释语句识别中文图表类型名，流式首行即给出明确反馈。 */
+export function detectMermaidDiagramLabel(source: string): string {
+  const firstLine = source
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line && !line.startsWith('%%'))
+  if (!firstLine) {
+    return '图表'
+  }
+  for (const [pattern, label] of MERMAID_DIAGRAM_LABELS) {
+    if (pattern.test(firstLine)) {
+      return label
+    }
+  }
+  return '图表'
+}
+
 /** 不允许文档改变站点安全配置或加载外部图像；失败时组件显示完整原文。 */
 export function validateMermaidSource(source: string) {
   if (source.length > MERMAID_LIMITS.characters) {
@@ -36,6 +69,26 @@ export function validateMermaidSource(source: string) {
 const svgCache = new Map<string, Promise<string>>()
 let renderQueue: Promise<unknown> = Promise.resolve(),
   renderSequence = 0
+let runtimePromise: Promise<{
+  mermaid: typeof import('mermaid').default
+  purify: typeof import('dompurify').default
+}> | null = null
+
+/** 按需并行加载 mermaid 与 dompurify 运行时；加载失败时清空缓存，确保后续重试可重新拉取分包。 */
+export function preloadBlogMermaid() {
+  if (!runtimePromise) {
+    runtimePromise = Promise.all([import('mermaid'), import('dompurify')])
+      .then(([mermaidModule, purifyModule]) => ({
+        mermaid: mermaidModule.default,
+        purify: purifyModule.default,
+      }))
+      .catch((error) => {
+        runtimePromise = null
+        throw error
+      })
+  }
+  return runtimePromise
+}
 
 function safeSvg(svg: string, rootId: string, purify: typeof import('dompurify').default) {
   if (svg.length > MERMAID_LIMITS.svgCharacters) {
@@ -171,22 +224,28 @@ export function cloneMermaidSvg(svg: string, prefix: string) {
   return new XMLSerializer().serializeToString(svgDocument.documentElement)
 }
 
+export interface RenderBlogMermaidOptions {
+  /** 显式重试时跳过已缓存的旧结果（含上次网络/分包失败记录），重新进入安全渲染队列。 */
+  bypassCache?: boolean
+}
+
 export async function renderBlogMermaid(
   source: string,
   palette: MermaidPalette,
   instanceId: string,
+  options?: RenderBlogMermaidOptions,
 ) {
   validateMermaidSource(source)
   // 3. 源码与配色共同决定缓存；串行渲染避免 Mermaid 全局配置相互覆盖。
   const key = source + '\0' + JSON.stringify(palette)
+  if (options?.bypassCache) {
+    svgCache.delete(key)
+  }
   let result = svgCache.get(key)
   if (!result) {
     result = renderQueue.then(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0))
-      const [{ default: mermaid }, { default: purify }] = await Promise.all([
-        import('mermaid'),
-        import('dompurify'),
-      ])
+      const { mermaid, purify } = await preloadBlogMermaid()
       mermaid.initialize({
         startOnLoad: false,
         securityLevel: 'strict',

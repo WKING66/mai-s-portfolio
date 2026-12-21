@@ -8,6 +8,7 @@ export const useAccountStore = defineStore('account', {
   state: () => ({
     session: { loggedIn: false, username: null, csrfToken: null, roles: [] } as SessionResponse,
     ready: false,
+    restoredSnapshot: false,
     profile: null as AccountProfileVo | null,
     profileRevision: 0,
     profilePending: false,
@@ -32,7 +33,7 @@ export const useAccountStore = defineStore('account', {
         // 2. 使用统一校验后的快照恢复；存储不可用则留给正常 API 查询。
         const snapshot = readAccountSnapshot(window.localStorage)
         if (snapshot) {
-          this.setSession(snapshot.session)
+          this.setSession(snapshot.session, true)
           this.profile = snapshot.profile
         }
       } catch {
@@ -45,13 +46,14 @@ export const useAccountStore = defineStore('account', {
       this.profile = null
       this.profilePending = false
     },
-    setSession(session: SessionResponse) {
+    setSession(session: SessionResponse, restoredSnapshot = false) {
       if (
         this.session.loggedIn !== session.loggedIn ||
         this.session.username !== session.username
       ) {
         this.clearProfile()
       }
+      this.restoredSnapshot = restoredSnapshot
       this.session = session
       this.ready = true
     },

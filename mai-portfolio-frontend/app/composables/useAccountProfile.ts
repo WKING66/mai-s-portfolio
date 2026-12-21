@@ -1,10 +1,8 @@
 import { useNuxtApp, type NuxtApp } from '#app'
 import { storeToRefs } from 'pinia'
 import { useAccountStore } from '../stores/account'
-import { useAssetUrlRefresh } from './useAssetUrlRefresh'
 import { useAuthState } from './useAuthState'
 import { useAccountApi, type AccountProfileVo } from '../api/account'
-import { assetUrlsFresh } from '../utils/assets/urls'
 import { ACCOUNT_MESSAGES } from '../constants/account'
 import { AUTH_ACCESS } from '../constants/auth'
 import { useFeedback } from './useFeedback'
@@ -45,10 +43,7 @@ export function useAccountProfile() {
       return
     }
     const username = authState.state.value.username
-    if (
-      !username ||
-      (accountProfile.value?.username === username && assetUrlsFresh(accountProfile.value))
-    ) {
+    if (!username || accountProfile.value?.username === username) {
       return
     }
     // 2. 同一账号、同一资料世代复用查询，避免页面和菜单同时发请求。
@@ -92,7 +87,6 @@ export function useAccountProfile() {
     })
     return profileRequest
   }
-  useAssetUrlRefresh(() => accountProfile.value, load)
   return {
     state: accountProfile,
     revision: profileRevision,

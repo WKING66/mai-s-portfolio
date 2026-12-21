@@ -37,13 +37,24 @@ tests/
 
 ## 共享渲染与按需加载边界
 
-- **KaTeX 样式与异步公式组件**：全局样式入口 `app/assets/css/main.css` 不再引入 `katex/dist/katex.min.css`。样式归属 `components/blog/BlogMath.vue`，由阅读页 `components/blog/BlogRenderer.vue` 与编辑器 `components/editor/ImmersiveMath.vue` 通过 `defineAsyncComponent` 按需加载；编辑器在异步公式组件首次挂载后递增修订计数重新绑定尺寸观察器，避免无公式页面首屏加载 KaTeX 样式与字体声明。
+- **KaTeX 样式与异步公式组件**：全局样式入口 `app/assets/css/main.css` 不再引入 `katex/dist/katex.min.css`。共享安全 KaTeX 渲染与标签/属性白名单过滤收拢在 `utils/markdown/katexRender.ts`（零 Comark 依赖，供 `utils/markdown/blogMath.ts` 与 AI 助手共用 `MATH_LIMITS`、独立宏环境与 `trust: false`）。样式归属 `components/blog/BlogMath.vue` 与 `components/site/AssistantMath.vue`，分别由阅读页 `components/blog/BlogRenderer.vue`、编辑器 `components/editor/ImmersiveMath.vue` 与 AI 助手 `components/site/AssistantTurnAnswer.vue` 通过 `defineAsyncComponent` 按需加载；编辑器在异步公式组件首次挂载后递增修订计数重新绑定尺寸观察器，避免无公式页面与普通对话首屏加载 KaTeX 样式与字体声明。
 - **公共阅读图片渲染**：`components/blog/BlogImage.vue` 直接渲染原生 `<img loading="lazy" decoding="async">`，不再通过 `ProseImg` 引入 `motion-v`。
+- **Prose 组件按需自动导入**：`nuxt.config.ts` 的 `components:extend` 将 Nuxt UI Prose 组件改为非全局注册，避免入口全局懒加载在主站页面预取未使用的 `ProseImg`（含 `motion-v`）；正文通过 `BlogRenderer.vue` 显式组件映射使用所需 Prose，`BlogLink`、`BlogCodeBlock` 与编辑器图片模板由 Nuxt 自动导入。
+- **代码块与 Mermaid 异步组件**：`components/blog/BlogRenderer.vue` 仅在 AST 命中对应节点时通过 `defineAsyncReadingComponent` 加载 `BlogCodeBlock.vue` 与 `BlogMermaid.vue`；分块请求失败时回退 `utils/blog/readingFallbacks.ts` 中的静态只读组件，以 Vue 文本节点转义展示完整源码并支持复制，不执行源码且不阻断正文。`BlogCodeBlock.vue` 在组件挂载且确实需要补色时才动态导入 `utils/markdown/code/codeHighlightClient.ts` 并初始化 `workers/codeHighlight.ts`，高亮客户端或 Worker 失败时保留完整纯文本代码；纯文本文章不预载/下载高亮 Worker、Shiki/WASM/语言包、代码主题选择器或图表全屏弹层。Mermaid 组件仍在接近阅读位置时才动态加载渲染库并输出经安全检查的 SVG；全屏查看采用非模态 `<Teleport to="body">` 放大层（`.blog-mermaid-modal`，`z-index: 34`，`inset-inline-end: var(--site-assistant-offset, 0px)`），在桌面端与 AI 侧边栏开合/拖拽调宽实时联动且不遮挡或阻塞 `.assistant-panel`，`Esc` 退出并恢复正文画布焦点（焦点位于侧边栏或菜单内时不拦截），文章内容变更时统一经 `closeFullscreen()` 清理状态与焦点引用。
 - **`blogMarkdown` Web Worker 延迟加载**：`components/blog/BlogRenderer.vue` 在 SSR 阶段直接于服务端解析 Markdown；客户端仅在正文变化或实际触发客户端解析时才动态导入 `utils/markdown/parseClient.ts` 并初始化 `workers/blogMarkdown.ts`，避免 SSR 直达页面首屏预载解析 Worker。
-- **站点助手回答异步渲染与降级**：`components/site/HomeAssistant.vue` 通过 `defineAsyncComponent` 延迟加载 `components/site/AssistantTurnAnswer.vue`（详见 [站点助手](homepage-agent.md#回答渲染与分块加载降级)），抽屉未打开时不将回答 Markdown 渲染依赖打入首屏；分块加载失败时降级为纯文本展示并提供整页刷新恢复入口。
+- **站点助手回答异步渲染、并排侧边栏与历史菜单**：`components/site/HomeAssistant.vue` 采用桌面并排推挤 / 移动端底部抽屉模式，配合 `components/site/AssistantHistoryMenu.vue` 与 `utils/site/assistantHistory.ts` 承接历史会话分组搜索与游标分页，并通过 `defineAsyncComponent` 延迟加载 `components/site/AssistantTurnAnswer.vue`（详见 [站点助手](homepage-agent.md#回答渲染与分块加载降级)），侧边栏未打开时不将回答 Markdown 渲染依赖打入首屏；分块加载失败时降级为纯文本展示并提供整页刷新恢复入口。
+- **站点助手 Mermaid 流式图表按需渲染与全屏互斥**：`utils/site/assistantMarkdown.ts` 通过随机占位符提取流式/闭合 `mermaid` 围栏，`components/site/AssistantTurnAnswer.vue` 仅在命中图表节点时异步加载 `components/site/AssistantMermaidCard.vue`（辅以 `utils/site/assistantMermaid.ts`）；卡片复用 `utils/markdown/blogMermaid.ts` 的 `preloadBlogMermaid`、串行安全队列与 SVG 消毒克隆链路实现方案 A 统一卡片高度补间，并经 `utils/markdown/mermaidFullscreen.ts` 与 `components/blog/BlogMermaid.vue` 保持全屏互斥与 `--site-assistant-offset` 避让协同。
+- **文章目录全宽高亮与行尾折叠**：`components/blog/BlogToc.vue` 与 `components/blog/BlogTocTree.vue` 配合 `utils/blog/chapters.ts`（`countTocDescendants`）实现整行渐变高亮贴合左侧导轨、行尾折叠箭头与折叠后子项数徽标、以及受 AI 侧边栏挤压时的容器查询自适应收起。
 - **Shiki 语言目录纯元数据清单**：`utils/markdown/code/codeLanguages.ts` 读取静态生成的 `utils/markdown/code/shikiLanguageMetadata.ts`（仅含 `id`、`name`、`aliases`，不含动态 `import()` 闭包），避免主线程与高亮 Worker 重复打包 Shiki 语法。升级 `shiki` 后在 `mai-portfolio-frontend/` 运行 `node scripts/generate-shiki-languages.mjs` 重新生成。
 
 演示路由、模拟保存与模拟上传不进入正式运行路径。固定测试数据和测试替身放在 `tests/`，手动性能采样保留在编辑工具栏，默认不开启。
+
+## 公开数据、正文和媒体
+
+- Nuxt 首次水合直接读取本次 SSR 的 payload。公开资料可由浏览器 Pinia 跨页复用，管理端写入成功后按修订世代失效。首页代表作和项目分页每次回访均重新核实匿名公开投影，等待或失败时隐藏旧项目。公开正文首屏后每次进入也重新请求匿名详情，只有该路由当前投影通过复核才挂载阅读器。文章 HTML 和 payload 走 `no-store`，避免整页缓存让下架后的访问读到旧正文。
+- `utils/markdown/publicParseCache.ts` 按完全相同的正文复用已通过公开详情复核的 AST。每个 SSR 进程及每个浏览器页面各最多保留 4 篇、合计 20 万字符，按最近使用淘汰，解析失败出缓存。首次水合的 AST 也可用于同一浏览器内的回访。草稿预览在自己的组件和 Worker 任务内解析，资源投影从本次授权响应单独注入。
+- 资料、封面、文章资源和账号头像使用响应提供的同源 `/api/v1/media/public/{id}/{tag}` 或 `/api/v1/media/private/{id}`。正文与编辑器仍保存 `resource://` 或 `asset://` 引用。账号本地快照只接受同源私有头像路径，历史外链快照会重新读取账号资料。
+- `proxy` 模式的媒体缓存由部署网关和后端响应头控制。`direct` 模式先旁路网关缓存，后端对 GET 鉴权后返回带 `no-store` 的 OSS 302，浏览器自然跟随。HEAD 用于探测，验收切换用 GET 检查重定向。Nuxt 本地备用代理也透传此重定向。部署 CSP 的 `img-src` 须允许实际的 OSS 源。媒体附件作为链接打开，文章 Markdown／ZIP 导出则继续从同源鉴权端点获取 Blob；导出的 Markdown 资源链接受原站访问权限约束。
 
 ## 开发与验证
 

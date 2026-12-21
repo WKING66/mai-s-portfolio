@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, watch } from 'vue'
 import type { DropdownMenuItem } from '@nuxt/ui'
 import { useAuthState } from '../../composables/useAuthState'
 import { useSiteNavigation } from '../../composables/useSiteNavigation'
@@ -47,13 +47,17 @@ const mobileItems = computed<DropdownMenuItem[]>(() =>
   })),
 )
 
-// 3. 普通页面共用会话恢复；登录页自行初始化，避免重复请求。
-onMounted(() => {
-  if (props.restoreSession && !authState.ready.value) {
+function restoreHeaderSession() {
+  if (props.restoreSession && !authState.displayReady.value) {
+    // 在反馈层统一忽略切号或登出后过期的恢复请求，只提示当前会话的真实失败。
     void authState
       .ensureSession()
       .catch((cause) => feedback.error(cause, LOGIN_MESSAGES.sessionFailed))
   }
+}
+onMounted(() => {
+  // 普通页面共用同一个会话恢复；从其他页面返回首页时也确认展示快照对应的身份。
+  watch(() => headerRoute.path, restoreHeaderSession, { immediate: true })
 })
 </script>
 
@@ -122,10 +126,10 @@ onMounted(() => {
           :items="mobileItems"
           :content="{ align: 'end', sideOffset: 12 }"
           :ui="{ content: 'w-48 rounded-lg p-1' }"
-          class="md:hidden"
+          class="site-mobile-nav-menu md:hidden"
         >
           <UButton
-            class="rounded-lg md:hidden"
+            class="site-mobile-nav-trigger rounded-lg md:hidden"
             color="neutral"
             variant="outline"
             size="lg"
@@ -165,5 +169,15 @@ onMounted(() => {
 .theme-toggle {
   background: var(--site-surface);
   cursor: pointer;
+}
+/* 桌面端 AI 侧边栏挤压主站宽度至 <= 720px 时，将横向导航项折叠至下拉菜单避免双行换行。 */
+@container site (max-width: 720px) {
+  .site-nav-link {
+    display: none;
+  }
+  .site-mobile-nav-menu,
+  .site-mobile-nav-trigger {
+    display: inline-flex;
+  }
 }
 </style>

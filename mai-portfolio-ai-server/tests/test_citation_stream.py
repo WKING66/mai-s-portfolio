@@ -145,3 +145,33 @@ def test_bounded_history_cleans_only_assistant_text_before_char_budget(marked: s
 
 def test_history_with_a_truncated_wire_marker_drops_the_partial_payload() -> None:
     assert CitationProtocol.strip_for_history(HEADER + "普通 [1] \uE000r1") == "普通 [1] "
+
+
+def test_mermaid_fenced_blocks_stream_verbatim_and_citations_outside_still_issue() -> None:
+    mermaid_backtick = (
+        "```mermaid\n"
+        "flowchart TD\n"
+        "  A[访客提问] --> B{是否命中缓存}\n"
+        "  B -->|是| C[\"直接返回 {{cite:alpha}}\"]\n"
+        "  B -->|否| D[检索原文]\n"
+        "```\n"
+    )
+    mermaid_tilde = (
+        "~~~mermaid\n"
+        "sequenceDiagram\n"
+        "  User->>API: 发起请求\n"
+        "  API-->>User: 返回图表 [1] {{cite:beta}}\n"
+        "~~~\n"
+    )
+    raw = f"先看总流程：\n{mermaid_backtick}细节说明。{{{{cite:alpha}}}}\n{mermaid_tilde}补充阅读。{{{{cite:beta}}}}"
+    expected = (
+        HEADER
+        + f"先看总流程：\n{mermaid_backtick}细节说明。{REF1}\n{mermaid_tilde}补充阅读。{REF2}"
+    )
+    for chunk_size in (1, 3, 7, 19, len(raw)):
+        stream = StreamingCitations(["alpha", "beta"])
+        chunks = [raw[index:index + chunk_size] for index in range(0, len(raw), chunk_size)]
+        actual = "".join(stream.feed(chunk) for chunk in chunks) + stream.flush()
+        assert actual == expected
+        assert stream.sources == ["alpha", "beta"]
+        assert align_citations(actual, stream.sources) == (expected, ["alpha", "beta"])

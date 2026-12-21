@@ -1,5 +1,6 @@
 package dev.amai.portfolio.portfolio.service.impl;
 
+import dev.amai.portfolio.asset.api.AssetView;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.ObjectUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -214,7 +215,7 @@ public class ProjectServiceImpl implements ProjectService {
             return get(id);
         }
 
-        // 2. 状态与版本原子更新；下架仅隐藏公开入口，不使已签发的资源地址立即失效。
+        // 下架提交后，公开媒体读入口按当前公开引用重新判断资格。
         var update = Wrappers.<ProjectDO>lambdaUpdate()
                 .eq(ProjectDO::getId, id)
                 .eq(ProjectDO::getVersion, request.version())
@@ -227,7 +228,6 @@ public class ProjectServiceImpl implements ProjectService {
         if (projectMapper.update(null, update) != 1) {
             throw conflict(ProjectMessageConstants.CONFLICT);
         }
-        // 上架与下架直接改变公开项目目录。
         events.publishEvent(new PublicSiteCatalogChanged());
         return get(id);
     }
@@ -334,11 +334,15 @@ public class ProjectServiceImpl implements ProjectService {
     }
 
     /** 一次批量读取关联，避免每张公开卡片分别查询标签与外链。 */
+    private AssetView mediaView(ProjectView view) {
+        return view == ProjectView.MANAGE ? AssetView.PRIVATE : AssetView.PUBLIC;
+    }
+
     private List<ProjectItemVo> projectViews(List<ProjectDO> records, ProjectView view) {
         if (CollUtil.isEmpty(records)) {
             return List.of();
         }
-        // 1. 批量读取封面、外链和标签；资产签名继续复用 Asset 的统一能力。
+        // 1. 批量读取封面、外链和标签；管理视图始终使用私有封面路径。
         List<Long> ids = records.stream()
                 .map(ProjectDO::getId)
                 .toList();
@@ -351,7 +355,7 @@ public class ProjectServiceImpl implements ProjectService {
                 covers.values().stream()
                         .map(ProjectMediaDO::getMediaId)
                         .collect(Collectors.toSet()),
-                AssetType.IMAGE);
+                AssetType.IMAGE, mediaView(view));
         List<ProjectLinkDO> allLinks = projectLinkMapper.selectList(Wrappers.<ProjectLinkDO>lambdaQuery()
                 .in(ProjectLinkDO::getProjectId, ids)
                 .orderByAsc(ProjectLinkDO::getSortOrder, ProjectLinkDO::getId));

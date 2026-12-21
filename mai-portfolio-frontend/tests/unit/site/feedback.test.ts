@@ -1,7 +1,13 @@
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+import { transpileModule } from 'typescript'
+import { computed, ref } from 'vue'
+import { parse } from 'vue/compiler-sfc'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiRequestError } from '../../../app/api/request'
 import { AUTH_ERROR_CODES } from '../../../app/constants/auth'
 import { useFeedback } from '../../../app/composables/useFeedback'
+import { LOGIN_MESSAGES } from '../../../app/constants/messages'
 
 const add = vi.fn()
 beforeEach(() => {
@@ -55,5 +61,41 @@ describe('Nuxt UI feedback adapter', () => {
   it('does not present an obsolete account response as the current account failure', () => {
     useFeedback().error(new ApiRequestError('旧账号', null, AUTH_ERROR_CODES.sessionChanged))
     expect(add).not.toHaveBeenCalled()
+  })
+
+  it('reports only the real header session restore failure', async () => {
+    const descriptor = parse(
+      readFileSync(new URL('../../../app/components/site/SiteHeader.vue', import.meta.url), 'utf8'),
+    ).descriptor
+    const script = descriptor.scriptSetup!.content.replace(
+      /^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm,
+      '',
+    )
+    const ensureSession = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiRequestError('旧账号', null, AUTH_ERROR_CODES.sessionChanged))
+      .mockRejectedValueOnce(new Error(''))
+    const restoreHeaderSession = runInNewContext(
+      transpileModule(script, {}).outputText + ';restoreHeaderSession',
+      {
+        computed,
+        useTemplateRef: () => ref(null),
+        onMounted: vi.fn(),
+        onBeforeUnmount: vi.fn(),
+        withDefaults: (_props: unknown, defaults: unknown) => defaults,
+        defineProps: vi.fn(),
+        useRoute: () => ({ path: '/' }),
+        useAuthState: () => ({ displayReady: ref(false), ensureSession }),
+        useFeedback,
+        useSiteNavigation: () => ({}),
+        useSiteTheme: () => ({}),
+        LOGIN_MESSAGES,
+      },
+    ) as () => void
+    restoreHeaderSession()
+    restoreHeaderSession()
+    await vi.waitFor(() => expect(add).toHaveBeenCalledOnce())
+    expect(ensureSession).toHaveBeenCalledTimes(2)
+    expect(add.mock.calls[0]?.[0].description).toBe(LOGIN_MESSAGES.sessionFailed)
   })
 })

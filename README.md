@@ -26,6 +26,6 @@ Nuxt 4、Nuxt UI、Tailwind CSS 4；Java 21、Spring Boot 4、Maven 模块化单
 
 1. [快速开始](resources/quickstart.md) 从两个空库开始，分别验证 AI、Spring 和 Nuxt，再用站长账号联调。
 2. [按功能读代码](resources/README.md) 从一次编辑、提问、知识更新或模型调用追到存储与失败处理。
-3. 改接口前核对[博客](resources/api/blog-document.md)与[聊天契约](resources/site-guide-chat-contract.md)，提交前读[开发规范](AGENTS.md)，部署另看 [4C4G 环境](deploy/test-4c4g/README.md)。
+3. 改接口前核对[博客](resources/api/blog-document.md)与[聊天契约](resources/site-guide-chat-contract.md)，提交前读[开发规范](AGENTS.md)，部署另看 [2C4G 测试环境](deploy/test-4c4g/README.md)。
 
 凭据、日志和构建产物不进入 Git。

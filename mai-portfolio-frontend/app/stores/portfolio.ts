@@ -1,23 +1,15 @@
 import { defineStore } from 'pinia'
 import type { SiteProfileResponse } from '../api/profile'
-import type { PublicProject, ProjectPage } from '../api/projects'
 import type { ApiResponse } from '../api/types'
 
-/** 仅保存公开 API 响应，可用于 SSR；绝不接受管理实体或会话资料。 */
+/** 浏览器内跨页复用站点资料；首次 SSR 数据由 Nuxt payload 直接交接。 */
 export const usePortfolioStore = defineStore('portfolio', {
   state: () => ({
     profile: null as ApiResponse<SiteProfileResponse> | null,
-    projects: {} as Record<string, ApiResponse<ProjectPage<PublicProject>>>,
     profileRevision: 0,
-    projectsRevision: 0,
   }),
   actions: {
-    // 使旧的公开项目查询失效，下一次读取不能继续回填过期列表。
-    invalidateProjects() {
-      this.projectsRevision += 1
-      this.projects = {}
-    },
-    // 公开资料和项目各自维护世代，不把管理状态写入公开快照。
+    // 资料更新后清空公开快照，世代使先前发出的读取不能回填。
     invalidateProfile() {
       this.profileRevision += 1
       this.profile = null

@@ -25,7 +25,7 @@ public class DocumentRenderer implements DocumentResourceViewService {
         this.assetQueryService = assetQueryService;
     }
 
-    /** 批量生成签名地址；manage 只控制来源字段投影，不赋予资源字节访问权限。 */
+    /** 业务视图决定媒体路径与来源字段；字节权限由媒体入口独立检查。 */
     @Override
     public List<DocumentResourceVo> resources(Document document, boolean manage) {
         // 1. 去重后一次读取整篇文章的图片和附件，数量增加不会增加数据库查询次数。
@@ -33,19 +33,12 @@ public class DocumentRenderer implements DocumentResourceViewService {
                 .map(DocumentResource::assetId)
                 .filter(Objects::nonNull)
                 .collect(Collectors.toSet());
-        var assetResourcesById = assetQueryService.findReady(ids);
+        var assetResourcesById = assetQueryService.findReady(ids, assetView(manage));
         // 2. 当前可用性与版本资源状态分别投影；管理视图额外返回来源，但不提升权限。
         return document.resources().stream()
                 .map(
                         r -> {
-                            // 缺文件或抓取失败的引用本来就没有 Asset，仍需把草稿及具体问题返回给作者。
-                            // 不能以空 ID 查找批量结果，否则不可变 Map 会抛异常，让已保存草稿误报 500。
-                            var assetResource = r.assetId() == null ? null : assetResourcesById.get(r.assetId());
-                            AssetType expected = r.type() == ResourceType.IMAGE ? AssetType.IMAGE : AssetType.FILE;
-                            if (assetResource != null && assetResource.type() != expected) {
-                                // 同一 Asset 不能同时冒充图片和附件；错误绑定按不可用资源展示，不能发出错误类型链接。
-                                assetResource = null;
-                            }
+                            var assetResource = matchingAsset(r, assetResourcesById);
                             ResourceStatus status =
                                     assetResource == null && r.status() == ResourceStatus.READY
                                             ? ResourceStatus.FETCH_FAILED
@@ -56,6 +49,20 @@ public class DocumentRenderer implements DocumentResourceViewService {
                                     manage ? resourceError(r, assetResource) : null);
                         })
                 .toList();
+    }
+
+    private AssetResourceData matchingAsset(DocumentResource resource, Map<Long, AssetResourceData> assets) {
+        // 非 READY 的引用仍保留诊断信息，不能因碰巧存在资产 ID 就生成可读链接。
+        if (resource.status() != ResourceStatus.READY || resource.assetId() == null) {
+            return null;
+        }
+        var asset = assets.get(resource.assetId());
+        AssetUsage usage = resource.type() == ResourceType.IMAGE ? AssetUsage.IMAGE : AssetUsage.ATTACHMENT;
+        return asset != null && asset.type() == usage.assetType() && asset.usage() == usage ? asset : null;
+    }
+
+    private AssetView assetView(boolean manage) {
+        return manage ? AssetView.PRIVATE : AssetView.PUBLIC;
     }
 
     private static String resourceError(DocumentResource resource, AssetResourceData asset) {

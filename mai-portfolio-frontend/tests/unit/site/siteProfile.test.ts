@@ -31,8 +31,6 @@ const profile: SiteProfileResponse = {
   avatarUrl: null,
   resumeUrl: null,
   techStack: [],
-  avatarExpiresAt: null,
-  resumeExpiresAt: null,
   updatedAt: '2026-10-05T01:00:00.123456',
 }
 

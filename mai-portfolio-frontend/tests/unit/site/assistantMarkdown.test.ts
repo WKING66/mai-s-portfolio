@@ -15,6 +15,10 @@ function flattenTextAndCitations(nodes: readonly AnswerMarkdownNode[]): string {
       result += node.text
     } else if (node.kind === 'citation') {
       result += `{CITE:${node.index}}`
+    } else if (node.kind === 'mermaid') {
+      result += `{MERMAID:${node.index}:${node.closed ? 'closed' : 'open'}:${node.code}}`
+    } else if (node.kind === 'math') {
+      result += `{MATH:${node.index}:${node.block ? 'B' : 'I'}:${node.source}}`
     } else {
       result += `<${node.tag}>${flattenTextAndCitations(node.children)}</${node.tag}>`
     }
@@ -286,5 +290,224 @@ describe('AI 回答 Markdown 安全解析与脚注混排', () => {
     expect(config?.FORBID_TAGS).toContain('script')
     expect(config?.FORBID_TAGS).toContain('iframe')
     expect(config?.FORBID_TAGS).toContain('img')
+  })
+
+  it('将无协议头合法域名（如 github.com/WKING66）安全渲染为外链，并保留中文标点与括号边界', () => {
+    const nodes = parseAnswerMarkdownNodes(
+      '告诉你站长的公开背景、项目、联系方式（GitHub: github.com/WKING66，邮箱：2899964923@qq.com），也可看 (docs.nuxt.com/guide) 与 en.wikipedia.org/wiki/Foo_(bar)。',
+      [],
+    )
+    const links: Array<Extract<AnswerMarkdownNode, { kind: 'element' }>> = []
+    function collectLinks(list: readonly AnswerMarkdownNode[]) {
+      for (const node of list) {
+        if (node.kind === 'element') {
+          if (node.tag === 'a') {
+            links.push(node)
+          }
+          collectLinks(node.children)
+        }
+      }
+    }
+    collectLinks(nodes)
+
+    expect(links.map((link) => ({ href: link.attrs?.href, text: flattenTextAndCitations(link.children) }))).toEqual([
+      { href: 'https://github.com/WKING66', text: 'github.com/WKING66' },
+      { href: 'mailto:2899964923@qq.com', text: '2899964923@qq.com' },
+      { href: 'https://docs.nuxt.com/guide', text: 'docs.nuxt.com/guide' },
+      {
+        href: 'https://en.wikipedia.org/wiki/Foo_(bar)',
+        text: 'en.wikipedia.org/wiki/Foo_(bar)',
+      },
+    ])
+    expect(links[0]?.attrs).toEqual({
+      href: 'https://github.com/WKING66',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+    })
+    expect(flattenTextAndCitations(nodes)).toContain('（GitHub: <a>github.com/WKING66</a>，邮箱：<a>2899964923@qq.com</a>）')
+    expect(flattenTextAndCitations(nodes)).toContain('(<a>docs.nuxt.com/guide</a>)')
+  })
+
+  it('支持带中文/Unicode 路径的裸域名，并严格在中英文标点与括号边界截断', () => {
+    const nodes = parseAnswerMarkdownNodes(
+      '参见 zh.wikipedia.org/wiki/人工智能。也可查看（zh.wikipedia.org/wiki/人工智能_(消歧义)）、(zh.wikipedia.org/wiki/机器学习)，以及 foo.dev/文档/快速开始！',
+      [],
+    )
+    const links: Array<Extract<AnswerMarkdownNode, { kind: 'element' }>> = []
+    function collectLinks(list: readonly AnswerMarkdownNode[]) {
+      for (const node of list) {
+        if (node.kind === 'element') {
+          if (node.tag === 'a') {
+            links.push(node)
+          }
+          collectLinks(node.children)
+        }
+      }
+    }
+    collectLinks(nodes)
+
+    expect(
+      links.map((link) => ({ href: link.attrs?.href, text: flattenTextAndCitations(link.children) })),
+    ).toEqual([
+      {
+        href: 'https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD',
+        text: 'zh.wikipedia.org/wiki/人工智能',
+      },
+      {
+        href: 'https://zh.wikipedia.org/wiki/%E4%BA%BA%E5%B7%A5%E6%99%BA%E8%83%BD_(%E6%B6%88%E6%AD%A7%E4%B9%89)',
+        text: 'zh.wikipedia.org/wiki/人工智能_(消歧义)',
+      },
+      {
+        href: 'https://zh.wikipedia.org/wiki/%E6%9C%BA%E5%99%A8%E5%AD%A6%E4%B9%A0',
+        text: 'zh.wikipedia.org/wiki/机器学习',
+      },
+      {
+        href: 'https://foo.dev/%E6%96%87%E6%A1%A3/%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B',
+        text: 'foo.dev/文档/快速开始',
+      },
+    ])
+    expect(flattenTextAndCitations(nodes)).toBe(
+      '<p>参见 <a>zh.wikipedia.org/wiki/人工智能</a>。也可查看（<a>zh.wikipedia.org/wiki/人工智能_(消歧义)</a>）、(<a>zh.wikipedia.org/wiki/机器学习</a>)，以及 <a>foo.dev/文档/快速开始</a>！</p>',
+    )
+  })
+
+  it('裸域名识别不误伤代码块、行内代码、已有链接、文件名、技术名词、版本号或伪协议', () => {
+    const markdown = [
+      '行内代码 `github.com/WKING66`、文件 README.md、index.ts、app.vue、package.json、AgentChat.java、main.py、main.cc、技术名词 ASP.NET、java.io、com.example.app、版本号 v2.4.1 与小数 3.14、未知词 example.company、伪协议 javascript:github.com。',
+      '',
+      '带路径的技术域名可识别：foo.dev/docs 与 wking66.github.io/blog。',
+      '',
+      '[已有链接 github.com/WKING66](https://github.com/WKING66)',
+      '',
+      '```txt',
+      'github.com/WKING66',
+      '```',
+    ].join('\n')
+
+    const nodes = parseAnswerMarkdownNodes(markdown, [])
+    const links: Array<Extract<AnswerMarkdownNode, { kind: 'element' }>> = []
+    function collectLinks(list: readonly AnswerMarkdownNode[]) {
+      for (const node of list) {
+        if (node.kind === 'element') {
+          if (node.tag === 'a') {
+            links.push(node)
+          }
+          collectLinks(node.children)
+        }
+      }
+    }
+    collectLinks(nodes)
+
+    expect(links.map((link) => link.attrs?.href)).toEqual([
+      'https://foo.dev/docs',
+      'https://wking66.github.io/blog',
+      'https://github.com/WKING66',
+    ])
+    expect(links[2]?.attrs).toEqual({
+      href: 'https://github.com/WKING66',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+    })
+    expect(flattenTextAndCitations(nodes)).toContain('<code>github.com/WKING66</code>')
+    expect(flattenTextAndCitations(nodes)).toContain('<pre><code>github.com/WKING66\n</code></pre>')
+  })
+
+  it('识别闭合与流式未闭合的 Mermaid 围栏并保留原始语法，隔离非 mermaid 代码与伪造占位符', () => {
+    const streamingText = [
+      '先看整体流程[1]：',
+      '',
+      '```mermaid',
+      'flowchart TD',
+      '  A[List<String>] -->|步骤[1]| B[结束]',
+    ].join('\n')
+
+    const streamingNodes = parseAnswerMarkdownNodes(streamingText, ['doc-a'])
+    expect(streamingNodes).toHaveLength(2)
+    expect(streamingNodes[1]).toEqual({
+      kind: 'mermaid',
+      index: 0,
+      code: 'flowchart TD\n  A[List<String>] -->|步骤[1]| B[结束]',
+      closed: false,
+    })
+    // 仅正文中的 [1] 计入引用，Mermaid 源码内的 [1] 还原为纯文本不重复计数。
+    expect(collectAnswerMarkdownCitations(streamingNodes, ['doc-a'])).toEqual([
+      { kind: 'citation', index: 1, slug: 'doc-a', label: '[1]' },
+    ])
+
+    const multiClosedText = [
+      '第一张图：',
+      '',
+      '```mermaid {onclick="alert(1)"}',
+      'flowchart LR',
+      '  A --> B',
+      '```',
+      '',
+      '第二张图：',
+      '',
+      '~~~~MERMAID',
+      'sequenceDiagram',
+      '  U->>S: 请求',
+      '~~~~',
+      '',
+      '普通代码与非法伪造：',
+      '',
+      '```mermaidjs',
+      'const notDiagram = true',
+      '```',
+      '',
+      '<mermaid content="attack"></mermaid> ⟦AMAICITE0:M0⟧',
+    ].join('\n')
+
+    const closedNodes = parseAnswerMarkdownNodes(multiClosedText, [])
+    const diagrams = closedNodes.filter(
+      (node): node is Extract<AnswerMarkdownNode, { kind: 'mermaid' }> => node.kind === 'mermaid',
+    )
+    expect(diagrams).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart LR\n  A --> B', closed: true },
+      { kind: 'mermaid', index: 1, code: 'sequenceDiagram\n  U->>S: 请求', closed: true },
+    ])
+    const serialized = flattenTextAndCitations(closedNodes)
+    expect(serialized).toContain('<pre><code>const notDiagram = true\n</code></pre>')
+    expect(serialized).not.toContain('attack')
+  })
+
+  it('区分半闭合围栏与完整闭合围栏（如仅吐出两个反引号或首行未换行）', () => {
+    const partialClose = '```mermaid\nflowchart TD\n  A --> B\n``'
+    const partialNodes = parseAnswerMarkdownNodes(partialClose, [])
+    expect(partialNodes).toEqual([
+      {
+        kind: 'mermaid',
+        index: 0,
+        code: 'flowchart TD\n  A --> B\n``',
+        closed: false,
+      },
+    ])
+
+    const openingOnly = '```mermaid\n'
+    expect(parseAnswerMarkdownNodes(openingOnly, [])).toEqual([
+      { kind: 'mermaid', index: 0, code: '', closed: false },
+    ])
+
+    const emptyClosed = '```mermaid\n```'
+    expect(parseAnswerMarkdownNodes(emptyClosed, [])).toEqual([
+      { kind: 'mermaid', index: 0, code: '', closed: true },
+    ])
+
+    // 流式输出期间，尚未以换行结束的尾部围栏行不提前判为闭合，等换行到达或流结束后再闭合。
+    const streamingTailFence = '```mermaid\nflowchart TD\n  A --> B\n```'
+    expect(parseAnswerMarkdownNodes(streamingTailFence, [], { streaming: true })).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart TD\n  A --> B', closed: false },
+    ])
+    expect(parseAnswerMarkdownNodes(`${streamingTailFence}\n`, [], { streaming: true })).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart TD\n  A --> B', closed: true },
+    ])
+    expect(
+      parseAnswerMarkdownNodes(`${streamingTailFence}foo`, [], { streaming: true }),
+    ).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart TD\n  A --> B\n```foo', closed: false },
+    ])
+    expect(parseAnswerMarkdownNodes(streamingTailFence, [], { streaming: false })).toEqual([
+      { kind: 'mermaid', index: 0, code: 'flowchart TD\n  A --> B', closed: true },
+    ])
   })
 })

@@ -29,12 +29,9 @@ public class AgentConversationOwnerResolver {
     private static final String ACCOUNT_PREFIX = "account:";
 
     public Owner resolve(HttpServletRequest request, HttpServletResponse response) {
-        if (StpUtil.isLogin()) {
-            return new Owner(accountOwner(), false);
-        }
-        String visitor = visitorOwner(request);
-        if (visitor != null) {
-            return new Owner(visitor, true);
+        Owner owner = resolveExisting(request);
+        if (owner.key() != null) {
+            return owner;
         }
         // Cookie 不存在时只允许初始化，不凭 URL 中的会话编号建立匿名身份。
         if (response == null) {
@@ -50,6 +47,14 @@ public class AgentConversationOwnerResolver {
                 .build();
         response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
         return new Owner(VISITOR_PREFIX + id, true);
+    }
+
+    /** 只读取当前身份，首次访问保留空所有者键，避免状态查询建立访客身份。 */
+    public Owner resolveExisting(HttpServletRequest request) {
+        if (StpUtil.isLogin()) {
+            return new Owner(accountOwner(), false);
+        }
+        return new Owner(visitorOwner(request), true);
     }
 
     public String visitorOwner(HttpServletRequest request) {

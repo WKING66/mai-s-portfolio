@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import DocumentSearch from './DocumentSearch.vue'
 import { createReadingSearch } from '../../utils/blog/readingSearch'
-import BlogCodeBlock from './BlogCodeBlock.vue'
 import BlogImage from './BlogImage.vue'
 import BlogLink from './BlogLink.vue'
 import BlogToc from './BlogToc.vue'
 import BlogTocResizeHandle from './BlogTocResizeHandle.vue'
 import BlogChapter from './BlogChapter.vue'
 import BlogMathML from './BlogMathML.vue'
-import BlogMermaid from './BlogMermaid.vue'
 import { defineAsyncComponent, hydrateOnIdle, hydrateOnInteraction } from 'vue'
 import {
   ProseP,
@@ -33,8 +31,14 @@ import {
 } from '#components'
 import { BLOG_CHAPTER_STATE, buildBlogChapters, chapterAncestors } from '../../utils/blog/chapters'
 import { BLOG_RESOURCES } from '../../utils/blog/resources'
+import {
+  BlogCodeBlockFallback,
+  BlogMermaidFallback,
+  defineAsyncReadingComponent,
+} from '../../utils/blog/readingFallbacks'
 import type { DocumentResource } from '../../api/blogs'
 import type { TocLink } from 'comark/plugins/toc'
+import { reusePublicMarkdown } from '../../utils/markdown/publicParseCache'
 const props = withDefaults(
   defineProps<{
     markdown: string
@@ -45,7 +49,7 @@ const props = withDefaults(
     scrollRoot?: HTMLElement | null
     showToc?: boolean
     progressive?: boolean
-    cacheKey?: string
+    publicVersionKey?: string
   }>(),
   {
     articleTitle: undefined,
@@ -55,7 +59,7 @@ const props = withDefaults(
     progressive: false,
     resources: () => [],
     showToc: false,
-    cacheKey: undefined,
+    publicVersionKey: undefined,
   },
 )
 const emit = defineEmits<{ toc: [items: TocLink[]] }>()
@@ -63,7 +67,7 @@ const emit = defineEmits<{ toc: [items: TocLink[]] }>()
 const instanceId = useId()
 const isInitiallyHydrating = Boolean(useNuxtApp().isHydrating)
 // 异步页面内 Vue useId 的 SSR/客户端前缀可能不同；业务阅读使用稳定版本键。
-const readerKey = props.cacheKey ?? instanceId
+const readerKey = props.publicVersionKey ?? instanceId
 const initialMarkdown = props.markdown
 provide(BLOG_RESOURCES, toRef(props, 'resources'))
 const bodyRoot = useTemplateRef<HTMLElement>('bodyRoot')
@@ -297,7 +301,7 @@ provide(BLOG_CHAPTER_STATE, {
   observeBody,
 })
 // 4. SSR 生成完整正文，客户端仅在实际触发解析时动态加载 Worker，避免 SSR 直达预载解析器。
-async function parse(markdown: string) {
+async function parseUncached(markdown: string) {
   if (import.meta.server) {
     const parsedDocument = await (
       await import('../../utils/markdown/parser')
@@ -315,6 +319,18 @@ const {
   error: initialError,
   refresh,
 } = await useAsyncData('blog-renderer-' + readerKey, () => parse(props.markdown))
+
+function parse(markdown: string) {
+  // 私有预览只存活于当前阅读器；公开文章才允许复用经过安全解析的纯正文 AST。
+  return props.publicVersionKey
+    ? reusePublicMarkdown(markdown, () => parseUncached(markdown))
+    : parseUncached(markdown)
+}
+if (import.meta.client && isInitiallyHydrating && props.publicVersionKey && initialDocument.value) {
+  // 首次 SSR 已交付 AST，存入浏览器的有界缓存，回访通过接口复核后可直接复用。
+  const document = toRaw(initialDocument.value)
+  void reusePublicMarkdown(initialMarkdown, () => Promise.resolve(document))
+}
 const parsedDocument = shallowRef(
   initialDocument.value ? markRaw(toRaw(initialDocument.value)) : initialDocument.value,
 )
@@ -352,6 +368,16 @@ const ReadingChapter =
     : BlogChapter
 // 公式组件按需异步加载，仅当正文 AST 命中公式节点时才引入 KaTeX 样式与字体声明。
 const BlogMath = defineAsyncComponent(() => import('./BlogMath.vue'))
+// 代码块与图表仅在实际正文出现对应节点时加载；纯文本文章不预载高亮 Worker 客户端、
+// 代码主题选择器或图表全屏弹层等未用依赖；分块加载失败时回退完整纯文本源码。
+const BlogCodeBlock = defineAsyncReadingComponent(
+  () => import('./BlogCodeBlock.vue'),
+  BlogCodeBlockFallback,
+)
+const BlogMermaid = defineAsyncReadingComponent(
+  () => import('./BlogMermaid.vue'),
+  BlogMermaidFallback,
+)
 // 明确复用官方 Prose，避免长文每个正文节点各套一个异步组件并分批挂载/重排。
 const components = markRaw({
   p: ProseP,

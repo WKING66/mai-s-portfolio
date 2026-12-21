@@ -97,6 +97,7 @@ export interface ConversationDetails {
   title: string
   createdAt: string
   turns: SavedTurn[]
+  olderCursor?: string | null
 }
 
 const PROGRESS_CONTROL_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu
@@ -196,6 +197,13 @@ function normalizeSnapshot<T extends ChatSnapshot>(
     ...(typeof errorCode === 'string' || errorCode === null ? { errorCode } : {}),
     ...(publicProgress ? { publicProgress } : {}),
   } as T
+}
+
+export interface AgentDailyQuota {
+  anonymous: boolean
+  limit: number
+  used: number
+  remaining: number
 }
 
 /** 站内助手请求与流式异常，携带 HTTP 状态、业务错误码及后端建议的重试等待毫秒数（Retry-After）。 */
@@ -375,7 +383,8 @@ export function createAgentChatApi(csrfToken: () => string) {
   }
 
   return {
-    status: () => json<{ enabled: boolean; offlineText?: string }>('/status'),
+    status: () =>
+      json<{ enabled: boolean; offlineText?: string; dailyQuota?: AgentDailyQuota }>('/status'),
     claim: () => json<{ conversationId: string | null }>('/conversations/claim', 'POST', {}),
     create: (signal?: AbortSignal) =>
       json<{ conversationId: string }>('/conversations', 'POST', {}, signal),
@@ -383,18 +392,26 @@ export function createAgentChatApi(csrfToken: () => string) {
       json<{ items: ConversationSummary[]; nextCursor: string | null }>(
         cursor ? `/conversations?cursor=${encodeURIComponent(cursor)}` : '/conversations',
       ),
-    read: async (id: string, signal?: AbortSignal) => {
-      const details = await json<{ turns: SavedTurn[] }>(
-        `/conversations/${encodeURIComponent(id)}`,
-        'GET',
-        undefined,
-        signal,
-      )
+    read: async (id: string, signal?: AbortSignal, before?: string) => {
+      const query = before ? '?before=' + encodeURIComponent(before) : ''
+      const details = await json<
+        Pick<ConversationDetails, 'turns' | 'olderCursor'> &
+          Partial<Pick<ConversationDetails, 'title'>>
+      >(`/conversations/${encodeURIComponent(id)}${query}`, 'GET', undefined, signal)
       return {
         ...details,
         turns: details.turns.map(normalizeSnapshot),
       }
     },
+    readTurn: async (id: string, requestId: string, signal: AbortSignal) =>
+      normalizeSnapshot(
+        await json<SavedTurn>(
+          `/conversations/${encodeURIComponent(id)}/turns/${encodeURIComponent(requestId)}`,
+          'GET',
+          undefined,
+          signal,
+        ),
+      ),
     clearContent: async (id: string) => {
       const details = await json<ConversationDetails>(
         `/conversations/${encodeURIComponent(id)}/clear`,

@@ -11,6 +11,7 @@ import {
   isOfflineFallbackCode,
 } from '../api/agentChat'
 import type {
+  AgentDailyQuota,
   ChatProgressKind,
   ChatPublicProgress,
   ChatSnapshot,
@@ -28,9 +29,12 @@ import {
 } from '../utils/site/assistantQuestion'
 import { useAuthState } from './useAuthState'
 import {
+  rememberAnonymousClaimAccount,
   rememberAnonymousConversation,
+  restoreAnonymousClaimAccount,
   restoreAnonymousConversation,
 } from '../utils/site/assistantStorage'
+import { resolveCurrentConversationTitle } from '../utils/site/assistantHistory'
 
 export { isActiveTurnStatus }
 
@@ -135,6 +139,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const api = createAgentChatApi(() => auth.state.value.csrfToken || '')
   const enabled = ref(false)
   const statusLoaded = ref(false)
+  const dailyQuota = ref<AgentDailyQuota>()
   const offlineText = ref(DEFAULT_ASSISTANT_OFFLINE_TEXT)
   const turns = ref<SavedTurn[]>([])
   const generating = ref(false)
@@ -146,6 +151,12 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const opening = ref(false)
   const clearing = ref(false)
   const conversationId = ref<string>()
+  const conversationTitle = ref<string>()
+  const olderCursor = ref<string | null>(null)
+  const loadingOlder = ref(false)
+  const blocksOlderRead = computed(
+    () => loadingOlder.value || restoring.value || opening.value || clearing.value,
+  )
   const rememberedAccountConversation = useState<RememberedAccountConversation | null>(
     ACCOUNT_CONVERSATION_STATE_KEY,
     () => null,
@@ -177,8 +188,15 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
 
   let activeRun: ActiveRun | undefined
   let drawerHost: AssistantDrawerHost | undefined
-  let bootstrapPromise: Promise<void> | undefined
-  let loaded = false
+  let quotaRequest = 0
+  let statusPromise: Promise<void> | undefined
+  let restorePromise: Promise<void> | undefined
+  let claimPromise: Promise<string | null> | undefined
+  let pendingClaimAccount: string | undefined
+  let historyRequested = false
+  let historyRestored = false
+  let olderRead: AbortController | undefined
+  let pendingInitialHistory: { owner: number; promise: Promise<void> } | undefined
   let generation = 0
   let openSequence = 0
   let historySequence = 0
@@ -198,6 +216,12 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       ...turn,
       sources: turn.sources ?? [],
     }
+  }
+
+  function cancelOlderRead() {
+    olderRead?.abort()
+    olderRead = undefined
+    loadingOlder.value = false
   }
 
   function apply(turn: SavedTurn, snapshot: ChatSnapshot) {
@@ -299,7 +323,15 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     if (!conversation) {
       return
     }
-    void api.cancel(conversation, requestId).catch(() => undefined)
+    const identity = key.value
+    void api
+      .cancel(conversation, requestId)
+      .catch(() => undefined)
+      .then(() => {
+        if (scope.active && identity === key.value) {
+          void refreshDailyQuota()
+        }
+      })
   }
 
   function forgetAccountConversation(id: string | undefined) {
@@ -355,7 +387,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     const { turn, controller: runController } = runState
     // 异步所有权判断：仅当代际一致、仍为当前活动轮次且未被用户主动取消时才允许回写状态。
     // 超时也会触发 abort，但仍需由本轮结算回滚；只有接收 SSE 事件时额外检查 signal.aborted。
-    const ownsRun = () => owner === generation && activeRun === runState && !runState.cancelledByUser
+    const ownsRun = () =>
+      owner === generation && activeRun === runState && !runState.cancelledByUser
     const alreadyHasVisibleText = hasVisibleBody(turn.text)
     progress.value = {
       requestId: turn.requestId,
@@ -405,6 +438,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       }
       switch (event.kind) {
         case 'accepted':
+          // 受理收据确认轮次已登记，长回答期间也应显示扣减后的额度。
+          void refreshDailyQuota()
           receivedReceipt = true
           turn.executionId = event.value.executionId
           // 收据可以带终态名称，但正文和失败原因由后续快照与 terminal 提供。
@@ -463,6 +498,9 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         }
         conversationId.value = created.conversationId
         runState.conversation = created.conversationId
+        // 作废首建会话前仍在途的历史列表请求，防止旧响应在下次刷新前通过序号校验并回写缺少新会话的快照。
+        historySequence++
+        pendingInitialHistory = undefined
         remember()
       }
       await streamWithRetry(runState, runState.conversation, receive)
@@ -486,6 +524,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
     activeRun = undefined
     generating.value = false
+    // 结算时重新读取额度，覆盖终态、限额拒绝及未收到收据的断流。
+    void refreshDailyQuota()
 
     // 1. 服务端已返回明确终态（completed / interrupted / failed）。
     if (!isActiveTurnStatus(turn.status)) {
@@ -558,19 +598,40 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       AbortSignal.timeout(RECEIPT_LOOKUP_TIMEOUT_MS),
     ])
     try {
-      const details = await api.read(runState.conversation, signal)
-      const saved = details.turns.find(({ requestId }) => requestId === runState.turn.requestId)
-      if (
-        saved &&
-        !isActiveTurnStatus(saved.status) &&
-        owner === generation &&
-        activeRun === runState
-      ) {
+      const saved = await api.readTurn(runState.conversation, runState.turn.requestId, signal)
+      if (!isActiveTurnStatus(saved.status) && owner === generation && activeRun === runState) {
         apply(runState.turn, saved)
       }
     } catch {
       // 单次查证失败后仍由原有断流路径释放界面。
     }
+  }
+
+  function resumeOpenedTurn(target: string, owner: number) {
+    const current = turns.value.find((turn) => isActiveTurnStatus(turn.status))
+    if (!current) {
+      return
+    }
+    if (!current.executionId) {
+      // 未绑定执行编号的历史待确认轮次不启动轮询，用户可以重新发送。
+      current.status = 'interrupted'
+      current.errorMes = current.errorMes || '上次回答未完成，请重新发送。'
+      return
+    }
+    const runState: ActiveRun = {
+      controller: new AbortController(),
+      turn: current,
+      conversation: target,
+      fromSend: false,
+      cancelledByUser: false,
+      timedOut: false,
+      startedAt: 0,
+      timeoutExtended: false,
+      firstTokenTimer: undefined,
+      firstTokenDeadline: 0,
+    }
+    activeRun = runState
+    void runTurn(runState, owner)
   }
 
   // 打开指定会话并恢复历史记录；用 generation 与 openSequence 拦截并发切换导致的旧响应回写。
@@ -583,41 +644,81 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return
     }
     const owner = generation
+    cancelOlderRead()
     const sequence = ++openSequence
+    const ownsOpen = () => owner === generation && sequence === openSequence
     opening.value = true
     try {
       const result = await api.read(target)
-      if (owner !== generation || sequence !== openSequence) {
+      if (!ownsOpen()) {
         return
       }
       error.value = ''
       conversationId.value = target
       turns.value = result.turns.map(normalizeTurn)
+      conversationTitle.value = firstPageTitle(result.turns, result.title)
+      olderCursor.value = result.olderCursor ?? null
       remember()
-      const current = turns.value.find((turn) => isActiveTurnStatus(turn.status))
-      if (current?.executionId) {
-        const runState: ActiveRun = {
-          controller: new AbortController(),
-          turn: current,
-          conversation: target,
-          fromSend: false,
-          cancelledByUser: false,
-          timedOut: false,
-          startedAt: 0,
-          timeoutExtended: false,
-          firstTokenTimer: undefined,
-          firstTokenDeadline: 0,
-        }
-        activeRun = runState
-        void runTurn(runState, owner)
-      } else if (current) {
-        // 未绑定执行编号的历史待确认轮次不再启动长轮询锁死界面。
-        current.status = 'interrupted'
-        current.errorMes = current.errorMes || '上次回答未完成，请重新发送。'
+      resumeOpenedTurn(target, owner)
+    } catch (failure) {
+      if (ownsOpen()) {
+        throw failure
       }
     } finally {
-      if (owner === generation && sequence === openSequence) {
+      if (ownsOpen()) {
         opening.value = false
+      }
+    }
+  }
+
+  function firstPageTitle(page: SavedTurn[], title?: string) {
+    return (
+      title?.trim() ||
+      (page.length ? resolveCurrentConversationTitle([], undefined, page) : undefined)
+    )
+  }
+
+  function prependOlderTurns(
+    result: Awaited<ReturnType<typeof api.read>>,
+    beforePrepend: () => void,
+  ) {
+    const displayed = new Set(turns.value.map((turn) => turn.requestId))
+    const older = result.turns.filter((turn) => {
+      if (displayed.has(turn.requestId)) {
+        return false
+      }
+      displayed.add(turn.requestId)
+      return true
+    })
+    beforePrepend()
+    turns.value = [...older.map(normalizeTurn), ...turns.value]
+    olderCursor.value =
+      result.olderCursor === olderCursor.value ? null : (result.olderCursor ?? null)
+  }
+
+  async function loadOlderTurns(beforePrepend: () => void) {
+    const id = conversationId.value
+    const cursor = olderCursor.value
+    if (!id || !cursor || blocksOlderRead.value) {
+      return
+    }
+    // 只允许当前会话的一次向上加载；切换、清空或换账号会取消该请求。
+    const request = new AbortController()
+    olderRead = request
+    loadingOlder.value = true
+    try {
+      const result = await api.read(id, request.signal, cursor)
+      if (olderRead === request) {
+        prependOlderTurns(result, beforePrepend)
+      }
+    } catch (failure) {
+      if (olderRead === request) {
+        throw failure
+      }
+    } finally {
+      if (olderRead === request) {
+        olderRead = undefined
+        loadingOlder.value = false
       }
     }
   }
@@ -627,13 +728,44 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return
     }
     const owner = generation
+    // 同代际首屏历史请求去重：初始化恢复期间打开侧栏或菜单直接复用在途请求，
+    // 避免并发双发导致先返回的初始化请求被序号丢弃而跳过最近会话自动恢复。
+    if (!more && pendingInitialHistory?.owner === owner) {
+      return pendingInitialHistory.promise
+    }
     const sequence = ++historySequence
-    const page = await api.list(more ? (nextCursor.value ?? undefined) : undefined)
-    if (owner !== generation || sequence !== historySequence) {
+    const task = (async () => {
+      const page = await api.list(more ? (nextCursor.value ?? undefined) : undefined)
+      if (owner !== generation || sequence !== historySequence) {
+        return
+      }
+      histories.value = more ? [...histories.value, ...page.items] : page.items
+      nextCursor.value = page.nextCursor
+    })()
+    if (!more) {
+      const tracked = { owner, promise: task }
+      pendingInitialHistory = tracked
+      try {
+        await task
+      } finally {
+        if (pendingInitialHistory === tracked) {
+          pendingInitialHistory = undefined
+        }
+      }
       return
     }
-    histories.value = more ? [...histories.value, ...page.items] : page.items
-    nextCursor.value = page.nextCursor
+    await task
+  }
+
+  function sendWhenReady(text: string, options?: SendTurnOptions): Promise<SendTurnOutcome> {
+    if (!historyRequested || historyRestored) {
+      return send(text, options)
+    }
+    // 快捷入口与面板首次恢复共享一个请求；换账号后不能把旧身份的提问发给新会话。
+    const owner = generation
+    return bootstrap().then(() =>
+      owner === generation && historyRestored ? send(text, options) : { status: 'ignored' },
+    )
   }
 
   async function send(text: string, options?: SendTurnOptions): Promise<SendTurnOutcome> {
@@ -729,6 +861,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         await api.stop(turn.executionId)
       } catch {
         // 前端已立刻停止追加并解锁提交，停止通知失败不阻塞或干扰后续提问。
+      } finally {
+        void refreshDailyQuota()
       }
       return
     }
@@ -741,6 +875,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return false
     }
     const owner = generation
+    cancelOlderRead()
     clearing.value = true
     try {
       const result = await api.clearContent(id)
@@ -748,9 +883,12 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         return false
       }
       turns.value = result.turns.map(normalizeTurn)
+      conversationTitle.value = result.title
+      olderCursor.value = null
       error.value = ''
-      // 忽略清空响应之前发起的历史列表请求。
+      // 忽略清空响应之前发起的历史列表请求，同时作废在途首屏历史缓存避免后续复用旧快照。
       historySequence++
+      pendingInitialHistory = undefined
       histories.value = histories.value.map((item) =>
         item.conversationId === id
           ? { ...item, title: result.title, createdAt: result.createdAt }
@@ -789,8 +927,13 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       }
       error.value = ''
       conversationId.value = created.conversationId
+      conversationTitle.value = undefined
       turns.value = []
+      cancelOlderRead()
+      olderCursor.value = null
       remember()
+      // 作废创建前仍在途的首屏历史请求，确保新建后刷新能拉到刚创建的会话并丢弃旧快照。
+      pendingInitialHistory = undefined
       await loadHistory()
     } finally {
       if (owner === generation) {
@@ -850,46 +993,101 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
-  // 按登录态初始化当前会话：匿名直接恢复本地编号；已登录依次尝试认领访客会话、恢复账号记忆会话、回退最近历史。
-  async function initialize() {
+  /** 登录身份确认后立即认领，面板只等待此结果；未知结果仅原账号可重试。 */
+  function claimForCurrentAccount(): Promise<string | null> {
+    const account = key.value
+    if (!loggedIn.value) {
+      return Promise.resolve(null)
+    }
+    if (claimPromise) {
+      return claimPromise
+    }
+    const claimant = restoreAnonymousClaimAccount() ?? pendingClaimAccount
+    if (claimant && claimant !== account) {
+      // 本次登录跳过认领；之后重试正文也不能把前一个账号的动作延后执行。
+      claimPromise = Promise.resolve(null)
+      return claimPromise
+    }
+    const owner = generation
+    pendingClaimAccount = account
+    rememberAnonymousClaimAccount(account)
+    const request = api.claim().then(({ conversationId: claimed }) => {
+      // 服务端已确认认领或无可认领会话，解除下一身份的保护。
+      finishAnonymousClaim(account)
+      if (owner === generation) {
+        rememberAnonymousConversation()
+        // 认领迁移会话整体归属，其中已登记的用量也随之计入账号。
+        if (claimed) {
+          void refreshDailyQuota()
+        }
+      }
+      return claimed
+    })
+    claimPromise = request
+    // 挂载时认领的错误留给首次打开面板处理，后台无需等待或重复提交。
+    void request.catch(() => undefined)
+    return request
+  }
+
+  async function restoreClaimedConversation() {
+    const request = claimForCurrentAccount()
+    try {
+      return await request
+    } catch (failure) {
+      if (claimPromise === request) {
+        claimPromise = undefined
+      }
+      throw failure
+    }
+  }
+
+  function finishAnonymousClaim(account: string) {
+    if (pendingClaimAccount === account) {
+      pendingClaimAccount = undefined
+    }
+    if (restoreAnonymousClaimAccount() === account) {
+      rememberAnonymousClaimAccount()
+    }
+  }
+
+  // 匿名恢复本地编号；登录态只在打开面板后读取已认领、记忆或最近的会话正文。
+  async function initialize(): Promise<boolean> {
     const owner = generation
     const anonymousId = restoreAnonymousConversation()
     if (!enabled.value) {
-      return
+      return true
     }
+    error.value = ''
     restoring.value = true
     try {
       if (!loggedIn.value) {
         await restoreAnonymous(owner, anonymousId)
-        return
+        return true
       }
 
-      // 即使本地编号丢失，服务端仍可通过 HttpOnly 访客 Cookie 认领。
-      const claimed = await api.claim()
+      const claimed = await restoreClaimedConversation()
       if (owner !== generation) {
-        return
+        return false
       }
-      if (claimed.conversationId) {
-        await open(claimed.conversationId)
-        if (owner === generation) {
-          rememberAnonymousConversation()
-        }
-        return
+      if (claimed) {
+        await open(claimed)
+        return true
       }
-      rememberAnonymousConversation()
       const restored = await restoreRememberedAccountConversation(owner)
       if (owner !== generation || restored) {
-        return
+        return restored
       }
       await loadHistory()
       const latestConversation = histories.value[0]
       if (owner === generation && latestConversation) {
         await open(latestConversation.conversationId)
       }
+      return true
     } catch (failure) {
       if (owner === generation) {
         error.value = failure instanceof Error ? failure.message : '无法恢复会话。'
       }
+      return false
     } finally {
       if (owner === generation) {
         restoring.value = false
@@ -897,41 +1095,93 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
-  /** 客户端挂载后幂等初始化向导开关与当前会话，整个应用生命周期仅执行一次。 */
-  function bootstrap(): Promise<void> {
-    // 1. 已完成初始化或已有在途引导请求时直接复用，防止多入口重复触发。
-    if (loaded) {
+  async function readStatus() {
+    const request = ++quotaRequest
+    try {
+      const status = await api.status()
+      // 只接受最新读取，避免旧身份或受理前的快照覆盖新额度。
+      if (scope.active && request === quotaRequest) {
+        dailyQuota.value = status.dailyQuota
+      }
+      return status
+    } catch (failure) {
+      if (scope.active && request === quotaRequest) {
+        dailyQuota.value = undefined
+      }
+      throw failure
+    }
+  }
+
+  async function refreshDailyQuota() {
+    if (!scope.active) {
+      return
+    }
+    try {
+      await readStatus()
+    } catch {
+      // 额度查询失败只隐藏额度提示，保留助手和当前会话的交互能力。
+    }
+  }
+
+  /** 普通页面探测助手开关及个人额度；打开面板前无需读取会话正文。 */
+  function loadStatus(): Promise<void> {
+    if (statusLoaded.value) {
       return Promise.resolve()
     }
-    if (bootstrapPromise) {
-      return bootstrapPromise
+    if (statusPromise) {
+      return statusPromise
     }
-    const owner = generation
-    bootstrapPromise = (async () => {
+    statusPromise = (async () => {
       try {
-        // 2. 先确认登录态再拉取向导总开关与离线文案；校验代际防止中途销毁或切换身份回写旧状态。
+        // 先确认身份并立即提交认领；站点开关与面板正文恢复彼此独立。
         await auth.ensureSession()
-        const status = await api.status()
-        if (owner !== generation) {
+        if (scope.active) {
+          void claimForCurrentAccount()
+        }
+        const status = await readStatus()
+        if (!scope.active) {
           return
         }
         enabled.value = status.enabled
         offlineText.value = status.offlineText?.trim() || DEFAULT_ASSISTANT_OFFLINE_TEXT
         statusLoaded.value = true
-        loaded = true
-        await initialize()
       } catch {
-        // 3. 引导接口失败时降级为关闭态并置 loaded，避免界面持续重试阻塞正常浏览。
-        if (owner === generation) {
+        // 3. 引导接口失败时降级为关闭态，避免界面持续重试阻塞正常浏览。
+        if (scope.active) {
           enabled.value = false
           statusLoaded.value = true
-          loaded = true
         }
       } finally {
-        bootstrapPromise = undefined
+        statusPromise = undefined
       }
     })()
-    return bootstrapPromise
+    return statusPromise
+  }
+
+  /** 打开面板后按当前身份恢复，成功后复用，失败可在重开时重试。 */
+  async function bootstrap() {
+    const refreshOnOpen = !historyRequested && statusLoaded.value
+    historyRequested = true
+    if (refreshOnOpen) {
+      // 重新打开时刷新滚动窗口内自然过期的用量。
+      void refreshDailyQuota()
+    }
+    await loadStatus()
+    if (!scope.active || !historyRequested || historyRestored) {
+      return
+    }
+    const owner = generation
+    restorePromise ??= initialize().then((restored) => {
+      if (owner === generation) {
+        historyRestored = restored
+        restorePromise = undefined
+      }
+    })
+    await restorePromise
+  }
+
+  function closeHistory() {
+    historyRequested = false
   }
 
   function registerDrawerHost(host: AssistantDrawerHost): () => void {
@@ -952,7 +1202,10 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       await drawerHost.submit(question)
       return
     }
-    await send(question)
+    await bootstrap()
+    if (historyRestored) {
+      await send(question)
+    }
   }
 
   function dismissInvitation() {
@@ -963,8 +1216,10 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   function dispose() {
     generation++
     abortActiveRun()
+    cancelOlderRead()
     drawerHost = undefined
-    bootstrapPromise = undefined
+    statusPromise = undefined
+    pendingInitialHistory = undefined
     scope.stop()
     onDispose()
   }
@@ -973,10 +1228,18 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   watch(
     key,
     () => {
-      if (!loaded) {
+      if (!statusPromise && !statusLoaded.value) {
         return
       }
       generation++
+      // 同步清除前一身份的额度，下一次响应到达前避免展示旧用量。
+      dailyQuota.value = undefined
+      void refreshDailyQuota()
+      historyRestored = false
+      restorePromise = undefined
+      claimPromise = undefined
+      cancelOlderRead()
+      pendingInitialHistory = undefined
       abortActiveRun()
       progress.value = undefined
       opening.value = false
@@ -984,12 +1247,19 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       restoring.value = false
       generating.value = false
       conversationId.value = undefined
+      conversationTitle.value = undefined
       rememberedAccountConversation.value = null
       turns.value = []
+      olderCursor.value = null
       histories.value = []
       nextCursor.value = null
       error.value = ''
-      void initialize()
+      if (loggedIn.value) {
+        void claimForCurrentAccount()
+      }
+      if (historyRequested) {
+        void bootstrap()
+      }
     },
     { flush: 'sync' },
   )
@@ -998,6 +1268,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     enabled,
     offlineText,
     statusLoaded,
+    dailyQuota,
     welcomePlayed,
     restoring: computed(() => restoring.value || opening.value),
     turns,
@@ -1006,8 +1277,11 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     finishedProgress,
     error,
     conversationId,
+    conversationTitle,
     histories,
     nextCursor,
+    olderCursor,
+    loadingOlder,
     loggedIn,
     accountKey: key,
     latest: computed(() => turns.value.at(-1)),
@@ -1016,8 +1290,12 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     clearing,
     canClearContent,
     bootstrap,
+    loadStatus,
+    closeHistory,
+    loadOlderTurns,
     dispose,
     send,
+    sendWhenReady,
     stop,
     clearContent,
     newConversation,

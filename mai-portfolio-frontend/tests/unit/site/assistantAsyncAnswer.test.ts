@@ -5,6 +5,7 @@ import * as Vue from 'vue'
 import { compileTemplate, parse } from 'vue/compiler-sfc'
 import { describe, expect, it, vi } from 'vitest'
 import { createCitationTitleMap, hasVisibleBody } from '../../../app/utils/site/assistantCitations'
+import * as assistantHistoryModule from '../../../app/utils/site/assistantHistory'
 
 interface HeadlessNode {
   kind: 'element' | 'text' | 'comment'
@@ -147,7 +148,7 @@ function mountAssistantAnswer(options: {
 
   const vm = runInNewContext(
     assistantScript +
-      '\n;({ AssistantTurnAnswer, answerRendererFailed, reloadAnswerRenderer, onAnswerMounted, follow, drawerOpen, citationTitles, progress, close })',
+      '\n;({ AssistantTurnAnswer, answerRendererFailed, reloadAnswerRenderer, onAnswerMounted, onAnswerLayoutChange, onSourceNavigate, follow, drawerOpen, citationTitles, progress, close })',
     {
       ...Vue,
       __loadAnswerModule: options.loadAnswerModule,
@@ -183,6 +184,7 @@ function mountAssistantAnswer(options: {
       },
       HTMLElement: FakeElement,
       Element: FakeElement,
+      Node: FakeElement,
       useAssistantCitations: () => ({ titles: Vue.ref({}), ensureTitles: vi.fn() }),
       useSiteAssistant: () => ({
         enabled: Vue.ref(true),
@@ -204,7 +206,13 @@ function mountAssistantAnswer(options: {
         loggedIn: Vue.ref(false),
         accountKey: Vue.ref('anon'),
         bootstrap: vi.fn().mockResolvedValue(undefined),
-        send: vi.fn(),
+        loadStatus: vi.fn().mockResolvedValue(undefined),
+        closeHistory: vi.fn(),
+        loadOlderTurns: vi.fn(),
+        conversationTitle: Vue.ref(undefined),
+        olderCursor: Vue.ref(null),
+        loadingOlder: Vue.ref(false),
+        sendWhenReady: vi.fn(),
         stop: vi.fn(),
         clearContent: vi.fn(),
         newConversation: vi.fn(),
@@ -219,6 +227,7 @@ function mountAssistantAnswer(options: {
       BLOG_PUBLIC_CACHE_PREFIX: 'blog:public:',
       createCitationTitleMap,
       hasVisibleBody,
+      ...assistantHistoryModule,
       ASSISTANT_QUESTION_LIMIT: 300,
       ASSISTANT_QUOTE_LIMIT: 200,
       prepareAssistantQuote: vi.fn(),
@@ -233,6 +242,8 @@ function mountAssistantAnswer(options: {
     answerRendererFailed: Vue.Ref<boolean>
     reloadAnswerRenderer: () => void
     onAnswerMounted: () => void
+    onAnswerLayoutChange: () => void
+    onSourceNavigate: () => void
     follow: Vue.Ref<boolean>
     drawerOpen: Vue.Ref<boolean>
     citationTitles: Vue.Ref<Record<string, string>>
@@ -258,6 +269,8 @@ function mountAssistantAnswer(options: {
           isActiveTurnStatus: () => false,
           hasVisibleBody,
           onAnswerMounted: vm.onAnswerMounted,
+          onAnswerLayoutChange: vm.onAnswerLayoutChange,
+          onSourceNavigate: vm.onSourceNavigate,
           close: vm.close,
           reloadAnswerRenderer: vm.reloadAnswerRenderer,
         }
@@ -379,6 +392,49 @@ describe('HomeAssistant 异步回答真实 loader、纯文本回退与按钮刷�
     expect(reloadButton).toBeDefined()
     expect(typeof reloadButton!.props.onClick).toBe('function')
     ;(reloadButton!.props.onClick as () => void)()
+    expect(reload).toHaveBeenCalledTimes(1)
+
+    app.unmount()
+  })
+
+  it('父组件真实链路：layout-change 仅在 follow 为 true 时跟底，reload-renderer 触发整页刷新恢复', async () => {
+    let emitLayoutChange!: () => void
+    let emitReloadRenderer!: () => void
+    const loadAnswerModule = vi.fn().mockResolvedValue({
+      [Symbol.toStringTag]: 'Module',
+      default: Vue.defineComponent({
+        name: 'InteractiveAnswerStub',
+        emits: ['layoutChange', 'reloadRenderer'],
+        setup(_props, { emit }) {
+          emitLayoutChange = () => emit('layoutChange')
+          emitReloadRenderer = () => emit('reloadRenderer')
+          return () => Vue.h('div', { class: 'assistant-rich-loaded' }, '含 Mermaid 回答')
+        },
+      }),
+    })
+
+    const { app, vm, logElement, reload } = mountAssistantAnswer({
+      loadAnswerModule,
+      turnText: '含 Mermaid 回答',
+      followInitial: true,
+    })
+    await flushAsyncMount()
+    logElement.scrollTo.mockClear()
+
+    // 贴底态下图表高度变化持续跟底。
+    logElement.scrollHeight = 1240
+    emitLayoutChange()
+    expect(logElement.scrollTo).toHaveBeenCalledTimes(1)
+    expect(logElement.scrollTo).toHaveBeenLastCalledWith({ top: 1240 })
+
+    // 用户上翻脱离底部（follow = false）后，高度变化不再强拉滚底。
+    vm.follow.value = false
+    logElement.scrollHeight = 1480
+    emitLayoutChange()
+    expect(logElement.scrollTo).toHaveBeenCalledTimes(1)
+
+    // 卡片分块失败触发 reload-renderer 时复用宿主整页刷新恢复路径。
+    emitReloadRenderer()
     expect(reload).toHaveBeenCalledTimes(1)
 
     app.unmount()
