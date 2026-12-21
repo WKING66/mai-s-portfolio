@@ -22,7 +22,7 @@
 
 ## 首次上线及发版
 
-GitHub Release 每个 tag 需要 `spring.jar`、含 wheelhouse 的 `ai.tar.gz`、含 Nitro `.output` 的 `web.tar.gz` 和三项 `SHA256SUMS`。在可信构建机用 `sha256sum spring.jar ai.tar.gz web.tar.gz > SHA256SUMS` 生成。离线时将这四个文件放到 `artifacts/<tag>/`，生产机执行相同命令。标签对应的内容固定，后续发版使用新标签。发布前先确保 Docker 可取得构建文件中固定摘要的基础镜像。
+GitHub Release 每个 tag 需要 `spring.jar`、含 wheelhouse 的 `ai.tar.gz`、含 Nitro `.output` 的 `web.tar.gz` 和对应的 `SHA256SUMS`，同时兼容 CI 自动发布的 4 文件清单（含溯源 `manifest.json`）与手工/离线构建的 3 文件清单（无 `manifest.json`）。清单仅允许上述三个核心制品及可选的 `manifest.json`，拒绝未知文件名、重复项或缺失任一核心制品。手工构建可用 `sha256sum spring.jar ai.tar.gz web.tar.gz > SHA256SUMS` 生成；若含 `manifest.json` 则一并写入校验文件并在拉取和校验时验证摘要。离线时将清单中的文件与 `SHA256SUMS` 放到 `artifacts/<tag>/`。标签对应的内容固定，后续发版使用新标签。发布前先确保 Docker 可取得构建文件中固定摘要的基础镜像。
 
 ```bash
 sudo mai init v1.0.0
@@ -42,6 +42,19 @@ sudo mai close
 ```
 
 日常 deploy 先拉取并验证制品，顺序构建镜像。进入 503 后停止三端并确认双库无客户端，再保存发版前停写归档。Alembic 和 Flyway 完成、三端 ready、隔离 HTTPS 首页和资料返回成功后自动开放。加 `--stage` 则和 init 一样保留 503，直到手动 open。close 只撤公网放行，保留服务供隔离验收。公开媒体命中 Nginx 缓存时也检查维护开关。
+
+### 已有主机更新维护页与网关配置
+
+日常 `mai deploy`、`mai init` 和 `mai rollback` 不会重新调用 `setup_host.gateway()`，因此拉取最新仓库后**不会**自动覆盖 `/var/lib/mai-prod/gateway/maintenance.html` 或 `/etc/nginx/conf.d/mai-prod.conf`：
+
+- **同时同步维护页与网关配置**：重新执行 `sudo mai setup`。该操作会核对现有密钥、双库归属与 Redis 配置（不覆盖存量凭据、不重置角色），原子写入 `0644` 权限的 `maintenance.html` 与 `/etc/nginx/conf.d/mai-prod.conf`，执行 `nginx -t && systemctl reload nginx` 并复验公网/别名/隔离入口；若校验失败会自动回滚站点配置。
+- **仅更新维护页**：站点模板已配置 `open_file_cache off`，无需重载 Nginx，直接以 `0644` 权限安装即可：
+
+  ```bash
+  sudo install -m 0644 deploy/prod/nginx/maintenance.html /var/lib/mai-prod/gateway/maintenance.html
+  ```
+
+验证真实 503 响应时，可在维护窗口内（或在允许短暂中断时执行 `sudo mai close` 后）运行 `curl -i --resolve "<SITE_HOST>:443:127.0.0.1" "https://<SITE_HOST>/"`，确认返回 HTTP `503`、`Retry-After: 300`、`Cache-Control: no-store`、完整安全响应头（含 `Content-Security-Policy`）与新版维护页正文；如曾手动执行 `mai close`，核验后执行 `sudo mai open` 恢复访问。
 
 ## 备份、回滚和排障
 

@@ -99,40 +99,149 @@ class SettingsTest(unittest.TestCase):
 
 
 class ArtifactsTest(unittest.TestCase):
+    @staticmethod
+    def _build_release_payload(names):
+        payload = {name: (b'{"gitSha":"fixture"}' if name == "manifest.json" else name.encode()) for name in names}
+        payload["SHA256SUMS"] = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+            for name, data in reversed(tuple(payload.items()))
+        ).encode()
+        return payload
+
+    @staticmethod
+    def _make_curl(payload, calls):
+        def curl(*args, data, label=None):
+            calls.append((args, data))
+            if "--output" not in args:
+                return json.dumps({"assets": [{"name": name, "id": index}
+                                              for index, name in enumerate(payload, 1)]}).encode()
+            path = Path(args[args.index("--output") + 1])
+            if path.name not in payload:
+                raise Error(f"missing asset {path.name}")
+            path.write_bytes(payload[path.name])
+        return curl
+
     def test_public_and_private_routes_then_verify_actual_checksums(self):
+        cases = (
+            ("legacy-3-files", artifacts.ARTIFACTS),
+            ("ci-4-files-with-manifest", (*artifacts.ARTIFACTS, artifacts.METADATA)),
+        )
+        for label, expected_names in cases:
+            for token in ("", "fixture-token"):
+                with self.subTest(case=label, private=bool(token)), tempfile.TemporaryDirectory() as scratch:
+                    root = Path(scratch)
+                    payload = self._build_release_payload(expected_names)
+                    calls = []
+
+                    with patch.object(artifacts, "run", side_effect=self._make_curl(payload, calls)):
+                        artifacts.download(CFG | {"GITHUB_TOKEN": token}, "v1.0", root)
+                    verified = artifacts.release_files(root)
+                    self.assertEqual(set(verified), set(expected_names))
+                    database.checksums(root, verified)
+                    for name in expected_names:
+                        self.assertEqual((root / name).read_bytes(), payload[name])
+                    for command, data in calls:
+                        self.assertNotIn(token, command)
+                        if token:
+                            self.assertTrue(command[-1].startswith("https://api.github.com/repos/"))
+                            self.assertEqual(data, b'header = "Authorization: Bearer fixture-token"\n')
+                            self.assertIn("--config", command)
+                        else:
+                            self.assertIn("/releases/download/v1.0/", command[-1])
+                            self.assertIsNone(data)
+                    tampered = artifacts.METADATA if artifacts.METADATA in expected_names else "ai.tar.gz"
+                    (root / tampered).write_bytes(b"tampered")
+                    with self.assertRaisesRegex(Error, "SHA256SUMS"):
+                        database.checksums(root, artifacts.release_files(root))
+
+    def test_offline_prepare_supports_three_and_four_file_releases(self):
+        for label, names in (
+            ("legacy-3-files", artifacts.ARTIFACTS),
+            ("ci-4-files-with-manifest", (*artifacts.ARTIFACTS, artifacts.METADATA)),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                tag_dir = root / "artifacts" / "v1.0"
+                tag_dir.mkdir(parents=True)
+                for name, content in self._build_release_payload(names).items():
+                    (tag_dir / name).write_bytes(content)
+
+                def fake_run(*args, **kwargs):
+                    if args[0] == "sha256sum":
+                        return f"{hashlib.sha256(Path(args[1]).read_bytes()).hexdigest()}  {args[1]}\n".encode()
+                    if args[0:3] == ("docker", "image", "inspect"):
+                        raise Error("not cached")
+                    return b""
+
+                with patch.object(artifacts, "ROOT", root), patch.object(artifacts, "run", side_effect=fake_run):
+                    artifacts.prepare(CFG, "v1.0")
+                if artifacts.METADATA in names:
+                    (tag_dir / artifacts.METADATA).unlink()
+                    with self.assertRaises(Error), patch.object(artifacts, "ROOT", root):
+                        artifacts.prepare(CFG, "v1.0")
+
+    def test_release_checksums_reject_extra_missing_and_duplicate_entries(self):
+        bad_manifests = (
+            ("illegal-extra-file", (*artifacts.ARTIFACTS, "extra.bin")),
+            ("missing-core-artifact", ("spring.jar", "ai.tar.gz", artifacts.METADATA)),
+            ("extra-with-manifest", (*artifacts.ARTIFACTS, artifacts.METADATA, "notes.txt")),
+        )
+        for label, names in bad_manifests:
+            for token in ("", "fixture-token"):
+                with self.subTest(case=label, private=bool(token)), tempfile.TemporaryDirectory() as scratch:
+                    root = Path(scratch)
+                    payload = self._build_release_payload(names)
+                    calls = []
+                    with self.assertRaisesRegex(Error, "SHA256SUMS"), patch.object(
+                        artifacts, "run", side_effect=self._make_curl(payload, calls)
+                    ):
+                        artifacts.download(CFG | {"GITHUB_TOKEN": token}, "v1.0", root)
+                    # 非法清单应在下载核心制品之前直接失败。
+                    downloaded = [
+                        Path(cmd[cmd.index("--output") + 1]).name
+                        for cmd, _ in calls if "--output" in cmd
+                    ]
+                    self.assertEqual(downloaded, ["SHA256SUMS"])
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            payload = self._build_release_payload(artifacts.ARTIFACTS)
+            first_line = payload["SHA256SUMS"].decode().splitlines()[0]
+            (root / "SHA256SUMS").write_text(
+                payload["SHA256SUMS"].decode() + first_line + "\n", encoding="ascii"
+            )
+            with self.assertRaisesRegex(Error, "SHA256SUMS"):
+                artifacts.release_files(root)
+
+    def test_download_fails_when_listed_manifest_is_missing_from_release(self):
         for token in ("", "fixture-token"):
             with self.subTest(private=bool(token)), tempfile.TemporaryDirectory() as scratch:
                 root = Path(scratch)
-                payload = {name: name.encode() for name in artifacts.ARTIFACTS}
-                payload["SHA256SUMS"] = "".join(
-                    f"{hashlib.sha256(data).hexdigest()}  {name}\n"
-                    for name, data in reversed(tuple(payload.items()))
-                ).encode()
+                payload = self._build_release_payload((*artifacts.ARTIFACTS, artifacts.METADATA))
+                payload.pop(artifacts.METADATA)
                 calls = []
-
-                def curl(*args, data, label=None):
-                    calls.append((args, data))
-                    if "--output" not in args:
-                        return json.dumps({"assets": [{"name": name, "id": index}
-                                                      for index, name in enumerate(payload, 1)]}).encode()
-                    path = Path(args[args.index("--output") + 1])
-                    path.write_bytes(payload[path.name])
-
-                with patch.object(artifacts, "run", side_effect=curl):
+                with self.assertRaisesRegex(Error, "manifest.json"), patch.object(
+                    artifacts, "run", side_effect=self._make_curl(payload, calls)
+                ):
                     artifacts.download(CFG | {"GITHUB_TOKEN": token}, "v1.0", root)
-                database.checksums(root, artifacts.ARTIFACTS)
-                for command, data in calls:
-                    self.assertNotIn(token, command)
-                    if token:
-                        self.assertTrue(command[-1].startswith("https://api.github.com/repos/"))
-                        self.assertEqual(data, b'header = "Authorization: Bearer fixture-token"\n')
-                        self.assertIn("--config", command)
-                    else:
-                        self.assertIn("/releases/download/v1.0/", command[-1])
-                        self.assertIsNone(data)
-                (root / "ai.tar.gz").write_bytes(b"tampered")
-                with self.assertRaisesRegex(Error, "SHA256SUMS"):
-                    database.checksums(root, artifacts.ARTIFACTS)
+
+    def test_database_checksums_remain_strict_against_manifest(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            files = {}
+            for name in (*database.FILES, artifacts.METADATA):
+                data = name.encode()
+                (root / name).write_bytes(data)
+                files[name] = hashlib.sha256(data).hexdigest()
+            (root / "SHA256SUMS").write_text(
+                "".join(f"{digest}  {name}\n" for name, digest in files.items()), encoding="ascii"
+            )
+
+            def fake_sha(*args, **kwargs):
+                return f"{hashlib.sha256(Path(args[1]).read_bytes()).hexdigest()}  {args[1]}\n".encode()
+
+            with self.assertRaisesRegex(Error, "SHA256SUMS"), patch.object(database, "run", side_effect=fake_sha):
+                database.checksums(root, database.FILES)
 
 
 class OperationTest(unittest.TestCase):
