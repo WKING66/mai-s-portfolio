@@ -60,10 +60,44 @@ const props = withDefaults(
 )
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
 const nuxtApp = useNuxtApp()
-// 侧边栏关闭或尚未产生对话时延迟加载历史菜单、提问气泡与进度条组件，避免将未使用的样式与脚本打入全站首屏入口。
-const AssistantHistoryMenu = defineAsyncComponent(() => import('./AssistantHistoryMenu.vue'))
-const AssistantReplyProgress = defineAsyncComponent(() => import('./AssistantReplyProgress.vue'))
-const AssistantTurnQuestion = defineAsyncComponent(() => import('./AssistantTurnQuestion.vue'))
+// 侧边栏关闭或尚未产生对话时延迟加载历史菜单、提问气泡与进度条组件，避免将未使用的样式与脚本打入全站首屏入口；
+// 与回答渲染器保持一致的容错策略：静态 ESM 分包失败（如发版后旧 hash 404）时展示降级内容并引导整页刷新恢复。
+const historyMenuFailed = ref(false)
+const AssistantHistoryMenu = defineAsyncComponent({
+  loader: async () => {
+    const module = await import('./AssistantHistoryMenu.vue')
+    historyMenuFailed.value = false
+    return module
+  },
+  onError(_error, _retry, fail) {
+    historyMenuFailed.value = true
+    fail()
+  },
+})
+const progressRendererFailed = ref(false)
+const AssistantReplyProgress = defineAsyncComponent({
+  loader: async () => {
+    const module = await import('./AssistantReplyProgress.vue')
+    progressRendererFailed.value = false
+    return module
+  },
+  onError(_error, _retry, fail) {
+    progressRendererFailed.value = true
+    fail()
+  },
+})
+const questionRendererFailed = ref(false)
+const AssistantTurnQuestion = defineAsyncComponent({
+  loader: async () => {
+    const module = await import('./AssistantTurnQuestion.vue')
+    questionRendererFailed.value = false
+    return module
+  },
+  onError(_error, _retry, fail) {
+    questionRendererFailed.value = true
+    fail()
+  },
+})
 // 异步加载回答 Markdown 渲染器，未打开侧边栏或无回答时不把 Marked/DOMPurify/htmlparser2 拉入全站首屏；
 // 静态 ESM 分包失败可能命中浏览器失败缓存或发版后旧 hash 404，降级纯文本展示并引导整页刷新恢复。
 const answerRendererFailed = ref(false)
@@ -149,6 +183,8 @@ function collectCachedPublicBlogTitles(): Record<string, string> {
 }
 
 const drawerOpen = ref(false)
+// 首次打开抽屉后才挂载历史菜单，关闭后保留实例以维持筛选与展开状态。
+const drawerActivated = ref(false)
 const viewportWidth = ref(1280)
 const isMobileViewport = computed(() => viewportWidth.value < ASSISTANT_MOBILE_BREAKPOINT)
 const isResizing = ref(false)
@@ -219,7 +255,7 @@ const currentConversationTitle = computed(() =>
 
 const clearTarget = ref<string>()
 const actionError = ref('')
-const historyMenu = useTemplateRef<{ close: () => void }>('historyMenu')
+const historyMenu = useTemplateRef<{ close?: () => void }>('historyMenu')
 const launchButton = useTemplateRef<HTMLButtonElement>('launchButton')
 const panel = useTemplateRef<HTMLElement>('panel')
 const log = useTemplateRef<HTMLElement>('log')
@@ -285,7 +321,7 @@ watch(accountKey, () => {
   clearTarget.value = undefined
   actionError.value = ''
   moreMenuOpen.value = false
-  historyMenu.value?.close()
+  historyMenu.value?.close?.()
   hideTools()
 })
 
@@ -548,6 +584,9 @@ function syncResizingAttr(active: boolean) {
 }
 
 watch([drawerOpen, drawerWidth, isMobileViewport], () => {
+  if (drawerOpen.value) {
+    drawerActivated.value = true
+  }
   syncLayoutOffset()
   if (drawerOpen.value) {
     void nextTick(syncInputHeight)
@@ -562,6 +601,7 @@ function open() {
   if (!drawerOpen.value) {
     const active = document.activeElement
     opener = active instanceof HTMLElement && isRestorableFocusTarget(active) ? active : null
+    drawerActivated.value = true
     drawerOpen.value = true
     void bootstrap()
   }
@@ -582,7 +622,7 @@ function close() {
   closeHistory()
   clearTarget.value = undefined
   moreMenuOpen.value = false
-  historyMenu.value?.close()
+  historyMenu.value?.close?.()
   syncLayoutOffset()
   if (isMobileViewport.value) {
     hideTools()
@@ -608,6 +648,18 @@ function onSourceNavigate() {
   if (isMobileViewport.value) {
     close()
   }
+}
+
+function turnProgressFallbackLabel(turn: (typeof turns.value)[number]): string | null {
+  const active = progress.value?.requestId === turn.requestId ? progress.value : undefined
+  if (active?.current?.label) {
+    return active.current.label
+  }
+  const hasStages = Boolean(active?.stages.length || finishedProgress.get(turn)?.length)
+  if (hasStages || isActiveTurnStatus(turn.status)) {
+    return '生成进度展示加载失败。'
+  }
+  return null
 }
 
 function jumpToLatest() {
@@ -1068,7 +1120,7 @@ onBeforeUnmount(() => {
       <div class="assistant-chat">
         <header class="assistant-head">
           <AssistantHistoryMenu
-            v-if="loggedIn && drawerOpen"
+            v-if="loggedIn && drawerActivated && !historyMenuFailed"
             ref="historyMenu"
             :histories="histories"
             :conversation-id="conversationId"
@@ -1080,6 +1132,14 @@ onBeforeUnmount(() => {
             @load-more="onLoadMoreHistory"
             @new-conversation="startConversation"
           />
+          <div
+            v-else-if="loggedIn && drawerActivated && historyMenuFailed"
+            class="assistant-head-fallback"
+            role="status"
+          >
+            <span>历史菜单加载失败</span>
+            <button type="button" @click="reloadAnswerRenderer">刷新恢复</button>
+          </div>
           <div v-else class="assistant-head-title">
             <span class="assistant-head-mark" aria-hidden="true">
               <UIcon name="i-lucide-sparkles" class="size-4" />
@@ -1179,14 +1239,35 @@ onBeforeUnmount(() => {
             加载更早的对话
           </UButton>
           <article v-for="turn in turns" :key="turn.requestId" class="assistant-turn">
-            <AssistantTurnQuestion :raw-question="turn.question" />
+            <AssistantTurnQuestion v-if="!questionRendererFailed" :raw-question="turn.question" />
+            <div
+              v-else
+              class="assistant-question-fallback"
+              data-assistant-source-type="assistant"
+              data-assistant-source-title="用户提问"
+            >
+              <p class="assistant-question-plain">{{ turn.question }}</p>
+              <div class="assistant-answer-fallback-bar" role="status">
+                <span>提问组件加载失败，已切换为纯文本展示。</span>
+                <button type="button" @click="reloadAnswerRenderer">刷新页面恢复</button>
+              </div>
+            </div>
             <div class="assistant-answer">
               <small>✳ AI 向导</small>
               <AssistantReplyProgress
+                v-if="!progressRendererFailed"
                 :active-progress="progress?.requestId === turn.requestId ? progress : undefined"
                 :finished-stages="finishedProgress.get(turn)"
                 :status="turn.status"
               />
+              <div
+                v-else-if="turnProgressFallbackLabel(turn)"
+                class="assistant-answer-fallback-bar assistant-progress-fallback"
+                role="status"
+              >
+                <span>{{ turnProgressFallbackLabel(turn) }}</span>
+                <button type="button" @click="reloadAnswerRenderer">刷新页面恢复</button>
+              </div>
               <AssistantTurnAnswer
                 v-if="drawerOpen && !answerRendererFailed"
                 :text="turn.text"
@@ -1878,6 +1959,44 @@ onBeforeUnmount(() => {
 .assistant-answer-fallback-bar button:focus-visible {
   border-color: var(--site-accent);
   background: var(--site-bg-accented);
+}
+.assistant-head-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--site-muted);
+}
+.assistant-head-fallback button {
+  padding: 2px 8px;
+  border: 1px solid var(--site-line);
+  border-radius: 999px;
+  color: var(--site-accent);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.assistant-head-fallback button:hover,
+.assistant-head-fallback button:focus-visible {
+  border-color: var(--site-accent);
+  background: var(--site-bg-accented);
+}
+.assistant-question-fallback {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px;
+  margin-left: 30px;
+  background: var(--site-bg-muted);
+  border-radius: 12px;
+}
+.assistant-question-plain {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.assistant-progress-fallback {
+  margin-bottom: 6px;
 }
 
 @media (max-width: 600px) {
