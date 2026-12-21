@@ -1,9 +1,6 @@
 <script setup lang="ts">
 import { defineAsyncComponent } from 'vue'
 import type { DropdownMenuItem } from '@nuxt/ui'
-import AssistantHistoryMenu from './AssistantHistoryMenu.vue'
-import AssistantReplyProgress from './AssistantReplyProgress.vue'
-import AssistantTurnQuestion from './AssistantTurnQuestion.vue'
 import { isOfflineFallbackCode } from '../../api/agentChat'
 import { useAssistantCitations } from '../../composables/useAssistantCitations'
 import {
@@ -63,6 +60,10 @@ const props = withDefaults(
 )
 const assistantDisplayName = computed(() => props.name.trim() || '站长')
 const nuxtApp = useNuxtApp()
+// 侧边栏关闭或尚未产生对话时延迟加载历史菜单、提问气泡与进度条组件，避免将未使用的样式与脚本打入全站首屏入口。
+const AssistantHistoryMenu = defineAsyncComponent(() => import('./AssistantHistoryMenu.vue'))
+const AssistantReplyProgress = defineAsyncComponent(() => import('./AssistantReplyProgress.vue'))
+const AssistantTurnQuestion = defineAsyncComponent(() => import('./AssistantTurnQuestion.vue'))
 // 异步加载回答 Markdown 渲染器，未打开侧边栏或无回答时不把 Marked/DOMPurify/htmlparser2 拉入全站首屏；
 // 静态 ESM 分包失败可能命中浏览器失败缓存或发版后旧 hash 404，降级纯文本展示并引导整页刷新恢复。
 const answerRendererFailed = ref(false)
@@ -1067,7 +1068,7 @@ onBeforeUnmount(() => {
       <div class="assistant-chat">
         <header class="assistant-head">
           <AssistantHistoryMenu
-            v-if="loggedIn"
+            v-if="loggedIn && drawerOpen"
             ref="historyMenu"
             :histories="histories"
             :conversation-id="conversationId"

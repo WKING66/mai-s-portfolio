@@ -57,6 +57,9 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(on.count("listen [::]:80;"), 1)
         self.assertEqual(on.count("http2 on;"), 2)
         self.assertIn("levels=1:2", on)
+        self.assertIn("gzip_comp_level 5;", off)
+        self.assertIn("gzip_min_length 1024;", off)
+        self.assertIn("gzip off;", off)
 
     def test_setup_gateway_is_readable_by_worker_under_private_umask(self):
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as guards:
@@ -96,6 +99,8 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("network_mode: host", compose)
         self.assertIn("SERVER_ADDRESS: 127.0.0.1", compose)
         self.assertIn("HOST: 127.0.0.1", compose)
+        self.assertIn("mem_limit: 512m", compose)
+        self.assertIn("NODE_OPTIONS: --max-old-space-size=384", compose)
 
 
 class ArtifactsTest(unittest.TestCase):

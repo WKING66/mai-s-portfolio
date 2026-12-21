@@ -8,28 +8,8 @@ import BlogTocResizeHandle from './BlogTocResizeHandle.vue'
 import BlogChapter from './BlogChapter.vue'
 import BlogMathML from './BlogMathML.vue'
 import { defineAsyncComponent, hydrateOnIdle, hydrateOnInteraction } from 'vue'
-import {
-  ProseP,
-  ProseH1,
-  ProseH2,
-  ProseH3,
-  ProseH4,
-  ProseStrong,
-  ProseEm,
-  ProseOl,
-  ProseUl,
-  ProseLi,
-  ProseBlockquote,
-  ProseHr,
-  ProseTable,
-  ProseThead,
-  ProseTbody,
-  ProseTr,
-  ProseTh,
-  ProseTd,
-  ProseCode,
-} from '#components'
 import { BLOG_CHAPTER_STATE, buildBlogChapters, chapterAncestors } from '../../utils/blog/chapters'
+import { BLOG_PROSE_COMPONENTS } from '../../utils/blog/proseElements'
 import { BLOG_RESOURCES } from '../../utils/blog/resources'
 import {
   BlogCodeBlockFallback,
@@ -378,27 +358,10 @@ const BlogMermaid = defineAsyncReadingComponent(
   () => import('./BlogMermaid.vue'),
   BlogMermaidFallback,
 )
-// 明确复用官方 Prose，避免长文每个正文节点各套一个异步组件并分批挂载/重排。
+// 静态正文标签采用零 Proxy 函数式原语（类名与官方 Prose 主题一致），避免每节点实例化 Nuxt UI 代理；
+// strong/em/tbody 本身无额外类名，交由 Comark 直出原生标签。
 const components = markRaw({
-  p: ProseP,
-  h1: ProseH1,
-  h2: ProseH2,
-  h3: ProseH3,
-  h4: ProseH4,
-  strong: ProseStrong,
-  em: ProseEm,
-  ol: ProseOl,
-  ul: ProseUl,
-  li: ProseLi,
-  blockquote: ProseBlockquote,
-  hr: ProseHr,
-  table: ProseTable,
-  thead: ProseThead,
-  tbody: ProseTbody,
-  tr: ProseTr,
-  th: ProseTh,
-  td: ProseTd,
-  code: ProseCode,
+  ...BLOG_PROSE_COMPONENTS,
   pre: BlogCodeBlock,
   img: BlogImage,
   a: BlogLink,

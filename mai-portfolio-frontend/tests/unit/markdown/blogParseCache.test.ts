@@ -53,4 +53,24 @@ describe('bounded immutable reading result reuse', () => {
     }
     expect(await parsePublic(source)).not.toBe(first)
   })
+  it('retains 20 rotating hot public articles with 100% cache hit while enforcing character cap', async () => {
+    expect(BLOG_PARSE_CACHE_LIMITS).toEqual({ entries: 64, characters: 600000 })
+    const articles = Array.from({ length: 20 }, (_, i) => `# 热文轮询样本 ${i}\n\n正文内容 ${i}`)
+    const parser = vi.fn((source: string) => parseBlogMarkdown(source))
+    const firstRound = await Promise.all(
+      articles.map((source) => reusePublicMarkdown(source, () => parser(source))),
+    )
+    const secondRound = await Promise.all(
+      articles.map((source) => reusePublicMarkdown(source, () => parser(source))),
+    )
+    expect(parser).toHaveBeenCalledTimes(20)
+    secondRound.forEach((doc, idx) => expect(doc).toBe(firstRound[idx]))
+
+    // 超过字符预算的单篇超大正文不进入缓存，避免挤占其他热文。
+    const oversized = '# ' + 'x'.repeat(BLOG_PARSE_CACHE_LIMITS.characters)
+    const oversizedParser = vi.fn(() => Promise.resolve(firstRound[0]!))
+    await reusePublicMarkdown(oversized, oversizedParser)
+    await reusePublicMarkdown(oversized, oversizedParser)
+    expect(oversizedParser).toHaveBeenCalledTimes(2)
+  })
 })
