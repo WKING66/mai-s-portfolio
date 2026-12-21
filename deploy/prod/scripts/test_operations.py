@@ -1,10 +1,12 @@
 """运行生产入口流程，在命令边界注入故障并检查真实文件副作用。"""
 import argparse
+import base64
 import contextlib
 import hashlib
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +81,19 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(gateway.parent.stat().st_mode & 0o777, 0o755)
             self.assertEqual((gateway / "maintenance.html").stat().st_mode & 0o777, 0o644)
             self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+
+    def test_maintenance_page_favicon_matches_site_source(self):
+        page = (setup_host.NGINX / "maintenance.html").read_text(encoding="utf-8")
+        match = re.search(
+            r'<link rel="icon" type="image/x-icon" '
+            r'href="data:image/x-icon;base64,([A-Za-z0-9+/=]+)" sizes="any">',
+            page,
+        )
+        self.assertIsNotNone(match)
+        self.assertEqual(page.count('rel="icon"'), 1)
+        self.assertNotIn("data:image/svg+xml", page)
+        source = (runtime.ROOT.parents[1] / "mai-portfolio-frontend/public/favicon.ico").read_bytes()
+        self.assertEqual(base64.b64decode(match[1]), source)
 
     def test_redis_versions(self):
         for major in (7, 8, 9):
