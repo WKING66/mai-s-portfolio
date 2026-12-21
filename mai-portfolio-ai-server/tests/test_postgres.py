@@ -34,7 +34,6 @@ from app.knowledge.client import KnowledgeClient, SiteCatalog, SourceVersion
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence
 from app.knowledge.store import Evidence
 from app.main import create_app
-from app.provider.model_routing import ModelRouting
 from app.service.execution import (
     Execution,
     ExecutionCode,
@@ -42,6 +41,7 @@ from app.service.execution import (
     SubmitExecution,
     lock_submission,
 )
+from app.service.model_access import ModelRouting
 from app.storage.database import Sessions, create_database
 from app.workflow.chat_graph import ChatState, ConfiguredChat
 

@@ -22,11 +22,8 @@ from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded
 from app.gateway.public import Candidate
 from app.knowledge.client import KnowledgeClient, SiteCatalog
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence, log_stage
-from app.provider.model_routing import (
-    CONTEXT_TOKENS,
-    ModelRouting,
-    extract_cached_tokens,
-)
+from app.provider.model_routing import CONTEXT_TOKENS, extract_cached_tokens
+from app.service.model_access import ModelRouting
 from app.service.prompt_catalog import (
     BLOG_RECOMMENDATION_GUIDANCE,
     CITATION_ROUTING_GUIDANCE,

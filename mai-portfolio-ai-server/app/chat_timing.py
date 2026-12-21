@@ -5,20 +5,10 @@ from uuid import UUID
 
 from openai import APIError, APIStatusError
 
+from app.gateway.public import SAFE_PROVIDER_CODES
+
 # 和 Uvicorn 使用同一日志出口。只有显式开启诊断后才创建并记录这些计时。
 logger = logging.getLogger("uvicorn.error.chat_timing")
-
-SAFE_PROVIDER_CODES = {
-    "1302",
-    "AllocationQuota.FreeTierOnly",
-    "Throttling.AllocationQuota",
-    "Throttling.BurstRate",
-    "Throttling.RateQuota",
-    "insufficient_quota",
-    "limit_burst_rate",
-    "limit_requests",
-    "rate_limit_exceeded",
-}
 
 
 @dataclass(slots=True)

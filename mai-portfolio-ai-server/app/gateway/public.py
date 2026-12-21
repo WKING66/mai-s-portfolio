@@ -3,14 +3,22 @@ from typing import TYPE_CHECKING
 from .contracts import (
     MODEL_RESPONSE_TIMEOUT,
     ApiProtocol,
+    AttemptHooks,
+    AttemptMilestone,
+    AttemptOutcome,
+    AttemptSummary,
     Candidate,
     ChatParameters,
+    EmbeddingBatchResponse,
     EmbeddingParameters,
+    EmbeddingProtocolError,
+    EmbeddingUnavailable,
     GatewayError,
     GatewayErrorReason,
     GatewayWireModel,
     ModelProbeView,
     ModelType,
+    NextAction,
     ProbeTarget,
     RouteType,
     WalletBalance,
@@ -19,7 +27,8 @@ from .contracts import (
     WalletView,
 )
 from .model_probe import probe_provider
-from .openai_compat import chat_extra_body
+from .model_routing import MAX_ATTEMPTS, ModelRouting, can_retry
+from .openai_compat import SAFE_PROVIDER_CODES, chat_extra_body
 from .provider_http import provider_http_client, validate_provider_url
 from .wallet_reader import WALLET_READ_TIMEOUT, WalletReader
 
@@ -71,16 +80,28 @@ _CATALOG_OPERATIONS = (
 
 # Runtime
 __all__ = [
+    "MAX_ATTEMPTS",
     "MODEL_RESPONSE_TIMEOUT",
+    "SAFE_PROVIDER_CODES",
     "ApiProtocol",
+    "AttemptHooks",
+    "AttemptMilestone",
+    "AttemptOutcome",
+    "AttemptSummary",
     "Candidate",
     "ChatParameters",
+    "EmbeddingBatchResponse",
     "EmbeddingParameters",
+    "EmbeddingProtocolError",
+    "EmbeddingUnavailable",
     "GatewayError",
     "GatewayErrorReason",
     "GatewayWireModel",
+    "ModelRouting",
     "ModelType",
+    "NextAction",
     "RouteType",
+    "can_retry",
     "chat_extra_body",
 ]
 

@@ -24,7 +24,7 @@ from app.knowledge.client import (
 )
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence
 from app.knowledge.store import Evidence
-from app.provider.model_routing import ModelRouting
+from app.service.model_access import ModelRouting
 from app.workflow.chat_graph import (
     ChatState,
     ConfiguredChat,
@@ -250,7 +250,7 @@ def test_tool_route_preserves_static_prefix_catalog_and_role_alternation(host: s
             assert [item.kind for item in progress] == ["thinking", "tool"]
             knowledge.search.assert_awaited_once()
             assert knowledge.search.await_args.args[1] == "索引验证方式"
-            assert not routing.retry_at
+            assert routing.available([model]) == [model]
             assert [attempt.outcome for attempt in chat.diagnostics.attempts] == [FinishReason.COMPLETED] * 2
 
     asyncio.run(check())

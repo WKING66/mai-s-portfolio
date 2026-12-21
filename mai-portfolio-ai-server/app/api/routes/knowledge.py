@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.dependencies import require_server
 from app.contracts.wire import ExecutionRejected, WireModel
+from app.knowledge.embedding import STRUCTURED_PREPROCESS_VERSION, InvalidEmbedding
 from app.knowledge.maintenance import KnowledgeMaintenance
 from app.knowledge.overview import (
     KnowledgeOverviewReader,
@@ -20,7 +21,6 @@ from app.knowledge.overview import (
 )
 from app.knowledge.projection import KnowledgeValidationError
 from app.knowledge.store import StaleSequenceError
-from app.provider.embedding import STRUCTURED_PREPROCESS_VERSION, InvalidEmbedding
 
 
 async def reject_browser_origin(request: Request) -> None:
