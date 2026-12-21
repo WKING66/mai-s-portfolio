@@ -1,11 +1,17 @@
 import asyncio
 import logging
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, cast
 
 from httpx import AsyncClient, ConnectError, ConnectTimeout
+from langchain_core.messages import AIMessageChunk
+from langchain_core.messages.ai import UsageMetadata
 from openai import (
     APIConnectionError,
+    APIError,
     APIStatusError,
     AsyncOpenAI,
     BadRequestError,
@@ -17,15 +23,32 @@ from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt
 from .contracts import (
     MODEL_RESPONSE_TIMEOUT,
     AttemptHooks,
+    AttemptMilestone,
     AttemptOutcome,
     AttemptSummary,
     Candidate,
+    CandidatePlan,
+    ChatError,
+    ChatFailure,
+    ChatReason,
+    ChatRequest,
     EmbeddingBatchResponse,
     EmbeddingProtocolError,
     EmbeddingUnavailable,
     NextAction,
 )
-from .openai_compat import SAFE_PROVIDER_CODES
+from .openai_compat import (
+    SAFE_PROVIDER_CODES,
+    ChatOpenAIWithThinkingProgress,
+    bare_stream_error,
+    chat_model,
+    extract_cached_tokens,
+    merge_observed_cache,
+    rejects_chat_tools,
+    safe_error_fields,
+    uncertain_usage,
+    upstream_finish_reason,
+)
 
 logger = logging.getLogger(__name__)
 SAFE_EMBEDDING_ERROR_CODES = SAFE_PROVIDER_CODES | {"invalid_request_error", "invalid_value"}
@@ -70,6 +93,8 @@ def _ordered_vectors(response: CreateEmbeddingResponse, model: str, count: int) 
     indexed = sorted(data, key=lambda item: item.index)
     if [item.index for item in indexed] != list(range(count)):
         raise EmbeddingProtocolError("Embedding response indexes do not match the batch.")
+    if any(not isinstance(getattr(item, "embedding", None), list) for item in indexed):
+        raise EmbeddingProtocolError("Embedding response is missing a vector.")
     return [item.embedding for item in indexed]
 
 
@@ -100,6 +125,149 @@ def _failed_attempt(error: BaseException, attempt_number: int, after_candidate: 
         next_action = NextAction.STOP
     outcome = AttemptOutcome.CANCELLED if isinstance(error, asyncio.CancelledError) else AttemptOutcome.FAILED
     return AttemptSummary(outcome, next_action, type(error).__name__)
+
+
+DIRECT_ANSWER_PREFIX = 30
+
+
+async def _first_chat_chunk(stream: AsyncGenerator[AIMessageChunk]) -> AIMessageChunk | None:
+    async with asyncio.timeout(MODEL_RESPONSE_TIMEOUT):
+        try:
+            return await anext(stream, None)
+        except ValueError as error:
+            # LangChain 把首块前的正常 EOF 包装为此异常。
+            if str(error) != "No generation chunks were returned":
+                raise
+            return None
+
+
+@dataclass(slots=True)
+class _ChatAttempt:
+    tools_enabled: bool
+    after_candidate: NextAction
+    next_action: NextAction = NextAction.STOP
+    tool_rejected: bool = False
+    completed: bool = False
+    usage: UsageMetadata | None = None
+    observed_cached: int | None = None
+    finish_signal: ChatReason | None = None
+    emitted: bool = False
+    prefix: list[str] = field(default_factory=list)
+    saw_tool: bool = False
+    tool_call: AIMessageChunk | None = None
+
+    def _observe_metadata(self, usage: UsageMetadata | None, upstream_reason: object) -> None:
+        if usage is not None:
+            self.usage = usage
+            cached = extract_cached_tokens(self.usage)
+            if cached is not None:
+                self.observed_cached = cached
+        if upstream_reason == "length":
+            self.finish_signal = ChatReason.OUTPUT_LIMIT
+        elif upstream_reason == "content_filter":
+            self.finish_signal = ChatReason.UPSTREAM_REJECTED
+
+    def feed(
+        self, chunk: AIMessageChunk, hooks: AttemptHooks,
+    ) -> AIMessageChunk | None:
+        """消化单个上游增量块，区分工具调用、首段正文缓冲与后续直通输出。"""
+        content = chunk.text
+        visible = bool(content.strip())
+        hooks.on_milestone(AttemptMilestone.CHUNK)
+        if visible:
+            hooks.on_milestone(AttemptMilestone.VISIBLE_TEXT)
+        upstream_reason = chunk.response_metadata.get("finish_reason")
+        self._observe_metadata(chunk.usage_metadata, upstream_reason)
+
+        if self.tools_enabled and (chunk.tool_call_chunks or upstream_reason == "tool_calls"):
+            return self._tool_fragment(chunk, content)
+        if self.emitted:
+            return chunk
+        if self.saw_tool or not content:
+            return None
+        self.prefix.append(content)
+        if not visible or (self.tools_enabled and len("".join(self.prefix).strip()) < DIRECT_ANSWER_PREFIX):
+            return None
+        self.emitted = True
+        answer = chunk.model_copy(update={"content": "".join(self.prefix)})
+        self.prefix.clear()
+        return answer
+
+    def short_answer_at_eof(self) -> AIMessageChunk | None:
+        """流正常结束时释放短于分流阈值的缓冲正文；已吐字或存在异常终止信号时返回 None。"""
+        # 只有正常结束才释放未达分流阈值的正文，保留原始空白。
+        if self.emitted or self.finish_signal is not None:
+            return None
+        buffered = "".join(self.prefix)
+        if not buffered.strip():
+            return None
+        self.emitted = True
+        return AIMessageChunk(content=buffered)
+
+
+    def _tool_fragment(self, chunk: AIMessageChunk, content: str) -> AIMessageChunk | None:
+        # 正文一旦发出就不能切换到工具，只保留迟到工具帧中的文本。
+        if self.emitted:
+            return AIMessageChunk(content=content) if content else None
+        self.saw_tool = True
+        self.prefix.clear()
+        if chunk.tool_call_chunks:
+            fragment = AIMessageChunk(content="", tool_call_chunks=chunk.tool_call_chunks)
+            self.tool_call = fragment if self.tool_call is None else self.tool_call + fragment
+        return None
+
+    def summary(
+        self, outcome: AttemptOutcome, reason: ChatReason | None, *, report: bool = False,
+        error: BaseException | None = None, pending: bool = False,
+    ) -> AttemptSummary:
+        fields = safe_error_fields(error) if error is not None else (None, None, None)
+        return AttemptSummary(
+            outcome, self.next_action, *fields, reason=reason,
+            usage=merge_observed_cache(self.usage, self.observed_cached),
+            observed_cached=self.observed_cached, report_usage=report, pending_short_answer=pending,
+        )
+
+    def decide_error(self, error: TimeoutError | APIError, number: int) -> AttemptSummary:
+        # 已发出的正文不可拼接备用答案。拒答与长度等明确的终止信号优先于网络分类。
+        reason = self.finish_signal or upstream_finish_reason(error)
+        retryable = can_retry(error)
+        if self.emitted:
+            if reason in (ChatReason.FIRST_CHUNK_TIMEOUT, ChatReason.UNAVAILABLE):
+                reason = ChatReason.STREAM_INTERRUPTED
+        elif self.tools_enabled and rejects_chat_tools(error):
+            self.tool_rejected = True
+            self.next_action = self.after_candidate
+        elif number < MAX_ATTEMPTS and retryable:
+            self.next_action = NextAction.RETRY
+        else:
+            self.next_action = self.after_candidate
+        return self.summary(
+            AttemptOutcome.FAILED, reason, error=error,
+            report=self.usage is not None or uncertain_usage(error, retryable),
+        )
+
+    def finish(self, hooks: AttemptHooks) -> AIMessageChunk | None:
+        # 工具帧即结果，短答则只先交付账单，待调用方继续读取才确认成功。
+        if self.saw_tool and self.finish_signal != ChatReason.UPSTREAM_REJECTED:
+            self.completed = True
+            hooks.on_attempt_end(self.summary(AttemptOutcome.SUCCEEDED, ChatReason.COMPLETED, report=True))
+            return (self.tool_call or AIMessageChunk(content="")).model_copy(
+                update={"response_metadata": {"finish_reason": "tool_calls"}},
+            )
+        short = self.short_answer_at_eof()
+        reason = self.finish_signal or (ChatReason.COMPLETED if self.emitted else ChatReason.EMPTY_BODY)
+        self.completed = reason == ChatReason.COMPLETED
+        if not self.emitted:
+            self.next_action = self.after_candidate
+        outcome = AttemptOutcome.SUCCEEDED if self.completed else AttemptOutcome.FAILED
+        hooks.on_attempt_end(self.summary(outcome, reason, report=True, pending=short is not None))
+        if self.emitted and not self.completed:
+            raise ChatError(ChatFailure.INTERRUPTED)
+        return short
+
+
+class _IdleTimeout(Exception):
+    pass
 
 
 class ModelRouting:
@@ -174,3 +342,121 @@ class ModelRouting:
             )
             return
         self.cool_down(candidate, error)
+
+    async def next_chat_chunk(
+        self, stream: AsyncGenerator[AIMessageChunk], model: ChatOpenAIWithThinkingProgress, idle_seconds: float,
+    ) -> AIMessageChunk | None:
+        loop = asyncio.get_running_loop()
+        budget = asyncio.timeout(idle_seconds)
+        # SDK 可能过滤思考帧及空增量。只有真实供应商帧能延后空闲时钟，浏览器 SSE 与此无关。
+        model.track_provider_frame(lambda: budget.reschedule(loop.time() + idle_seconds))
+        try:
+            async with budget:
+                return await anext(stream, None)
+        except TimeoutError:
+            if budget.expired():
+                raise _IdleTimeout from None
+            raise
+        finally:
+            model.track_provider_frame(None)
+
+    async def read_chat_attempt(
+        self, stream: AsyncGenerator[AIMessageChunk], model: ChatOpenAIWithThinkingProgress, idle_seconds: float,
+        attempt: _ChatAttempt, hooks: AttemptHooks,
+    ) -> AsyncGenerator[AIMessageChunk]:
+        async with aclosing(stream):
+            chunk = await _first_chat_chunk(stream)
+            while chunk is not None:
+                output = attempt.feed(chunk, hooks)
+                if output is not None:
+                    yield output
+                chunk = await self.next_chat_chunk(stream, model, idle_seconds)
+
+    def _upstream_failure(
+        self, attempt: _ChatAttempt, candidate: Candidate, hooks: AttemptHooks,
+        number: int, error: TimeoutError | APIError, refused: bool,
+    ) -> None:
+        if refused:
+            attempt.finish_signal = ChatReason.UPSTREAM_REJECTED
+        hooks.on_attempt_end(attempt.decide_error(error, number))
+        if attempt.tool_rejected or attempt.next_action == NextAction.RETRY:
+            return
+        self.cool_down(candidate, error)
+        if attempt.emitted:
+            raise ChatError(ChatFailure.INTERRUPTED) from None
+        if bare_stream_error(error) and attempt.next_action == NextAction.STOP:
+            raise ChatError(ChatFailure.UPSTREAM_STREAM) from None
+
+    async def _run_chat(
+        self, request: ChatRequest, plan: CandidatePlan, model: ChatOpenAIWithThinkingProgress,
+        attempt: _ChatAttempt, hooks: AttemptHooks, number: int,
+    ) -> AsyncGenerator[AIMessageChunk]:
+        """只在读取阶段分类异常，EOF 结算后的关闭不能触发第二份摘要。"""
+        try:
+            options = {"tools": request.tools, "tool_choice": "auto"} if request.tools else {}
+            stream = cast(AsyncGenerator[AIMessageChunk], model.astream(
+                plan.messages, max_completion_tokens=plan.max_output_tokens, stream_usage=True, **options,
+            ))
+            async with aclosing(self.read_chat_attempt(stream, model, request.idle_seconds, attempt, hooks)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+        except _IdleTimeout as error:
+            hooks.on_attempt_end(attempt.summary(
+                AttemptOutcome.IDLE, ChatReason.STREAM_INTERRUPTED, report=True, error=error,
+            ))
+            raise ChatError(ChatFailure.IDLE) from None
+        except (TimeoutError, APIError) as error:
+            self._upstream_failure(attempt, plan.candidate, hooks, number, error, model.refused)
+        except (asyncio.CancelledError, GeneratorExit) as error:
+            outcome = AttemptOutcome.CLOSED if isinstance(error, GeneratorExit) else AttemptOutcome.CANCELLED
+            hooks.on_attempt_end(attempt.summary(outcome, None, error=error))
+            raise
+        except Exception as error:
+            hooks.on_attempt_end(attempt.summary(AttemptOutcome.UNEXPECTED, ChatReason.INTERNAL_ERROR, error=error))
+            raise
+        else:
+            async with aclosing(self._finish_chat(plan.candidate, model, attempt, hooks)) as final:
+                async for chunk in final:
+                    yield chunk
+
+    async def _finish_chat(
+        self, candidate: Candidate, model: ChatOpenAIWithThinkingProgress, attempt: _ChatAttempt, hooks: AttemptHooks,
+    ) -> AsyncGenerator[AIMessageChunk]:
+        if model.refused:
+            attempt.finish_signal = ChatReason.UPSTREAM_REJECTED
+        output = attempt.finish(hooks)
+        if not attempt.completed:
+            if attempt.finish_signal is None:
+                self.cool_down(candidate, TimeoutError())
+            return
+        if output is not None and not attempt.saw_tool:
+            yield output
+        self.mark_success(candidate)
+        if output is not None and attempt.saw_tool:
+            yield output
+
+    async def stream_chat(
+        self, request: ChatRequest, *, hooks: AttemptHooks | None = None,
+    ) -> AsyncGenerator[AIMessageChunk]:
+        """入口同步复核一次冷却。之后使用本拍快照，门控失败不计作上游尝试。"""
+        hooks = hooks or AttemptHooks()
+        available = {c.revision_key for c in self.available([p.candidate for p in request.plans])}
+        plans = [p for p in request.plans if p.candidate.revision_key in available]
+        tool_rejected = False
+        for index, plan in enumerate(plans):
+            after = NextAction.FALLBACK if index + 1 < len(plans) else NextAction.STOP
+            model = chat_model(self._http, plan)
+            for number in range(1, MAX_ATTEMPTS + 1):
+                attempt = _ChatAttempt(bool(request.tools), after)
+                model.begin_attempt(hooks.on_milestone)
+                await hooks.before_dispatch()
+                hooks.on_attempt_start(plan.candidate, number)
+                async with aclosing(self._run_chat(request, plan, model, attempt, hooks, number)) as chunks:
+                    async for chunk in chunks:
+                        yield chunk
+                if attempt.completed:
+                    return
+                tool_rejected |= attempt.tool_rejected
+                if attempt.next_action != NextAction.RETRY:
+                    break
+        raise ChatError(ChatFailure.TOOLS if tool_rejected else ChatFailure.UNAVAILABLE)

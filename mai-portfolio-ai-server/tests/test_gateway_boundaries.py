@@ -23,10 +23,6 @@ SDK_CONSUMERS = {
     ("app", "workflow", "chat_graph"),
     ("app", "workflow", "chat_context"),
     ("app", "service", "model_access"),
-    # PR3 移除这些存量 SDK 依赖。PR1 只放行现有入口，禁止扩大范围。
-    ("app", "provider", "model_routing"),
-    ("app", "chat_timing"),
-    ("app", "service", "execution"),
 }
 
 
@@ -93,6 +89,8 @@ def static_import_allowed(
 ) -> bool:
     for target in imported_names(node, module):
         root = target[0]
+        if target[:2] == ("app", "provider"):
+            return False
         if root in {"importlib", "builtins"} or target in {("app",), ("app", "*")}:
             return False
         if module[:2] == GATEWAY:
@@ -122,6 +120,23 @@ def violations(source: str, module: tuple[str, ...]) -> list[int]:
     return failures
 
 
+def test_removed_provider_package() -> None:
+    assert not (APP / "provider").exists()
+    for directory, folders, files in APP.parent.walk():
+        folders[:] = [name for name in folders if not name.startswith(".")]
+        for name in files:
+            if name.endswith(".py"):
+                assert_no_provider_import(directory / name)
+
+
+def assert_no_provider_import(path: Path) -> None:
+    relative = path.relative_to(APP.parent)
+    module = relative.with_suffix("").parts
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            assert all(name[:2] != ("app", "provider") for name in imported_names(node, module)), path
+
+
 def test_gateway_dependency_boundaries() -> None:
     assert not {
         path.relative_to(APP).as_posix(): invalid
@@ -149,6 +164,9 @@ def test_gateway_dependency_boundaries() -> None:
     ("app.gateway.repository.catalog_models", "from sqlmodel import SQLModel", True),
     ("app.gateway.public", "from .repository import catalog", False),
     ("app.gateway.public", "if TYPE_CHECKING:\n    from .repository.catalog import load_candidates", True),
+    ("app.main", "from app import provider as old", False),
+    ("app.service.execution", "from openai import APIError", False),
+    ("app.chat_timing", "import langchain_core as sdk", False),
     ("app.main", "import app as parent", False),
     ("app.main", "from app import *", False),
     ("app.main", "from app import gateway as g", False),
@@ -191,6 +209,7 @@ class NoStorage(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoStorage())
 from pydantic import SecretStr
 from app.gateway.public import (
+    CandidatePlan, ChatRequest, ChatReason, ChatFailure, ChatError, extract_cached_tokens,
     MAX_ATTEMPTS, MODEL_RESPONSE_TIMEOUT, SAFE_PROVIDER_CODES, ApiProtocol, AttemptHooks,
     AttemptMilestone, AttemptOutcome, AttemptSummary, Candidate, ChatParameters, EmbeddingBatchResponse,
     EmbeddingParameters, EmbeddingProtocolError, EmbeddingUnavailable, GatewayError, GatewayErrorReason,

@@ -8,7 +8,12 @@ from .contracts import (
     AttemptOutcome,
     AttemptSummary,
     Candidate,
+    CandidatePlan,
+    ChatError,
+    ChatFailure,
     ChatParameters,
+    ChatReason,
+    ChatRequest,
     EmbeddingBatchResponse,
     EmbeddingParameters,
     EmbeddingProtocolError,
@@ -28,7 +33,7 @@ from .contracts import (
 )
 from .model_probe import probe_provider
 from .model_routing import MAX_ATTEMPTS, ModelRouting, can_retry
-from .openai_compat import SAFE_PROVIDER_CODES, chat_extra_body
+from .openai_compat import SAFE_PROVIDER_CODES, chat_extra_body, extract_cached_tokens
 from .provider_http import provider_http_client, validate_provider_url
 from .wallet_reader import WALLET_READ_TIMEOUT, WalletReader
 
@@ -89,7 +94,12 @@ __all__ = [
     "AttemptOutcome",
     "AttemptSummary",
     "Candidate",
+    "CandidatePlan",
+    "ChatError",
+    "ChatFailure",
     "ChatParameters",
+    "ChatReason",
+    "ChatRequest",
     "EmbeddingBatchResponse",
     "EmbeddingParameters",
     "EmbeddingProtocolError",
@@ -103,6 +113,7 @@ __all__ = [
     "RouteType",
     "can_retry",
     "chat_extra_body",
+    "extract_cached_tokens",
 ]
 
 # Repository
