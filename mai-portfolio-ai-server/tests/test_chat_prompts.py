@@ -19,10 +19,11 @@ from pydantic import SecretStr, ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.api.routes.model_catalog import router
+from app.gateway.public import Candidate
 from app.knowledge.client import SiteCatalog, SourceVersion
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence
 from app.knowledge.store import Evidence
-from app.provider.model_routing import Candidate, ModelRouting
+from app.provider.model_routing import ModelRouting
 from app.service.execution import SubmitExecution
 from app.service.prompt_catalog import (
     DEFAULT_SCOPE_POLICY,

@@ -12,6 +12,7 @@ import httpx
 from pydantic import ValidationError
 
 from app.contracts.wire import ExecutionRejected
+from app.gateway.public import Candidate
 from app.knowledge.client import Claim, KnowledgeClient
 from app.knowledge.projection import (
     Chunk,
@@ -25,7 +26,7 @@ from app.provider.embedding import (
     EmbeddingSpace,
     InvalidEmbedding,
 )
-from app.provider.model_routing import Candidate, ModelRouting
+from app.provider.model_routing import ModelRouting
 from app.service.background import KNOWLEDGE_TASK, BackgroundHealth
 
 logger = logging.getLogger(__name__)

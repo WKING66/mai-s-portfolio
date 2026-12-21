@@ -21,6 +21,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 
 from app.config import Settings
+from app.gateway.public import Candidate
 from app.knowledge import worker as worker_module
 from app.knowledge.client import Claim, KnowledgeClient, SourceVersion
 from app.knowledge.maintenance import KnowledgeMaintenance
@@ -53,7 +54,7 @@ from app.provider.embedding import (
     EmbeddingSpace,
     InvalidEmbedding,
 )
-from app.provider.model_routing import Candidate, ModelRouting
+from app.provider.model_routing import ModelRouting
 from app.storage.database import create_database
 from app.workflow.chat_graph import ChatState, ConfiguredChat
 

@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 
 from app.contracts.wire import ExecutionRejected
+from app.gateway.public import Candidate
 from app.knowledge.client import KnowledgeClient
 from app.knowledge.projection import (
     KnowledgeValidationError,
@@ -17,7 +18,7 @@ from app.provider.embedding import (
     STRUCTURED_PREPROCESS_VERSION,
     EmbeddingSpace,
 )
-from app.provider.model_routing import Candidate, ModelRouting
+from app.provider.model_routing import ModelRouting
 
 
 class KnowledgeMaintenance:

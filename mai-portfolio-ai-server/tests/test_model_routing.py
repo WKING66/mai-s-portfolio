@@ -19,14 +19,14 @@ from app.contracts.execution_diagnostics import (
     ExecutionDiagnostics,
     FinishReason,
 )
-from app.contracts.model_catalog import ChatParameters, ModelConfig
 from app.contracts.wire import ExecutionRejected
+from app.gateway.public import Candidate, ChatParameters, ModelConfig
 from app.knowledge.client import KnowledgeClient
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import KnowledgeWorker
 from app.provider import model_routing
 from app.provider.embedding import STRUCTURED_PREPROCESS_VERSION
-from app.provider.model_routing import MODEL_FAILURE_COOLDOWN, Candidate, ModelRouting
+from app.provider.model_routing import MODEL_FAILURE_COOLDOWN, ModelRouting
 from app.storage.database import create_database
 
 knowledge_database = database

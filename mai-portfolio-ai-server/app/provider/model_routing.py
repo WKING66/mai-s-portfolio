@@ -20,13 +20,19 @@ from openai import (
     BadRequestError,
     RateLimitError,
 )
-from pydantic import PrivateAttr, SecretStr, ValidationError
+from pydantic import PrivateAttr, ValidationError
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt
 
 from app.chat_timing import SAFE_PROVIDER_CODES, ChatTiming, ModelAttemptTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
-from app.contracts.model_catalog import ChatParameters, EmbeddingParameters
 from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded
+from app.gateway.public import (
+    MODEL_RESPONSE_TIMEOUT,
+    Candidate,
+    ChatParameters,
+    EmbeddingParameters,
+    chat_extra_body,
+)
 from app.provider.embedding import (
     LEGACY_PREPROCESS_VERSION,
     EmbeddingResult,
@@ -36,42 +42,12 @@ from app.provider.embedding import (
 
 logger = logging.getLogger(__name__)
 SAFE_EMBEDDING_ERROR_CODES = SAFE_PROVIDER_CODES | {"invalid_request_error", "invalid_value"}
-MODEL_RESPONSE_TIMEOUT = 5
 STREAM_IDLE_SECONDS = 30
 CONTEXT_TOKENS = 32_768
 MODEL_FAILURE_COOLDOWN = 60
 MODEL_FREE_QUOTA_COOLDOWN = 300
 MAX_ATTEMPTS = 4
 DIRECT_ANSWER_PREFIX = 30
-
-
-@dataclass(frozen=True, slots=True)
-class Candidate:
-    model_id: int
-    model_revision: int
-    provider_revision: int
-    model_key: str
-    base_url: str
-    api_key: SecretStr
-    config: dict[str, int | bool]
-
-    @property
-    def revision_key(self) -> tuple[int, int, int]:
-        return self.model_id, self.model_revision, self.provider_revision
-
-
-def chat_extra_body(
-    base_url: str, model_key: str, enable_think: bool | None,
-) -> dict[str, bool | dict[str, str]] | None:
-    host = urlsplit(base_url).hostname
-    if enable_think is None:
-        # 保留旧配置下百炼 qwen3.7-flash 的默认行为，避免思考耗尽输出额度。
-        if host == "dashscope.aliyuncs.com" and model_key == "qwen3.7-flash":
-            return {"enable_thinking": False}
-        return None
-    if host in {"api.deepseek.com", "open.bigmodel.cn", "api.z.ai"}:
-        return {"thinking": {"type": "enabled" if enable_think else "disabled"}}
-    return {"enable_thinking": enable_think}
 
 
 def can_retry(error: BaseException) -> bool:
