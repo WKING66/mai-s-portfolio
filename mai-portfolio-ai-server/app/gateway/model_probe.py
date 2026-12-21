@@ -1,67 +1,23 @@
 import asyncio
 from contextlib import aclosing
-from dataclasses import dataclass
-from typing import Any
 
-from cryptography.fernet import InvalidToken
 from httpx import AsyncClient
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from openai import APIConnectionError, APIStatusError
-from pydantic import SecretStr
 
-from app.config import Settings, decrypt_provider_key
-from app.contracts.model_catalog import (
+from .contracts import (
+    MODEL_RESPONSE_TIMEOUT,
     ChatParameters,
     EmbeddingParameters,
-    ModelConfig,
-    ModelProvider,
+    ModelProbeView,
     ModelType,
+    ProbeTarget,
 )
-from app.contracts.wire import ExecutionRejected, WireModel
-from app.provider.model_routing import MODEL_RESPONSE_TIMEOUT, chat_extra_body
-from app.provider.provider_http import provider_http_client
-from app.storage.database import Sessions, read_session
+from .openai_compat import chat_extra_body
+from .provider_http import provider_http_client
 
 CONNECTION_PROBE_TEXT = "请只回答：连接成功"
 CHAT_PROBE_TIMEOUT = 10
-
-
-class ModelProbeView(WireModel):
-    ok: bool
-    code: str | None = None
-    dimensions: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ProbeTarget:
-    model_type: int
-    model_key: str
-    base_url: str
-    api_key: SecretStr
-    config: dict[str, Any]
-
-
-async def probe_target(sessions: Sessions, settings: Settings, model_id: int) -> ProbeTarget | ModelProbeView:
-    async with read_session(sessions, "probe_config") as session:
-        model = await session.get(ModelConfig, model_id)
-        if model is None:
-            raise ExecutionRejected(404, "MODEL_NOT_FOUND", "模型配置不存在。")
-        provider = await session.get(ModelProvider, model.model_provider_id)
-        if provider is None or provider.api_key is None:
-            return ModelProbeView(ok=False, code="PROVIDER_KEY_REQUIRED")
-        try:
-            api_key = decrypt_provider_key(settings, provider.api_key)
-        except (ValueError, InvalidToken):
-            return ModelProbeView(ok=False, code="PROVIDER_KEY_UNAVAILABLE")
-        return ProbeTarget(model.model_type, model.model_key, provider.base_url, api_key, model.config)
-
-
-async def probe_model(sessions: Sessions, settings: Settings, model_id: int) -> ModelProbeView:
-    # 先结束数据库读事务再出网，供应商故障不占用业务池。
-    target = await probe_target(sessions, settings, model_id)
-    if isinstance(target, ModelProbeView):
-        return target
-    return await probe_provider(target)
 
 
 async def probe_provider(target: ProbeTarget) -> ModelProbeView:

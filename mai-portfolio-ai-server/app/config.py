@@ -122,17 +122,3 @@ class Settings(BaseSettings):
         if len(value.get_secret_value()) < 32:
             raise ValueError("Service credentials must contain at least 32 characters.")
         return value
-
-
-def encrypt_provider_key(bootstrap: Settings, value: SecretStr) -> str:
-    # 使用部署密钥加密，数据库和响应都不保存明文供应商密钥。
-    return (
-        Fernet(bootstrap.config_encryption_key.get_secret_value())
-        .encrypt(value.get_secret_value().encode())
-        .decode()
-    )
-
-
-def decrypt_provider_key(bootstrap: Settings, ciphertext: str) -> SecretStr:
-    cipher = Fernet(bootstrap.config_encryption_key.get_secret_value())
-    return SecretStr(cipher.decrypt(ciphertext).decode())

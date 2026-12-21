@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal, Self
 
 from app.contracts.wire import WireModel
+from app.gateway.public import Candidate
 from app.knowledge.client import KnowledgeClient, SourceVersion
 from app.knowledge.rag import authorized_versions
 from app.knowledge.store import KnowledgeStore, SpacePointer
@@ -14,7 +15,7 @@ from app.provider.embedding import (
     EmbeddingSpace,
     InvalidEmbedding,
 )
-from app.provider.model_routing import Candidate, ModelRouting
+from app.provider.model_routing import ModelRouting
 
 
 class SpaceConfiguration(WireModel):

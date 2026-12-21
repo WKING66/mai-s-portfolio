@@ -59,6 +59,13 @@ uv run --frozen python -c "import asyncio,uvicorn; asyncio.set_event_loop_policy
 
 池启用 pre-ping。执行控制事务 5 秒（锁 750 ms、语句 2 秒），RAG 读 2 秒，知识批写事务 8 秒（语句 5 秒）。续块预算仅由真实供应商数据刷新，整轮预算覆盖工具回合。详见[执行终态与断流排障](../resources/model-execution.md)。
 
+## 模型目录与网关
+
+- `app/api/routes/model_catalog.py` 承接 `/internal/v1/settings/catalog` 的目录、探活和钱包请求，内部凭证由 Settings 路由统一验证。四个 Prompt 操作由 `app/api/routes/prompts.py` 挂在同一目录下，发布和切换仍由 Prompt 服务在短事务中完成。
+- 站点通过 `app/gateway/public.py` 具名访问网关。Runtime 和 Ops 使用纯 Pydantic 契约，目录导出按需加载 SQLModel。目录 DTO、三张表及写入规则分别由 `repository/catalog_models.py` 和 `repository/catalog.py` 管理。目录事务共用 advisory lock，先校验修订和链成员，再写模型或重排顺位，避免同一顺位冲突和链内配置失效。仓储错误由站点映射为原有 HTTP 状态和错误码。
+- 请求探活时，目录先读取模型和凭据并复制配置，退出读事务后才请求供应商。钱包按供应商 ID 读取快照，退出读事务后每批最多查三个钱包。数据库读取和网络批次共用一个从请求开始计算的 4 秒截止点，超时仍返回已完成查询和可用缓存。旧修订的余额响应不能覆盖新修订缓存。
+- 聊天和向量候选由目录按链顺序加载。聊天候选与 Prompt 在同次受理中读取，向量单独读取。生产启动只核对目录可读性与必需数据，空路由仍可就绪，实际派发时才检查候选。
+
 ## 逐层定位
 
 `app/workflow/chat_graph.py` 在组装模型请求时只把完整的用户问答对带入历史。用户消息固定截至 600 字符，助手消息去掉展示脚注后固定截至 900 字符。历史窗口最多留最近 3 轮、共 3000 字符，超预算时整轮移出最旧问答，以保持仍在窗口内的消息字节稳定。工具结果只追加到当前轮的第二拍用户消息，划词摘录仍作为当前用户消息的 JSON 上下文。缓存使用情况继续从 `chat_kv_cache` 和 `chat_timing` 日志观察。

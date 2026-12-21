@@ -20,9 +20,10 @@ from test_postgres import ScriptedChat
 from app.config import Settings
 from app.contracts.execution_diagnostics import FinishReason
 from app.contracts.wire import ExecutionRejected
+from app.gateway.public import Candidate
 from app.knowledge.client import Claims, KnowledgeClient
 from app.main import create_app
-from app.provider.model_routing import Candidate, ModelRouting
+from app.provider.model_routing import ModelRouting
 from app.service import execution
 from app.service.execution import (
     Execution,

@@ -1,46 +1,31 @@
 from datetime import UTC, datetime
-from enum import IntEnum
 
 from pydantic import SecretStr, field_validator, model_validator
+from pydantic.alias_generators import to_camel
 from sqlalchemy import BigInteger, DateTime, SmallInteger, Text
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlmodel import Field
+from sqlmodel import Field, SQLModel
 
-from app.contracts.wire import WireModel
-from app.provider.provider_http import validate_provider_url
-
-
-class ApiProtocol(IntEnum):
-    OPENAI_COMPATIBLE = 1
-
-
-class ModelType(IntEnum):
-    CHAT = 1
-    EMBEDDING = 2
+from ..contracts import (
+    ApiProtocol,
+    ChatParameters,
+    EmbeddingParameters,
+    ModelType,
+    RouteType,
+)
+from ..provider_http import validate_provider_url
 
 
-class RouteType(IntEnum):
-    CHAT_REPLY = 1
-    EMBEDDING = 2
-
-    @property
-    def model_type(self) -> ModelType:
-        return ModelType.CHAT if self is RouteType.CHAT_REPLY else ModelType.EMBEDDING
-
-
-class ChatParameters(WireModel):
-    max_output_tokens: int = Field(
-        default=1024, gt=0, lt=32_768, schema_extra={"strict": True}
-    )
-
-    enable_think: bool | None = Field(default=None, schema_extra={"strict": True})
+class CatalogWireModel(SQLModel):
+    model_config = {
+        "alias_generator": to_camel,
+        "serialize_by_alias": True,
+        "validate_by_name": True,
+        "extra": "forbid",
+    }
 
 
-class EmbeddingParameters(WireModel):
-    dimensions: int | None = Field(default=None, gt=0, schema_extra={"strict": True})
-
-
-class ProviderFields(WireModel):
+class ProviderFields(CatalogWireModel):
     title: str = Field(min_length=1, max_length=100, schema_extra={"pattern": r"\S"})
     provider_code: str = Field(max_length=64, schema_extra={"pattern": r"^[a-z][a-z0-9_-]*$"})
     base_url: str = Field(sa_type=Text, max_length=2048)
@@ -84,7 +69,7 @@ class ProviderView(ProviderFields):
     key_configured: bool
 
 
-class ModelFields(WireModel):
+class ModelFields(CatalogWireModel):
     model_provider_id: int = Field(sa_type=BigInteger, gt=0)
     model_key: str = Field(min_length=1, max_length=200, schema_extra={"pattern": r"\S"})
     model_nickname: str = Field(min_length=1, max_length=100, schema_extra={"pattern": r"\S"})
@@ -127,7 +112,7 @@ class ModelView(ModelFields):
     revision: int
 
 
-class ModelRoute(WireModel, table=True):
+class ModelRoute(CatalogWireModel, table=True):
     __tablename__ = "model_route"  # pyright: ignore[reportAssignmentType]
 
     id: int | None = Field(default=None, primary_key=True, sa_type=BigInteger)
@@ -137,7 +122,7 @@ class ModelRoute(WireModel, table=True):
     is_removed: bool = False
 
 
-class RouteWrite(WireModel):
+class RouteWrite(CatalogWireModel):
     expected_model_ids: list[int]
     model_ids: list[int]
 
@@ -149,12 +134,12 @@ class RouteWrite(WireModel):
         return values
 
 
-class RouteView(WireModel):
+class RouteView(CatalogWireModel):
     type: RouteType
     model_ids: list[int]
 
 
-class CatalogView(WireModel):
+class CatalogView(CatalogWireModel):
     providers: list[ProviderView]
     models: list[ModelView]
     routes: list[RouteView]

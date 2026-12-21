@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from chat_provider import chat_sse, search_frames
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from langchain_core.messages import BaseMessage
 from pydantic import AnyHttpUrl, PostgresDsn, SecretStr
@@ -20,17 +21,20 @@ from sqlalchemy import update as update_rows
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.api.routes import model_catalog as catalog_routes
 from app.api.routes.model_catalog import router as catalog_router
 from app.chat_timing import ChatTiming
 from app.config import Settings
 from app.contracts.execution_diagnostics import FinishReason
 from app.contracts.progress import Progress
 from app.contracts.wire import ExecutionRejected
+from app.gateway import model_probe, wallet_reader
+from app.gateway.public import Candidate, ModelConfig, ModelProvider, WalletReader
 from app.knowledge.client import KnowledgeClient, SiteCatalog, SourceVersion
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence
 from app.knowledge.store import Evidence
 from app.main import create_app
-from app.provider.model_routing import Candidate, ModelRouting
+from app.provider.model_routing import ModelRouting
 from app.service.execution import (
     Execution,
     ExecutionCode,
@@ -108,6 +112,145 @@ async def check_prompt_endpoints(client: httpx.AsyncClient, prefix: str, token: 
     )
     assert response.status_code == 200
     assert response.json()["activeVersionId"] == active
+
+
+@pytest.mark.parametrize(("key_state", "expected"), [
+    ("configured", {"ok": True, "code": None, "dimensions": 2}),
+    ("missing", {"ok": False, "code": "PROVIDER_KEY_REQUIRED", "dimensions": None}),
+    ("invalid", {"ok": False, "code": "PROVIDER_KEY_UNAVAILABLE", "dimensions": None}),
+])
+def test_probe_releases_connection_before_provider_http(
+    key_state: str, expected: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def check(client: httpx.AsyncClient, engine, provider: ModelProvider, model: ModelConfig) -> None:
+        calls = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            assert engine.sync_engine.pool.checkedout() == 0
+            assert request.url.path == "/v1/embeddings"
+            payload = json.loads(request.content)
+            assert payload["model"] == model.model_key and payload["dimensions"] == 2
+            assert request.headers["Authorization"] == "Bearer connection-release-fixture"
+            calls.append(request)
+            return httpx.Response(200, json={
+                "data": [{"index": 0, "embedding": [0.25, 0.75]}], "model": model.model_key,
+            })
+
+        monkeypatch.setattr(
+            model_probe, "provider_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        )
+        response = await client.post(f"/catalog/models/{model.id}/test")
+        assert response.status_code == 200
+        assert response.json() == expected
+        assert len(calls) == int(key_state == "configured")
+
+    asyncio.run(with_catalog_provider(check, key_state=key_state))
+
+
+def test_wallet_database_time_counts_against_network_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check(client: httpx.AsyncClient, engine, provider: ModelProvider, model: ModelConfig) -> None:
+        original_load = catalog_routes.load_wallet_providers
+        reader = WalletReader()
+        budget = 0.7
+        delay = 0.2
+        loop = asyncio.get_running_loop()
+        read_started = 0.0
+        issued = []
+        cancelled = asyncio.Event()
+
+        async def slow_load(session: AsyncSession):
+            nonlocal read_started
+            read_started = loop.time()
+            providers = await original_load(session)
+            assert engine.sync_engine.pool.checkedout() == 1
+            await asyncio.sleep(delay)
+            return providers
+
+        original_read = reader.read_providers
+
+        async def verify_deadline(providers, key, *, deadline):
+            assert 0 < deadline - loop.time() <= budget - delay
+            assert deadline <= read_started + budget
+            return await original_read(providers, key, deadline=deadline)
+
+        async def respond(request: httpx.Request) -> httpx.Response:
+            assert engine.sync_engine.pool.checkedout() == 0
+            assert request.url.path == "/user/balance"
+            assert request.headers["Authorization"] == "Bearer connection-release-fixture"
+            issued.append(request)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        monkeypatch.setattr(catalog_routes, "WALLET_READ_TIMEOUT", budget)
+        monkeypatch.setattr(catalog_routes, "load_wallet_providers", slow_load)
+        monkeypatch.setattr(catalog_routes, "wallet_reader", reader)
+        monkeypatch.setattr(reader, "read_providers", verify_deadline)
+        monkeypatch.setattr(
+            wallet_reader, "provider_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+        )
+        response = await client.get("/catalog/wallets")
+        assert response.status_code == 200
+        wallet = next(item for item in response.json()["wallets"] if provider.id in item["providerIds"])
+        assert wallet["status"] == "unavailable" and wallet["balances"] == []
+        assert len(issued) == 1 and cancelled.is_set()
+
+        # 读配置阶段用尽预算时仍走数据库错误响应，供应商请求计数不增加。
+        monkeypatch.setattr(catalog_routes, "WALLET_READ_TIMEOUT", delay / 2)
+        response = await client.get("/catalog/wallets")
+        assert response.status_code == 503
+        assert response.json()["code"] == "DEPENDENCY_UNAVAILABLE"
+        assert len(issued) == 1
+
+    asyncio.run(with_catalog_provider(check))
+
+
+async def with_catalog_provider(check: Callable[..., Awaitable[None]], *, key_state: str = "configured") -> None:
+    assert TEST_DATABASE
+    engine = create_database(TEST_DATABASE, os.getenv("AI_TEST_DB_SCHEMA", "site_guide_test"))
+    sessions = Sessions(engine, class_=AsyncSession, expire_on_commit=False)
+    encryption_key = Fernet.generate_key()
+    cipher = Fernet(encryption_key)
+    credentials = {
+        "configured": cipher.encrypt(b"connection-release-fixture").decode(),
+        "missing": None,
+        "invalid": "damaged",
+    }
+    settings = Settings(
+        ai_database_url=PostgresDsn(TEST_DATABASE), ai_server_token=SecretStr("p" * 32),
+        config_encryption_key=SecretStr(encryption_key.decode("utf-8")),
+    )
+    # 单独的已提交目录项允许在 HTTP 入口观察引擎连接池是否已经归还事务连接。
+    provider = ModelProvider(
+        title=uuid4().hex, provider_code="release-fixture", base_url="https://api.deepseek.com/v1",
+        api_protocol=1, api_key=credentials[key_state],
+    )
+    try:
+        async with sessions.begin() as session:
+            session.add(provider)
+            await session.flush()
+            assert provider.id is not None
+            model = ModelConfig(
+                model_provider_id=provider.id, model_type=2, model_key="probe-fixture",
+                model_nickname="Probe fixture", config={"dimensions": 2},
+            )
+            session.add(model)
+        app = create_app(settings)
+        app.include_router(catalog_router)
+        app.state.sessions = sessions
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test",
+            ) as client:
+                await check(client, engine, provider, model)
+        finally:
+            async with sessions.begin() as session:
+                await session.delete(model)
+                await session.flush()
+                await session.delete(provider)
+    finally:
+        await engine.dispose()
 
 
 def citation_evidence() -> list[VerifiedEvidence]:

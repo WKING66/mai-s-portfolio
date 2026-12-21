@@ -1,11 +1,14 @@
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Path
 
 from app.api.dependencies import BootstrapSettings, DatabaseSessions
 from app.api.routes import prompts
-from app.contracts.model_catalog import (
+from app.gateway.public import (
+    WALLET_READ_TIMEOUT,
     CatalogView,
+    ModelProbeView,
     ModelView,
     ModelWrite,
     ProviderView,
@@ -13,10 +16,11 @@ from app.contracts.model_catalog import (
     RouteType,
     RouteView,
     RouteWrite,
-)
-from app.provider.model_probe import ModelProbeView, probe_model
-from app.provider.wallet_reader import WalletReader, WalletsView
-from app.service.model_catalog import (
+    WalletReader,
+    WalletsView,
+    load_probe_target,
+    load_wallet_providers,
+    probe_provider,
     read_catalog,
     save_model,
     save_provider,
@@ -40,7 +44,11 @@ async def catalog(sessions: DatabaseSessions) -> CatalogView:
 @router.get("/wallets")
 async def wallets(settings: BootstrapSettings, sessions: DatabaseSessions) -> WalletsView:
     """查询各已配置供应商的余额与钱包状态。"""
-    return await wallet_reader.read(sessions, settings)
+    deadline = asyncio.get_running_loop().time() + WALLET_READ_TIMEOUT
+    async with read_session(sessions, "wallet_config", seconds=WALLET_READ_TIMEOUT) as session:
+        providers = await load_wallet_providers(session)
+    # DB 归还连接后才开始供应商请求，两阶段共享总预算以便 Spring 及时收到响应。
+    return await wallet_reader.read_providers(providers, settings.config_encryption_key, deadline=deadline)
 
 
 @router.post("/providers", status_code=201)
@@ -49,7 +57,7 @@ async def add_provider(
 ) -> ProviderView:
     """新增模型供应商配置并加密存储密钥；参数非法返回 422，标识冲突返回 409。"""
     async with short_transaction(sessions, "add_provider") as session:
-        return await save_provider(session, settings, body)
+        return await save_provider(session, settings.config_encryption_key, body)
 
 
 @router.put("/providers/{provider_id}")
@@ -58,7 +66,7 @@ async def update_provider(
 ) -> ProviderView:
     """更新指定供应商配置（省略密钥时保留原密文）；目标不存在返回 404，冲突返回 409。"""
     async with short_transaction(sessions, "update_provider") as session:
-        return await save_provider(session, settings, body, provider_id)
+        return await save_provider(session, settings.config_encryption_key, body, provider_id)
 
 
 @router.post("/models", status_code=201)
@@ -80,7 +88,12 @@ async def test_connection(
     model_id: CatalogId, settings: BootstrapSettings, sessions: DatabaseSessions
 ) -> ModelProbeView:
     """对指定模型执行一次实时连通性探活并返回脱敏诊断结果；模型不存在返回 404。"""
-    return await probe_model(sessions, settings, model_id)
+    async with read_session(sessions, "probe_config") as session:
+        target = await load_probe_target(session, settings.config_encryption_key, model_id)
+    if isinstance(target, ModelProbeView):
+        return target
+    # 探测只持有快照，供应商慢响应期间无需占用数据库池。
+    return await probe_provider(target)
 
 
 @router.put("/routes/{route_type}")

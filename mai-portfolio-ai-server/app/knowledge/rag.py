@@ -9,9 +9,10 @@ from time import monotonic
 from typing import Literal
 from uuid import UUID
 
+from app.gateway.public import Candidate
 from app.knowledge.client import Authorization, KnowledgeClient, SourceVersion
 from app.knowledge.store import Evidence, KnowledgeStore
-from app.provider.model_routing import Candidate, ModelRouting
+from app.provider.model_routing import ModelRouting
 
 logger = logging.getLogger(__name__)
 RetrievalStatus = Literal["found", "empty", "unavailable"]

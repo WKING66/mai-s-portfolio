@@ -13,6 +13,7 @@ from pydantic import SecretStr, ValidationError
 from app.contracts.execution_diagnostics import FinishReason
 from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
+from app.gateway.public import Candidate
 from app.knowledge.client import (
     CatalogBlog,
     CatalogProfile,
@@ -23,7 +24,7 @@ from app.knowledge.client import (
 )
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence
 from app.knowledge.store import Evidence
-from app.provider.model_routing import Candidate, ModelRouting
+from app.provider.model_routing import ModelRouting
 from app.workflow.chat_graph import (
     ChatState,
     ConfiguredChat,

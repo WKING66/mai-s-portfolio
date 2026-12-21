@@ -19,11 +19,11 @@ from app.contracts.execution_diagnostics import ExecutionDiagnostics
 from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
 from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded
+from app.gateway.public import Candidate
 from app.knowledge.client import KnowledgeClient, SiteCatalog
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence, log_stage
 from app.provider.model_routing import (
     CONTEXT_TOKENS,
-    Candidate,
     ModelRouting,
     extract_cached_tokens,
 )
