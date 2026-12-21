@@ -22,7 +22,7 @@
 
 ## 首次上线及发版
 
-GitHub Release 每个 tag 需要 `spring.jar`、含 wheelhouse 的 `ai.tar.gz`、含 Nitro `.output` 的 `web.tar.gz` 和三项 `SHA256SUMS`。在可信构建机用 `sha256sum spring.jar ai.tar.gz web.tar.gz > SHA256SUMS` 生成。离线时将这四个文件放到 `artifacts/<tag>/`，生产机执行相同命令。标签对应的内容固定，后续发版使用新标签。发布前先确保 Docker 可取得构建文件中固定摘要的基础镜像。
+GitHub Release 每个 tag 需要 `spring.jar`、含 wheelhouse 的 `ai.tar.gz`、含 Nitro `.output` 的 `web.tar.gz` 和对应的 `SHA256SUMS`，同时兼容 CI 自动发布的 4 文件清单（含溯源 `manifest.json`）与手工/离线构建的 3 文件清单（无 `manifest.json`）。清单仅允许上述三个核心制品及可选的 `manifest.json`，拒绝未知文件名、重复项或缺失任一核心制品。手工构建可用 `sha256sum spring.jar ai.tar.gz web.tar.gz > SHA256SUMS` 生成；若含 `manifest.json` 则一并写入校验文件并在拉取和校验时验证摘要。离线时将清单中的文件与 `SHA256SUMS` 放到 `artifacts/<tag>/`。标签对应的内容固定，后续发版使用新标签。发布前先确保 Docker 可取得构建文件中固定摘要的基础镜像。
 
 ```bash
 sudo mai init v1.0.0

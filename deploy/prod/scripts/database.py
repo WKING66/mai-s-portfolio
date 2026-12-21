@@ -69,6 +69,18 @@ return batch[1]
             break
 
 
+def parse_checksums(directory):
+    # 只解析清单文本并验证文件名合法且唯一，不引导调用方访问清单外路径。
+    manifest = directory / "SHA256SUMS"
+    expected = {}
+    for line in manifest.read_text(encoding="ascii").splitlines():
+        entry = re.fullmatch(r"([a-fA-F0-9]{64}) [ *]([A-Za-z0-9_.-]+)", line)
+        if not entry or entry[2] in expected:
+            raise Error("SHA256SUMS 格式无效或含重复项目")
+        expected[entry[2]] = entry[1].lower()
+    return expected
+
+
 def checksums(directory, names, *, write=False):
     # 只读取约定的文件。清单不能引导校验器访问其他路径。
     manifest = directory / "SHA256SUMS"
@@ -79,13 +91,7 @@ def checksums(directory, names, *, write=False):
     if write:
         manifest.write_text("".join(f"{value}  {name}\n" for name, value in measured.items()), encoding="ascii")
         return
-    expected = {}
-    for line in manifest.read_text(encoding="ascii").splitlines():
-        entry = re.fullmatch(r"([a-fA-F0-9]{64}) [ *]([A-Za-z0-9_.-]+)", line)
-        if not entry or entry[2] in expected:
-            raise Error("SHA256SUMS 格式无效或含重复项目")
-        expected[entry[2]] = entry[1].lower()
-    if expected != measured:
+    if parse_checksums(directory) != measured:
         raise Error("SHA256SUMS 文件集合或摘要不符")
 
 

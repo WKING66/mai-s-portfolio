@@ -4,10 +4,20 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
-from database import checksums
+from database import checksums, parse_checksums
 from runtime import Error, ROOT, NAMES, run, say
 
 ARTIFACTS = ("spring.jar", "ai.tar.gz", "web.tar.gz")
+METADATA = "manifest.json"
+ALLOWED_RELEASE_FILES = frozenset((*ARTIFACTS, METADATA))
+
+
+def release_files(directory):
+    # 兼容 CI 4 文件清单（含溯源 manifest.json）与手工/离线 3 文件清单；拒绝任何未知文件或缺失核心制品。
+    names = set(parse_checksums(directory))
+    if not set(ARTIFACTS).issubset(names) or names - ALLOWED_RELEASE_FILES:
+        raise Error("SHA256SUMS 文件集合或摘要不符")
+    return (*ARTIFACTS, METADATA) if METADATA in names else ARTIFACTS
 
 
 def image(tag, service):
@@ -27,23 +37,30 @@ def fetch(url, token, accept, path=None):
     return run(*args, url, data=config, label=f"下载 {path.name if path else 'Release 清单'}")
 
 
+def _pull_asset(api, assets, token, name, destination):
+    asset = assets.get(name)
+    if type(asset) is not int or asset <= 0:
+        raise Error(f"GitHub Release 缺少制品 {name}")
+    fetch(f"{api}/assets/{asset}", token, "application/octet-stream", destination / name)
+
+
 def download(cfg, tag, destination):
     repo = cfg["GITHUB_REPO"]
     token = cfg["GITHUB_TOKEN"]
-    api = f"https://api.github.com/repos/{repo}/releases"
     tag_url = quote(tag, safe="")
-    names = (*ARTIFACTS, "SHA256SUMS")
+    # 先拉取并校验 SHA256SUMS 白名单，避免异常清单触发大体积制品下载。
     if not token:
-        for name in names:
-            fetch(f"https://github.com/{repo}/releases/download/{tag_url}/{name}", "", "*/*", destination / name)
+        base = f"https://github.com/{repo}/releases/download/{tag_url}"
+        fetch(f"{base}/SHA256SUMS", "", "*/*", destination / "SHA256SUMS")
+        for name in release_files(destination):
+            fetch(f"{base}/{name}", "", "*/*", destination / name)
         return
+    api = f"https://api.github.com/repos/{repo}/releases"
     metadata = json.loads(fetch(f"{api}/tags/{tag_url}", token, "application/vnd.github+json"))
     assets = {asset["name"]: asset["id"] for asset in metadata["assets"]}
-    for name in names:
-        asset = assets.get(name)
-        if type(asset) is not int or asset <= 0:
-            raise Error(f"GitHub Release 缺少制品 {name}")
-        fetch(f"{api}/assets/{asset}", token, "application/octet-stream", destination / name)
+    _pull_asset(api, assets, token, "SHA256SUMS", destination)
+    for name in release_files(destination):
+        _pull_asset(api, assets, token, name, destination)
 
 
 def prepare(cfg, tag, *, reuse=False):
@@ -54,12 +71,12 @@ def prepare(cfg, tag, *, reuse=False):
     root.mkdir(exist_ok=True)
     final = root / tag
     if final.is_dir():
-        checksums(final, ARTIFACTS)
+        checksums(final, release_files(final))
     else:
         with tempfile.TemporaryDirectory(prefix=".download-", dir=root) as temp:
             candidate = Path(temp)
             download(cfg, tag, candidate)
-            checksums(candidate, ARTIFACTS)
+            checksums(candidate, release_files(candidate))
             candidate.rename(final)
     # 串行构建将峰值留给本机应用。用制品摘要标签拒绝覆盖同 tag 的已有镜像。
     for service, name in zip(NAMES, ARTIFACTS):

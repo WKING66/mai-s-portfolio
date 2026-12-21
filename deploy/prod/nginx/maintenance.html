@@ -1,3 +1,466 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>维护中</title>
-<main><h1>网站维护中</h1><p>请稍后再访问。</p></main></html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
+  <title>站点维护中 · 阿霾个人作品集</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2336776d'/%3E%3Ctext x='16' y='21.5' text-anchor='middle' font-family='Inter,system-ui,sans-serif' font-size='16' font-weight='700' fill='%23ffffff'%3EM%3C/text%3E%3C/svg%3E">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --site-bg: #f4f7f6;
+      --site-surface: #ffffff;
+      --site-text: #1f2d2b;
+      --site-muted: #596c69;
+      --site-line: #d8e2dd;
+      --site-accent: #36776d;
+      --site-primary-hover: #2b6058;
+      --site-inverted: #ffffff;
+      --site-bg-muted: #f0f4f2;
+      --site-border-accented: #adbbb3;
+      --site-shadow: 0 4px 16px rgb(31 45 43 / 6%);
+      --font-sans: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      --font-mono: 'Cascadia Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --site-bg: #101010;
+        --site-surface: #181818;
+        --site-text: #ededed;
+        --site-muted: #aaaaaa;
+        --site-line: #333333;
+        --site-accent: #b4c9bb;
+        --site-primary-hover: #c5d5ca;
+        --site-inverted: #101010;
+        --site-bg-muted: #222222;
+        --site-border-accented: #505050;
+        --site-shadow: 0 4px 16px rgb(0 0 0 / 16%);
+      }
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background: var(--site-bg);
+      color: var(--site-text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100svh;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      background: var(--site-bg);
+      color: var(--site-text);
+      font-size: 1rem;
+      line-height: 1.75;
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+    }
+
+    .topbar {
+      border-bottom: 1px solid var(--site-line);
+      background: var(--site-bg);
+    }
+
+    .topbar-inner {
+      width: 100%;
+      max-width: 75rem;
+      margin-inline: auto;
+      padding: 0.95rem clamp(1rem, 3vw, 1.5rem);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.625rem;
+      font-size: 0.95rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--site-text);
+      text-decoration: none;
+    }
+
+    .brand-mark {
+      width: 2rem;
+      height: 2rem;
+      border-radius: 0.5rem;
+      display: grid;
+      place-items: center;
+      background: var(--site-accent);
+      color: var(--site-inverted);
+      font-size: 0.875rem;
+      font-weight: 700;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+
+    .topbar-meta {
+      font-family: var(--font-mono);
+      font-size: 0.6875rem;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      color: var(--site-muted);
+      text-transform: uppercase;
+      white-space: nowrap;
+    }
+
+    .stage {
+      width: 100%;
+      max-width: 58rem;
+      margin-inline: auto;
+      padding: clamp(2rem, 6vw, 4rem) clamp(1rem, 3vw, 1.5rem);
+      display: grid;
+      align-content: center;
+    }
+
+    .panel {
+      display: grid;
+      grid-template-columns: 0.86fr 1.14fr;
+      overflow: hidden;
+      border: 1px solid var(--site-line);
+      border-radius: 0.75rem;
+      background: var(--site-surface);
+      box-shadow: var(--site-shadow);
+    }
+
+    .art {
+      position: relative;
+      display: grid;
+      place-items: center;
+      min-height: 19rem;
+      padding: 2.5rem 2rem;
+      background: var(--site-bg-muted);
+      color: var(--site-accent);
+      border-right: 1px solid var(--site-line);
+      isolation: isolate;
+    }
+
+    .art-bg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: -1;
+      pointer-events: none;
+    }
+
+    .art-content {
+      display: grid;
+      justify-items: center;
+      gap: 0.9rem;
+      text-align: center;
+    }
+
+    .art-icon {
+      width: 2rem;
+      height: 2rem;
+      opacity: 0.92;
+    }
+
+    .status-code {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: clamp(3.75rem, 8vw, 5.5rem);
+      font-weight: 600;
+      line-height: 1;
+      letter-spacing: -0.04em;
+    }
+
+    .art-caption {
+      font-size: 0.75rem;
+      font-weight: 500;
+      letter-spacing: 0.2em;
+      color: var(--site-accent);
+      opacity: 0.88;
+    }
+
+    .body {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 1.5rem;
+      padding: clamp(1.75rem, 4.5vw, 3rem);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      align-self: flex-start;
+      padding: 0.25rem 0.75rem;
+      border: 1px solid var(--site-line);
+      border-radius: 999px;
+      background: var(--site-bg-muted);
+      color: var(--site-accent);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      line-height: 1.4;
+      letter-spacing: 0.02em;
+    }
+
+    .badge-dot {
+      width: 0.45rem;
+      height: 0.45rem;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+      animation: pulse 2.4s ease-in-out infinite;
+    }
+
+    @keyframes pulse {
+      0%,
+      100% {
+        opacity: 1;
+      }
+      50% {
+        opacity: 0.35;
+      }
+    }
+
+    .copy {
+      display: grid;
+      gap: 0.75rem;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(1.625rem, 3.6vw, 2.25rem);
+      font-weight: 700;
+      line-height: 1.25;
+      letter-spacing: -0.025em;
+      color: var(--site-text);
+    }
+
+    .desc {
+      margin: 0;
+      max-width: 28rem;
+      color: var(--site-muted);
+      font-size: 0.96875rem;
+      line-height: 1.8;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.875rem 1.25rem;
+    }
+
+    .refresh-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      min-height: 2.75rem;
+      padding: 0.625rem 1.25rem;
+      border: 1px solid var(--site-accent);
+      border-radius: 0.5rem;
+      background: var(--site-accent);
+      color: var(--site-inverted);
+      font-size: 0.9375rem;
+      font-weight: 600;
+      line-height: 1.2;
+      text-decoration: none;
+      transition: background-color 160ms ease, border-color 160ms ease;
+    }
+
+    .refresh-btn:hover {
+      background: var(--site-primary-hover);
+      border-color: var(--site-primary-hover);
+    }
+
+    .refresh-btn:focus-visible {
+      outline: 2px solid var(--site-accent);
+      outline-offset: 3px;
+    }
+
+    .refresh-btn svg {
+      width: 1rem;
+      height: 1rem;
+      flex-shrink: 0;
+    }
+
+    .hint {
+      margin: 0;
+      font-size: 0.8125rem;
+      color: var(--site-muted);
+    }
+
+    .divider-note {
+      padding-top: 1.15rem;
+      border-top: 1px solid var(--site-line);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem 1rem;
+      font-size: 0.8125rem;
+      color: var(--site-muted);
+    }
+
+    .code-label {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      letter-spacing: 0.04em;
+    }
+
+    .footer {
+      border-top: 1px solid var(--site-line);
+      padding: 1.1rem clamp(1rem, 3vw, 1.5rem);
+      font-size: 0.8125rem;
+      color: var(--site-muted);
+    }
+
+    .footer-inner {
+      width: 100%;
+      max-width: 75rem;
+      margin-inline: auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem 1rem;
+    }
+
+    @media (max-width: 720px) {
+      .panel {
+        grid-template-columns: 1fr;
+      }
+
+      .art {
+        min-height: 13.5rem;
+        padding: 2rem 1.5rem;
+        border-right: 0;
+        border-bottom: 1px solid var(--site-line);
+      }
+
+      .actions {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      .refresh-btn {
+        width: 100%;
+      }
+
+      .hint {
+        text-align: center;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .badge-dot {
+        animation: none;
+      }
+
+      .refresh-btn {
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      .panel,
+      .badge,
+      .refresh-btn {
+        border-color: ButtonText;
+      }
+
+      .brand-mark {
+        border: 1px solid ButtonText;
+      }
+
+      .badge-dot {
+        background: CanvasText;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">M</span>
+        <span>阿霾 · 个人作品集</span>
+      </div>
+      <span class="topbar-meta" aria-hidden="true">Maintenance</span>
+    </div>
+  </header>
+
+  <main class="stage" aria-labelledby="maintenance-title">
+    <section class="panel" role="status" aria-live="polite">
+      <div class="art" aria-hidden="true">
+        <svg class="art-bg" viewBox="0 0 400 360" fill="none" preserveAspectRatio="xMidYMid slice">
+          <circle cx="200" cy="180" r="136" stroke="currentColor" stroke-opacity="0.12" />
+          <circle cx="200" cy="180" r="98" stroke="currentColor" stroke-opacity="0.2" stroke-dasharray="4 8" />
+          <path d="M24 260H96L142 214M258 146L304 100H376" stroke="currentColor" stroke-opacity="0.28" />
+          <circle cx="96" cy="260" r="4" fill="currentColor" fill-opacity="0.7" />
+          <circle cx="304" cy="100" r="4" fill="currentColor" fill-opacity="0.7" />
+        </svg>
+        <div class="art-content">
+          <svg class="art-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <circle cx="12" cy="12" r="6.5" />
+            <path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.28 5.28l2.12 2.12M16.6 16.6l2.12 2.12M18.72 5.28l-2.12 2.12M7.4 16.6l-2.12 2.12" />
+          </svg>
+          <p class="status-code">503</p>
+          <span class="art-caption">阿霾 · 个人作品集</span>
+        </div>
+      </div>
+
+      <div class="body">
+        <span class="badge">
+          <span class="badge-dot" aria-hidden="true"></span>
+          <span>系统维护中</span>
+        </span>
+
+        <div class="copy">
+          <h1 id="maintenance-title">站点正在维护升级</h1>
+          <p class="desc">
+            我们正在进行例行更新与配置优化，服务将在完成后尽快恢复。期间暂时无法访问，给你带来不便，敬请谅解。
+          </p>
+        </div>
+
+        <div class="actions">
+          <a class="refresh-btn" href="">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+              <path d="M21 3v5h-5" />
+              <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+              <path d="M8 16H3v5" />
+            </svg>
+            <span>刷新页面</span>
+          </a>
+          <p class="hint">无需操作，稍后重新访问即可</p>
+        </div>
+
+        <div class="divider-note">
+          <span class="code-label">HTTP 503 · Service Unavailable</span>
+          <span>预计短时间内恢复</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>阿霾 · 个人作品集</span>
+      <span>维护升级期间暂不响应请求</span>
+    </div>
+  </footer>
+</body>
+</html>
