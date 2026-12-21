@@ -46,7 +46,7 @@ uv run --frozen python -c "import asyncio,uvicorn; asyncio.set_event_loop_policy
 
 ## 生产配置与探针
 
-显式设置 `AI_ENVIRONMENT=prod`，通过进程环境注入 `DATABASE_URL`、`AI_DB_SCHEMA`、`AI_SERVER_TOKEN`、`CONFIG_ENCRYPTION_KEY`、`JAVA_BACKEND_BASE_URL`，并同时开启 `KNOWLEDGE_SYNC_ENABLED` 和 `KNOWLEDGE_RAG_ENABLED`。生产不加载本地 secrets 文件。旧变量 `AI_DATABASE_URL` 可以继续使用，同时提供两个 URL 时必须一致。迁移至少到 0016，生产启动真实调用 AI 库的 `public.vector` 距离与 `public.similarity`，检查空间指针和活动提示词，并解密所有活动 Chat 和 Embedding 候选。首次空库在维护模式完成初始化后重启。
+显式设置 `AI_ENVIRONMENT=prod`，通过进程环境注入 `DATABASE_URL`、`AI_DB_SCHEMA`、`AI_SERVER_TOKEN`、`CONFIG_ENCRYPTION_KEY`、`JAVA_BACKEND_BASE_URL`，并同时开启 `KNOWLEDGE_SYNC_ENABLED` 和 `KNOWLEDGE_RAG_ENABLED`。生产不加载本地 secrets 文件。旧变量 `AI_DATABASE_URL` 可以继续使用，同时提供两个 URL 时必须一致。迁移至少到 0016，生产启动真实调用 AI 库的 `public.vector` 距离与 `public.similarity`，检查空间指针和活动提示词。空模型路由、无向量空间和无文章均可就绪。助手沿用默认关闭，启用前在后台配置并试调模型。聊天请求无可用模型时返回 `503 MODEL_UNAVAILABLE`，后续配置由运行中的服务读取。连接、迁移、结构或必需密钥错误仍阻止启动或就绪。
 
 `/internal/v1/health/live` 只查进程响应，`/internal/v1/health/ready` 在 2 秒预算内借用业务池检查数据库、配置及后台任务。工作器异常退出或连续故障返回 503，瞬态故障恢复后自动重新就绪。站间令牌被 Java 拒绝时，知识工作器结束，修复配置后重启。发布前另验带实际令牌的双向接口。
 
