@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from chat_provider import chat_sse, search_frames
+from fastapi import FastAPI
 from langchain_core.messages import BaseMessage
 from pydantic import AnyHttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import delete
@@ -19,6 +20,7 @@ from sqlalchemy import update as update_rows
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.api.routes.model_catalog import router as catalog_router
 from app.chat_timing import ChatTiming
 from app.config import Settings
 from app.contracts.execution_diagnostics import FinishReason
@@ -48,6 +50,64 @@ TEST_DATABASE = os.getenv("AI_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(
     not TEST_DATABASE, reason="Requires isolated migrated PostgreSQL."
 )
+
+
+@pytest.mark.parametrize("prefix", ["/catalog", "/internal/v1/settings/catalog"])
+def test_prompt_routes_preserve_paths_and_authentication(prefix: str) -> None:
+    assert TEST_DATABASE
+    settings = Settings(
+        ai_database_url=PostgresDsn(TEST_DATABASE), ai_db_schema="site_guide_test",
+        ai_server_token=SecretStr("p" * 32),
+    )
+
+    async def check() -> None:
+        engine = create_database(str(settings.ai_database_url), settings.ai_db_schema)
+        try:
+            async with engine.connect() as connection, connection.begin() as transaction:
+                # 生产 handler 照常提交各次写入，外层事务负责还原种子提示词。
+                app = create_app(settings) if prefix.startswith("/internal") else FastAPI()
+                if prefix == "/catalog":
+                    app.include_router(catalog_router)
+                app.state.sessions = Sessions(
+                    connection, class_=AsyncSession, join_transaction_mode="create_savepoint",
+                )
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test",
+                ) as client:
+                    await check_prompt_endpoints(client, prefix, settings.ai_server_token)
+                await transaction.rollback()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())
+
+
+async def check_prompt_endpoints(client: httpx.AsyncClient, prefix: str, token: SecretStr) -> None:
+    if prefix.startswith("/internal"):
+        assert (await client.get(f"{prefix}/prompts")).status_code == 401
+        client.headers["Authorization"] = f"Bearer {token.get_secret_value()}"
+    response = await client.get(f"{prefix}/prompts")
+    assert response.status_code == 200
+    prompt = next(item for item in response.json()["prompts"] if item["promptKey"] == "persona")
+    active = prompt["activeVersionId"]
+    path = f'{prefix}/prompts/{prompt["id"]}'
+    response = await client.get(f"{path}/versions")
+    assert response.status_code == 200
+    versions = response.json()["versions"]
+    assert active in {version["id"] for version in versions}
+    response = await client.post(
+        f"{path}/versions", json={"content": "Prompt route fixture", "expectedActiveVersionId": active},
+    )
+    assert response.status_code == 201
+    new_version = response.json()
+    assert new_version["versionNo"] == versions[0]["versionNo"] + 1
+    assert new_version["content"] == "Prompt route fixture"
+    response = await client.put(
+        f"{path}/active-version",
+        json={"versionId": active, "expectedActiveVersionId": new_version["id"]},
+    )
+    assert response.status_code == 200
+    assert response.json()["activeVersionId"] == active
 
 
 def citation_evidence() -> list[VerifiedEvidence]:
