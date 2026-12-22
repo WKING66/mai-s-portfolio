@@ -114,6 +114,7 @@ onMounted(() => {
           color="neutral"
           variant="outline"
           size="lg"
+          square
           :aria-label="theme === 'dark' ? '切换为浅色主题' : '切换为深色主题'"
           @click="toggleTheme"
         >
