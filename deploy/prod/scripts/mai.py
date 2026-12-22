@@ -5,6 +5,7 @@ import fcntl
 import getpass
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -15,7 +16,7 @@ from pathlib import Path
 from artifacts import image, prepare
 from database import assert_stopped, backup_pair, clear_redis, restore, verified_target
 from runtime import (
-    BOOTSTRAP, CACHE, GATEWAY, NAMES, ROOT, SECRET_NAMES, STATE, TAG, Error,
+    BOOTSTRAP, CACHE, GATEWAY, PAGE_CACHE, PAGE_BYPASS, NAMES, ROOT, SECRET_NAMES, STATE, TAG, Error,
     atomic, clean, compose, config, gateway_code, read_env, ready_code, redactions, run, say, step, wait_ready,
 )
 from setup_host import KEYS, dedicated_user, setup
@@ -36,6 +37,9 @@ def parser():
     commands = root.add_subparsers(dest="action", required=True)
     for command in ("setup", "open", "close", "backup", "status"):
         commands.add_parser(command)
+    group = commands.add_parser("cache").add_mutually_exclusive_group(required=True)
+    for action in ("clean", "bypass", "restore", "status"):
+        group.add_argument("--" + action, dest="operation", action="store_const", const=action)
     commands.add_parser("init").add_argument("tag", type=tag_arg)
     deploy = commands.add_parser("deploy")
     deploy.add_argument("tag", type=tag_arg)
@@ -45,6 +49,50 @@ def parser():
     rollback.add_argument("--with-db", type=Path, metavar="BACKUP_DIR")
     rollback.add_argument("--yes", action="store_true")
     return root
+
+
+def page_files():
+    # Nginx 仍可能同时淘汰文件，保留分层目录供 worker 复用。
+    for path in PAGE_CACHE.rglob("*"):
+        if path.is_file():
+            yield path
+
+
+def clean_page_cache():
+    count = 0
+    if PAGE_CACHE.is_dir():
+        with contextlib.suppress(KeyError):
+            worker = pwd.getpwnam("www-data")
+            os.chown(PAGE_CACHE, worker.pw_uid, worker.pw_gid)
+        PAGE_CACHE.chmod(0o700)
+        for path in page_files():
+            path.unlink(missing_ok=True)
+            count += 1
+    say(f"已清理 {count} 个页面缓存文件")
+
+
+def page_status():
+    count = size = 0
+    for path in page_files():
+        with contextlib.suppress(FileNotFoundError):
+            size += path.stat().st_size
+            count += 1
+    mode = "BYPASS" if PAGE_BYPASS.is_file() else "ACTIVE"
+    say(f"页面缓存 {mode} files={count} bytes={size}")
+
+
+def cache_command(operation):
+    if operation == "bypass":
+        # 在清盘前先阻止新请求读写，显式修正严格 umask 下的遍历权限。
+        GATEWAY.mkdir(mode=0o755, parents=True, exist_ok=True)
+        GATEWAY.parent.chmod(0o755)
+        GATEWAY.chmod(0o755)
+        atomic(PAGE_BYPASS, b"bypass\n", 0o644)
+    if operation == "restore":
+        PAGE_BYPASS.unlink(missing_ok=True)
+    if operation in ("clean", "bypass"):
+        clean_page_cache()
+    page_status()
 
 
 def marker(path):
@@ -85,6 +133,8 @@ def quiesce(cfg, tag):
     if current_images(cfg, tag):
         raise Error("应用容器尚未全部停止")
     assert_stopped(cfg)
+    # 隔离探活与公网共用首页键，必须冷启动验证新版本。
+    clean_page_cache()
 
 
 @contextmanager
@@ -148,6 +198,8 @@ def open_gate(cfg):
         versions = {"current": tag, "previous": prior}
     # 原子放行后复核网关，失败立即关门。持久历史只记录通过复核的版本。
     try:
+        # 丢弃隔离验收期间留下的页面，再由公网探活预热。
+        clean_page_cache()
         atomic(LIVE, (tag + "\n").encode(), 0o644)
         if gateway_code(cfg) != "200" or gateway_code(cfg, "/healthz") != "200":
             raise Error("放行后的 HTTPS 首页或 healthz 未通过")
@@ -230,6 +282,8 @@ def rollback_from_target(cfg, tag, pair, old):
                     path.unlink()
         else:
             say("  仅回退代码，沿用现有数据库")
+        # 两种回滚都会切换构建资源哈希。
+        clean_page_cache()
     with step(4, 5, "启动目标版本并验活"):
         start(cfg, tag)
         validate_candidate(cfg, tag)
@@ -252,7 +306,9 @@ def status(cfg):
         except Error:
             code = "000"
         say(f"{service}: {'ready' if code == '200' else '未就绪 HTTP ' + code}")
-    say(run("df", "-h", str(STATE), str(CACHE)).decode().strip())
+    page_status()
+    pages = [str(PAGE_CACHE)] if PAGE_CACHE.is_dir() else []
+    say(run("df", "-h", str(STATE), str(CACHE), *pages).decode().strip())
     say(run("openssl", "x509", "-enddate", "-noout", "-in", cfg["TLS_CERT"]).decode().strip())
     for kind in ("daily", "release", "rescue"):
         recent = max((STATE / "backups").glob(f"{kind}-*"), default=None)
@@ -289,6 +345,9 @@ def main(args):
     if os.geteuid() != 0:
         raise Error("请使用 sudo mai")
     os.umask(0o077)
+    # 紧急旁路独立于发版锁和应用配置。
+    if args.action == "cache":
+        return cache_command(args.operation)
     STATE.mkdir(exist_ok=True)
     # 一个锁覆盖操作、备份与候选凭据，避免并行发版破坏备份时点。
     with (STATE / "operations.lock").open("a") as lock:

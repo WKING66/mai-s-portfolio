@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { markPublicPage, validList } from '../utils/site/publicPageSsr'
 import { usePublicProjects } from '../api/projects'
 import { PROJECT_MESSAGES, PROJECT_PAGE_SIZE } from '../constants/projects'
 import { createProjectStructuredData, getProjectCanonicalPath } from '#shared/utils/seo'
@@ -16,6 +17,12 @@ const {
   error: projectsError,
   refresh: refreshProjects,
 } = await usePublicProjects(currentPage, PROJECT_PAGE_SIZE)
+if (import.meta.server) {
+  markPublicPage(
+    !Object.keys(route.query).length,
+    validList(projectListResponse.value, projectsError.value),
+  )
+}
 useReadErrorFeedback(() => projectsError.value, PROJECT_MESSAGES.loadFailed)
 const projectPage = computed(() => projectListResponse.value?.data)
 // 3. 分页使用各自规范地址，越界空页不参与索引。

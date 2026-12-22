@@ -1,3 +1,5 @@
+import { validList } from '../../../app/utils/site/publicPageSsr'
+import { SSR_PUBLIC_FETCH_TIMEOUT_MS } from '../../../app/api/request'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
@@ -129,7 +131,9 @@ async function renderBlogListPageSsr(query: Record<string, string>, total = 25) 
     readFileSync(new URL('../../../app/pages/blog/index.vue', import.meta.url), 'utf8'),
   ).descriptor
   const pageScript = transpileModule(
-    sfc.scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\r?\n/gm, ''),
+    sfc
+      .scriptSetup!.content.replaceAll('import.meta.server', 'true')
+      .replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\r?\n/gm, ''),
     { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
   ).outputText
 
@@ -161,6 +165,9 @@ async function renderBlogListPageSsr(query: Record<string, string>, total = 25) 
       watch,
       useRoute: () => route,
       useRouter: () => ({ replace: vi.fn() }),
+      publicFetchTimeoutMs: () => SSR_PUBLIC_FETCH_TIMEOUT_MS,
+      validList,
+      markPublicPage: vi.fn(),
       useFetch: async () => ({
         data,
         error: ref(null),
