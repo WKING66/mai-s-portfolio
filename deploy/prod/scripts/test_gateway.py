@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from runtime import CACHE, GATEWAY
+from runtime import CACHE, GATEWAY, PAGE_CACHE
 from setup_host import render_gateway
 
 
@@ -47,6 +47,8 @@ class Upstream(BaseHTTPRequestHandler):
                 status, body, headers = 200, b"private image", {"Cache-Control": "private, max-age=86400"}
         if self.server.redirect and self.command == "GET" and self.path in (PUBLIC, COLD, PRIVATE) and status == 200:
             status, body, headers = 302, b"", {"Location": SIGNED, "Cache-Control": "no-store"}
+        if hasattr(self.server, "page"):
+            status, body, headers = self.server.page
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name, value)
@@ -98,6 +100,9 @@ class GatewayTest(unittest.TestCase):
                 .replace("8443", str(self.stage))
                 .replace("/var/log/nginx/mai-portfolio.access.log", "logs/access.log")
                 .replace("error_log /dev/null;", "error_log logs/error.log;"))
+        # 仅过期测试同步缩短授信值与 TTL，其余测试直接使用生产 480 秒配置。
+        if self._testMethodName == "test_page_expiry":
+            site = site.replace('"480"   0;', '"1"   0;')
         path = root / "nginx.conf"
         path.write_text("daemon off;\nmaster_process off;\nevents {}\nhttp {\n" +
                         self.sandbox_config(site) + "\n}\n", encoding="utf-8")
@@ -117,6 +122,7 @@ class GatewayTest(unittest.TestCase):
 
     def sandbox_config(self, config):
         return (config.replace(str(GATEWAY), self.gateway.as_posix())
+                .replace(str(PAGE_CACHE), (self.gateway.parent / "pages").as_posix())
                 .replace(str(CACHE), self.cache.as_posix())
                 .replace("127.0.0.1:9333", f"127.0.0.1:{self.spring.server_port}")
                 .replace("127.0.0.1:3000", f"127.0.0.1:{self.web.server_port}"))
@@ -139,6 +145,87 @@ class GatewayTest(unittest.TestCase):
             return response.status, dict((k.lower(), v) for k, v in response.getheaders()), response.read()
         finally:
             connection.close()
+
+    def serve_page(self, **headers):
+        (self.gateway / "live").touch()
+        self.web.page = (200, b"page", {"X-Accel-Expires": "480", "ETag": 'W/"v1"',
+                                        "Cache-Control": "public, no-cache"} | headers)
+
+    def test_page_hits_and_revalidation(self):
+        self.serve_page()
+        for path in ("/", "/blog", "/projects", "/blog/valid-slug-1"):
+            before = len(self.web.requests)
+            self.request(path, "HEAD")
+            self.assertEqual(self.web.requests[-1][0], "HEAD")
+            for cookie in ("portfolio-theme=dark", "portfolio-theme=light", ""):
+                status, headers, body = self.request(path, headers={"Cookie": cookie, "X-Mai-Page-Bypass": "1"})
+                self.assertEqual((status, body, headers["etag"]), (200, b"page", 'W/"v1"'))
+                self.assertNotIn("x-accel-expires", headers)
+                self.assert_security_headers(headers)
+            upstream = self.web.requests[-1][2]
+            self.assertEqual(upstream["X-Mai-Page-Bypass"], "0")
+            for name in ("Cookie", "Authorization", "Accept-Encoding"):
+                self.assertNotIn(name, upstream)
+            self.assertEqual(self.request(path, "HEAD")[0::2], (200, b""))
+            for encoding in ("gzip", "gzip, deflate, br, zstd"):
+                status, headers, body = self.request(path, headers={
+                    "If-None-Match": 'W/"v1"', "Accept-Encoding": encoding})
+                self.assertEqual((status, body), (304, b""))
+                self.assert_security_headers(headers)
+            self.assertEqual(len(self.web.requests), before + 2)
+
+    def test_page_bypass(self):
+        self.serve_page()
+        self.request("/")
+        for headers in ({"Cookie": "portfolio_session=s1"}, {"Cookie": "unknown=1"},
+                        {"Cookie": "Portfolio-Theme=dark"},
+                        {"Cookie": "portfolio-theme=dark; portfolio_session=s1"}, {"Authorization": "Bearer t"}):
+            self.assert_bypass("/", headers)
+        for path in ("/blog?", "/blog?page=2", "/blog/", "/blog/Upper", "/blog/a--b", "/blog/%61",
+                     "/admin", "/blog/" + "a" * 161):
+            self.assert_bypass(path, {})
+        (self.gateway / "page-cache-bypass").touch()
+        self.assert_bypass("/", {"Cookie": "portfolio-theme=dark"})
+
+    def assert_bypass(self, path, headers):
+        before = len(self.web.requests)
+        for _ in range(2):
+            self.assertEqual(self.request(path, headers=headers | {"X-Mai-Page-Bypass": "0"})[0], 200)
+            upstream = self.web.requests[-1][2]
+            self.assertEqual(upstream["X-Mai-Page-Bypass"], "1", path)
+            for key, value in headers.items():
+                self.assertEqual(upstream[key], value)
+        self.assertEqual(len(self.web.requests), before + 2)
+
+    def test_page_grant_and_static_isolation(self):
+        for value in ({"Set-Cookie": "id=1"}, {"X-Accel-Expires": "0"}, {"X-Accel-Expires": "1"}):
+            self.serve_page(**value)
+            before = len(self.web.requests)
+            self.request("/")
+            self.request("/")
+            self.assertEqual(len(self.web.requests), before + 2)
+        self.serve_page(**{"Cache-Control": "public, max-age=31536000, immutable"})
+        for _ in range(2):
+            status, headers, _ = self.request("/_nuxt/main.js")
+            self.assertEqual(status, 200)
+            self.assertIn("immutable", headers["cache-control"])
+            self.assert_security_headers(headers)
+        self.assertEqual(len(self.web.requests), 8)
+        self.request("/")
+        (self.gateway / "live").unlink()
+        self.assertEqual(self.request("/")[0::2], (503, b"maintenance"))
+        self.assertEqual(self.request("/_nuxt/main.js")[0], 503)
+
+    def test_page_expiry(self):
+        self.serve_page(**{"X-Accel-Expires": "1"})
+        for code in (403, 404, 429, 502):
+            self.request(f"/blog/p{code}")
+        time.sleep(2.1)
+        for code in (403, 404, 429, 502):
+            self.web.page = (code, b"error", {})
+            status, headers, body = self.request(f"/blog/p{code}")
+            self.assertEqual((status, body), (200, b"page") if code == 502 else (code, b"error"))
+            self.assert_security_headers(headers)
 
     def test_maintenance_and_public_health(self):
         self.assertEqual(self.request("/")[0::2], (503, b"maintenance"))

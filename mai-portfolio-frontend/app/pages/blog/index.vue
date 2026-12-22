@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { publicFetchTimeoutMs } from '../../api/request'
+import { markPublicPage, validList } from '../../utils/site/publicPageSsr'
 import { BLOG_PATH, type BlogPage } from '../../api/blogs'
 import type { ApiResponse } from '../../api/types'
 import {
@@ -51,6 +53,10 @@ const {
   status,
   refresh: refreshBlogPosts,
 } = await useFetch<ApiResponse<BlogPage>>(BLOG_PATH, {
+  timeout: publicFetchTimeoutMs(),
+  retry: 0,
+  $fetch: globalThis.$fetch,
+  credentials: 'omit',
   key: () =>
     BLOG_PUBLIC_CACHE_PREFIX + 'list:' + JSON.stringify([currentPage.value, keyword.value]),
   query: {
@@ -60,6 +66,13 @@ const {
     keyword: computed(() => keyword.value || undefined),
   },
 })
+if (import.meta.server) {
+  markPublicPage(
+    !Object.keys(route.query).length,
+    status.value === 'success',
+    validList(blogListResponse.value, blogListError.value),
+  )
+}
 const items = computed(() => blogListResponse.value?.data?.items ?? [])
 // 搜索与翻页在途时单独呈现加载态，避免 status === 'pending' 落入空态闪现「没有找到相关文章」。
 const isLoading = computed(() => status.value === 'pending')

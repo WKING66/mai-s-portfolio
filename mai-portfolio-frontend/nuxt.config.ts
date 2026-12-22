@@ -1,6 +1,7 @@
 import { SEO_NOINDEX, SEO_SITE_NAME } from './shared/utils/seo'
 import { THEME_BOOTSTRAP_SCRIPT } from './app/utils/site/siteTheme'
 import { SCROLL_RESTORATION_BOOTSTRAP_SCRIPT } from './app/utils/site/scrollPosition'
+import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
@@ -8,7 +9,7 @@ const require = createRequire(import.meta.url)
 export default defineNuxtConfig({
   compatibilityDate: '2026-09-26',
   devtools: { enabled: false },
-  // 关闭 SSR 内联样式：避免每次 no-store 文章响应重复内联约 65 KB 组件与 KaTeX <style>，
+  // 关闭 SSR 内联样式：避免每次文章回源响应重复内联约 65 KB 组件与 KaTeX <style>，
   // 统一走 <head> 中阻塞渲染且带 1 年 immutable 缓存的外链样式表，消除冗余传输且不引入 FOUC。
   features: { inlineStyles: false },
   modules: ['@comark/nuxt', '@nuxt/ui', '@pinia/nuxt', '@nuxt/eslint'],
@@ -16,7 +17,10 @@ export default defineNuxtConfig({
   eslint: { config: { stylistic: false } },
   // 复用已有主题和系统字体，不引入远程字体请求或第二套主题状态。
   ui: { fonts: false, colorMode: false, prose: true },
-  icon: { serverBundle: { collections: ['lucide'] } },
+  icon: {
+    clientBundle: { icons: ['lucide:moon', 'lucide:sun'] },
+    serverBundle: { collections: ['lucide'] },
+  },
   css: ['~/assets/css/main.css'],
   // 斜杠菜单与编辑器共享 ProseMirror 类，避免开发预构建和直接加载的 DecorationSet 混用。
   vite: {
@@ -51,8 +55,6 @@ export default defineNuxtConfig({
         fetchOptions: { redirect: 'manual' },
       },
     },
-    // 文章下架后每次访问须复核可见性，公开正文、SSR payload 和错误页均不进入 HTTP 缓存。
-    '/blog/**': { headers: { 'Cache-Control': 'no-store' } },
     '/admin/**': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
     '/account': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
     '/login': { headers: { 'X-Robots-Tag': SEO_NOINDEX } },
@@ -62,6 +64,17 @@ export default defineNuxtConfig({
   // Nuxt UI 默认把全部 Prose 组件注册为全局懒加载组件，入口预取会把未使用的 ProseImg
   // （含 motion-v 图像动效）带上每个页面；正文通过显式映射使用所需 Prose，其余模板走自动导入。
   hooks: {
+    // Nitro 默认 JSON 错误直接 send，绕开 beforeResponse。先让 Nuxt 处理 HTML。
+    'nitro:config'(config) {
+      const handlers = config.errorHandler
+      if (handlers) {
+        config.errorHandler = [
+          ...[handlers].flat(),
+          // 虚拟模块会将路径嵌入 JS 字符串，统一分隔符以免反斜杠被转义。
+          fileURLToPath(new URL('./server/pageError.ts', import.meta.url)).replaceAll('\\', '/'),
+        ]
+      }
+    },
     'components:extend'(components) {
       for (const component of components) {
         if (

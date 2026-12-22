@@ -85,3 +85,13 @@ bash deploy/prod/scripts/test_backup_failures.sh
 ```
 
 网关测试运行真实 Nginx/TLS，使用本地 HTTP 上游替身。制品下载、部署与备份失败路径使用命令替身，摘要和归档目录发布使用真实文件。生产验收另跑三端真实容器、宿主双库恢复及 Redis 前缀清理，访问两个实际域名并验证 OSS 读写、SSH 隔离入口和公网放行。
+
+## 匿名页面缓存
+
+首次启用时先更新本机运维脚本，执行 `sudo mai cache --bypass`，再执行 `sudo mai setup` 安装网关。用 `sudo mai cache --status` 确认 BYPASS 和零文件，按上文 init 或 deploy 部署新版，验活后执行 `sudo mai cache --restore`。用两次 GET 检查访问日志 MISS → HIT，再携带弱 ETag 验证 304。冷 HEAD 不预热。登录、未知 Cookie 和查询串必须旁路。
+
+- `sudo mai cache --status` 显示开关、文件数与字节数。ACTIVE 表示未设置旁路文件，仍需确认已安装新版网关。
+- `sudo mai cache --clean` 只清理页面文件，保留目录、媒体缓存和当前开关。
+- `sudo mai cache --bypass` 先原子旁路再清盘，适用于紧急下架、即时可见性验收或排障。命令不等待发版锁。确认源站正确后用 `sudo mai cache --restore` 恢复。
+
+网关只存 Nitro 明确授信的匿名完整首页、博客列表、项目列表和文章详情，TTL 为 480 秒。过期首访同步回源，403、404、429 直接返回，刷新中的并发请求、超时和指定 5xx 可能读到旧页。旧文件不会因一次 404 自动删除，紧急撤回内容须主动旁路。停流后、回滚时及开放公网前自动清盘，防止隔离探活误命中旧版本或 HTML 引用失效资源。

@@ -5,6 +5,7 @@ import { computed, createSSRApp, nextTick, reactive, ref, shallowRef, triggerRef
 import { compileTemplate, parse } from 'vue/compiler-sfc'
 import { renderToString } from 'vue/server-renderer'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { validArticle, validProfile } from '../../../app/utils/site/publicPageSsr'
 import { reportBlogView } from '../../../app/api/blogs'
 import { DEFAULT_API_TIMEOUT_MS } from '../../../app/api/request'
 
@@ -20,6 +21,7 @@ const page = readComponent('pages/blog/[slug].vue')
 const pageScript = transpileModule(
   page
     .scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, '')
+    .replaceAll('import.meta.server', '!isClient')
     .replaceAll('import.meta.client', 'isClient'),
   { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
 ).outputText
@@ -39,6 +41,9 @@ async function openArticle({ slug = 'a', isClient = true, initialError = false }
     '(async () => { ' + pageScript + '; return { viewCount }; })()',
     {
       isClient,
+      validArticle,
+      validProfile,
+      markPublicPage: vi.fn(),
       ref,
       computed,
       watch,
