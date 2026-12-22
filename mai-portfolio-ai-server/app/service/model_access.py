@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
+from dataclasses import replace
 from typing import Any, Literal, cast
 
 from httpx import AsyncClient
@@ -64,6 +65,12 @@ def _site_error(failure: ChatFailure) -> Exception:
     return ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
 
 
+def _timing_summary(summary: AttemptSummary) -> AttemptSummary:
+    if summary.outcome == AttemptOutcome.IDLE:
+        return replace(summary, error_type=StreamDeadlineExceeded.__name__)
+    return summary
+
+
 class _ChatHooks(AttemptHooks):
     """一次调用独享诊断与计时。重试重置尝试计时，同一候选只通知一次思考。"""
 
@@ -101,7 +108,7 @@ class _ChatHooks(AttemptHooks):
 
     def on_attempt_end(self, summary: AttemptSummary) -> None:
         if self.probe is not None:
-            self.probe.record_result(summary)
+            self.probe.record_result(_timing_summary(summary))
         # 普通取消与关闭交由外层裁决，只有总预算真正耗尽才补记未知用量。
         expired = summary.outcome == AttemptOutcome.CANCELLED and self.diagnostics.stream_expired()
         if (summary.report_usage or expired) and self.report is not None:
@@ -181,7 +188,7 @@ class ModelRouting:
                 hooks.complete(FinishReason.COMPLETED)
         except ChatError as error:
             diagnostics.finish_reason = hooks.reason
-            raise _site_error(error.failure) from None
+            raise _site_error(error.failure) from error.__cause__
         finally:
             hooks.finish_timing()
 

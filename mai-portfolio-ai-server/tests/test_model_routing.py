@@ -549,11 +549,14 @@ def test_first_chunk_timeout_and_retry_are_recorded_before_fallback(monkeypatch:
     asyncio.run(check())
 
 
-def test_reasoning_only_idle_timeout_closes_upstream_without_fallback() -> None:
+def test_reasoning_only_idle_timeout_closes_upstream_without_fallback(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="uvicorn.error.chat_timing")
+
     async def check() -> None:
         closed = asyncio.Event()
         asked: list[str] = []
         diagnostics = ExecutionDiagnostics()
+        timing = ChatTiming(UUID(int=1), 1)
 
         class ReasoningStream(httpx.AsyncByteStream):
             async def __aiter__(self):
@@ -575,6 +578,7 @@ def test_reasoning_only_idle_timeout_closes_upstream_without_fallback() -> None:
                 async for _ in ModelRouting(http, stream_idle_seconds=0.1).stream_chat(
                     [candidate(1, "primary"), candidate(2, "backup")],
                     [HumanMessage("hello")],
+                    timing=timing,
                     diagnostics=diagnostics,
                 ):
                     pytest.fail("Reasoning must not be emitted as answer text.")
@@ -584,6 +588,9 @@ def test_reasoning_only_idle_timeout_closes_upstream_without_fallback() -> None:
         assert diagnostics.finish_reason == FinishReason.STREAM_INTERRUPTED
 
     asyncio.run(check())
+    logs = [message for message in caplog.messages if message.startswith("chat_model_timing ")]
+    assert len(logs) == 1
+    assert "error_type=StreamDeadlineExceeded" in logs[0]
 
 
 def test_attempt_snapshot_preserves_latest_and_rejects_non_allowlisted_fields() -> None:
@@ -780,6 +787,11 @@ def test_partial_text_is_retained_without_trying_another_model() -> None:
                 ):
                     received.append(chunk.text)
             assert rejected.value.code == "MODEL_STREAM_INTERRUPTED"
+            assert rejected.value.__cause__ is not None
+            assert type(rejected.value.__cause__).__name__ == "OpenAIConnectionError"
+            assert rejected.value.__cause__.__cause__ is not None
+            assert type(rejected.value.__cause__.__cause__).__name__ == "APIConnectionError"
+            assert isinstance(rejected.value.__cause__.__cause__.__cause__, httpx.ReadError)
             assert received == ["部分正文"]
             assert called == ["primary"]
 
@@ -1013,6 +1025,7 @@ def test_timeout_after_text_preserves_explicit_signal(signal, expected, monkeypa
             with pytest.raises(ExecutionRejected) as rejected:
                 await anext(stream)
             assert (rejected.value.status, rejected.value.code) == (503, "MODEL_STREAM_INTERRUPTED")
+            assert isinstance(rejected.value.__cause__, TimeoutError)
             assert diagnostics.finish_reason == expected
             assert calls == ["first"] and routing.available(models) == models[1:]
 

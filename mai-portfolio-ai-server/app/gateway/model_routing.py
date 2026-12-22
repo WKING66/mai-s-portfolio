@@ -266,7 +266,7 @@ class _ChatAttempt:
         return short
 
 
-class _IdleTimeout(Exception):
+class StreamIdleTimeout(Exception):
     pass
 
 
@@ -355,7 +355,7 @@ class ModelRouting:
                 return await anext(stream, None)
         except TimeoutError:
             if budget.expired():
-                raise _IdleTimeout from None
+                raise StreamIdleTimeout from None
             raise
         finally:
             model.track_provider_frame(None)
@@ -383,7 +383,7 @@ class ModelRouting:
             return
         self.cool_down(candidate, error)
         if attempt.emitted:
-            raise ChatError(ChatFailure.INTERRUPTED) from None
+            raise ChatError(ChatFailure.INTERRUPTED) from error
         if bare_stream_error(error) and attempt.next_action == NextAction.STOP:
             raise ChatError(ChatFailure.UPSTREAM_STREAM) from None
 
@@ -400,7 +400,7 @@ class ModelRouting:
             async with aclosing(self.read_chat_attempt(stream, model, request.idle_seconds, attempt, hooks)) as chunks:
                 async for chunk in chunks:
                     yield chunk
-        except _IdleTimeout as error:
+        except StreamIdleTimeout as error:
             hooks.on_attempt_end(attempt.summary(
                 AttemptOutcome.IDLE, ChatReason.STREAM_INTERRUPTED, report=True, error=error,
             ))
