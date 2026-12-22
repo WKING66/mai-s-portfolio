@@ -3,8 +3,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from enum import IntEnum, StrEnum
-from typing import Literal
+from typing import Any, Literal
 
+from langchain_core.messages import BaseMessage
+from langchain_core.messages.ai import UsageMetadata
 from pydantic import BaseModel, Field, SecretStr
 from pydantic.alias_generators import to_camel
 
@@ -97,6 +99,48 @@ class EmbeddingBatchResponse:
     vectors: list[list[float]]
 
 
+@dataclass(frozen=True, slots=True)
+class CandidatePlan:
+    candidate: Candidate
+    max_output_tokens: int
+    messages: list[BaseMessage]
+    enable_think: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class ChatRequest:
+    plans: list[CandidatePlan]
+    tools: list[dict[str, Any]] | None = None
+    idle_seconds: float = 30
+
+
+class ChatReason(StrEnum):
+    COMPLETED = "completed"
+    FIRST_CHUNK_TIMEOUT = "first_chunk_timeout"
+    EMPTY_BODY = "empty_body"
+    STREAM_INTERRUPTED = "stream_interrupted"
+    UPSTREAM_REJECTED = "upstream_rejected"
+    CAPACITY_LIMIT = "capacity_limit"
+    CONTEXT_LIMIT = "context_limit"
+    OUTPUT_LIMIT = "output_limit"
+    UNAVAILABLE = "unavailable"
+    INTERNAL_ERROR = "internal_error"
+
+
+class ChatFailure(StrEnum):
+    UNAVAILABLE = "unavailable"
+    TOOLS = "tools"
+    INTERRUPTED = "interrupted"
+    UPSTREAM_STREAM = "upstream_stream"
+    IDLE = "idle"
+
+
+class ChatError(Exception):
+    def __init__(self, failure: ChatFailure) -> None:
+        super().__init__(failure)
+        self.failure = failure
+
+
 class AttemptMilestone(StrEnum):
     FRAME = "frame"
     THINKING = "thinking"
@@ -108,6 +152,9 @@ class AttemptOutcome(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    CLOSED = "closed"
+    IDLE = "idle"
+    UNEXPECTED = "unexpected"
 
 
 class NextAction(IntEnum):
@@ -123,6 +170,11 @@ class AttemptSummary:
     error_type: str | None = None
     http_status: int | None = None
     safe_code: str | None = None
+    reason: ChatReason | None = None
+    usage: UsageMetadata | None = None
+    observed_cached: int | None = None
+    report_usage: bool = False
+    pending_short_answer: bool = False
 
 
 class AttemptHooks:

@@ -19,10 +19,9 @@ from app.contracts.execution_diagnostics import ExecutionDiagnostics
 from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
 from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded
-from app.gateway.public import Candidate
+from app.gateway.public import Candidate, extract_cached_tokens
 from app.knowledge.client import KnowledgeClient, SiteCatalog
 from app.knowledge.rag import KnowledgeRag, RetrievalResult, VerifiedEvidence, log_stage
-from app.provider.model_routing import CONTEXT_TOKENS, extract_cached_tokens
 from app.service.model_access import ModelRouting
 from app.service.prompt_catalog import (
     BLOG_RECOMMENDATION_GUIDANCE,
@@ -31,6 +30,7 @@ from app.service.prompt_catalog import (
     DEFAULT_TOOL_ROUTING,
     MODEL_CITATION_EXAMPLE,
 )
+from app.workflow.chat_context import _fit_shared_history
 from app.workflow.citation_protocol import CitationProtocol
 from app.workflow.citation_stream import StreamingCitations
 from app.workflow.portfolio_mcp import PROMPT_BYTES, PortfolioMcp, PortfolioToolResult
@@ -340,21 +340,6 @@ def _merge_project_results(results: list[PortfolioToolResult]) -> PortfolioToolR
     if records:
         return PortfolioToolResult("found", tuple(records))
     return PortfolioToolResult("unavailable" if any_unavailable else "empty")
-
-
-def _fit_shared_history(
-    system_prompt: str,
-    history: list[BaseMessage],
-    user_turn: str,
-    *,
-    reserve_tokens: int,
-) -> list[BaseMessage]:
-    """按第一拍最严格预算（含 DeepSeek 历史折叠余量）裁剪历史，供两拍共享同一历史切片以防前缀分叉。"""
-    available = CONTEXT_TOKENS - reserve_tokens
-    trimmed: list[BaseMessage] = [SystemMessage(system_prompt), *history, HumanMessage(user_turn)]
-    while len(trimmed) > 2 and 32 + sum(len(message.text.encode("utf-8")) + 32 for message in trimmed) > available:
-        del trimmed[1:min(3, len(trimmed) - 1)]
-    return trimmed[1:-1]
 
 
 def _resolve_tool_routing(raw_policy: str, available_tools: Collection[str] | None) -> str:

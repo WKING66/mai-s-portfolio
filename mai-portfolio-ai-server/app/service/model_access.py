@@ -1,17 +1,26 @@
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import Any
+from contextlib import aclosing
+from dataclasses import replace
+from typing import Any, Literal, cast
 
 from httpx import AsyncClient
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.messages.ai import UsageMetadata
 from pydantic import ValidationError
 
-from app.chat_timing import ChatTiming
-from app.contracts.execution_diagnostics import ExecutionDiagnostics
-from app.contracts.wire import ExecutionRejected
+from app.chat_timing import ChatTiming, ModelAttemptTiming
+from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
+from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded
 from app.gateway.public import (
     AttemptHooks,
+    AttemptMilestone,
+    AttemptOutcome,
+    AttemptSummary,
     Candidate,
+    ChatError,
+    ChatFailure,
+    ChatReason,
+    ChatRequest,
     EmbeddingParameters,
     EmbeddingProtocolError,
     EmbeddingUnavailable,
@@ -23,8 +32,107 @@ from app.knowledge.embedding import (
     EmbeddingSpace,
     InvalidEmbedding,
 )
-from app.provider.model_routing import STREAM_IDLE_SECONDS
-from app.provider.model_routing import ModelRouting as ChatRouting
+from app.workflow.chat_context import prepare_chat_candidates
+
+STREAM_IDLE_SECONDS = 30
+_FINISH = {
+    ChatReason.COMPLETED: FinishReason.COMPLETED,
+    ChatReason.FIRST_CHUNK_TIMEOUT: FinishReason.FIRST_CHUNK_TIMEOUT,
+    ChatReason.EMPTY_BODY: FinishReason.EMPTY_BODY,
+    ChatReason.STREAM_INTERRUPTED: FinishReason.STREAM_INTERRUPTED,
+    ChatReason.UPSTREAM_REJECTED: FinishReason.UPSTREAM_REJECTED,
+    ChatReason.CAPACITY_LIMIT: FinishReason.CAPACITY_LIMIT,
+    ChatReason.CONTEXT_LIMIT: FinishReason.CONTEXT_LIMIT,
+    ChatReason.OUTPUT_LIMIT: FinishReason.OUTPUT_LIMIT,
+    ChatReason.UNAVAILABLE: FinishReason.UNAVAILABLE,
+    ChatReason.INTERNAL_ERROR: FinishReason.INTERNAL_ERROR,
+}
+
+
+class UpstreamStreamError(Exception):
+    """供应商流内错误，执行层单独保存失败终态。"""
+
+
+def _site_error(failure: ChatFailure) -> Exception:
+    if failure == ChatFailure.UPSTREAM_STREAM:
+        return UpstreamStreamError()
+    if failure == ChatFailure.IDLE:
+        return StreamDeadlineExceeded("idle")
+    if failure == ChatFailure.INTERRUPTED:
+        return ExecutionRejected(503, "MODEL_STREAM_INTERRUPTED", "模型输出已中断。")
+    if failure == ChatFailure.TOOLS:
+        return ExecutionRejected(503, "MODEL_TOOLS_UNAVAILABLE", "当前模型组合暂不支持站内检索。")
+    return ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
+
+
+def _timing_summary(summary: AttemptSummary) -> AttemptSummary:
+    if summary.outcome == AttemptOutcome.IDLE:
+        return replace(summary, error_type=StreamDeadlineExceeded.__name__)
+    return summary
+
+
+class _ChatHooks(AttemptHooks):
+    """一次调用独享诊断与计时。重试重置尝试计时，同一候选只通知一次思考。"""
+
+    def __init__(
+        self, diagnostics: ExecutionDiagnostics, timing: ChatTiming | None,
+        report: Callable[[UsageMetadata | None], None] | None, thinking: Callable[[], None] | None,
+    ) -> None:
+        self.diagnostics = diagnostics
+        self.timing = timing
+        self.report = report
+        self.thinking = thinking
+        self.notified = False
+        self.probe: ModelAttemptTiming | None = None
+        self.pending = False
+        self.reason = FinishReason.UNAVAILABLE
+
+    async def before_dispatch(self) -> None:
+        await self.diagnostics.wait_for_dispatch()
+
+    def on_attempt_start(self, candidate: Candidate, attempt_number: int) -> None:
+        self.diagnostics.start(candidate.model_id, candidate.model_revision)
+        if attempt_number == 1:
+            self.notified = False
+        if self.timing is not None:
+            self.probe = ModelAttemptTiming(self.timing, candidate.model_id, attempt_number)
+
+    def on_milestone(self, milestone: AttemptMilestone) -> None:
+        if self.probe is not None:
+            self.probe.observe(milestone)
+        if milestone == AttemptMilestone.THINKING and not self.notified and self.thinking is not None:
+            self.notified = True
+            self.thinking()
+        if milestone in (AttemptMilestone.CHUNK, AttemptMilestone.VISIBLE_TEXT):
+            self.diagnostics.observe(milestone == AttemptMilestone.VISIBLE_TEXT)
+
+    def on_attempt_end(self, summary: AttemptSummary) -> None:
+        if self.probe is not None:
+            self.probe.record_result(_timing_summary(summary))
+        # 普通取消与关闭交由外层裁决，只有总预算真正耗尽才补记未知用量。
+        expired = summary.outcome == AttemptOutcome.CANCELLED and self.diagnostics.stream_expired()
+        if (summary.report_usage or expired) and self.report is not None:
+            self.report(summary.usage)
+        self.pending = summary.pending_short_answer
+        if self.pending:
+            return
+        if expired:
+            self.complete(FinishReason.STREAM_INTERRUPTED)
+        elif summary.reason is not None:
+            self.reason = _FINISH[summary.reason]
+            self.diagnostics.end(self.reason, cast(Literal[0, 1, 2], int(summary.next_action)))
+            if not summary.next_action:
+                self.diagnostics.finish_reason = self.reason
+        self.finish_timing()
+
+    def complete(self, reason: FinishReason) -> None:
+        self.diagnostics.end(reason)
+        self.diagnostics.finish_reason = reason
+
+    def finish_timing(self) -> None:
+        if self.probe is not None:
+            self.probe.log_finished()
+            self.probe = None
 
 
 class _EmbeddingHooks(AttemptHooks):
@@ -40,12 +148,12 @@ class ModelRouting:
 
     def __init__(self, http: AsyncClient, *, stream_idle_seconds: float = STREAM_IDLE_SECONDS) -> None:
         self._gateway = GatewayRouting(http)
-        self._chat = ChatRouting(http, self._gateway, stream_idle_seconds=stream_idle_seconds)
+        self._idle_seconds = stream_idle_seconds
 
     def available(self, candidates: list[Candidate]) -> list[Candidate]:
         return self._gateway.available(candidates)
 
-    def stream_chat(
+    async def stream_chat(
         self, candidates: list[Candidate], messages: list[BaseMessage],
         report_usage: Callable[[UsageMetadata | None], None] | None = None,
         *,
@@ -58,12 +166,31 @@ class ModelRouting:
         tools: list[dict[str, Any]] | None = None,
         fold_deepseek_history: bool = False,
     ) -> AsyncGenerator[AIMessageChunk]:
-        # 直接交还聊天生成器，让调用方的 aclose 仍关闭实际读取上游的那一层。
-        return self._chat.stream_chat(
-            candidates, messages, report_usage, on_thinking=on_thinking, timing=timing, diagnostics=diagnostics,
-            enable_think=enable_think, max_output_tokens=max_output_tokens, tool=tool, tools=tools,
-            fold_deepseek_history=fold_deepseek_history,
+        """每拍独立裁剪候选，区分上下文超限与冷却耗尽，逐层关闭上游。"""
+        active = list(tools) if tools else ([tool] if tool is not None else None)
+        diagnostics = diagnostics or ExecutionDiagnostics()
+        available = self.available(candidates)
+        if timing is not None:
+            timing.log_candidates([c.model_id for c in candidates], [c.model_id for c in available])
+        plans = prepare_chat_candidates(
+            available, messages, max_output_tokens, active is not None or fold_deepseek_history, enable_think,
         )
+        if available and not plans:
+            diagnostics.finish_reason = FinishReason.CONTEXT_LIMIT
+            raise _site_error(ChatFailure.UNAVAILABLE)
+        hooks = _ChatHooks(diagnostics, timing, report_usage, on_thinking)
+        request = ChatRequest(plans, active, self._idle_seconds)
+        try:
+            async with aclosing(self._gateway.stream_chat(request, hooks=hooks)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+            if hooks.pending:
+                hooks.complete(FinishReason.COMPLETED)
+        except ChatError as error:
+            diagnostics.finish_reason = hooks.reason
+            raise _site_error(error.failure) from error.__cause__
+        finally:
+            hooks.finish_timing()
 
     @staticmethod
     def embedding_space(candidate: Candidate, preprocess_version: str = LEGACY_PREPROCESS_VERSION) -> EmbeddingSpace:
