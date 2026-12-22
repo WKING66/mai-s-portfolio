@@ -59,7 +59,9 @@ AI 每小时清理已终结超过 24 小时的执行正文，保留请求标识�
 - `app/main.py` 装配服务和数据库连接，管理执行恢复与定时清理的生命周期。
 - `app/api/routes` 将执行、配置和健康检查拆成独立的 `APIRouter`，由 `app/main.py` 统一装配。`app/api/dependencies.py` 注入鉴权和服务，`app/api/errors.py` 统一处理脱敏错误响应。公共协议类型放在 `app/contracts`。
 - `app/service` 处理执行状态与配置中心保存规则。配置和执行沿用各自的 SQLModel 字段定义。
-- `app/workflow` 编排对话生成并维护中文系统提示词，`app/provider` 负责调用供应商及 HTTPS 传输，`app/storage` 管理数据库会话。
+- `app/workflow` 编排对话生成并维护中文系统提示词，[chat_context.py](../mai-portfolio-ai-server/app/workflow/chat_context.py) 在 32768 窗口内裁剪候选与历史，`app/storage` 管理数据库会话。
+- [model_access.py](../mai-portfolio-ai-server/app/service/model_access.py) 是站点模型适配器，连接执行诊断、[向量空间与校验](../mai-portfolio-ai-server/app/knowledge/embedding.py)与网关路由；[model_errors.py](../mai-portfolio-ai-server/app/service/model_errors.py) 将网关错误映射为站点响应。
+- `app/gateway` 收口模型目录、路由与运维能力，站点从 [public.py](../mai-portfolio-ai-server/app/gateway/public.py) 具名访问；[model_routing.py](../mai-portfolio-ai-server/app/gateway/model_routing.py) 逐次门控并派发候选，[openai_compat.py](../mai-portfolio-ai-server/app/gateway/openai_compat.py) 承载 OpenAI 兼容协议与 SDK 兼容层，[provider_http.py](../mai-portfolio-ai-server/app/gateway/provider_http.py) 管理供应商 HTTPS 传输池。
 
 ## 全站轮次额度与 Redis 恢复
 

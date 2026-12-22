@@ -26,7 +26,7 @@ flowchart TD
 ## 受理与模型选择
 
 1. Spring 向 [executions.py](../mai-portfolio-ai-server/app/api/routes/executions.py) 的 `POST /internal/v1/executions` 发送 requestId、输入、历史和受理截止时间。[execution.py](../mai-portfolio-ai-server/app/service/execution.py) 的 `Executions.submit` 处理重复请求、容量和受理窗口，在 `model_execution` 登记后返回 202。`run` 取得执行位后进入 running。超时未拿到回包时先按原 requestId 查询，避免重复生成。
-2. [服务装配](../mai-portfolio-ai-server/app/main.py) 的 `configured_chat` 读取配置与 Prompt 快照。供应商、模型和候选顺序由 OWNER 在[配置中心](site-guide-ai-local.md)管理。[model_routing.py](../mai-portfolio-ai-server/app/provider/model_routing.py) 的 `ModelRouting.available` 过滤冷却中的候选，`stream_chat` 依序尝试。`chat_extra_body` 将思考选择映射为供应商参数，通用单拍沿用模型配置，具体支持取决于供应商。
+2. [服务装配](../mai-portfolio-ai-server/app/main.py) 的 `configured_chat` 读取配置与 Prompt 快照。供应商、模型和候选顺序由 OWNER 在[配置中心](site-guide-ai-local.md)管理。站点适配器 [model_access.py](../mai-portfolio-ai-server/app/service/model_access.py) 的 `ModelRouting` 是执行入口：先从[网关路由](../mai-portfolio-ai-server/app/gateway/model_routing.py)的 `available` 过滤冷却中的候选，再由 [chat_context.py](../mai-portfolio-ai-server/app/workflow/chat_context.py) 按上下文窗口裁剪候选，随后经网关 `stream_chat` 依序尝试。[openai_compat.py](../mai-portfolio-ai-server/app/gateway/openai_compat.py) 的 `chat_extra_body` 将思考选择映射为供应商参数，通用单拍沿用模型配置，具体支持取决于供应商。
 3. `can_retry` 仅把限流拒绝及明确的建连失败或建连超时列为可在同一候选重试的情况。等待响应超时可能已经发生生成。正文交付前可按错误类型结束当前尝试、冷却并转下一候选，全部不可用时报告 `MODEL_UNAVAILABLE`。诊断看候选和尝试顺序，不能把一次问答等同于一次供应商调用。
 
 ## 第一拍如何决定是否需要第二拍
