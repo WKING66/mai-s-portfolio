@@ -83,6 +83,64 @@ class Candidate:
         return self.model_id, self.model_revision, self.provider_revision
 
 
+class EmbeddingProtocolError(ValueError):
+    pass
+
+
+class EmbeddingUnavailable(Exception):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingBatchResponse:
+    candidate: Candidate
+    vectors: list[list[float]]
+
+
+class AttemptMilestone(StrEnum):
+    FRAME = "frame"
+    THINKING = "thinking"
+    CHUNK = "chunk"
+    VISIBLE_TEXT = "visible_text"
+
+
+class AttemptOutcome(StrEnum):
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class NextAction(IntEnum):
+    STOP = 0
+    FALLBACK = 1
+    RETRY = 2
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptSummary:
+    outcome: AttemptOutcome
+    next_action: NextAction = NextAction.STOP
+    error_type: str | None = None
+    http_status: int | None = None
+    safe_code: str | None = None
+
+
+class AttemptHooks:
+    """异步门控放行后才记录尝试，观测钩子同步执行以维持派发与结算顺序。"""
+
+    async def before_dispatch(self) -> None:
+        pass
+
+    def on_attempt_start(self, candidate: Candidate, attempt_number: int) -> None:
+        pass
+
+    def on_milestone(self, milestone: AttemptMilestone) -> None:
+        pass
+
+    def on_attempt_end(self, summary: AttemptSummary) -> None:
+        pass
+
+
 class ModelProbeView(GatewayWireModel):
     ok: bool
     code: str | None = None

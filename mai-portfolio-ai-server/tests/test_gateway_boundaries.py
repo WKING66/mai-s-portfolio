@@ -83,7 +83,7 @@ def gateway_import_allowed(target: tuple[str, ...], module: tuple[str, ...], is_
         return module[:3] == REPOSITORY
     if target[0] == "app" and target[:2] != GATEWAY:
         return False
-    if target[:3] == PUBLIC:
+    if target == GATEWAY or target[:3] == PUBLIC:
         return False
     return target[:3] != REPOSITORY or module[:3] == REPOSITORY or is_export
 
@@ -136,6 +136,8 @@ def test_gateway_dependency_boundaries() -> None:
 @pytest.mark.parametrize(("module", "source", "allowed"), [
     ("app.gateway.__init__", "from .. import config as settings", False),
     ("app.gateway.contracts", "from . import public as facade", False),
+    ("app.gateway.contracts", "from app import gateway as parent", False),
+    ("app.gateway.contracts", "import app.gateway as parent", False),
     ("app.gateway.contracts", "from .repository import catalog", False),
     ("app.gateway.contracts", "if TYPE_CHECKING:\n    import sqlalchemy as sa", False),
     ("app.gateway.model_probe", "def local():\n    from app import storage", False),
@@ -179,7 +181,7 @@ import importlib.abc
 import sys
 
 def blocked(name):
-    return name.split('.')[0] in {'sqlalchemy', 'sqlmodel'} or name.startswith('app.gateway.repository')
+    return name.split('.')[0] in {'sqlalchemy', 'sqlmodel', 'pgvector'} or name.startswith('app.gateway.repository')
 
 class NoStorage(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, *args):
@@ -189,8 +191,10 @@ class NoStorage(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoStorage())
 from pydantic import SecretStr
 from app.gateway.public import (
-    MODEL_RESPONSE_TIMEOUT, ApiProtocol, Candidate, ChatParameters, EmbeddingParameters,
-    GatewayError, GatewayErrorReason, GatewayWireModel, ModelType, RouteType, chat_extra_body,
+    MAX_ATTEMPTS, MODEL_RESPONSE_TIMEOUT, SAFE_PROVIDER_CODES, ApiProtocol, AttemptHooks,
+    AttemptMilestone, AttemptOutcome, AttemptSummary, Candidate, ChatParameters, EmbeddingBatchResponse,
+    EmbeddingParameters, EmbeddingProtocolError, EmbeddingUnavailable, GatewayError, GatewayErrorReason,
+    GatewayWireModel, ModelRouting, ModelType, NextAction, RouteType, can_retry, chat_extra_body,
     WALLET_READ_TIMEOUT, ModelProbeView, ProbeTarget, WalletBalance, WalletProvider,
     WalletReader, WalletView, WalletsView, probe_provider, provider_http_client, validate_provider_url,
 )
@@ -198,6 +202,8 @@ from app.gateway import public
 
 candidate = Candidate(1, 2, 3, 'fixture', 'https://example.test/v1', SecretStr('fixture'), {})
 assert candidate.revision_key == (1, 2, 3)
+assert EmbeddingBatchResponse(candidate, [[1.0]]).candidate is candidate
+assert AttemptSummary(AttemptOutcome.SUCCEEDED).next_action is NextAction.STOP
 namespace = dict(globals())
 assert set(public.__all__) - set(public._CATALOG_MODELS) - set(public._CATALOG_OPERATIONS) <= namespace.keys()
 assert not any(blocked(name) for name in sys.modules)

@@ -28,9 +28,9 @@ from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.rag import KnowledgeRag
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import KnowledgeWorker
-from app.provider.model_routing import ModelRouting
 from app.service.background import KNOWLEDGE_TASK, BackgroundHealth
 from app.service.execution import Executions
+from app.service.model_access import ModelRouting
 from app.service.prompt_catalog import PromptSnapshot, active_prompts
 from app.storage.database import (
     Sessions,

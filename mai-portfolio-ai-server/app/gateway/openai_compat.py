@@ -1,5 +1,17 @@
 from urllib.parse import urlsplit
 
+SAFE_PROVIDER_CODES = {
+    "1302",
+    "AllocationQuota.FreeTierOnly",
+    "Throttling.AllocationQuota",
+    "Throttling.BurstRate",
+    "Throttling.RateQuota",
+    "insufficient_quota",
+    "limit_burst_rate",
+    "limit_requests",
+    "rate_limit_exceeded",
+}
+
 
 def chat_extra_body(
     base_url: str, model_key: str, enable_think: bool | None,

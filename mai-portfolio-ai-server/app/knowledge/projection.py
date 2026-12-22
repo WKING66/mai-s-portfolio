@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.knowledge.chunking import markdown_chunks
-from app.provider.embedding import (
+from app.knowledge.embedding import (
     LEGACY_PREPROCESS_VERSION,
     STRUCTURED_PREPROCESS_VERSION,
 )

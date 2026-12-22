@@ -12,7 +12,7 @@ from uuid import UUID
 from app.gateway.public import Candidate
 from app.knowledge.client import Authorization, KnowledgeClient, SourceVersion
 from app.knowledge.store import Evidence, KnowledgeStore
-from app.provider.model_routing import ModelRouting
+from app.service.model_access import ModelRouting
 
 logger = logging.getLogger(__name__)
 RetrievalStatus = Literal["found", "empty", "unavailable"]

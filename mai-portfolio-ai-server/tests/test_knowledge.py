@@ -24,6 +24,13 @@ from app.config import Settings
 from app.gateway.public import Candidate
 from app.knowledge import worker as worker_module
 from app.knowledge.client import Claim, KnowledgeClient, SourceVersion
+from app.knowledge.embedding import (
+    LEGACY_PREPROCESS_VERSION,
+    STRUCTURED_PREPROCESS_VERSION,
+    EmbeddingResult,
+    EmbeddingSpace,
+    InvalidEmbedding,
+)
 from app.knowledge.maintenance import KnowledgeMaintenance
 from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.projection import (
@@ -47,14 +54,7 @@ from app.knowledge.store import (
 )
 from app.knowledge.worker import KnowledgeWorker
 from app.main import create_app
-from app.provider.embedding import (
-    LEGACY_PREPROCESS_VERSION,
-    STRUCTURED_PREPROCESS_VERSION,
-    EmbeddingResult,
-    EmbeddingSpace,
-    InvalidEmbedding,
-)
-from app.provider.model_routing import ModelRouting
+from app.service.model_access import ModelRouting
 from app.storage.database import create_database
 from app.workflow.chat_graph import ChatState, ConfiguredChat
 
@@ -304,11 +304,18 @@ def test_canonical_projection_and_chunks() -> None:
 def test_embedding_space_and_float32_validation() -> None:
     space = ModelRouting.embedding_space(CANDIDATE)
     assert len(space.space_key) == 32
+    assert space.space_key.hex() == "7098c94c7be4c4efdf62eb8378d3b9c489637059f16483fc506280db14c5cbd8"
+    structured = ModelRouting.embedding_space(CANDIDATE, STRUCTURED_PREPROCESS_VERSION)
+    assert structured.space_key.hex() == "74afd57f2b6ea5811b1f08bf2e5a7880edc185eb823c59b4e3ff29cc1309bd89"
     assert ModelRouting.embedding_space(replace(CANDIDATE, provider_revision=4, api_key=SecretStr("rotated"))) == space
+    assert ModelRouting.embedding_space(replace(CANDIDATE, base_url=CANDIDATE.base_url + "/")) == space
     assert ModelRouting.embedding_space(replace(CANDIDATE, model_revision=3)).space_key != space.space_key
     assert ModelRouting.embedding_space(replace(CANDIDATE, config={"dimensions": 3})).space_key != space.space_key
     with pytest.raises(InvalidEmbedding):
         ModelRouting.embedding_space(replace(CANDIDATE, config={}))
+    with pytest.raises(InvalidEmbedding):
+        ModelRouting.embedding_space(replace(CANDIDATE, config={"dimensions": 16_001}))
+    assert ModelRouting.embedding_space(replace(CANDIDATE, config={"dimensions": 16_000})).dimensions == 16_000
     for bad in ([1.0], [0.0, 0.0], [float("nan"), 1.0], [float("inf"), 1.0], [1e-40, 0], [1e40, 0]):
         with pytest.raises(InvalidEmbedding):
             space.vector(bad)
@@ -394,16 +401,21 @@ def test_overview_reports_only_current_authorized_vectors_and_detects_configurat
 
 def test_embedding_batch_matches_provider_indexes() -> None:
     async def scenario() -> None:
-        indexes = [1, 0]
+        indexes: list[int | None] = [1, 0]
+        response_model = CANDIDATE.model_key
+        fallback = replace(CANDIDATE, model_id=2, model_key="fallback")
+        dispatched = []
 
         def provider(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)
             assert body["input"] == ["first", "second"]
+            dispatched.append(body["model"])
             return httpx.Response(200, json={
-                "object": "list", "model": body["model"],
+                "object": "list", "model": response_model,
                 "usage": {"prompt_tokens": 2, "total_tokens": 2},
                 "data": [
-                    {"object": "embedding", "index": index, "embedding": [1.0, float(index)]}
+                    {"object": "embedding", "embedding": [1.0, float(index or 0)],
+                     **({"index": index} if index is not None else {})}
                     for index in indexes
                 ],
             })
@@ -415,7 +427,19 @@ def test_embedding_batch_matches_provider_indexes() -> None:
             assert all(result.space_key == routing.embedding_space(CANDIDATE).space_key for result in results)
             indexes[:] = [1, 1]
             with pytest.raises(InvalidEmbedding, match="indexes"):
-                await routing.embed_batch([CANDIDATE], ["first", "second"])
+                await routing.embed_batch([CANDIDATE, fallback], ["first", "second"])
+            indexes[:] = [0]
+            with pytest.raises(InvalidEmbedding, match="indexes"):
+                await routing.embed_batch([CANDIDATE, fallback], ["first", "second"])
+            indexes[:] = [0, None]
+            with pytest.raises(InvalidEmbedding, match="indexes"):
+                await routing.embed_batch([CANDIDATE, fallback], ["first", "second"])
+            indexes[:] = [0, 1]
+            response_model = "wrong-deployment"
+            with pytest.raises(InvalidEmbedding, match="model"):
+                await routing.embed_batch([CANDIDATE, fallback], ["first", "second"])
+            assert dispatched == [CANDIDATE.model_key] * 5
+            assert routing.available([CANDIDATE, fallback]) == [CANDIDATE, fallback]
 
     asyncio.run(scenario(), loop_factory=LOOP_FACTORY)
 

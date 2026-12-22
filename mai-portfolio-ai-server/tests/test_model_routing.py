@@ -20,13 +20,23 @@ from app.contracts.execution_diagnostics import (
     FinishReason,
 )
 from app.contracts.wire import ExecutionRejected
-from app.gateway.public import Candidate, ChatParameters, ModelConfig
+from app.gateway import model_routing as gateway_routing
+from app.gateway.model_routing import MODEL_FAILURE_COOLDOWN
+from app.gateway.public import (
+    AttemptHooks,
+    AttemptOutcome,
+    AttemptSummary,
+    Candidate,
+    ChatParameters,
+    ModelConfig,
+    NextAction,
+)
 from app.knowledge.client import KnowledgeClient
+from app.knowledge.embedding import STRUCTURED_PREPROCESS_VERSION, InvalidEmbedding
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import KnowledgeWorker
 from app.provider import model_routing
-from app.provider.embedding import STRUCTURED_PREPROCESS_VERSION
-from app.provider.model_routing import MODEL_FAILURE_COOLDOWN, ModelRouting
+from app.service.model_access import ModelRouting
 from app.storage.database import create_database
 
 knowledge_database = database
@@ -55,6 +65,59 @@ def stream_data(model: str, text: str, finish_reason: str | None = None) -> byte
     return f"data: {json.dumps(chunk)}\n\n".encode()
 
 
+@pytest.mark.parametrize("vector", [[0.0, 0.0], [1.0], [float("inf"), 1.0], [1e40, 0.0], [0.0, 1.0]])
+def test_inflight_batch_clears_shared_cooldown_only_after_validation(vector: list[float]) -> None:
+    primary = replace(candidate(1, "primary"), config={"dimensions": 2})
+    fallback = replace(candidate(2, "fallback"), config={"dimensions": 2})
+
+    async def check() -> None:
+        dispatched, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def respond(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            calls.append((request.url.path, body["model"]))
+            if request.url.path.endswith("/chat/completions"):
+                return httpx.Response(503, json={"error": {"message": "Unavailable"}})
+            dispatched.set()
+            await release.wait()
+            data = [
+                {"object": "embedding", "index": 0, "embedding": [1.0, 0.0]},
+                {"object": "embedding", "index": 1, "embedding": vector},
+            ]
+            # 原始 JSON 保留非有限数，用来验证知识层拒绝上游坏向量。
+            return httpx.Response(200, headers={"Content-Type": "application/json"}, content=json.dumps({
+                "object": "list", "model": body["model"], "data": data,
+                "usage": {"prompt_tokens": 2, "total_tokens": 2},
+            }))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            async with asyncio.TaskGroup() as tasks:
+                async def embed_batch() -> None:
+                    if vector == [0.0, 1.0]:
+                        result = await routing.embed_batch([primary, fallback], ["first", "second"])
+                        assert [entry.vector.to_list() for entry in result] == [[1.0, 0.0], vector]
+                    else:
+                        with pytest.raises(InvalidEmbedding):
+                            await routing.embed_batch([primary, fallback], ["first", "second"])
+
+                tasks.create_task(embed_batch())
+                async with asyncio.timeout(5):
+                    await dispatched.wait()
+                with pytest.raises(ExecutionRejected) as rejected:
+                    await anext(routing.stream_chat([replace(primary, config={})], [HumanMessage("chat")]))
+                assert rejected.value.code == "MODEL_UNAVAILABLE"
+                assert routing.available([primary]) == []
+                release.set()
+
+            assert routing.available([primary]) == ([primary] if vector == [0.0, 1.0] else [])
+            assert calls == [("/v1/embeddings", "primary"), ("/v1/chat/completions", "primary")]
+
+    asyncio.run(check())
+
+
+
 def test_embedding_bad_request_falls_back_without_retry_or_cooldown() -> None:
     primary = replace(candidate(1, "primary"), config={"dimensions": 2})
     fallback = replace(candidate(2, "fallback"), config={"dimensions": 2})
@@ -79,6 +142,94 @@ def test_embedding_bad_request_falls_back_without_retry_or_cooldown() -> None:
             assert used_fallback.space == routing.embedding_space(fallback)
             assert used_primary.space == routing.embedding_space(primary)
             assert requests == [("primary", ["invalid"]), ("fallback", ["invalid"]), ("primary", ["valid"])]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("block_retry", [False, True])
+def test_embedding_retry_checks_gate_before_each_attempt(block_retry: bool) -> None:
+    primary = replace(candidate(1, "primary"), config={"dimensions": 2})
+    fallback = replace(candidate(2, "fallback"), config={"dimensions": 2})
+    events = []
+    summaries = []
+    gate_error = TimeoutError("dispatch gate")
+
+    class Hooks(AttemptHooks):
+        async def before_dispatch(self) -> None:
+            events.append("gate")
+            if block_retry and summaries:
+                raise gate_error
+
+        def on_attempt_start(self, candidate: Candidate, attempt_number: int) -> None:
+            events.append(("start", candidate.model_id, attempt_number))
+
+        def on_attempt_end(self, summary: AttemptSummary) -> None:
+            events.append("end")
+            summaries.append(summary)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        events.append(("request", model))
+        if model == "primary":
+            return httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}})
+        return httpx.Response(200, json={
+            "object": "list", "model": model, "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}],
+        })
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = gateway_routing.ModelRouting(http)
+            options = [(primary, 2), (fallback, 2)]
+            if block_retry:
+                with pytest.raises(TimeoutError) as rejected:
+                    await routing.embed_batch(options, ["text"], hooks=Hooks())
+                assert rejected.value is gate_error
+                assert routing.available([primary, fallback]) == [primary, fallback]
+                assert events == ["gate", ("start", 1, 1), ("request", "primary"), "end", "gate"]
+                assert summaries == [
+                    AttemptSummary(AttemptOutcome.FAILED, NextAction.RETRY, "RateLimitError", 429, "rate_limit_exceeded"),
+                ]
+                return
+            response = await routing.embed_batch(options, ["text"], hooks=Hooks())
+            assert response.candidate == fallback and response.vectors == [[1.0, 0.0]]
+            assert routing.available([primary, fallback]) == [fallback]
+            assert events == [
+                event
+                for number in range(1, 5)
+                for event in ("gate", ("start", 1, number), ("request", "primary"), "end")
+            ] + ["gate", ("start", 2, 1), ("request", "fallback"), "end"]
+            assert [summary.next_action for summary in summaries] == [
+                NextAction.RETRY, NextAction.RETRY, NextAction.RETRY, NextAction.FALLBACK, NextAction.STOP,
+            ]
+            assert summaries[-1].outcome is AttemptOutcome.SUCCEEDED
+
+    asyncio.run(check())
+
+
+def test_embedding_distinguishes_invalid_dimensions_from_all_cooled() -> None:
+    invalid = candidate(1, "invalid")
+    valid = replace(candidate(2, "valid"), config={"dimensions": 2})
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(503, json={"error": {"message": "Unavailable"}})
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            with pytest.raises(InvalidEmbedding):
+                await routing.embed([invalid], "text")
+            for _ in range(2):
+                with pytest.raises(ExecutionRejected) as rejected:
+                    await routing.embed([valid], "text")
+                assert (rejected.value.status, rejected.value.code) == (503, "EMBEDDING_UNAVAILABLE")
+            assert not routing.available([valid])
+            with pytest.raises(ExecutionRejected) as rejected:
+                await anext(routing.stream_chat([replace(valid, config={})], [HumanMessage("chat")]))
+            assert rejected.value.code == "MODEL_UNAVAILABLE"
+            assert calls == ["/v1/embeddings"]
 
     asyncio.run(check())
 
@@ -645,7 +796,7 @@ def test_provider_chain_recovers_primary(
     calls: list[tuple[str, str]] = []
     primary_healthy = False
     now = 100.0
-    monkeypatch.setattr(model_routing, "monotonic", lambda: now)
+    monkeypatch.setattr(gateway_routing, "monotonic", lambda: now)
 
     def respond(request: httpx.Request) -> httpx.Response:
         model = json.loads(request.content)["model"]

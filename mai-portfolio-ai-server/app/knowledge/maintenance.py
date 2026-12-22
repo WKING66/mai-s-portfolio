@@ -6,6 +6,11 @@ from collections.abc import Awaitable, Callable
 from app.contracts.wire import ExecutionRejected
 from app.gateway.public import Candidate
 from app.knowledge.client import KnowledgeClient
+from app.knowledge.embedding import (
+    LEGACY_PREPROCESS_VERSION,
+    STRUCTURED_PREPROCESS_VERSION,
+    EmbeddingSpace,
+)
 from app.knowledge.projection import (
     KnowledgeValidationError,
     projection_chunks,
@@ -13,12 +18,7 @@ from app.knowledge.projection import (
 )
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import prepare_chunks
-from app.provider.embedding import (
-    LEGACY_PREPROCESS_VERSION,
-    STRUCTURED_PREPROCESS_VERSION,
-    EmbeddingSpace,
-)
-from app.provider.model_routing import ModelRouting
+from app.service.model_access import ModelRouting
 
 
 class KnowledgeMaintenance:

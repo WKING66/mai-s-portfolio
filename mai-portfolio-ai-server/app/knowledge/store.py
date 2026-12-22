@@ -11,9 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.contracts.wire import ExecutionRejected
 from app.knowledge.client import SourceVersion
+from app.knowledge.embedding import EmbeddingResult, EmbeddingSpace
 from app.knowledge.projection import Chunk, KnowledgeValidationError
 from app.knowledge.search import HYBRID_RETRIEVAL, lexical_terms
-from app.provider.embedding import EmbeddingResult, EmbeddingSpace
 from app.storage.database import database_connection
 
 

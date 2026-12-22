@@ -23,7 +23,6 @@ from app.contracts.wire import ExecutionRejected
 from app.gateway.public import Candidate
 from app.knowledge.client import Claims, KnowledgeClient
 from app.main import create_app
-from app.provider.model_routing import ModelRouting
 from app.service import execution
 from app.service.execution import (
     Execution,
@@ -32,6 +31,7 @@ from app.service.execution import (
     SubmitExecution,
     lock_submission,
 )
+from app.service.model_access import ModelRouting
 from app.storage.database import Sessions, create_database
 from app.workflow.chat_graph import ConfiguredChat
 

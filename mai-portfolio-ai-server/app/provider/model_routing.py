@@ -1,13 +1,11 @@
 import asyncio
-import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from time import monotonic
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-from httpx import AsyncClient, ConnectError, ConnectTimeout
+from httpx import AsyncClient
 from langchain_core.messages import AIMessageChunk, BaseMessage, HumanMessage
 from langchain_core.messages.ai import UsageMetadata
 from langchain_core.outputs import ChatGenerationChunk
@@ -16,46 +14,27 @@ from openai import (
     APIConnectionError,
     APIError,
     APIStatusError,
-    AsyncOpenAI,
     BadRequestError,
-    RateLimitError,
 )
-from pydantic import PrivateAttr, ValidationError
-from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt
+from pydantic import PrivateAttr
 
-from app.chat_timing import SAFE_PROVIDER_CODES, ChatTiming, ModelAttemptTiming
+from app.chat_timing import ChatTiming, ModelAttemptTiming
 from app.contracts.execution_diagnostics import ExecutionDiagnostics, FinishReason
 from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded
 from app.gateway.public import (
+    MAX_ATTEMPTS,
     MODEL_RESPONSE_TIMEOUT,
+    SAFE_PROVIDER_CODES,
     Candidate,
     ChatParameters,
-    EmbeddingParameters,
+    can_retry,
     chat_extra_body,
 )
-from app.provider.embedding import (
-    LEGACY_PREPROCESS_VERSION,
-    EmbeddingResult,
-    EmbeddingSpace,
-    InvalidEmbedding,
-)
+from app.gateway.public import ModelRouting as GatewayRouting
 
-logger = logging.getLogger(__name__)
-SAFE_EMBEDDING_ERROR_CODES = SAFE_PROVIDER_CODES | {"invalid_request_error", "invalid_value"}
 STREAM_IDLE_SECONDS = 30
 CONTEXT_TOKENS = 32_768
-MODEL_FAILURE_COOLDOWN = 60
-MODEL_FREE_QUOTA_COOLDOWN = 300
-MAX_ATTEMPTS = 4
 DIRECT_ANSWER_PREFIX = 30
-
-
-def can_retry(error: BaseException) -> bool:
-    # 连接建立失败没有发出请求。收到限流拒绝也可重试，等待回包超时则可能已在生成。
-    return isinstance(error, RateLimitError) or (
-        isinstance(error, APIConnectionError)
-        and isinstance(error.__cause__, (ConnectError, ConnectTimeout))
-    )
 
 
 def fit_chat_context(messages: list[BaseMessage], output_tokens: int) -> list[BaseMessage]:
@@ -300,22 +279,12 @@ class _ChatAttempt:
 
 
 class ModelRouting:
-    def __init__(self, http: AsyncClient, *, stream_idle_seconds: float = STREAM_IDLE_SECONDS) -> None:
+    def __init__(
+        self, http: AsyncClient, routing: GatewayRouting, *, stream_idle_seconds: float = STREAM_IDLE_SECONDS,
+    ) -> None:
         self.http = http
         self.stream_idle_seconds = stream_idle_seconds
-        self.retry_at: dict[tuple[int, int, int], float] = {}
-
-    def available(self, candidates: list[Candidate]) -> list[Candidate]:
-        now = monotonic()
-        self.retry_at = {key: at for key, at in self.retry_at.items() if at > now}
-        return [candidate for candidate in candidates if candidate.revision_key not in self.retry_at]
-
-    def cool_down(self, candidate: Candidate, error: BaseException) -> None:
-        # 免费额度耗尽明确属于当前模型。其余供应商错误也先按当前候选隔离。
-        delay = MODEL_FAILURE_COOLDOWN
-        if isinstance(error, APIStatusError) and error.code == "AllocationQuota.FreeTierOnly":
-            delay = MODEL_FREE_QUOTA_COOLDOWN
-        self.retry_at[candidate.revision_key] = monotonic() + delay
+        self._routing = routing
 
     def _chat_model(
         self, candidate: Candidate, parameters: ChatParameters, enable_think: bool | None,
@@ -415,7 +384,7 @@ class ModelRouting:
         use_tool_routing_context = active_tools is not None or fold_deepseek_history
         diagnostics = diagnostics or ExecutionDiagnostics()
         # 1. 过滤冷却期内的候选，并按模型上下文窗口裁剪消息，剔除装不下的候选。
-        available = self.available(candidates)
+        available = self._routing.available(candidates)
         if timing is not None:
             timing.log_candidates(
                 [candidate.model_id for candidate in candidates],
@@ -472,7 +441,7 @@ class ModelRouting:
                             reason = FinishReason.STREAM_INTERRUPTED
                         diagnostics.end(reason)
                         diagnostics.finish_reason = reason
-                        self.cool_down(candidate, error)
+                        self._routing.cool_down(candidate, error)
                         raise ExecutionRejected(503, "MODEL_STREAM_INTERRUPTED", "模型输出已中断。") from error
                     # 仅工具能力不兼容时标记后跳到下一候选，不冷却该模型（无工具场景仍可用）。
                     if active_tools is not None and rejects_chat_tools(error):
@@ -485,7 +454,7 @@ class ModelRouting:
                         continue
                     # 耗尽本候选重试次数或遇到不可重试错误：冷却当前候选并转向下一个候选。
                     diagnostics.end(reason, next_candidate)
-                    self.cool_down(candidate, error)
+                    self._routing.cool_down(candidate, error)
                     if stream_error and not next_candidate:
                         diagnostics.finish_reason = reason
                         raise
@@ -510,7 +479,7 @@ class ModelRouting:
                         # 工具结束帧自身就是本拍结果，正文为空也无需冷却模型。
                         diagnostics.end(FinishReason.COMPLETED)
                         diagnostics.finish_reason = FinishReason.COMPLETED
-                        self.retry_at.pop(candidate.revision_key, None)
+                        self._routing.mark_success(candidate)
                         yield (attempt.tool_call or AIMessageChunk(content="")).model_copy(
                             update={"response_metadata": {"finish_reason": "tool_calls"}},
                         )
@@ -524,7 +493,7 @@ class ModelRouting:
                     if reason == FinishReason.COMPLETED:
                         diagnostics.end(reason)
                         diagnostics.finish_reason = reason
-                        self.retry_at.pop(candidate.revision_key, None)
+                        self._routing.mark_success(candidate)
                         return
                     if attempt.emitted:
                         diagnostics.end(reason)
@@ -532,7 +501,7 @@ class ModelRouting:
                         raise ExecutionRejected(503, "MODEL_STREAM_INTERRUPTED", "模型输出已中断。")
                     diagnostics.end(reason, next_candidate)
                     if reason == FinishReason.EMPTY_BODY:
-                        self.cool_down(candidate, TimeoutError())
+                        self._routing.cool_down(candidate, TimeoutError())
                     break
                 finally:
                     if probe is not None:
@@ -541,90 +510,3 @@ class ModelRouting:
         if tool_rejected:
             raise ExecutionRejected(503, "MODEL_TOOLS_UNAVAILABLE", "当前模型组合暂不支持站内检索。")
         raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
-
-    @staticmethod
-    def embedding_space(candidate: Candidate, preprocess_version: str = LEGACY_PREPROCESS_VERSION) -> EmbeddingSpace:
-        try:
-            parameters = EmbeddingParameters.model_validate(candidate.config)
-        except ValidationError:
-            raise InvalidEmbedding("Invalid embedding parameters.") from None
-        if parameters.dimensions is None or parameters.dimensions > 16_000:
-            raise InvalidEmbedding("Embedding dimensions must be configured within pgvector limits.")
-        # 模型目录修订绑定部署权重版本，凭据轮换不改变向量空间。
-        return EmbeddingSpace(
-            candidate.model_id, candidate.model_revision, parameters.dimensions,
-            candidate.base_url.rstrip("/"), candidate.model_key, preprocess_version=preprocess_version,
-        )
-
-    def embedding_options(
-        self, candidates: list[Candidate], preprocess_version: str = LEGACY_PREPROCESS_VERSION,
-    ) -> list[tuple[Candidate, EmbeddingSpace]]:
-        options = []
-        invalid = False
-        for candidate in self.available(candidates):
-            try:
-                options.append((candidate, self.embedding_space(candidate, preprocess_version)))
-            except InvalidEmbedding:
-                invalid = True
-        if not options and invalid:
-            raise InvalidEmbedding("No available embedding space has configured dimensions.")
-        return options
-
-    async def embed(
-        self, candidates: list[Candidate], text: str, *, before_dispatch: Callable[[], Awaitable[None]] | None = None,
-        preprocess_version: str = LEGACY_PREPROCESS_VERSION,
-    ) -> EmbeddingResult:
-        return (await self.embed_batch(
-            candidates, [text], before_dispatch=before_dispatch, preprocess_version=preprocess_version,
-        ))[0]
-
-    async def embed_batch(
-        self, candidates: list[Candidate], texts: list[str], *,
-        before_dispatch: Callable[[], Awaitable[None]] | None = None,
-        preprocess_version: str = LEGACY_PREPROCESS_VERSION,
-    ) -> list[EmbeddingResult]:
-        """按候选顺序批量生成向量，校验模型名与返回索引顺序；全部候选失败时抛出 EMBEDDING_UNAVAILABLE。"""
-        for candidate, space in self.embedding_options(candidates, preprocess_version):
-            model = AsyncOpenAI(
-                base_url=candidate.base_url,
-                api_key=candidate.api_key.get_secret_value(),
-                max_retries=0,
-                # OpenAI SDK 的类型标注仅包含 httpx2，运行时兼容现有的 httpx 连接池。
-                http_client=cast(Any, self.http),
-            )
-            try:
-                async for attempt in AsyncRetrying(
-                    retry=retry_if_exception(can_retry),
-                    stop=stop_after_attempt(MAX_ATTEMPTS),
-                    reraise=True,
-                ):
-                    with attempt:
-                        if before_dispatch is not None:
-                            await before_dispatch()
-                        async with asyncio.timeout(MODEL_RESPONSE_TIMEOUT):
-                            response = await model.embeddings.create(
-                                model=candidate.model_key, input=texts,
-                                dimensions=space.dimensions, encoding_format="float",
-                            )
-                        if response.model != candidate.model_key:
-                            raise InvalidEmbedding("Embedding response model does not match the deployment.")
-                        indexed = sorted(response.data, key=lambda item: item.index)
-                        if [item.index for item in indexed] != list(range(len(texts))):
-                            raise InvalidEmbedding("Embedding response indexes do not match the batch.")
-                        results = [
-                            EmbeddingResult(space.vector(item.embedding), space)
-                            for item in indexed
-                        ]
-                        self.retry_at.pop(candidate.revision_key, None)
-                        return results
-            except BadRequestError as error:
-                # 当前输入或参数遭拒时继续尝试后备候选，保留该模型接收其他请求的能力。
-                code = error.code if isinstance(error.code, str) and error.code in SAFE_EMBEDDING_ERROR_CODES else None
-                logger.warning(
-                    "embedding_bad_request model_id=%s status=%s code=%s batch_size=%s",
-                    candidate.model_id, error.status_code, code, len(texts),
-                )
-                continue
-            except (TimeoutError, APIConnectionError, APIStatusError) as error:
-                self.cool_down(candidate, error)
-        raise ExecutionRejected(503, "EMBEDDING_UNAVAILABLE", "向量服务暂不可用。")
