@@ -1,45 +1,24 @@
 import asyncio
 from collections.abc import Awaitable, Callable
-from unittest.mock import AsyncMock, Mock
 
 import pytest
 from httpx import AsyncClient, MockTransport, Request, Response
-from pydantic import PostgresDsn, SecretStr
-from sqlmodel.ext.asyncio.session import AsyncSession
+from pydantic import SecretStr
 
-from app.config import Settings
-from app.contracts.model_catalog import ModelProvider
-from app.provider import wallet_reader
-from app.provider.wallet_reader import WalletReader
-from app.storage.database import Sessions
+from app.gateway import wallet_reader
+from app.gateway.public import WalletProvider, WalletReader
+
+KEY = SecretStr("unused-by-protocol-fixture")
 
 
-def provider(identifier: int, wallet: str | None = None, *, supported: bool = True) -> ModelProvider:
-    return ModelProvider(
+def provider(identifier: int, wallet: str | None = None, *, supported: bool = True) -> WalletProvider:
+    return WalletProvider(
         id=identifier,
-        title=f"Provider {identifier}",
         provider_code="deepseek",
         base_url="https://api.deepseek.com" if supported else "https://api.example.com",
         wallet_key=wallet,
-        api_protocol=1,
         api_key=str(identifier),
-    )
-
-
-def provider_session(*providers: ModelProvider) -> Sessions:
-    session = Mock(spec=AsyncSession)
-    result = Mock()
-    result.all.return_value = providers
-    session.exec.return_value = result
-    session.__aenter__ = AsyncMock(return_value=session)
-    session.__aexit__ = AsyncMock(return_value=None)
-    return Mock(return_value=session)
-
-
-def wallet_settings() -> Settings:
-    return Settings(
-        ai_database_url=PostgresDsn("postgresql://postgres@localhost/wallets_test"),
-        ai_server_token=SecretStr("test-token-for-wallets-000000000000"),
+        revision=0,
     )
 
 
@@ -75,11 +54,13 @@ def test_queries_three_distinct_wallets_per_batch(monkeypatch: pytest.MonkeyPatc
             return available_balance()
 
         mock_provider_http(monkeypatch, respond)
-        session = provider_session(
+        providers = (
             provider(1, "shared"), provider(2), provider(3), provider(4, "shared"),
             provider(5), provider(6, supported=False),
         )
-        result = await asyncio.wait_for(WalletReader().read(session, wallet_settings()), 1.0)
+        result = await asyncio.wait_for(
+            WalletReader().read_providers(providers, KEY, deadline=asyncio.get_running_loop().time() + 4), 1.0,
+        )
 
         assert started == [1, 2, 3, 5]
         assert [wallet.provider_ids for wallet in result.wallets] == [[1, 4], [2], [3], [5], [6]]
@@ -106,13 +87,13 @@ def test_total_timeout_preserves_completed_and_cached_wallets(monkeypatch: pytes
             return available_balance()
 
         mock_provider_http(monkeypatch, respond)
-        monkeypatch.setattr(wallet_reader, "WALLET_READ_TIMEOUT", 0.15)
         reader = WalletReader()
-        settings = wallet_settings()
-        cached = await reader.read(provider_session(provider(2)), settings)
+        loop = asyncio.get_running_loop()
+        cached = await reader.read_providers([provider(2)], KEY, deadline=loop.time() + 1)
         second_read = True
         result = await asyncio.wait_for(
-            reader.read(provider_session(*(provider(i) for i in range(1, 5))), settings), 1.0,
+            reader.read_providers([provider(i) for i in range(1, 5)], KEY, deadline=loop.time() + 0.15),
+            1.0,
         )
 
         assert started == [1, 2, 3]
@@ -122,5 +103,67 @@ def test_total_timeout_preserves_completed_and_cached_wallets(monkeypatch: pytes
         ]
         assert result.wallets[1].balances == cached.wallets[0].balances
         assert result.wallets[1].queried_at == cached.wallets[0].queried_at
+
+    asyncio.run(check())
+
+
+def test_late_old_revision_cannot_replace_new_wallet_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check() -> None:
+        old_started = asyncio.Event()
+        release_old = asyncio.Event()
+        deny = False
+
+        async def respond(request: Request) -> Response:
+            if deny:
+                return Response(503)
+            if request.headers["Authorization"] == "Bearer 1":
+                old_started.set()
+                await release_old.wait()
+            return available_balance()
+
+        mock_provider_http(monkeypatch, respond)
+        reader = WalletReader()
+        deadline = asyncio.get_running_loop().time() + 3
+        current = WalletProvider(1, "deepseek", None, "https://api.deepseek.com", "new-key", 1)
+        old = asyncio.create_task(reader.read_providers([provider(1)], KEY, deadline=deadline))
+        await asyncio.wait_for(old_started.wait(), 1)
+        refreshed = await reader.read_providers([current], KEY, deadline=deadline)
+        release_old.set()
+        assert (await old).wallets[0].status == "available"
+        assert refreshed.wallets[0].status == "available"
+        deny = True
+        stale = await reader.read_providers([current, provider(1, "old")], KEY, deadline=deadline)
+        assert [wallet.status for wallet in stale.wallets] == ["stale", "unavailable"]
+        assert stale.wallets[0].balances == refreshed.wallets[0].balances
+
+    asyncio.run(check())
+
+
+def test_second_batch_uses_the_first_batch_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check() -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 0.3
+        started = []
+        cancelled = []
+
+        async def respond(request: Request) -> Response:
+            identifier = int(request.headers["Authorization"].removeprefix("Bearer "))
+            started.append(identifier)
+            if identifier <= 3:
+                await asyncio.sleep(0.1)
+                return available_balance()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(identifier)
+
+        mock_provider_http(monkeypatch, respond)
+        result = await asyncio.wait_for(
+            WalletReader().read_providers([provider(i) for i in range(1, 5)], KEY, deadline=deadline),
+            1.0,
+        )
+        assert started == [1, 2, 3, 4]
+        assert cancelled == [4]
+        assert [wallet.status for wallet in result.wallets] == ["available"] * 3 + ["unavailable"]
 
     asyncio.run(check())

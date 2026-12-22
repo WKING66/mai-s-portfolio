@@ -12,7 +12,13 @@ import httpx
 from pydantic import ValidationError
 
 from app.contracts.wire import ExecutionRejected
+from app.gateway.public import Candidate
 from app.knowledge.client import Claim, KnowledgeClient
+from app.knowledge.embedding import (
+    STRUCTURED_PREPROCESS_VERSION,
+    EmbeddingSpace,
+    InvalidEmbedding,
+)
 from app.knowledge.projection import (
     Chunk,
     KnowledgeValidationError,
@@ -20,13 +26,8 @@ from app.knowledge.projection import (
     projection_hash,
 )
 from app.knowledge.store import KnowledgeStore, PreparedChunk, StaleSequenceError
-from app.provider.embedding import (
-    STRUCTURED_PREPROCESS_VERSION,
-    EmbeddingSpace,
-    InvalidEmbedding,
-)
-from app.provider.model_routing import Candidate, ModelRouting
 from app.service.background import KNOWLEDGE_TASK, BackgroundHealth
+from app.service.model_access import ModelRouting
 
 logger = logging.getLogger(__name__)
 CLAIM_BACKOFF_LIMIT = 30.0

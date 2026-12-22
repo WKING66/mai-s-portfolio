@@ -72,10 +72,11 @@ services:
   web:
     <<: *app
     image: "mai-portfolio-prod-web:${RELEASE:?RELEASE required}"
-    mem_limit: 480m
+    mem_limit: 512m
     environment:
       NUXT_PUBLIC_SITE_URL: "${NUXT_PUBLIC_SITE_URL:?NUXT_PUBLIC_SITE_URL required}"
       HOST: 127.0.0.1
-      NODE_OPTIONS: --max-old-space-size=320
+      # 2C4G 宿主机内存充裕，放宽 Node 老生代上限以减少 SSR 压测期间的高频 GC 吞吐损失。
+      NODE_OPTIONS: --max-old-space-size=384
       NUXT_BACKEND_URL: http://127.0.0.1:9333
       NUXT_PUBLIC_AUTH_RSA_PUBLIC_KEY: "${NUXT_PUBLIC_AUTH_RSA_PUBLIC_KEY:?Derive public key with production launcher}"

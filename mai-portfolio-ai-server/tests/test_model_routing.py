@@ -8,7 +8,6 @@ import httpx
 import pytest
 from chat_provider import chat_sse, search_frames
 from langchain_core.messages import AIMessageChunk, HumanMessage
-from openai import APIError
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import text
 from test_knowledge import LOOP_FACTORY, TOKEN, claim, database, document
@@ -19,14 +18,24 @@ from app.contracts.execution_diagnostics import (
     ExecutionDiagnostics,
     FinishReason,
 )
-from app.contracts.model_catalog import ChatParameters, ModelConfig
 from app.contracts.wire import ExecutionRejected
+from app.gateway import model_routing as gateway_routing
+from app.gateway import openai_compat
+from app.gateway.model_routing import MODEL_FAILURE_COOLDOWN
+from app.gateway.public import (
+    AttemptHooks,
+    AttemptOutcome,
+    AttemptSummary,
+    Candidate,
+    ChatParameters,
+    ModelConfig,
+    NextAction,
+)
 from app.knowledge.client import KnowledgeClient
+from app.knowledge.embedding import STRUCTURED_PREPROCESS_VERSION, InvalidEmbedding
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import KnowledgeWorker
-from app.provider import model_routing
-from app.provider.embedding import STRUCTURED_PREPROCESS_VERSION
-from app.provider.model_routing import MODEL_FAILURE_COOLDOWN, Candidate, ModelRouting
+from app.service.model_access import ModelRouting, UpstreamStreamError
 from app.storage.database import create_database
 
 knowledge_database = database
@@ -55,6 +64,59 @@ def stream_data(model: str, text: str, finish_reason: str | None = None) -> byte
     return f"data: {json.dumps(chunk)}\n\n".encode()
 
 
+@pytest.mark.parametrize("vector", [[0.0, 0.0], [1.0], [float("inf"), 1.0], [1e40, 0.0], [0.0, 1.0]])
+def test_inflight_batch_clears_shared_cooldown_only_after_validation(vector: list[float]) -> None:
+    primary = replace(candidate(1, "primary"), config={"dimensions": 2})
+    fallback = replace(candidate(2, "fallback"), config={"dimensions": 2})
+
+    async def check() -> None:
+        dispatched, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def respond(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            calls.append((request.url.path, body["model"]))
+            if request.url.path.endswith("/chat/completions"):
+                return httpx.Response(503, json={"error": {"message": "Unavailable"}})
+            dispatched.set()
+            await release.wait()
+            data = [
+                {"object": "embedding", "index": 0, "embedding": [1.0, 0.0]},
+                {"object": "embedding", "index": 1, "embedding": vector},
+            ]
+            # 原始 JSON 保留非有限数，用来验证知识层拒绝上游坏向量。
+            return httpx.Response(200, headers={"Content-Type": "application/json"}, content=json.dumps({
+                "object": "list", "model": body["model"], "data": data,
+                "usage": {"prompt_tokens": 2, "total_tokens": 2},
+            }))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            async with asyncio.TaskGroup() as tasks:
+                async def embed_batch() -> None:
+                    if vector == [0.0, 1.0]:
+                        result = await routing.embed_batch([primary, fallback], ["first", "second"])
+                        assert [entry.vector.to_list() for entry in result] == [[1.0, 0.0], vector]
+                    else:
+                        with pytest.raises(InvalidEmbedding):
+                            await routing.embed_batch([primary, fallback], ["first", "second"])
+
+                tasks.create_task(embed_batch())
+                async with asyncio.timeout(5):
+                    await dispatched.wait()
+                with pytest.raises(ExecutionRejected) as rejected:
+                    await anext(routing.stream_chat([replace(primary, config={})], [HumanMessage("chat")]))
+                assert rejected.value.code == "MODEL_UNAVAILABLE"
+                assert routing.available([primary]) == []
+                release.set()
+
+            assert routing.available([primary]) == ([primary] if vector == [0.0, 1.0] else [])
+            assert calls == [("/v1/embeddings", "primary"), ("/v1/chat/completions", "primary")]
+
+    asyncio.run(check())
+
+
+
 def test_embedding_bad_request_falls_back_without_retry_or_cooldown() -> None:
     primary = replace(candidate(1, "primary"), config={"dimensions": 2})
     fallback = replace(candidate(2, "fallback"), config={"dimensions": 2})
@@ -79,6 +141,94 @@ def test_embedding_bad_request_falls_back_without_retry_or_cooldown() -> None:
             assert used_fallback.space == routing.embedding_space(fallback)
             assert used_primary.space == routing.embedding_space(primary)
             assert requests == [("primary", ["invalid"]), ("fallback", ["invalid"]), ("primary", ["valid"])]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("block_retry", [False, True])
+def test_embedding_retry_checks_gate_before_each_attempt(block_retry: bool) -> None:
+    primary = replace(candidate(1, "primary"), config={"dimensions": 2})
+    fallback = replace(candidate(2, "fallback"), config={"dimensions": 2})
+    events = []
+    summaries = []
+    gate_error = TimeoutError("dispatch gate")
+
+    class Hooks(AttemptHooks):
+        async def before_dispatch(self) -> None:
+            events.append("gate")
+            if block_retry and summaries:
+                raise gate_error
+
+        def on_attempt_start(self, candidate: Candidate, attempt_number: int) -> None:
+            events.append(("start", candidate.model_id, attempt_number))
+
+        def on_attempt_end(self, summary: AttemptSummary) -> None:
+            events.append("end")
+            summaries.append(summary)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        events.append(("request", model))
+        if model == "primary":
+            return httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}})
+        return httpx.Response(200, json={
+            "object": "list", "model": model, "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}],
+        })
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = gateway_routing.ModelRouting(http)
+            options = [(primary, 2), (fallback, 2)]
+            if block_retry:
+                with pytest.raises(TimeoutError) as rejected:
+                    await routing.embed_batch(options, ["text"], hooks=Hooks())
+                assert rejected.value is gate_error
+                assert routing.available([primary, fallback]) == [primary, fallback]
+                assert events == ["gate", ("start", 1, 1), ("request", "primary"), "end", "gate"]
+                assert summaries == [
+                    AttemptSummary(AttemptOutcome.FAILED, NextAction.RETRY, "RateLimitError", 429, "rate_limit_exceeded"),
+                ]
+                return
+            response = await routing.embed_batch(options, ["text"], hooks=Hooks())
+            assert response.candidate == fallback and response.vectors == [[1.0, 0.0]]
+            assert routing.available([primary, fallback]) == [fallback]
+            assert events == [
+                event
+                for number in range(1, 5)
+                for event in ("gate", ("start", 1, number), ("request", "primary"), "end")
+            ] + ["gate", ("start", 2, 1), ("request", "fallback"), "end"]
+            assert [summary.next_action for summary in summaries] == [
+                NextAction.RETRY, NextAction.RETRY, NextAction.RETRY, NextAction.FALLBACK, NextAction.STOP,
+            ]
+            assert summaries[-1].outcome is AttemptOutcome.SUCCEEDED
+
+    asyncio.run(check())
+
+
+def test_embedding_distinguishes_invalid_dimensions_from_all_cooled() -> None:
+    invalid = candidate(1, "invalid")
+    valid = replace(candidate(2, "valid"), config={"dimensions": 2})
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(503, json={"error": {"message": "Unavailable"}})
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            with pytest.raises(InvalidEmbedding):
+                await routing.embed([invalid], "text")
+            for _ in range(2):
+                with pytest.raises(ExecutionRejected) as rejected:
+                    await routing.embed([valid], "text")
+                assert (rejected.value.status, rejected.value.code) == (503, "EMBEDDING_UNAVAILABLE")
+            assert not routing.available([valid])
+            with pytest.raises(ExecutionRejected) as rejected:
+                await anext(routing.stream_chat([replace(valid, config={})], [HumanMessage("chat")]))
+            assert rejected.value.code == "MODEL_UNAVAILABLE"
+            assert calls == ["/v1/embeddings"]
 
     asyncio.run(check())
 
@@ -280,7 +430,7 @@ def test_rejected_tool_is_discarded_before_fallback(rejection: tuple[dict, str])
             assert routing.available(candidates) == candidates
         assert [chunk.text for chunk in chunks] == ["备用"]
         assert [usage["total_tokens"] for usage in reports] == [12, 24]
-        assert [model_routing.extract_cached_tokens(usage) for usage in reports] == [5, None]
+        assert [openai_compat.extract_cached_tokens(usage) for usage in reports] == [5, None]
         assert [(a.model_id, a.outcome, a.next) for a in diagnostics.attempts] == [
             (1, FinishReason.UPSTREAM_REJECTED, 1), (2, FinishReason.COMPLETED, 0),
         ]
@@ -306,7 +456,7 @@ def test_stopping_stream_closes_upstream_without_settling_attempt(
             finally:
                 closed.append(True)
 
-        monkeypatch.setattr(model_routing.ChatOpenAIWithThinkingProgress, "astream", upstream)
+        monkeypatch.setattr(openai_compat.ChatOpenAIWithThinkingProgress, "astream", upstream)
         diagnostics = ExecutionDiagnostics()
         reports = []
         async with httpx.AsyncClient() as http:
@@ -362,7 +512,7 @@ def test_done_without_generation_chunks_falls_back() -> None:
 
 
 def test_first_chunk_timeout_and_retry_are_recorded_before_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(model_routing, "MODEL_RESPONSE_TIMEOUT", 0.5)
+    monkeypatch.setattr(gateway_routing, "MODEL_RESPONSE_TIMEOUT", 0.5)
     retry_calls = 0
 
     async def respond(request: httpx.Request) -> httpx.Response:
@@ -381,12 +531,15 @@ def test_first_chunk_timeout_and_retry_are_recorded_before_fallback(monkeypatch:
 
     async def check() -> None:
         diagnostics = ExecutionDiagnostics()
+        reports = []
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
             received = [chunk.text async for chunk in ModelRouting(http).stream_chat(
                 [candidate(1, "primary"), candidate(2, "backup")], [HumanMessage("hello")],
-                diagnostics=diagnostics,
+                diagnostics=diagnostics, report_usage=reports.append,
             )]
         assert "".join(received) == "answer"
+        # 429 明确拒绝不计费，超时与成功 EOF 各报告一次未知用量。
+        assert retry_calls == 2 and reports == [None, None]
         assert diagnostics.finish_reason == FinishReason.COMPLETED
         assert [(attempt["outcome"], attempt["next"]) for attempt in diagnostics.snapshot()] == [
             (FinishReason.CAPACITY_LIMIT, 2), (FinishReason.FIRST_CHUNK_TIMEOUT, 1),
@@ -396,11 +549,14 @@ def test_first_chunk_timeout_and_retry_are_recorded_before_fallback(monkeypatch:
     asyncio.run(check())
 
 
-def test_reasoning_only_idle_timeout_closes_upstream_without_fallback() -> None:
+def test_reasoning_only_idle_timeout_closes_upstream_without_fallback(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="uvicorn.error.chat_timing")
+
     async def check() -> None:
         closed = asyncio.Event()
         asked: list[str] = []
         diagnostics = ExecutionDiagnostics()
+        timing = ChatTiming(UUID(int=1), 1)
 
         class ReasoningStream(httpx.AsyncByteStream):
             async def __aiter__(self):
@@ -422,6 +578,7 @@ def test_reasoning_only_idle_timeout_closes_upstream_without_fallback() -> None:
                 async for _ in ModelRouting(http, stream_idle_seconds=0.1).stream_chat(
                     [candidate(1, "primary"), candidate(2, "backup")],
                     [HumanMessage("hello")],
+                    timing=timing,
                     diagnostics=diagnostics,
                 ):
                     pytest.fail("Reasoning must not be emitted as answer text.")
@@ -431,6 +588,9 @@ def test_reasoning_only_idle_timeout_closes_upstream_without_fallback() -> None:
         assert diagnostics.finish_reason == FinishReason.STREAM_INTERRUPTED
 
     asyncio.run(check())
+    logs = [message for message in caplog.messages if message.startswith("chat_model_timing ")]
+    assert len(logs) == 1
+    assert "error_type=StreamDeadlineExceeded" in logs[0]
 
 
 def test_attempt_snapshot_preserves_latest_and_rejects_non_allowlisted_fields() -> None:
@@ -589,7 +749,7 @@ def test_timing_reports_allowlisted_error_in_http_200_stream(caplog: pytest.LogC
     async def check() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
             routing = ModelRouting(http)
-            with pytest.raises(APIError):
+            with pytest.raises(UpstreamStreamError):
                 async for _ in routing.stream_chat(
                     [candidate(1, "fixture")], [HumanMessage("你好")], timing=timing,
                 ):
@@ -627,6 +787,11 @@ def test_partial_text_is_retained_without_trying_another_model() -> None:
                 ):
                     received.append(chunk.text)
             assert rejected.value.code == "MODEL_STREAM_INTERRUPTED"
+            assert rejected.value.__cause__ is not None
+            assert type(rejected.value.__cause__).__name__ == "OpenAIConnectionError"
+            assert rejected.value.__cause__.__cause__ is not None
+            assert type(rejected.value.__cause__.__cause__).__name__ == "APIConnectionError"
+            assert isinstance(rejected.value.__cause__.__cause__.__cause__, httpx.ReadError)
             assert received == ["部分正文"]
             assert called == ["primary"]
 
@@ -645,7 +810,7 @@ def test_provider_chain_recovers_primary(
     calls: list[tuple[str, str]] = []
     primary_healthy = False
     now = 100.0
-    monkeypatch.setattr(model_routing, "monotonic", lambda: now)
+    monkeypatch.setattr(gateway_routing, "monotonic", lambda: now)
 
     def respond(request: httpx.Request) -> httpx.Response:
         model = json.loads(request.content)["model"]
@@ -694,5 +859,199 @@ def test_provider_chain_recovers_primary(
             calls.clear()
             assert await ask() == "primary"
             assert calls == [("primary.example.test", "primary")]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("fields", [{}, {"embedding": None}])
+def test_missing_embedding_is_protocol_failure(fields: dict) -> None:
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(200, json={
+            "object": "list", "model": "primary", "data": [{"object": "embedding", "index": 0, **fields}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        })
+
+    async def check() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            options = [replace(candidate(i, key), config={"dimensions": 2})
+                       for i, key in enumerate(("primary", "fallback"), 1)]
+            with pytest.raises(InvalidEmbedding, match="missing a vector"):
+                await routing.embed(options, "text")
+            assert calls == ["primary"]
+            assert routing.available(options) == options
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("extra", [-1, 0, 1])
+def test_context_boundary_in_utf8_bytes(extra: int) -> None:
+    from langchain_core.messages import SystemMessage
+
+    from app.workflow.chat_context import prepare_chat_candidates
+
+    messages = [SystemMessage("中"), HumanMessage("x" * (32768 - 1024 - 96 - 3 + extra))]
+    first = replace(candidate(1, "first"), config={"maxOutputTokens": 1024, "enableThink": True})
+    second = replace(candidate(2, "second"), config={"maxOutputTokens": 1023})
+    plans = prepare_chat_candidates([first, second], messages, None, False, False)
+    assert [p.candidate for p in plans] == ([second] if extra == 1 else [first, second])
+    assert all(p.enable_think is False and p.messages == messages for p in plans)
+
+
+def test_over_limit_and_entry_cooldown_never_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check() -> None:
+        async with httpx.AsyncClient() as http:
+            routing = ModelRouting(http)
+            model = candidate(1, "first")
+            diagnostics = ExecutionDiagnostics()
+            with pytest.raises(ExecutionRejected) as rejected:
+                await anext(routing.stream_chat([model], [HumanMessage("中" * 12000)], diagnostics=diagnostics))
+            assert (rejected.value.status, rejected.value.code) == (503, "MODEL_UNAVAILABLE")
+            assert diagnostics.finish_reason == FinishReason.CONTEXT_LIMIT
+            assert diagnostics.attempts == []
+            available = routing.available
+
+            def cool_after_selection(candidates):
+                selected = available(candidates)
+                routing._gateway.cool_down(model, TimeoutError())
+                return selected
+
+            monkeypatch.setattr(routing, "available", cool_after_selection)
+            with pytest.raises(ExecutionRejected) as rejected:
+                await anext(routing.stream_chat([model], [HumanMessage("ok")], diagnostics=diagnostics))
+            assert (rejected.value.status, rejected.value.code) == (503, "MODEL_UNAVAILABLE")
+            assert diagnostics.finish_reason == FinishReason.UNAVAILABLE
+            assert diagnostics.attempts == []
+
+    asyncio.run(check())
+
+@pytest.mark.parametrize("tool_result", [True, False])
+def test_eof_close_bills_once_and_only_tool_commits_before_yield(tool_result: bool) -> None:
+    model = candidate(1, "fixture")
+    reports = []
+    diagnostics = ExecutionDiagnostics()
+
+    async def check() -> None:
+        def respond(_: httpx.Request) -> httpx.Response:
+            routing._gateway.cool_down(model, TimeoutError())
+            frames = search_frames('{"query":"x"}') if tool_result else (({"content": "短答"}, "stop"),)
+            return chat_sse(*frames, usage=(5, 2), cached_tokens=0)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            stream = routing.stream_chat([model], [HumanMessage("问")], reports.append,
+                                         diagnostics=diagnostics, tool=SEARCH_TOOL)
+            result = await anext(stream)
+            assert bool(result.tool_call_chunks) == tool_result
+            assert len(reports) == 1 and reports[0]["total_tokens"] == 7
+            assert openai_compat.extract_cached_tokens(reports[0]) == 0
+            assert diagnostics.finish_reason == (FinishReason.COMPLETED if tool_result else None)
+            await stream.aclose()
+            assert len(reports) == 1
+            assert routing.available([model]) == ([model] if tool_result else [])
+            assert diagnostics.attempts[-1].outcome == (FinishReason.COMPLETED if tool_result else 13)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("stage", ["gate", "buffer", "paused"])
+def test_expired_budget_only_bills_cancelled_active_read(stage: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check() -> None:
+        waiting = asyncio.Event()
+        calls = []
+
+        async def upstream(*args, **kwargs):
+            calls.append(1)
+            yield AIMessageChunk(content="短答")
+            waiting.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(openai_compat.ChatOpenAIWithThinkingProgress, "astream", upstream)
+        diagnostics = ExecutionDiagnostics()
+        diagnostics.stream_deadline = 0
+        reports = []
+        model = candidate(1, "fixture")
+        async with httpx.AsyncClient() as http:
+            routing = ModelRouting(http)
+            stream = routing.stream_chat([model], [HumanMessage("问")], reports.append,
+                                         diagnostics=diagnostics, tool=SEARCH_TOOL if stage == "buffer" else None)
+            if stage == "gate":
+                diagnostics.dispatch_deadline = 0
+                with pytest.raises(asyncio.CancelledError):
+                    await anext(stream)
+                assert calls == [] and diagnostics.attempts == []
+            elif stage == "buffer":
+                task = asyncio.create_task(anext(stream))
+                await asyncio.wait_for(waiting.wait(), 2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert calls == [1] and diagnostics.attempts[-1].outcome == FinishReason.STREAM_INTERRUPTED
+            else:
+                assert (await anext(stream)).text == "短答"
+                await stream.aclose()
+                assert calls == [1] and diagnostics.attempts[-1].outcome == 13
+            assert reports == ([None] if stage == "buffer" else [])
+            assert routing.available([model]) == [model]
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(("signal", "expected"), [
+    ("length", FinishReason.OUTPUT_LIMIT),
+    ("content_filter", FinishReason.UPSTREAM_REJECTED),
+    (None, FinishReason.STREAM_INTERRUPTED),
+])
+def test_timeout_after_text_preserves_explicit_signal(signal, expected, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    async def upstream(self, *args, **kwargs):
+        calls.append(self.model_name)
+        yield AIMessageChunk(content="正文", response_metadata={"finish_reason": signal})
+        raise TimeoutError
+
+    monkeypatch.setattr(openai_compat.ChatOpenAIWithThinkingProgress, "astream", upstream)
+
+    async def check() -> None:
+        models = [candidate(1, "first"), candidate(2, "backup")]
+        diagnostics = ExecutionDiagnostics()
+        async with httpx.AsyncClient() as http:
+            routing = ModelRouting(http)
+            stream = routing.stream_chat(models, [HumanMessage("问")], diagnostics=diagnostics)
+            assert (await anext(stream)).text == "正文"
+            with pytest.raises(ExecutionRejected) as rejected:
+                await anext(stream)
+            assert (rejected.value.status, rejected.value.code) == (503, "MODEL_STREAM_INTERRUPTED")
+            assert isinstance(rejected.value.__cause__, TimeoutError)
+            assert diagnostics.finish_reason == expected
+            assert calls == ["first"] and routing.available(models) == models[1:]
+
+    asyncio.run(check())
+
+
+def test_second_beat_replans_after_cooldown() -> None:
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append((body["model"], body["max_completion_tokens"], "tools" in body))
+        if "tools" in body:
+            return chat_sse(*search_frames('{"query":"x"}'))
+        return chat_sse(({"content": "答"}, "stop"))
+
+    async def check() -> None:
+        models = [candidate(1, "first"), candidate(2, "backup")]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            routing = ModelRouting(http)
+            first = routing.stream_chat(models, [HumanMessage("问")], tool=SEARCH_TOOL, max_output_tokens=3072)
+            assert (await anext(first)).tool_call_chunks
+            assert await anext(first, None) is None
+            routing._gateway.cool_down(models[0], TimeoutError())
+            second = routing.stream_chat(models, [HumanMessage("检索结果")], max_output_tokens=1024)
+            assert "".join([chunk.text async for chunk in second]) == "答"
+            assert calls == [("first", 3072, True), ("backup", 1024, False)]
 
     asyncio.run(check())

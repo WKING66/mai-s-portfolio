@@ -20,9 +20,9 @@ from test_postgres import ScriptedChat
 from app.config import Settings
 from app.contracts.execution_diagnostics import FinishReason
 from app.contracts.wire import ExecutionRejected
+from app.gateway.public import Candidate
 from app.knowledge.client import Claims, KnowledgeClient
 from app.main import create_app
-from app.provider.model_routing import Candidate, ModelRouting
 from app.service import execution
 from app.service.execution import (
     Execution,
@@ -31,6 +31,7 @@ from app.service.execution import (
     SubmitExecution,
     lock_submission,
 )
+from app.service.model_access import ModelRouting
 from app.storage.database import Sessions, create_database
 from app.workflow.chat_graph import ConfiguredChat
 
@@ -694,5 +695,50 @@ def test_unconfirmed_renewal_hits_local_deadline_and_never_resumes(monkeypatch: 
                 await wait_until(settled)
                 assert (await service.get(execution_id)).text == "保留"
                 assert execution_id not in service.tasks
+
+    asyncio.run(check(), loop_factory=LOOP_FACTORY)
+
+
+def test_bare_stream_failure_persists_and_reaches_terminal_event() -> None:
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"},
+            content=b'data: {"error":{"code":"Throttling.RateQuota","message":"fixture"}}\n\n',
+        )
+
+    async def check() -> None:
+        assert TEST_DATABASE
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            engine = create_database(TEST_DATABASE, SCHEMA)
+            sessions = Sessions(engine, class_=AsyncSession)
+            model = Candidate(1, 0, 0, "fixture", "https://example.test/v1", SecretStr("fixture"), {})
+            route = ModelRouting(http)
+
+            async def configured(_: AsyncSession) -> tuple[ConfiguredChat, str]:
+                return ConfiguredChat(route, [model]), "persona"
+
+            executions = Executions(sessions, configured, concurrency=1, queue_limit=0)
+            submitted = request()
+            try:
+                accepted = await executions.submit(submitted)
+                async with asyncio.timeout(8):
+                    events = [event async for event in executions.events(accepted)]
+                assert events[0][0] == "snapshot" and events[-1][0] == "terminal"
+                assert events[-1][1].error.code == "EXECUTION_FAILED"
+                assert all(name != "delta" for name, _ in events)
+                async with sessions() as session:
+                    row = await session.get(Execution, int(accepted.execution_id))
+                    assert row is not None and row.status == ExecutionCode.FAILED
+                    assert row.error == "EXECUTION_FAILED" and row.finish_reason == FinishReason.CAPACITY_LIMIT
+                    assert row.attempts[-1]["outcome"] == FinishReason.CAPACITY_LIMIT
+                assert calls == ["/v1/chat/completions"] and route.available([model]) == []
+            finally:
+                await executions.close()
+                async with sessions.begin() as session:
+                    await session.exec(delete(Execution).where(col(Execution.request_id) == submitted.request_id))
+                await engine.dispose()
 
     asyncio.run(check(), loop_factory=LOOP_FACTORY)

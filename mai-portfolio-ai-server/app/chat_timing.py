@@ -3,22 +3,10 @@ from dataclasses import dataclass, field
 from time import monotonic, time_ns
 from uuid import UUID
 
-from openai import APIError, APIStatusError
+from app.gateway.public import AttemptMilestone, AttemptSummary
 
 # 和 Uvicorn 使用同一日志出口。只有显式开启诊断后才创建并记录这些计时。
 logger = logging.getLogger("uvicorn.error.chat_timing")
-
-SAFE_PROVIDER_CODES = {
-    "1302",
-    "AllocationQuota.FreeTierOnly",
-    "Throttling.AllocationQuota",
-    "Throttling.BurstRate",
-    "Throttling.RateQuota",
-    "insufficient_quota",
-    "limit_burst_rate",
-    "limit_requests",
-    "rate_limit_exceeded",
-}
 
 
 @dataclass(slots=True)
@@ -75,19 +63,20 @@ class ModelAttemptTiming:
         if self.first_thinking_ms is None:
             self.first_thinking_ms = self.chat.elapsed_ms()
 
-    def mark_text(self, text: str) -> None:
-        if self.first_body_ms is None and text.strip():
+    def observe(self, milestone: AttemptMilestone) -> None:
+        if milestone == AttemptMilestone.FRAME:
+            self.mark_frame()
+        elif milestone == AttemptMilestone.THINKING:
+            self.mark_thinking()
+        elif milestone == AttemptMilestone.CHUNK and self.first_chunk_ms is None:
+            self.first_chunk_ms = self.chat.elapsed_ms()
+        elif milestone == AttemptMilestone.VISIBLE_TEXT and self.first_body_ms is None:
             self.first_body_ms = self.chat.elapsed_ms()
 
-    def mark_error(self, error: BaseException) -> None:
-        self.error_type = type(error).__name__
-        if isinstance(error, APIStatusError):
-            self.http_status = error.status_code
-        if isinstance(error, APIError):
-            # 只允许已知标签，避免供应商在错误码或响应中回显用户输入。
-            code = str(error.code)
-            if code in SAFE_PROVIDER_CODES:
-                self.provider_code = code
+    def record_result(self, summary: AttemptSummary) -> None:
+        self.error_type = summary.error_type
+        self.http_status = summary.http_status
+        self.provider_code = summary.safe_code
 
     def log_finished(self) -> None:
         logger.info(

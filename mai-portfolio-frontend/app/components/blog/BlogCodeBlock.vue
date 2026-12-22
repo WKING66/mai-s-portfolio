@@ -15,7 +15,6 @@ const props = defineProps<{
   style?: StyleValue
 }>()
 const theme = ref<CodeTheme>('follow')
-const portalTarget = useTemplateRef<HTMLElement>('portalTarget')
 const label = computed(() => codeLabel(props.filename, props.language))
 const source = computed(() => props.code ?? (props.__node ? textContent(props.__node) : ''))
 const expanded = ref(false)
@@ -162,39 +161,106 @@ const { copy, copied } = useClipboard({ legacy: true })
     :data-highlight="highlighted ? highlighted[1]['data-highlight'] || 'ready' : 'pending'"
     :style="[props.style, highlighted?.[1].style as StyleValue]"
   >
-    <!-- 直接使用 DOM 引用，避免异步 Markdown 树的 SSR / 客户端 ID 不一致。 -->
-    <div ref="portalTarget" data-code-portal />
+    <!-- 使用原生 select/button 与内联 SVG 替代 Reka UI USelect/UButton/ProsePre，消除代码块 SSR 热路径组件开销与 Portal 水合风险。 -->
     <div
       class="blog-code-toolbar flex min-w-0 flex-wrap items-center gap-2 rounded-t-xl border-b border-default px-3 py-2"
     >
-      <UIcon name="i-lucide-file-code" class="size-4 shrink-0" />
+      <svg
+        class="size-4 shrink-0"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M10 12.5 8 15l2 2.5" />
+        <path d="m14 12.5 2 2.5-2 2.5" />
+        <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+        <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z" />
+      </svg>
       <span class="min-w-[min(8rem,100%)] flex-1 truncate text-sm" :title="label">{{ label }}</span>
-      <USelect
-        v-model="theme"
-        :items="[...CODE_THEMES]"
-        :portal="portalTarget ?? false"
-        size="xs"
-        :aria-label="label + '代码主题'"
-        class="w-32 max-w-[calc(100%-2.5rem)] shrink-0"
-      />
-      <UButton
+      <span class="relative inline-flex w-32 max-w-[calc(100%-2.5rem)] shrink-0 items-center">
+        <select
+          v-model="theme"
+          class="blog-code-theme-select w-full cursor-pointer appearance-none truncate rounded-lg py-1 ps-2 pe-7 text-xs/4 ring ring-inset transition-colors"
+          :aria-label="label + '代码主题'"
+        >
+          <option v-for="item in CODE_THEMES" :key="item.value" :value="item.value">
+            {{ item.label }}
+          </option>
+        </select>
+        <svg
+          class="pointer-events-none absolute end-2 size-4 shrink-0 opacity-75"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </span>
+      <button
         v-if="isLongCodeBlock"
-        color="neutral"
-        variant="ghost"
-        size="xs"
-        :icon="expanded ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+        type="button"
+        class="blog-code-btn inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors"
         :aria-expanded="expanded"
         @click="toggleCode"
-        >{{ expanded ? '收起代码' : '展开全部代码' }}</UButton
       >
-      <UButton
-        :icon="copied ? 'i-lucide-copy-check' : 'i-lucide-copy'"
-        color="neutral"
-        variant="outline"
-        size="xs"
+        <svg
+          class="size-4 shrink-0"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path :d="expanded ? 'm18 15-6-6-6 6' : 'm6 9 6 6 6-6'" />
+        </svg>
+        <span class="truncate">{{ expanded ? '收起代码' : '展开全部代码' }}</span>
+      </button>
+      <button
+        type="button"
+        class="blog-code-btn blog-code-btn-outline inline-flex size-6 cursor-pointer items-center justify-center rounded-lg p-1 text-xs font-medium ring ring-inset transition-colors"
         :aria-label="'复制 ' + label"
         @click="copy(source)"
-      />
+      >
+        <svg
+          v-if="copied"
+          class="size-4 shrink-0"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m12 15 2 2 4-4" />
+          <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+          <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+        </svg>
+        <svg
+          v-else
+          class="size-4 shrink-0"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+          <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+        </svg>
+      </button>
     </div>
     <div
       ref="codeViewport"
@@ -204,19 +270,13 @@ const { copy, copied } = useClipboard({ legacy: true })
       @pointerdown="pointerDown"
       @document-search-reveal="expanded = true"
     >
-      <ProsePre
-        :code="source"
-        :copy="false"
-        :hide-header="true"
-        tabindex="0"
-        :aria-label="label + '代码内容'"
-        :ui="{
-          root: 'my-0 overflow-hidden rounded-b-xl',
-          base: 'border-0 rounded-none bg-transparent m-0',
-          copy: 'opacity-100',
-        }"
-        ><CodeContent
-      /></ProsePre>
+      <div class="group relative my-0 overflow-hidden rounded-b-xl">
+        <pre
+          tabindex="0"
+          :aria-label="label + '代码内容'"
+          class="group m-0 overflow-x-auto rounded-none border-0 bg-transparent px-4 py-3 font-mono text-sm/6 outline-primary/25 focus-visible:outline-3"
+        ><CodeContent /></pre>
+      </div>
     </div>
   </div>
 </template>

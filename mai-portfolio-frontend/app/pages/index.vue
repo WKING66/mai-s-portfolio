@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { markPublicPage, validProfile, validList } from '../utils/site/publicPageSsr'
 import { computed } from 'vue'
 import { resolveProfileHeadline, resolveProfileIntro } from '../constants/home'
 import { BLOG_PATH, type BlogPage } from '../api/blogs'
@@ -24,6 +25,13 @@ const [profileRequest, projectsRequest, articlesRequest] = await Promise.all([
   }),
 ])
 const { data: profileResponse, error: profileError } = profileRequest
+if (import.meta.server) {
+  markPublicPage(
+    validProfile(profileResponse.value, profileError.value),
+    validList(projectsRequest.data.value, projectsRequest.error.value),
+    validList(articlesRequest.data.value, articlesRequest.error.value),
+  )
+}
 const siteProfile = computed(() =>
   profileResponse.value?.code === 'OK' ? profileResponse.value.data : null,
 )

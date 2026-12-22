@@ -3,8 +3,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.contracts.model_catalog import ModelRoute
 from app.contracts.wire import ExecutionRejected
+from app.gateway.public import ModelRoute
 from app.service.execution import Execution, database_unavailable
 from app.service.prompt_catalog import active_persona
 from app.storage.database import Sessions, short_transaction

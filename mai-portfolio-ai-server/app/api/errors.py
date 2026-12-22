@@ -6,7 +6,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.contracts.wire import ExecutionRejected
+from app.gateway.public import GatewayError
 from app.service.execution import ExecutionError
+from app.service.model_errors import model_error
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +20,10 @@ def error_response(status: int, code: str, message: str) -> JSONResponse:
 
 async def rejected(_: Request, error: ExecutionRejected) -> JSONResponse:
     return error_response(error.status, error.code, error.message)
+
+
+async def gateway_rejected(request: Request, error: GatewayError) -> JSONResponse:
+    return await rejected(request, model_error(error))
 
 
 async def invalid(_: Request, error: RequestValidationError) -> JSONResponse:
@@ -37,6 +43,7 @@ async def unavailable(_: Request, error: SQLAlchemyError) -> JSONResponse:
 
 EXCEPTION_HANDLERS = {
     ExecutionRejected: rejected,
+    GatewayError: gateway_rejected,
     RequestValidationError: invalid,
     SQLAlchemyError: unavailable,
 }

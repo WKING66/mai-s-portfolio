@@ -3,7 +3,9 @@ import type { parseBlogMarkdown } from './parser'
 type MarkdownDocument = Awaited<ReturnType<typeof parseBlogMarkdown>>
 type ParseResult = Promise<MarkdownDocument>
 
-export const BLOG_PARSE_CACHE_LIMITS = { entries: 4, characters: 200000 } as const
+// 面向单机公开文章规模（<100 篇，热文集中于 20-60 篇），扩大有界 LRU 容量以避免轮询访问命中率归零；
+// 安全边界不变：仅缓存已通过公开接口校验的纯正文 AST，不缓存私有内容或签名资源地址。
+export const BLOG_PARSE_CACHE_LIMITS = { entries: 64, characters: 600000 } as const
 const publicDocuments = new Map<string, ParseResult>()
 let cachedCharacters = 0
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from string import Template
 
 from database import databases, redis, redis_version, sql
-from runtime import BOOTSTRAP, CACHE, GATEWAY, ROOT, SECRET_NAMES, STATE, Error, atomic, gateway_code, redactions, run, step
+from runtime import BOOTSTRAP, CACHE, GATEWAY, PAGE_CACHE, ROOT, SECRET_NAMES, STATE, Error, atomic, gateway_code, redactions, run, step
 
 NGINX = ROOT / "nginx"
 SITE_CONF = Path("/etc/nginx/conf.d/mai-prod.conf")
@@ -26,7 +26,7 @@ def render_gateway(cfg):
 
     ipv6 = cfg["IPV6"] == "1"
     return Template(expand("site.conf.template")).safe_substitute(
-        **cfg, GATEWAY=str(GATEWAY), CACHE=str(CACHE),
+        **cfg, GATEWAY=str(GATEWAY), CACHE=str(CACHE), PAGE_CACHE=str(PAGE_CACHE),
         IPV6_HTTP="listen [::]:80;" if ipv6 else "",
         IPV6_HTTPS="listen [::]:443 ssl;" if ipv6 else "",
     )
@@ -132,6 +132,9 @@ def gateway(cfg):
     user = pwd.getpwnam("www-data")
     os.chown(CACHE, user.pw_uid, user.pw_gid)
     CACHE.chmod(0o700)
+    PAGE_CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chown(PAGE_CACHE, user.pw_uid, user.pw_gid)
+    PAGE_CACHE.chmod(0o700)
     old = SITE_CONF.read_bytes() if SITE_CONF.exists() else None
     atomic(SITE_CONF, render_gateway(cfg).encode(), 0o644)
     try:

@@ -59,6 +59,17 @@ uv run --frozen python -c "import asyncio,uvicorn; asyncio.set_event_loop_policy
 
 池启用 pre-ping。执行控制事务 5 秒（锁 750 ms、语句 2 秒），RAG 读 2 秒，知识批写事务 8 秒（语句 5 秒）。续块预算仅由真实供应商数据刷新，整轮预算覆盖工具回合。详见[执行终态与断流排障](../resources/model-execution.md)。
 
+## 模型目录与网关
+
+- `app/api/routes/model_catalog.py` 承接 `/internal/v1/settings/catalog` 的目录、探活和钱包请求，内部凭证由 Settings 路由统一验证。四个 Prompt 操作由 `app/api/routes/prompts.py` 挂在同一目录下，发布和切换仍由 Prompt 服务在短事务中完成。
+- 站点通过 `app/gateway/public.py` 具名访问网关。Runtime 和 Ops 使用纯 Pydantic 契约，目录导出按需加载 SQLModel。目录 DTO、三张表及写入规则分别由 `repository/catalog_models.py` 和 `repository/catalog.py` 管理。目录事务共用 advisory lock，先校验修订和链成员，再写模型或重排顺位，避免同一顺位冲突和链内配置失效。仓储错误由站点映射为原有 HTTP 状态和错误码。
+- 请求探活时，目录先读取模型和凭据并复制配置，退出读事务后才请求供应商。钱包按供应商 ID 读取快照，退出读事务后每批最多查三个钱包。数据库读取和网络批次共用一个从请求开始计算的 4 秒截止点，超时仍返回已完成查询和可用缓存。旧修订的余额响应不能覆盖新修订缓存。
+- 聊天和向量候选由目录按链顺序加载。聊天候选与 Prompt 在同次受理中读取，向量单独读取。生产启动只核对目录可读性与必需数据，空路由仍可就绪，实际派发时才检查候选。
+- 站点从 `app/service/model_access.py` 进入模型路由。聊天流和向量批次共用同一网关实例，按模型 ID、模型修订和供应商修订隔离冷却。向量入口先过滤冷却候选，再由 `app/knowledge/embedding.py` 的空间规则确定维度和指纹。可用候选全部配置无效时报向量配置错误，可用候选耗尽时报 `503 EMBEDDING_UNAVAILABLE`。
+- 聊天由 `workflow/chat_graph.py` 编排两拍，`workflow/chat_context.py` 在 32768 窗口内按 UTF-8 字节成对裁剪历史。工具首拍预留 3072 + 256，第二拍复用历史并缩减工具内容后按 1024 重新规划。DeepSeek 精确匹配主机名后另留折叠空间，避免历史助手消息缺少推理字段。
+- `gateway/model_routing.py` 入口复核冷却，逐次门控后派发。首块限时 5 秒，此后仅 `gateway/openai_compat.py` 观察的真实帧可延长默认 30 秒空闲预算。正文发出后禁止切换模型。站点按尝试摘要区分跳过记账、未知与已知用量，短答恢复读取后确认成功，工具结果在交付前确认。取消由执行层裁决，末候选流内错误保留诊断并保存 EXECUTION_FAILED。
+- Worker 在每批开始前执行让行检查。RAG 的派发门控在网关每次尝试前执行，包括重试。单次向量请求限时 5 秒，连接建立失败和限流最多尝试 4 次，HTTP 400 跳过当前候选并保留其可用性。网关校验响应模型和索引，只返回按输入排序的原始向量。站点整批通过 pgvector 维度、float32 和范数校验后同步清除冷却，避免在途坏响应恢复已冷却的模型。模型或索引不匹配及向量校验失败直接结束批次，供调用方保持原空间约束。
+
 ## 逐层定位
 
 `app/workflow/chat_graph.py` 在组装模型请求时只把完整的用户问答对带入历史。用户消息固定截至 600 字符，助手消息去掉展示脚注后固定截至 900 字符。历史窗口最多留最近 3 轮、共 3000 字符，超预算时整轮移出最旧问答，以保持仍在窗口内的消息字节稳定。工具结果只追加到当前轮的第二拍用户消息，划词摘录仍作为当前用户消息的 JSON 上下文。缓存使用情况继续从 `chat_kv_cache` 和 `chat_timing` 日志观察。

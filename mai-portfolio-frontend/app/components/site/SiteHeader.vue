@@ -114,10 +114,13 @@ onMounted(() => {
           color="neutral"
           variant="outline"
           size="lg"
-          :icon="theme === 'dark' ? 'i-lucide-sun' : 'i-lucide-moon'"
+          square
           :aria-label="theme === 'dark' ? '切换为浅色主题' : '切换为深色主题'"
           @click="toggleTheme"
-        />
+        >
+          <UIcon name="i-lucide-moon" class="theme-icon-light size-5 shrink-0" aria-hidden="true" />
+          <UIcon name="i-lucide-sun" class="theme-icon-dark size-5 shrink-0" aria-hidden="true" />
+        </UButton>
         <!-- Reka/Nuxt UI 管理焦点、方向键、Escape 和点击外部关闭，不自行实现菜单键盘协议。 -->
         <UDropdownMenu
           v-if="!adminRoute"
@@ -165,6 +168,16 @@ onMounted(() => {
   bottom: 0;
   border-radius: 2px;
   background: var(--site-accent);
+}
+/* 首绘脚本先于水合设置根主题，两个图标随 HTML 一起到达。 */
+.theme-icon-dark {
+  display: none;
+}
+:global(:root[data-theme='dark'] .theme-toggle .theme-icon-light) {
+  display: none;
+}
+:global(:root[data-theme='dark'] .theme-toggle .theme-icon-dark) {
+  display: inline-block;
 }
 .theme-toggle {
   background: var(--site-surface);

@@ -7,6 +7,7 @@ map $server_port $mai_live_file {
 log_format mai_public '$remote_addr [$time_local] $request_method $uri $status $body_bytes_sent '
                      '$request_time cache=$upstream_cache_status';
 include mai-media/media-http.conf;
+include mai-media/page-http.conf;
 # 回环运维探针共用两处 HTTPS 入口，空键让它们跳过公网限流。
 map $remote_addr $mai_health_limit_key {
     127.0.0.1 "";
@@ -52,6 +53,9 @@ server {
 
     gzip on;
     gzip_vary on;
+    # 显式固定压缩等级与最小阈值，避免宿主机未设置时静默退化为 level 1 造成 HTML/静态资源体积虚增。
+    gzip_comp_level 5;
+    gzip_min_length 1024;
     gzip_types text/css text/plain text/javascript application/javascript application/json application/xml image/svg+xml;
     open_file_cache off;
     proxy_cache off;
@@ -146,8 +150,13 @@ server {
         if (!-f $mai_live_file) { return 503; }
         proxy_pass http://127.0.0.1:9333;
     }
+    location ^~ /_nuxt/ {
+        if (!-f $mai_live_file) { return 503; }
+        proxy_cache off;
+        proxy_pass http://127.0.0.1:3000;
+    }
     location / {
         if (!-f $mai_live_file) { return 503; }
-        proxy_pass http://127.0.0.1:3000;
+        include mai-media/page-public.conf;
     }
 }

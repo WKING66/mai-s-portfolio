@@ -15,19 +15,22 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.api.errors import EXCEPTION_HANDLERS
 from app.api.routes import router
 from app.config import Settings
-from app.contracts.model_catalog import RouteType
 from app.contracts.wire import ExecutionRejected
+from app.gateway.public import (
+    Candidate,
+    RouteType,
+    load_candidates,
+    provider_http_client,
+)
 from app.knowledge.client import KnowledgeClient
 from app.knowledge.maintenance import KnowledgeMaintenance
 from app.knowledge.overview import KnowledgeOverviewReader
 from app.knowledge.rag import KnowledgeRag
 from app.knowledge.store import KnowledgeStore
 from app.knowledge.worker import KnowledgeWorker
-from app.provider.model_routing import Candidate, ModelRouting
-from app.provider.provider_http import provider_http_client
 from app.service.background import KNOWLEDGE_TASK, BackgroundHealth
 from app.service.execution import Executions
-from app.service.model_catalog import load_candidates
+from app.service.model_access import ModelRouting
 from app.service.prompt_catalog import PromptSnapshot, active_prompts
 from app.storage.database import (
     Sessions,
@@ -105,7 +108,7 @@ def create_app(settings: Settings) -> FastAPI:
             app.state.background_health = health
 
             async def configured_chat(session: AsyncSession) -> tuple[ConfiguredChat, PromptSnapshot] | None:
-                candidates = await load_candidates(session, settings, RouteType.CHAT_REPLY)
+                candidates = await load_candidates(session, settings.config_encryption_key, RouteType.CHAT_REPLY)
                 if not candidates:
                     return None
                 if not routing.available(candidates):
@@ -119,7 +122,7 @@ def create_app(settings: Settings) -> FastAPI:
 
             async def embedding_candidates() -> list[Candidate]:
                 async with read_session(sessions, "embedding_candidates") as session:
-                    return await load_candidates(session, settings, RouteType.EMBEDDING)
+                    return await load_candidates(session, settings.config_encryption_key, RouteType.EMBEDDING)
 
             executions = Executions(
                 sessions,

@@ -16,6 +16,7 @@ const slugPage = parse(
 const slugPageScript = transpileModule(
   slugPage
     .scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, '')
+    .replaceAll('import.meta.server', 'false')
     .replaceAll('import.meta.client', 'true'),
   { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
 ).outputText

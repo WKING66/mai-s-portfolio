@@ -42,7 +42,31 @@
   color: var(--code-fg);
   background: var(--code-toolbar-bg);
 }
-.blog-code :is(button, [role='combobox']):focus-visible {
+/* 原生工具栏控件直接消费块内语义变量，明暗及全部代码主题保持统一对比度。 */
+.blog-code-theme-select {
+  color: var(--code-control-text);
+  background: var(--code-control-bg);
+  --tw-ring-color: var(--code-control-border);
+}
+.blog-code-theme-select:hover {
+  background: var(--code-control-hover);
+}
+.blog-code-theme-select option {
+  color: var(--code-control-text);
+  background: var(--code-control-bg);
+}
+.blog-code-btn {
+  color: var(--code-control-text);
+}
+.blog-code-btn:hover,
+.blog-code-btn:active {
+  background: var(--code-control-hover);
+}
+.blog-code-btn-outline {
+  background: var(--code-control-bg);
+  --tw-ring-color: var(--code-control-border);
+}
+.blog-code :is(button, select, [role='combobox']):focus-visible {
   outline: 2px solid var(--code-focus-ring);
   outline-offset: 2px;
 }

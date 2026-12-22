@@ -10,7 +10,6 @@ from random import uniform
 from typing import Literal, cast
 from uuid import UUID, uuid4
 
-from openai import APIError
 from pydantic import AwareDatetime, field_validator, model_validator
 from pydantic import Field as ValidationField
 from sqlalchemy import (
@@ -41,6 +40,7 @@ from app.contracts.progress import Progress
 from app.contracts.quote import QuoteSource
 from app.contracts.wire import ExecutionRejected, StreamDeadlineExceeded, WireModel
 from app.service.background import BackgroundHealth
+from app.service.model_access import UpstreamStreamError
 from app.service.prompt_catalog import PromptSnapshot
 from app.storage.database import CONTROL_TIMEOUT, Sessions, short_transaction
 from app.workflow.chat_graph import ConfiguredChat, HistoryEntry, align_citations
@@ -928,7 +928,7 @@ class Executions:
             if error.code == "MODEL_STREAM_INTERRUPTED":
                 return stream_failure_reason(body.committed, reason), error.code
             return reason or FinishReason.INTERNAL_ERROR, error.code
-        if isinstance(error, APIError):
+        if isinstance(error, UpstreamStreamError):
             return reason or FinishReason.UNAVAILABLE, "EXECUTION_FAILED"
         return FinishReason.INTERNAL_ERROR, "EXECUTION_FAILED"
 

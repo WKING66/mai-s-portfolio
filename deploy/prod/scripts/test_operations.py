@@ -1,10 +1,12 @@
 """运行生产入口流程，在命令边界注入故障并检查真实文件副作用。"""
 import argparse
+import base64
 import contextlib
 import hashlib
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +59,9 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(on.count("listen [::]:80;"), 1)
         self.assertEqual(on.count("http2 on;"), 2)
         self.assertIn("levels=1:2", on)
+        self.assertIn("gzip_comp_level 5;", off)
+        self.assertIn("gzip_min_length 1024;", off)
+        self.assertIn("gzip off;", off)
 
     def test_setup_gateway_is_readable_by_worker_under_private_umask(self):
         with tempfile.TemporaryDirectory() as scratch, contextlib.ExitStack() as guards:
@@ -64,7 +69,7 @@ class SettingsTest(unittest.TestCase):
             gateway = directory / "public" / "gateway"
             cache = directory / "cache"
             site = directory / "site.conf"
-            for name, value in (("GATEWAY", gateway), ("CACHE", cache), ("SITE_CONF", site)):
+            for name, value in (("GATEWAY", gateway), ("CACHE", cache), ("PAGE_CACHE", directory / "pages"), ("SITE_CONF", site)):
                 guards.enter_context(patch.object(setup_host, name, value))
             guards.enter_context(patch.object(setup_host, "run"))
             worker = Mock(pw_uid=os.getuid(), pw_gid=os.getgid())
@@ -78,7 +83,21 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(gateway.stat().st_mode & 0o777, 0o755)
             self.assertEqual(gateway.parent.stat().st_mode & 0o777, 0o755)
             self.assertEqual((gateway / "maintenance.html").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((directory / "pages").stat().st_mode & 0o777, 0o700)
             self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+
+    def test_maintenance_page_favicon_matches_site_source(self):
+        page = (setup_host.NGINX / "maintenance.html").read_text(encoding="utf-8")
+        match = re.search(
+            r'<link rel="icon" type="image/x-icon" '
+            r'href="data:image/x-icon;base64,([A-Za-z0-9+/=]+)" sizes="any">',
+            page,
+        )
+        self.assertIsNotNone(match)
+        self.assertEqual(page.count('rel="icon"'), 1)
+        self.assertNotIn("data:image/svg+xml", page)
+        source = (runtime.ROOT.parents[1] / "mai-portfolio-frontend/public/favicon.ico").read_bytes()
+        self.assertEqual(base64.b64decode(match[1]), source)
 
     def test_redis_versions(self):
         for major in (7, 8, 9):
@@ -96,6 +115,8 @@ class SettingsTest(unittest.TestCase):
         self.assertIn("network_mode: host", compose)
         self.assertIn("SERVER_ADDRESS: 127.0.0.1", compose)
         self.assertIn("HOST: 127.0.0.1", compose)
+        self.assertIn("mem_limit: 512m", compose)
+        self.assertIn("NODE_OPTIONS: --max-old-space-size=384", compose)
 
 
 class ArtifactsTest(unittest.TestCase):
@@ -259,6 +280,11 @@ class OperationTest(unittest.TestCase):
         self.cache = self.temp / "cache"
         self.cache.mkdir()
         self.patch(mai, "CACHE", self.cache)
+        self.patch(mai, "PAGE_CACHE", self.temp / "pages")
+        self.patch(mai, "GATEWAY", self.temp / "gateway")
+        self.patch(mai, "PAGE_BYPASS", mai.GATEWAY / "page-cache-bypass")
+        self.page = mai.PAGE_CACHE / "a" / "page"
+        self.page.parent.mkdir(parents=True)
         self.live.write_text("v2", encoding="ascii")
         self.accepted.write_text("v2", encoding="ascii")
         self.history.write_text('{"current":"v2","previous":"v1"}', encoding="ascii")
@@ -266,6 +292,32 @@ class OperationTest(unittest.TestCase):
 
     def patch(self, obj, name, value):
         return self.enterContext(patch.object(obj, name, value))
+
+    def test_cache_commands_do_not_lock_or_load_config(self):
+        self.patch(mai.os, "geteuid", lambda: 0)
+        self.patch(mai, "STATE", self.temp)
+        self.patch(mai.fcntl, "flock", Mock(side_effect=AssertionError))
+        self.patch(mai, "read_env", Mock(side_effect=AssertionError))
+        self.addCleanup(os.umask, os.umask(0o077))
+
+        def invoke(option):
+            mai.main(mai.parser().parse_args(["cache", option]))
+
+        self.page.write_bytes(b"old")
+        invoke("--status")
+        self.assertIn("ACTIVE files=1 bytes=3", self.capture.getvalue())
+        invoke("--bypass")
+        self.assertEqual(mai.PAGE_BYPASS.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(mai.GATEWAY.stat().st_mode & 0o777, 0o755)
+        self.assertFalse(self.page.exists())
+        self.assertIn("BYPASS files=0 bytes=0", self.capture.getvalue())
+        self.page.touch()
+        invoke("--clean")
+        self.assertFalse(self.page.exists())
+        self.assertTrue(mai.PAGE_BYPASS.exists())
+        self.assertEqual(mai.PAGE_CACHE.stat().st_mode & 0o777, 0o700)
+        invoke("--restore")
+        self.assertFalse(mai.PAGE_BYPASS.exists())
 
     def fake_dump(self, command, *args, target, **_):
         self.assertEqual(command, "pg_dump")
@@ -335,6 +387,8 @@ class OperationTest(unittest.TestCase):
     def test_code_rollback_previous_checks_then_reopens(self):
         hooks = self.stub_operation(("actual_tag", "prepare", "start", "restore", "backup_pair", "compose",
                                      "gateway_code", "current_images", "assert_stopped", "validate_candidate"))
+        self.page.touch()
+        hooks.start.side_effect = lambda *_: self.assertFalse(self.page.exists())
         mai.rollback(CFG, argparse.Namespace(tag=None, with_db=None))
         hooks.prepare.assert_called_once_with(CFG, "v1", reuse=True)
         hooks.start.assert_called_once_with(CFG, "v1")
@@ -379,6 +433,8 @@ class OperationTest(unittest.TestCase):
         self.patch(database, "postgres", self.fake_dump)
         self.patch(database, "archive_db", Path.read_text)
         pair = database.backup_pair(CFG, "release", "v1")
+        self.page.touch()
+        hooks.start.side_effect = lambda *_: self.assertFalse(self.page.exists())
         mai.rollback(CFG, argparse.Namespace(tag=None, with_db=pair, yes=True))
         hooks.backup_pair.assert_called_once_with(CFG, "rescue", "v2")
         hooks.restore.assert_called_once()
@@ -443,7 +499,11 @@ class OperationTest(unittest.TestCase):
             with self.subTest(staged=staged):
                 hooks = self.stub_operation(("actual_tag", "prepare", "start", "backup_pair", "compose",
                                              "gateway_code", "current_images", "assert_stopped", "validate_candidate"))
+                self.page.touch()
+                hooks.start.side_effect = lambda *_, **kwargs: self.assertFalse(self.page.exists())
+                hooks.validate_candidate.side_effect = lambda *_: self.page.touch()
                 mai.deploy(CFG, "v3", staged=staged)
+                self.assertEqual(self.page.exists(), staged)
                 self.assertEqual(self.live.exists(), not staged)
                 self.assertEqual(self.accepted.read_text(), "v3")
                 hooks.start.assert_called_once_with(CFG, "v3", migrate=True, password=None)

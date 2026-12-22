@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { markPublicPage, validArticle, validProfile } from '../../utils/site/publicPageSsr'
 import {
   publicBlogCacheKey,
   reportBlogView,
@@ -27,6 +28,13 @@ const [articleRequest, profileRequest] = await Promise.all([
   useSiteProfile(),
 ])
 const { data: blogResponse, error: blogError, status, refresh: refreshBlogPost } = articleRequest
+if (import.meta.server) {
+  markPublicPage(
+    status.value === 'success',
+    validArticle(blogResponse.value, blogError.value, articleSlug.value),
+    validProfile(profileRequest.data.value, profileRequest.error.value),
+  )
+}
 const siteProfile = computed(() =>
   profileRequest.data.value?.code === 'OK' ? profileRequest.data.value.data : null,
 )
