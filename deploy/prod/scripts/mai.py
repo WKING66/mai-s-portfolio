@@ -283,17 +283,56 @@ def validate_candidate(cfg, tag):
             raise Error(f"隔离 HTTPS 验收失败 {path}")
 
 
+def pending_release():
+    return json.loads(PENDING.read_text(encoding="ascii")) if PENDING.exists() else {}
+
+
+def stage_full_recovery(tag):
+    # A full recovery can change the databases. Replace the incremental journal
+    # before any operation that could make the old release unsafe to reopen.
+    atomic(PENDING, json.dumps({"full_recovery": tag}).encode())
+    LIVE.unlink(missing_ok=True)
+    ACCEPTED.unlink(missing_ok=True)
+    # Flush the journal and the public marker removal before starting database work.
+    with PENDING.open("rb") as journal:
+        os.fsync(journal.fileno())
+    gateway_directory = os.open(PENDING.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(gateway_directory)
+    finally:
+        os.close(gateway_directory)
+
+
+def ready_full_recovery(cfg, tag):
+    if not compose_matches(cfg, tag):
+        raise Error("完整恢复后的 Compose 配置校验失败")
+    require_maintenance(cfg)
+    atomic(ACCEPTED, tag.encode())
+    atomic(PENDING, json.dumps({"full_recovery": tag, "ready": True}).encode())
+
+
 def open_gate(cfg):
-    if PENDING.exists():
-        raise Error("上一次增量切换未完成，请先执行 deploy 或 rollback 恢复")
     tag = marker(ACCEPTED)
+    full_recovery = False
+    if PENDING.exists():
+        pending = pending_release()
+        full_recovery = isinstance(pending, dict) and bool(pending.get("full_recovery"))
+        if not full_recovery:
+            raise Error("上一次增量切换未完成，请先执行 deploy 或 rollback 恢复")
+        if pending.get("ready") is not True or tag != pending["full_recovery"]:
+            LIVE.unlink(missing_ok=True)
+            raise Error("完整恢复尚未通过隔离验活，请先完成分阶段重建或双库恢复")
     if not tag:
         raise Error("没有通过完整验收的候选，请先完成 init、deploy 或 rollback")
     if marker(LIVE) != tag:
         require_maintenance(cfg)
     try:
         validate_candidate(cfg, tag)
+        if full_recovery and not compose_matches(cfg, tag):
+            raise Error("隔离验活后的 Compose 配置已变化")
         publish(cfg, tag, refresh=marker(LIVE) != tag)
+        if full_recovery:
+            PENDING.unlink()
     except (Error, OSError, KeyboardInterrupt):
         LIVE.unlink(missing_ok=True)
         raise
@@ -388,7 +427,17 @@ def recover_release(cfg, *, staged=False):
     if not PENDING.exists():
         return
     try:
-        prior = json.loads(PENDING.read_text(encoding="ascii"))
+        prior = pending_release()
+    except (OSError, ValueError):
+        prior = {}
+    if isinstance(prior, dict) and prior.get("full_recovery"):
+        LIVE.unlink(missing_ok=True)
+        if prior.get("ready") is True and marker(ACCEPTED) == prior["full_recovery"]:
+            raise Error("完整恢复正在等待隔离验收，确认后执行 mai open")
+        ACCEPTED.unlink(missing_ok=True)
+        raise Error("完整恢复未完成，请重试 mai deploy <tag> --full --stage，"
+                    "或执行 mai rollback --with-db <backup> 恢复双库")
+    try:
         old = prior["tag"]
         keep_closed = staged or not prior["live"]
         saved = prior.get("services")
@@ -445,18 +494,17 @@ def can_switch(cfg, old):
 
 
 def deploy(cfg, tag, *, staged, password=None, full=False):
-    rebuild_pending = full and staged and PENDING.exists()
+    full_recovery = full and staged
     with step(1, 6, f"准备并验证 {tag} 制品"):
-        if rebuild_pending:
-            LIVE.unlink(missing_ok=True)
-            ACCEPTED.unlink(missing_ok=True)
+        if full_recovery:
+            stage_full_recovery(tag)
             require_maintenance(cfg)
         else:
             recover_release(cfg, staged=staged)
         old = actual_tag(cfg)
         prepare(cfg, tag, source=old)
         backup_kind = "release" if old and old == marker(ACCEPTED) else "rescue"
-    changes = NAMES if rebuild_pending else None
+    changes = NAMES if full_recovery else None
     migrations = {"spring", "ai"}
     if not full and password is None and can_switch(cfg, old):
         changes = changed_services(cfg, tag)
@@ -474,14 +522,13 @@ def deploy(cfg, tag, *, staged, password=None, full=False):
         start(cfg, tag, migrate="ai" in migrations, password=password, **options)
     with step(5, 6, "核验三端和隔离 HTTPS"):
         validate_candidate(cfg, tag)
-        if rebuild_pending and not compose_matches(cfg, tag):
-            raise Error("完整重建后的 Compose 配置校验失败")
-        atomic(ACCEPTED, tag.encode())
+        if full_recovery:
+            ready_full_recovery(cfg, tag)
+        else:
+            atomic(ACCEPTED, tag.encode())
     with step(6, 6, "确认公网状态"):
         if staged:
             require_maintenance(cfg)
-            if rebuild_pending:
-                PENDING.unlink()
             say("  公网保持 503，验收后执行 mai open")
         else:
             open_gate(cfg)
@@ -494,10 +541,12 @@ def confirm_restore(meta, yes):
 
 
 def rollback(cfg, args):
-    recovered = recover_release(cfg)
-    if recovered and not (args.tag or args.with_db):
+    recovery_with_db = bool(args.with_db and PENDING.exists())
+    if not recovery_with_db and recover_release(cfg) and not args.tag:
         return
     with validated_rollback(cfg, args) as (tag, pair):
+        if recovery_with_db:
+            stage_full_recovery(tag)
         old = actual_tag(cfg)
         changes = None
         if not pair and can_switch(cfg, old):
@@ -505,7 +554,7 @@ def rollback(cfg, args):
             if not changed_migrations(old, tag, changes):
                 switch_release(cfg, tag, old, changes, staged=False)
                 return
-        rollback_from_target(cfg, tag, pair, old, changes=changes)
+        rollback_from_target(cfg, tag, pair, old, changes=changes, recovery_with_db=recovery_with_db)
 
 
 @contextmanager
@@ -530,7 +579,7 @@ def validated_rollback(cfg, args):
         yield tag, pair
 
 
-def rollback_from_target(cfg, tag, pair, old, *, changes=None):
+def rollback_from_target(cfg, tag, pair, old, *, changes=None, recovery_with_db=False):
     with step(2, 5, "切 503 并确认停写"):
         quiesce(cfg, tag)
     with step(3, 5, "处理双库和本站缓存"):
@@ -552,7 +601,10 @@ def rollback_from_target(cfg, tag, pair, old, *, changes=None):
         options = {"changes": changes} if changes is not None else {}
         start(cfg, tag, **options)
         validate_candidate(cfg, tag)
-        atomic(ACCEPTED, tag.encode())
+        if recovery_with_db:
+            ready_full_recovery(cfg, tag)
+        else:
+            atomic(ACCEPTED, tag.encode())
     with step(5, 5, "确认回退后的公网状态"):
         if pair:
             require_maintenance(cfg)
@@ -567,7 +619,7 @@ def status(cfg):
     say(f"公网状态 {public}，HTTPS HTTP {gateway_code(cfg)}")
     say(f"运行版本 {actual_tag(cfg) or '无匹配发布'}，已验候选 {marker(ACCEPTED) or '无'}")
     if PENDING.exists():
-        say("有未完成的增量切换，deploy 或 rollback 将先恢复上次版本")
+        say("存在发布恢复记录，请按 deploy、rollback 或 open 的提示完成隔离恢复与验收")
     for service in NAMES:
         try:
             code = ready_code(service)
@@ -627,8 +679,9 @@ def main(args):
             with step(1, 1, "关闭公网并验证 503"):
                 LIVE.unlink(missing_ok=True)
                 if PENDING.exists():
-                    prior = json.loads(PENDING.read_text(encoding="ascii"))
-                    atomic(PENDING, json.dumps(prior | {"live": False}).encode())
+                    prior = pending_release()
+                    if not prior.get("full_recovery"):
+                        atomic(PENDING, json.dumps(prior | {"live": False}).encode())
                 require_maintenance(config(read_env(ROOT / ".env")))
             return
         cfg = config(read_env(ROOT / ".env"))

@@ -819,11 +819,76 @@ class OperationTest(unittest.TestCase):
         hooks.start.side_effect = lambda *_, **kw: self.assertTrue(mai.PENDING.exists())
         mai.deploy(CFG, "v2", staged=True, full=True)
         self.assertFalse(self.live.exists())
-        self.assertFalse(mai.PENDING.exists())
+        self.assertEqual(mai.pending_release(), {"full_recovery": "v2", "ready": True})
         self.assertEqual(mai.marker(self.accepted), "v2")
         hooks.backup_pair.assert_called_once_with(CFG, "rescue", "v2")
         hooks.start.assert_called_once_with(CFG, "v2", migrate=True, password=None, changes=runtime.NAMES)
         hooks.compose_matches.assert_called_once_with(CFG, "v2")
+
+    def test_failed_full_recovery_blocks_later_commands_until_explicit_open(self):
+        self.write_pending({"tag": "v2", "target": "v3", "live": True, "history": mai.history()})
+        hooks = self.stub_operation(("actual_tag", "prepare", "start", "backup_pair", "compose", "compose_matches",
+                                     "gateway_code", "current_images", "assert_stopped", "validate_candidate"))
+        hooks.compose_matches.return_value = True
+        publish = self.patch(mai, "publish", Mock(wraps=mai.publish))
+
+        def fail_after_migration(*_, **options):
+            self.assertTrue(options["migrate"])
+            self.assertEqual(mai.pending_release(), {"full_recovery": "v3"})
+            self.assertFalse(self.live.exists())
+            raise Error("Spring failed after AI migration committed")
+
+        hooks.start.side_effect = fail_after_migration
+        with self.assertRaisesRegex(Error, "AI migration committed"):
+            mai.deploy(CFG, "v3", staged=True, full=True)
+        for argv in (["deploy", "v2"], ["deploy", "v2", "--stage"], ["rollback"], ["rollback", "v2"], ["open"]):
+            with self.subTest(argv=argv):
+                with self.assertRaisesRegex(Error, "完整恢复"):
+                    mai.dispatch(CFG, mai.parser().parse_args(argv))
+                self.assertFalse(self.live.exists())
+                self.assertFalse(self.accepted.exists())
+        hooks.prepare.assert_called_once()
+        hooks.start.assert_called_once()
+        publish.assert_not_called()
+
+        hooks.start.side_effect = None
+        mai.deploy(CFG, "v3", staged=True, full=True)
+        self.assertEqual(mai.marker(self.accepted), "v3")
+        for argv in (["deploy", "v2"], ["rollback"]):
+            with self.assertRaisesRegex(Error, "等待隔离验收"):
+                mai.dispatch(CFG, mai.parser().parse_args(argv))
+        self.assertFalse(self.live.exists())
+        self.assertEqual(mai.pending_release(), {"full_recovery": "v3", "ready": True})
+        publish.assert_not_called()
+        mai.open_gate(CFG)
+        publish.assert_called_once()
+        self.assertEqual(mai.marker(self.live), "v3")
+        self.assertFalse(mai.PENDING.exists())
+
+    def test_open_requires_completed_recovery_even_if_old_acceptance_matches_target(self):
+        # Simulate termination after replacing the journal but before removing old markers.
+        self.write_pending({"full_recovery": "v2"})
+        with self.assertRaisesRegex(Error, "尚未通过隔离验活"):
+            mai.open_gate(CFG)
+        self.assertFalse(self.live.exists())
+
+    def test_db_restore_can_finish_full_recovery_without_opening_public(self):
+        hooks = self.stub_operation(("actual_tag", "prepare", "start", "restore", "backup_pair", "compose",
+                                     "compose_matches", "gateway_code", "current_images", "assert_stopped",
+                                     "validate_candidate", "clear_redis"))
+        hooks.compose_matches.return_value = True
+        self.patch(database, "postgres", self.fake_dump)
+        self.patch(database, "archive_db", Path.read_text)
+        pair = database.backup_pair(CFG, "release", "v1")
+        self.write_pending({"full_recovery": "v3"})
+        hooks.restore.side_effect = lambda *_: self.assertEqual(mai.pending_release(), {"full_recovery": "v1"})
+        mai.rollback(CFG, argparse.Namespace(tag=None, with_db=pair, yes=True))
+        self.assertFalse(self.live.exists())
+        self.assertEqual(mai.pending_release(), {"full_recovery": "v1", "ready": True})
+        hooks.restore.assert_called_once()
+        mai.open_gate(CFG)
+        self.assertEqual(mai.marker(self.live), "v1")
+        self.assertFalse(mai.PENDING.exists())
 
     def test_release_version_matches_aliases_after_web_only_deploy(self):
         old_refs = {mai.image("v2", name) for name in ("spring", "ai")} | {mai.image("v3", "web")}
