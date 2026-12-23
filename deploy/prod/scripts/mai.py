@@ -33,21 +33,64 @@ def tag_arg(value):
 
 
 def parser():
-    root = argparse.ArgumentParser(prog="mai")
+    root = argparse.ArgumentParser(
+        prog="mai",
+        description="mai 是单机生产运维入口，用于配置宿主机、发布版本和管理站点。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "常用操作\n"
+            "  sudo mai status                 查看站点和三端状态\n"
+            "  sudo mai open                   验活后开启公网访问\n"
+            "  sudo mai close                  切换到公网 503 维护页\n"
+            "  sudo mai deploy v1.2.0 --stage  发版后保持维护，隔离验收后执行 sudo mai open\n"
+            "  sudo mai cache --clean          清理匿名页面缓存"
+        ),
+    )
     commands = root.add_subparsers(dest="action", required=True)
-    for command in ("setup", "open", "close", "backup", "status"):
-        commands.add_parser(command)
-    group = commands.add_parser("cache").add_mutually_exclusive_group(required=True)
-    for action in ("clean", "bypass", "restore", "status"):
-        group.add_argument("--" + action, dest="operation", action="store_const", const=action)
-    commands.add_parser("init").add_argument("tag", type=tag_arg)
-    deploy = commands.add_parser("deploy")
-    deploy.add_argument("tag", type=tag_arg)
-    deploy.add_argument("--stage", action="store_true")
-    rollback = commands.add_parser("rollback")
-    rollback.add_argument("tag", nargs="?", type=tag_arg)
-    rollback.add_argument("--with-db", type=Path, metavar="BACKUP_DIR")
-    rollback.add_argument("--yes", action="store_true")
+    for command, summary, description in (
+        ("setup", "配置生产宿主机", "校验数据库和 Redis，准备凭据，安装 Nginx 站点配置及每日备份定时任务。"),
+        ("open", "开启公网访问", "复验三端及隔离入口，清理页面缓存，再开启并验证公网访问。"),
+        ("close", "切换公网到维护模式", "关闭公网访问并验证 503 维护页，三端服务继续运行，保留隔离入口。"),
+        ("backup", "手动备份双库", "顺序在线导出并校验站点库和 AI 库，归档到每日备份。"),
+        ("status", "查看站点和三端状态", "显示公网状态、运行版本、三端就绪状态、页面缓存、磁盘、证书及最近备份。"),
+    ):
+        commands.add_parser(command, help=summary, description=description)
+    cache = commands.add_parser(
+        "cache", help="管理匿名页面缓存",
+        description="清理、旁路、恢复或查看匿名页面缓存，每次选择一项操作。",
+    )
+    group = cache.add_mutually_exclusive_group(required=True)
+    for action, summary in (
+        ("clean", "清理页面缓存文件，保留缓存目录、媒体缓存和当前开关。"),
+        ("bypass", "先旁路页面缓存，再清理已缓存的页面文件。"),
+        ("restore", "解除旁路，恢复匿名页面缓存。"),
+        ("status", "查看缓存模式、文件数和字节数。"),
+    ):
+        group.add_argument("--" + action, dest="operation", action="store_const", const=action, help=summary)
+    init = commands.add_parser(
+        "init", help="首次部署并引导站长初始化",
+        description="首次部署指定版本，交互读取初始站长密码，验活后保留公网 503 维护状态。",
+    )
+    init.add_argument("tag", type=tag_arg, help="首次部署的发布标签。")
+    deploy = commands.add_parser(
+        "deploy", help="发布指定版本",
+        description="校验发布制品，进入维护并归档停写双库，启动新版本，验活后默认自动开放公网。",
+    )
+    deploy.add_argument("tag", type=tag_arg, help="待发布版本的发布标签。")
+    deploy.add_argument("--stage", action="store_true", help="验活后保持公网 503，隔离验收后用 mai open 开放。")
+    rollback = commands.add_parser(
+        "rollback", help="回退版本，可同时恢复双库",
+        description="仅回退代码时沿用现有双库，验活后自动开放。恢复双库时验活后保持公网 503，等待人工验收。",
+    )
+    rollback.add_argument(
+        "tag", nargs="?", type=tag_arg,
+        help="目标发布标签。省略时回到上一公开版本，未通过验活的候选回到最后公开版本；恢复双库时使用归档版本。",
+    )
+    rollback.add_argument(
+        "--with-db", type=Path, metavar="BACKUP_DIR",
+        help="从指定的停写归档恢复站点库和 AI 库，覆盖归档后的写入。指定 tag 时须与归档版本一致。",
+    )
+    rollback.add_argument("--yes", action="store_true", help="跳过双库恢复的交互确认，仅与 --with-db 同用。")
     return root
 
 
