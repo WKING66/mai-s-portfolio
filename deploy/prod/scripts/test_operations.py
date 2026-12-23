@@ -7,8 +7,10 @@ import io
 import json
 import os
 import re
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -294,6 +296,45 @@ class ArtifactsTest(unittest.TestCase):
                                  builds)
                 self.assertEqual([cmd[-1] for cmd in commands if cmd[:3] == ("docker", "image", "tag")],
                                  [artifacts.image("v3", service) for service in runtime.NAMES if service not in builds])
+
+    def test_migration_selection_from_nested_jar_and_ai_bundle(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            artifacts_dir = root / "artifacts"
+            baseline = {"migrations/env.py": b"from app.config import Settings",
+                        "migrations/versions/base.py": b"revision = 'base'",
+                        "app/__init__.py": b"", "app/config.py": b'class Settings: ai_db_schema = "site_guide"',
+                        "app/keygen.py": b'def default_secret_path(): return ".env"', "alembic.ini": b"[alembic]",
+                        "requirements.txt": b"psycopg==3.3.0\nfastapi==1.0\n",
+                        "wheels/psycopg-3.3.0-py3-none-any.whl": b"db-driver",
+                        "wheels/fastapi-1.0-py3-none-any.whl": b"web-stack"}
+            cases = (
+                ("spring", "new migration", {}, {"spring"}),
+                ("ai", "old migration", {"app/config.py": b'class Settings: ai_db_schema = "another"'}, {"ai"}),
+                ("both", "new migration", {"migrations/versions/new.py": b"revision = 'new'"}, {"spring", "ai"}),
+                ("driver", "old migration", {"wheels/psycopg-3.3.0-py3-none-any.whl": b"new driver"}, {"ai"}),
+                ("runtime", "old migration", {"app/agent.py": b"model = 42",
+                                              "requirements.txt": b"psycopg==3.3.0\nfastapi==1.1\n",
+                                              "wheels/fastapi-1.0-py3-none-any.whl": b"other web stack"}, set()),
+            )
+            for tag, sql, ai_files, _ in (("base", "old migration", {}, set()), *cases):
+                version = artifacts_dir / tag
+                version.mkdir(parents=True)
+                nested = io.BytesIO()
+                with zipfile.ZipFile(nested, "w") as jar:
+                    jar.writestr("db/postgresql/V1__base.sql", sql)
+                with zipfile.ZipFile(version / "spring.jar", "w") as jar:
+                    jar.writestr("BOOT-INF/lib/migration-module.jar", nested.getvalue())
+                    jar.writestr("BOOT-INF/classes/business.txt", tag)
+                with tarfile.open(version / "ai.tar.gz", "w:gz") as archive:
+                    for name, data in (baseline | ai_files).items():
+                        member = tarfile.TarInfo("./" + name)
+                        member.size = len(data)
+                        archive.addfile(member, io.BytesIO(data))
+            with patch.object(artifacts, "ROOT", root):
+                for tag, _, _, expected in cases:
+                    with self.subTest(tag=tag):
+                        self.assertEqual(artifacts.changed_migrations("base", tag, runtime.NAMES), expected)
 
     def test_release_checksums_reject_extra_missing_and_duplicate_entries(self):
         bad_manifests = (
@@ -616,7 +657,9 @@ class OperationTest(unittest.TestCase):
     def incremental_hooks(self):
         hooks = self.stub_operation(("actual_tag", "prepare", "start", "backup_pair", "compose",
                                      "gateway_code", "current_images", "assert_stopped", "validate_candidate",
-                                     "compose_matches", "release_matches", "changed_services", "changed_migrations"))
+                                     "compose_matches", "release_matches", "changed_services", "changed_migrations",
+                                     "recovery_services", "verify_recovery_targets", "verify_recovered_containers"))
+        hooks.recovery_services.return_value = {}
         hooks.changed_services.return_value = ["web"]
         hooks.changed_migrations.return_value = set()
         hooks.compose_matches.return_value = True
@@ -698,6 +741,89 @@ class OperationTest(unittest.TestCase):
                 self.assertEqual(self.live.exists(), recovery_ok)
                 self.assertEqual(self.accepted.exists(), recovery_ok)
                 self.assertEqual(mai.PENDING.exists(), not recovery_ok)
+
+    def recovery_fixture(self):
+        previous = {name: (f"image-{name}", mai.image("v1", name), f"creation-{name}")
+                    for name in runtime.NAMES}
+        hashes = {name: f"restore-{name}" for name in runtime.NAMES}
+        saved = {name: {"image": image_id, "reference": ref, "running": cfg_hash, "restore": hashes[name]}
+                 for name, (image_id, ref, cfg_hash) in previous.items()}
+        prior = {"tag": "v2", "target": "v3", "history": mai.history(), "live": True, "services": saved}
+        self.write_pending(prior)
+        running = previous | {"web": ("candidate", mai.image("v3", "web"), "candidate-config")}
+        compose = self.patch(mai, "compose", Mock(return_value=b""))
+        current = self.patch(mai, "containers", Mock(side_effect=lambda *_: running.copy()))
+        configuration = self.patch(mai, "compose_hashes", Mock(return_value=hashes))
+        self.patch(mai, "image_metadata", Mock(side_effect=lambda ref: (
+            f"image-{ref.rpartition('-')[2].partition(':')[0]}", "", ""
+        )))
+        self.patch(mai, "validate_candidate", Mock())
+        self.patch(mai, "gateway_code", Mock(side_effect=lambda *_, **kw: "200" if self.live.exists() else "503"))
+        return prior, running, compose, current, configuration
+
+    def write_pending(self, payload):
+        mai.PENDING.write_text(json.dumps(payload), encoding="ascii")
+
+    def test_deploy_and_rollback_recover_only_verified_configuration(self):
+        for action in ("deploy", "rollback"):
+            with self.subTest(action=action):
+                prior, running, compose, _, _ = self.recovery_fixture()
+
+                def replace(*args):
+                    self.assertEqual(args[1:], ("v2", "up", "-d", "--no-deps", "--force-recreate", "web"))
+                    running["web"] = ("image-web", mai.image("v2", "web"), "restore-web")
+                    return b""
+
+                compose.side_effect = replace
+                if action == "deploy":
+                    stop = self.patch(mai, "prepare", Mock(side_effect=Error("next candidate unavailable")))
+                    self.patch(mai, "actual_tag", Mock(return_value="v2"))
+                    with self.assertRaisesRegex(Error, "next candidate unavailable"):
+                        mai.deploy(CFG, "v4", staged=False)
+                    stop.assert_called_once()
+                else:
+                    mai.rollback(CFG, argparse.Namespace(tag=None, with_db=None))
+                self.assertEqual(mai.marker(self.live), prior["tag"])
+                self.assertEqual(mai.marker(self.accepted), prior["tag"])
+                self.assertFalse(mai.PENDING.exists())
+                compose.assert_called_once()
+
+    def test_pending_recovery_rejects_drift_and_missing_records(self):
+        for reason in ("rendered", "retained", "after_replace", "old_journal"):
+            with self.subTest(reason=reason):
+                prior, running, compose, _, configuration = self.recovery_fixture()
+                if reason == "rendered":
+                    configuration.return_value = configuration.return_value | {"ai": "new-config"}
+                elif reason == "retained":
+                    running["ai"] = ("image-ai", mai.image("v1", "ai"), "new-config")
+                elif reason == "after_replace":
+                    compose.side_effect = lambda *_: running.update(
+                        web=("image-web", mai.image("v2", "web"), "new-config"))
+                else:
+                    prior.pop("services")
+                    self.write_pending(prior)
+                with self.assertRaisesRegex(Error, "--full --stage"):
+                    mai.rollback(CFG, argparse.Namespace(tag=None, with_db=None))
+                if reason != "after_replace":
+                    compose.assert_not_called()
+                self.assertFalse(self.live.exists())
+                self.assertFalse(self.accepted.exists())
+                self.assertTrue(mai.PENDING.exists())
+                self.assertEqual(mai.history(), prior["history"])
+
+    def test_full_staged_deploy_replaces_unverifiable_pending_state(self):
+        self.write_pending({"tag": "v2"})
+        hooks = self.stub_operation(("actual_tag", "prepare", "start", "backup_pair", "compose", "compose_matches",
+                                     "gateway_code", "current_images", "assert_stopped", "validate_candidate"))
+        hooks.compose_matches.return_value = True
+        hooks.start.side_effect = lambda *_, **kw: self.assertTrue(mai.PENDING.exists())
+        mai.deploy(CFG, "v2", staged=True, full=True)
+        self.assertFalse(self.live.exists())
+        self.assertFalse(mai.PENDING.exists())
+        self.assertEqual(mai.marker(self.accepted), "v2")
+        hooks.backup_pair.assert_called_once_with(CFG, "rescue", "v2")
+        hooks.start.assert_called_once_with(CFG, "v2", migrate=True, password=None, changes=runtime.NAMES)
+        hooks.compose_matches.assert_called_once_with(CFG, "v2")
 
     def test_release_version_matches_aliases_after_web_only_deploy(self):
         old_refs = {mai.image("v2", name) for name in ("spring", "ai")} | {mai.image("v3", "web")}

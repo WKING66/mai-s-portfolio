@@ -134,7 +134,7 @@ class GatewayTest(unittest.TestCase):
         process.terminate()
         process.wait(timeout=5)
 
-    def request(self, path, method="GET", headers=None, *, port=None, source_address=None):
+    def request(self, path, method="GET", headers=None, *, port=None, source_address=None, body=None):
         if port == self.http:
             connection = http.client.HTTPConnection("localhost", port, timeout=5)
         else:
@@ -142,7 +142,7 @@ class GatewayTest(unittest.TestCase):
                 "localhost", port or self.port, context=self.tls, timeout=5, source_address=source_address,
             )
         try:
-            connection.request(method, path, headers=headers or {})
+            connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
             return response.status, dict((k.lower(), v) for k, v in response.getheaders()), response.read()
         finally:
@@ -244,6 +244,26 @@ class GatewayTest(unittest.TestCase):
                     self.assertEqual(len(self.spring.requests), before)
                     self.assertEqual(self.request(path + "?view=MANAGE", method, port=self.stage)[0], 200)
                     self.assertEqual(self.request(path + "?view=PUBLIC", method)[0], 200)
+
+    def test_public_json_reads_require_an_empty_request_and_public_query(self):
+        self.serve_page()
+        path = "/api/v1/blogs"
+        media_types = ("application/json", "application/json; charset=UTF-8")
+        for method in ("GET", "HEAD"):
+            for content_type in media_types:
+                headers = {"Content-Type": content_type, "Content-Length": "0"}
+                with self.subTest(method=method, content_type=content_type):
+                    self.assertEqual(self.request(path + "?view=PUBLIC", method, headers)[0], 200)
+                    self.assertEqual(self.request(path, method, {"Content-Type": content_type})[0], 200)
+                    before = len(self.spring.requests)
+                    self.assertEqual(self.request(path, method, {"Content-Type": content_type}, body=b"{}")[0], 404)
+                    self.assertEqual(self.request(path + "?view=MANAGE", method, headers)[0], 404)
+                    self.assertEqual(len(self.spring.requests), before)
+            for content_type in ("application/x-www-form-urlencoded", "multipart/form-data"):
+                before = len(self.spring.requests)
+                self.assertEqual(self.request(path + "?view=PUBLIC", method,
+                                              {"Content-Type": content_type})[0], 404)
+                self.assertEqual(len(self.spring.requests), before)
 
     def test_page_grant_and_static_isolation(self):
         for value in ({"Set-Cookie": "id=1"}, {"X-Accel-Expires": "0"}, {"X-Accel-Expires": "1"}):

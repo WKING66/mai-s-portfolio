@@ -192,8 +192,9 @@ def release_matches(cfg, tag, *, include_stopped=False):
                for service in NAMES)
 
 
-def compose_matches(cfg, tag):
-    running = containers(cfg, tag)
+def compose_matches(cfg, tag, *, running=None):
+    if running is None:
+        running = containers(cfg, tag)
     if set(running) != set(NAMES):
         return False
     for service, (_, reference, config_hash) in running.items():
@@ -345,6 +346,44 @@ def accept(cfg, tag, *, staged, refresh):
         publish(cfg, tag, refresh=refresh)
 
 
+def compose_hashes(cfg, tag):
+    # Only ask Compose for hashes. The rendered configuration contains secrets.
+    output = compose(cfg, tag, "config", "--hash", "*", quiet=True).decode().splitlines()
+    return dict(line.split() for line in output)
+
+
+def recovery_services(cfg, tag):
+    running = containers(cfg, tag)
+    hashes = compose_hashes(cfg, tag)
+    if set(hashes) != set(NAMES) or not compose_matches(cfg, tag, running=running):
+        raise Error("无法记录已验收的三端 Compose 配置")
+    return {service: {"image": image_id, "reference": reference, "running": config_hash,
+                      "restore": hashes[service]}
+            for service, (image_id, reference, config_hash) in running.items()}
+
+
+def verify_recovery_targets(cfg, tag, saved):
+    if not isinstance(saved, dict) or set(saved) != set(NAMES):
+        raise Error("中断记录缺少已验收的三端配置哈希")
+    hashes = {service: data["restore"] for service, data in saved.items()}
+    if compose_hashes(cfg, tag) != hashes:
+        raise Error("当前 Compose 配置与中断前已验收配置不同")
+    for service, data in saved.items():
+        metadata = image_metadata(image(tag, service))
+        if not metadata or metadata[0] != data["image"]:
+            raise Error(f"{service} 的恢复镜像与中断前不同")
+
+
+def verify_recovered_containers(cfg, tag, saved, *, replacing=()):
+    running = containers(cfg, tag)
+    for service in set(NAMES) - set(replacing):
+        data = saved[service]
+        original = (data["image"], data["reference"], data["running"])
+        restored = (data["image"], image(tag, service), data["restore"])
+        if running.get(service) not in (original, restored):
+            raise Error(f"{service} 容器与中断前已验收配置不同")
+
+
 def recover_release(cfg, *, staged=False):
     if not PENDING.exists():
         return
@@ -352,20 +391,27 @@ def recover_release(cfg, *, staged=False):
         prior = json.loads(PENDING.read_text(encoding="ascii"))
         old = prior["tag"]
         keep_closed = staged or not prior["live"]
+        saved = prior.get("services")
+        verify_recovery_targets(cfg, old, saved)
+        changes = changed_services(cfg, old)
+        verify_recovered_containers(cfg, old, saved, replacing=changes)
         if keep_closed:
             LIVE.unlink(missing_ok=True)
             require_maintenance(cfg)
-        replace_services(cfg, old, changed_services(cfg, old))
+        replace_services(cfg, old, changes)
+        verify_recovered_containers(cfg, old, saved)
         # Restore the published history before reopening the old release.
         atomic(HISTORY, json.dumps(prior["history"]).encode())
         accept(cfg, old, staged=keep_closed, refresh=True)
         PENDING.unlink()
         say(f"  已恢复 {old}")
         return True
-    except (Error, OSError, ValueError, KeyError, KeyboardInterrupt) as error:
+    except (Error, OSError, ValueError, KeyError, TypeError, AttributeError, KeyboardInterrupt) as error:
         LIVE.unlink(missing_ok=True)
         ACCEPTED.unlink(missing_ok=True)
-        raise Error(f"增量切换恢复失败，已关闭公网：{error}") from error
+        raise Error(f"增量切换恢复失败，已关闭公网：{error}。"
+                    "恢复原配置后重试，或指定已知版本执行 mai deploy <tag> --full --stage，"
+                    "隔离验收后再运行 mai open。") from error
 
 
 def switch_release(cfg, tag, old, changes, *, staged):
@@ -376,7 +422,9 @@ def switch_release(cfg, tag, old, changes, *, staged):
     if changes and gateway_code(cfg, "/_mai-release-switch", port=8443) != "204":
         raise Error("网关缺少发布缓存旁路，请先执行 mai setup")
     # The journal also tells Nginx to bypass page cache until validation and cleanup finish.
-    atomic(PENDING, json.dumps({"tag": old, "target": tag, "history": history(), "live": live == old}).encode())
+    saved = recovery_services(cfg, old)
+    atomic(PENDING, json.dumps({"tag": old, "target": tag, "history": history(), "live": live == old,
+                               "services": saved}).encode())
     try:
         if staged:
             LIVE.unlink(missing_ok=True)
@@ -397,12 +445,18 @@ def can_switch(cfg, old):
 
 
 def deploy(cfg, tag, *, staged, password=None, full=False):
+    rebuild_pending = full and staged and PENDING.exists()
     with step(1, 6, f"准备并验证 {tag} 制品"):
-        recover_release(cfg, staged=staged)
+        if rebuild_pending:
+            LIVE.unlink(missing_ok=True)
+            ACCEPTED.unlink(missing_ok=True)
+            require_maintenance(cfg)
+        else:
+            recover_release(cfg, staged=staged)
         old = actual_tag(cfg)
         prepare(cfg, tag, source=old)
         backup_kind = "release" if old and old == marker(ACCEPTED) else "rescue"
-    changes = None
+    changes = NAMES if rebuild_pending else None
     migrations = {"spring", "ai"}
     if not full and password is None and can_switch(cfg, old):
         changes = changed_services(cfg, tag)
@@ -420,10 +474,14 @@ def deploy(cfg, tag, *, staged, password=None, full=False):
         start(cfg, tag, migrate="ai" in migrations, password=password, **options)
     with step(5, 6, "核验三端和隔离 HTTPS"):
         validate_candidate(cfg, tag)
+        if rebuild_pending and not compose_matches(cfg, tag):
+            raise Error("完整重建后的 Compose 配置校验失败")
         atomic(ACCEPTED, tag.encode())
     with step(6, 6, "确认公网状态"):
         if staged:
             require_maintenance(cfg)
+            if rebuild_pending:
+                PENDING.unlink()
             say("  公网保持 503，验收后执行 mai open")
         else:
             open_gate(cfg)
