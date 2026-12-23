@@ -26,6 +26,38 @@ CFG = runtime.config({
 }) | {"SITE_DB_PASSWORD": "fixture-site", "AI_DB_PASSWORD": "fixture-ai", "REDIS_PASSWORD": "fixture-redis"}
 
 
+class HelpTest(unittest.TestCase):
+    def help_output(self, *args):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exit_info:
+            mai.parser().parse_args([*args, "-h"])
+        self.assertEqual(exit_info.exception.code, 0)
+        return output.getvalue()
+
+    def test_root_help_describes_each_command_and_shows_examples(self):
+        output = self.help_output()
+        self.assertIn("单机生产运维入口", output)
+        for command in ("setup", "init", "open", "close", "status", "backup", "cache", "deploy", "rollback"):
+            with self.subTest(command=command):
+                self.assertRegex(output, rf"(?m)^\s+{command}\s+\S")
+        self.assertIn("\n  sudo mai status", output)
+        self.assertIn("\n  sudo mai deploy v1.2.0 --stage", output)
+        self.assertIn("\n  sudo mai cache --clean", output)
+
+    def test_subcommand_help_explains_options_and_effects(self):
+        expected = {
+            "init": ("tag", "初始站长密码"),
+            "deploy": ("tag", "--stage", "验活后保持公网 503"),
+            "rollback": ("tag", "--with-db", "--yes", "覆盖归档后的写入"),
+            "cache": ("--clean", "--bypass", "--restore", "--status", "先旁路页面缓存"),
+        }
+        for command, fragments in expected.items():
+            with self.subTest(command=command):
+                output = self.help_output(command)
+                for fragment in fragments:
+                    self.assertIn(fragment, output)
+
+
 class SettingsTest(unittest.TestCase):
     def test_values_are_data_with_defaults(self):
         self.assertEqual(CFG["SITE_ALIAS"], "www.example.test")
