@@ -13,7 +13,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-from artifacts import image, image_metadata, prepare
+from artifacts import image, image_metadata, changed_migrations, prepare
 from database import assert_stopped, backup_pair, clear_redis, restore, verified_target
 from runtime import (
     BOOTSTRAP, CACHE, GATEWAY, PAGE_CACHE, PAGE_BYPASS, NAMES, ROOT, SECRET_NAMES, STATE, TAG, Error,
@@ -24,7 +24,7 @@ from setup_host import KEYS, dedicated_user, setup
 LIVE = GATEWAY / "live"
 ACCEPTED = STATE / "accepted"
 HISTORY = STATE / "releases.json"
-WEB_SWITCH = GATEWAY / "page-cache-web-switch"
+PENDING = GATEWAY / "release-switch"
 
 
 def tag_arg(value):
@@ -43,7 +43,7 @@ def parser():
             "  sudo mai status                 查看站点和三端状态\n"
             "  sudo mai open                   验活后开启公网访问\n"
             "  sudo mai close                  切换到公网 503 维护页\n"
-            "  sudo mai deploy v1.2.0          仅 Web 变更时自动尝试增量更新\n"
+            "  sudo mai deploy v1.2.0          按服务增量更新\n"
             "  sudo mai deploy v1.2.0 --stage  发版后保持维护，隔离验收后执行 sudo mai open\n"
             "  sudo mai cache --clean          清理匿名页面缓存"
         ),
@@ -76,7 +76,7 @@ def parser():
     init.add_argument("tag", type=tag_arg, help="首次部署的发布标签。")
     deploy = commands.add_parser(
         "deploy", help="发布指定版本",
-        description="校验发布制品。仅 Web 变更且当前版本与网关满足条件时增量更新；其余进入维护并归档停写双库。验活后默认自动开放公网。",
+        description="校验发布制品，仅替换变化的服务。迁移输入变化或使用 --full 时停写并归档双库。验活后默认自动开放公网。",
     )
     deploy.add_argument("tag", type=tag_arg, help="待发布版本的发布标签。")
     deploy.add_argument("--stage", action="store_true", help="验活后保持公网 503，隔离验收后用 mai open 开放。")
@@ -123,7 +123,7 @@ def page_status():
         with contextlib.suppress(FileNotFoundError):
             size += path.stat().st_size
             count += 1
-    mode = "BYPASS" if PAGE_BYPASS.is_file() or WEB_SWITCH.is_file() else "ACTIVE"
+    mode = "BYPASS" if PAGE_BYPASS.is_file() or PENDING.is_file() else "ACTIVE"
     say(f"页面缓存 {mode} files={count} bytes={size}")
 
 
@@ -158,20 +158,21 @@ def current_images(cfg, tag, *, include_stopped=False):
 
 
 def actual_tag(cfg):
+    versions = history()
     refs = current_images(cfg, "inspect", include_stopped=True)
-    web_refs = [ref for ref in refs if ref.startswith("mai-portfolio-prod-web:")]
-    if len(web_refs) != 1:
-        return None
-    tag = web_refs[0].rpartition(":")[2]
-    if refs == {image(tag, target) for target in NAMES} or release_matches(cfg, tag, include_stopped=True):
-        return tag
+    creation_tags = {ref.rpartition(":")[2] for ref in refs}
+    candidates = (marker(ACCEPTED), marker(LIVE), versions.get("current"), versions.get("previous"),
+                  *sorted(creation_tags))
+    for tag in dict.fromkeys(candidates):
+        if tag and release_matches(cfg, tag):
+            return tag
     return None
 
 
 def containers(cfg, tag, *, include_stopped=False):
     options = ["--all"] if include_stopped else []
     ids = compose(cfg, tag, "ps", *options, "-q", *NAMES).decode().split()
-    if len(ids) != len(NAMES):
+    if not ids:
         return {}
     details = run(
         "docker", "inspect", "--format",
@@ -183,7 +184,7 @@ def containers(cfg, tag, *, include_stopped=False):
 
 
 def release_matches(cfg, tag, *, include_stopped=False):
-    # 增量发版后 Spring / AI 容器仍持有创建时的引用，目标标签必须指向相同的不可变镜像。
+    # 未替换的容器保留创建时的引用，以不可变镜像 ID 匹配整套发布。
     running = containers(cfg, tag, include_stopped=include_stopped)
     if set(running) != set(NAMES):
         return False
@@ -240,10 +241,24 @@ def owner_bootstrap(password):
         yield
 
 
-def start(cfg, tag, *, migrate=False, password=None):
+def resume_service(cfg, tag, service, changes):
+    if service in changes:
+        compose(cfg, tag, "up", "-d", "--no-deps", "--force-recreate", service)
+    else:
+        compose(cfg, tag, "start", service)
+    wait_ready(cfg, tag, service)
+
+
+def start(cfg, tag, *, migrate=False, password=None, changes=None):
     if migrate:
         say("  执行 AI Alembic 迁移")
         compose(cfg, tag, "run", "--rm", "--no-deps", "-T", "ai", "python", "-m", "alembic", "upgrade", "head")
+    if changes is not None:
+        with owner_bootstrap(None):
+            resume_service(cfg, tag, "spring", changes)
+        for service in ("ai", "web"):
+            resume_service(cfg, tag, service, changes)
+        return
     # 首次 Spring 仍运行 prod，Flyway 完成后才创建 owner。清除引导配置后重建 Spring。
     with owner_bootstrap(password):
         compose(cfg, tag, "up", "-d", "--force-recreate", "spring")
@@ -262,31 +277,38 @@ def validate_candidate(cfg, tag):
         raise Error("运行中的三端版本与候选不一致")
     for service in NAMES:
         wait_ready(cfg, tag, service)
-    for path in ("/", "/api/v1/profile", "/healthz"):
+    for path in ("/?mai-check=1", "/api/v1/profile", "/healthz"):
         if gateway_code(cfg, path, port=8443) != "200":
             raise Error(f"隔离 HTTPS 验收失败 {path}")
 
 
 def open_gate(cfg):
+    if PENDING.exists():
+        raise Error("上一次增量切换未完成，请先执行 deploy 或 rollback 恢复")
     tag = marker(ACCEPTED)
     if not tag:
         raise Error("没有通过完整验收的候选，请先完成 init、deploy 或 rollback")
-    if marker(LIVE) == tag:
-        say(f"  {tag} 已开放")
-        return
-    require_maintenance(cfg)
-    validate_candidate(cfg, tag)
+    if marker(LIVE) != tag:
+        require_maintenance(cfg)
+    try:
+        validate_candidate(cfg, tag)
+        publish(cfg, tag, refresh=marker(LIVE) != tag)
+    except (Error, OSError, KeyboardInterrupt):
+        LIVE.unlink(missing_ok=True)
+        raise
+
+
+def publish(cfg, tag, *, refresh):
     versions = history()
     prior = versions.get("current")
     if tag != prior:
         versions = {"current": tag, "previous": prior}
-    # 原子放行后复核网关，失败立即关门。持久历史只记录通过复核的版本。
     try:
-        # 丢弃隔离验收期间留下的页面，再由公网探活预热。
-        clean_page_cache()
+        if refresh:
+            clean_page_cache()
         atomic(LIVE, (tag + "\n").encode(), 0o644)
         if gateway_code(cfg) != "200" or gateway_code(cfg, "/healthz") != "200":
-            raise Error("放行后的 HTTPS 首页或 healthz 未通过")
+            raise Error("公网 HTTPS 首页或 healthz 未通过")
         atomic(HISTORY, json.dumps(versions).encode())
     except (Error, OSError, KeyboardInterrupt):
         LIVE.unlink(missing_ok=True)
@@ -294,75 +316,110 @@ def open_gate(cfg):
     say(f"  {tag} 已开放")
 
 
-def incremental_source(tag, old, *, staged, full):
-    if staged or full or not old or old == tag or WEB_SWITCH.exists():
-        return None
-    return old if old == marker(LIVE) == marker(ACCEPTED) == history().get("current") else None
+def changed_services(cfg, tag):
+    running = containers(cfg, tag)
+    changes = []
+    for service in NAMES:
+        target = image_metadata(image(tag, service))
+        if target is None:
+            raise Error(f"缺少 {tag} 的 {service} 镜像")
+        if service not in running or running[service][0] != target[0]:
+            changes.append(service)
+    return changes
 
 
-def can_switch_web(cfg, old):
-    return (release_matches(cfg, old) and compose_matches(cfg, old)
-            and gateway_code(cfg, "/_mai-web-switch", port=8443) == "204")
+def replace_services(cfg, tag, changes):
+    if changes:
+        compose(cfg, tag, "up", "-d", "--no-deps", "--force-recreate", *changes)
 
 
-def switch_web(cfg, tag):
-    compose(cfg, tag, "up", "-d", "--no-deps", "--force-recreate", "web")
+def accept(cfg, tag, *, staged, refresh):
     validate_candidate(cfg, tag)
-    if gateway_code(cfg) != "200" or gateway_code(cfg, "/healthz") != "200":
-        raise Error("Web 切换后公网首页或 healthz 未通过")
-    clean_page_cache()
+    if staged and refresh:
+        clean_page_cache()
+    atomic(ACCEPTED, tag.encode())
+    if staged:
+        require_maintenance(cfg)
+        say("  公网保持 503，验收后执行 mai open")
+    else:
+        publish(cfg, tag, refresh=refresh)
 
 
-def deploy_web(cfg, tag, old):
-    # 独立旁路标记保留运维手动旁路状态。公网继续服务，缓存清理跨越整个 Web 切换。
-    versions = history()
-    atomic(WEB_SWITCH, b"bypass\n", 0o644)
+def recover_release(cfg, *, staged=False):
+    if not PENDING.exists():
+        return
     try:
-        switch_web(cfg, tag)
-        atomic(ACCEPTED, tag.encode())
-        atomic(LIVE, (tag + "\n").encode(), 0o644)
-        atomic(HISTORY, json.dumps({"current": tag, "previous": old}).encode())
-    except (Error, OSError, ValueError, KeyboardInterrupt):
-        recover_web(cfg, old, versions)
-        raise
-    WEB_SWITCH.unlink()
-
-
-def recover_web(cfg, old, versions):
-    try:
-        atomic(WEB_SWITCH, b"bypass\n", 0o644)
-        switch_web(cfg, old)
-        atomic(ACCEPTED, old.encode())
-        atomic(LIVE, (old + "\n").encode(), 0o644)
-        atomic(HISTORY, json.dumps(versions).encode())
-        WEB_SWITCH.unlink()
-        say(f"  已恢复 Web {old}")
-    except (Error, OSError, ValueError, KeyboardInterrupt) as error:
+        prior = json.loads(PENDING.read_text(encoding="ascii"))
+        old = prior["tag"]
+        keep_closed = staged or not prior["live"]
+        if keep_closed:
+            LIVE.unlink(missing_ok=True)
+            require_maintenance(cfg)
+        replace_services(cfg, old, changed_services(cfg, old))
+        # Restore the published history before reopening the old release.
+        atomic(HISTORY, json.dumps(prior["history"]).encode())
+        accept(cfg, old, staged=keep_closed, refresh=True)
+        PENDING.unlink()
+        say(f"  已恢复 {old}")
+        return True
+    except (Error, OSError, ValueError, KeyError, KeyboardInterrupt) as error:
         LIVE.unlink(missing_ok=True)
         ACCEPTED.unlink(missing_ok=True)
-        raise Error(f"Web 自动恢复失败，已关闭公网：{error}") from error
+        raise Error(f"增量切换恢复失败，已关闭公网：{error}") from error
+
+
+def switch_release(cfg, tag, old, changes, *, staged):
+    live = marker(LIVE)
+    if tag == old and not changes and (not staged or not live):
+        accept(cfg, tag, staged=staged, refresh=not live)
+        return
+    if changes and gateway_code(cfg, "/_mai-release-switch", port=8443) != "204":
+        raise Error("网关缺少发布缓存旁路，请先执行 mai setup")
+    # The journal also tells Nginx to bypass page cache until validation and cleanup finish.
+    atomic(PENDING, json.dumps({"tag": old, "target": tag, "history": history(), "live": live == old}).encode())
+    try:
+        if staged:
+            LIVE.unlink(missing_ok=True)
+            require_maintenance(cfg)
+        if changes:
+            ACCEPTED.unlink(missing_ok=True)
+        replace_services(cfg, tag, changes)
+        accept(cfg, tag, staged=staged, refresh=bool(changes or not live))
+        PENDING.unlink()
+    except (Error, OSError, ValueError, KeyboardInterrupt):
+        recover_release(cfg)
+        raise
+
+
+def can_switch(cfg, old):
+    return bool(old and old == marker(ACCEPTED) and marker(LIVE) in (None, old)
+                and release_matches(cfg, old) and compose_matches(cfg, old))
 
 
 def deploy(cfg, tag, *, staged, password=None, full=False):
     with step(1, 6, f"准备并验证 {tag} 制品"):
+        recover_release(cfg, staged=staged)
         old = actual_tag(cfg)
-        source = incremental_source(tag, old, staged=staged, full=full)
-        web_only = prepare(cfg, tag, source=source) if source else prepare(cfg, tag)
-        # 仅为已验活的旧版本轮换发版归档，首次启动或部分失败的现场单独保留。
+        prepare(cfg, tag, source=old)
         backup_kind = "release" if old and old == marker(ACCEPTED) else "rescue"
-    if web_only and source and can_switch_web(cfg, source):
-        with step(2, 2, "仅更新 Web 并验活"):
-            deploy_web(cfg, tag, source)
-        return
+    changes = None
+    migrations = {"spring", "ai"}
+    if not full and password is None and can_switch(cfg, old):
+        changes = changed_services(cfg, tag)
+        migrations = changed_migrations(old, tag, changes)
+        if not migrations:
+            with step(2, 2, "按服务切换并验活"):
+                switch_release(cfg, tag, old, changes, staged=staged)
+            return
     with step(2, 6, "切 503 并停止应用写入"):
         quiesce(cfg, tag)
     with step(3, 6, "归档发版前停写双库"):
         backup_pair(cfg, backup_kind, old)
     with step(4, 6, "迁移数据库并启动三端"):
-        start(cfg, tag, migrate=True, password=password)
+        options = {"changes": changes} if changes is not None else {}
+        start(cfg, tag, migrate="ai" in migrations, password=password, **options)
     with step(5, 6, "核验三端和隔离 HTTPS"):
         validate_candidate(cfg, tag)
-        WEB_SWITCH.unlink(missing_ok=True)
         atomic(ACCEPTED, tag.encode())
     with step(6, 6, "确认公网状态"):
         if staged:
@@ -379,8 +436,18 @@ def confirm_restore(meta, yes):
 
 
 def rollback(cfg, args):
+    recovered = recover_release(cfg)
+    if recovered and not (args.tag or args.with_db):
+        return
     with validated_rollback(cfg, args) as (tag, pair):
-        rollback_from_target(cfg, tag, pair, actual_tag(cfg))
+        old = actual_tag(cfg)
+        changes = None
+        if not pair and can_switch(cfg, old):
+            changes = changed_services(cfg, tag)
+            if not changed_migrations(old, tag, changes):
+                switch_release(cfg, tag, old, changes, staged=False)
+                return
+        rollback_from_target(cfg, tag, pair, old, changes=changes)
 
 
 @contextmanager
@@ -405,7 +472,7 @@ def validated_rollback(cfg, args):
         yield tag, pair
 
 
-def rollback_from_target(cfg, tag, pair, old):
+def rollback_from_target(cfg, tag, pair, old, *, changes=None):
     with step(2, 5, "切 503 并确认停写"):
         quiesce(cfg, tag)
     with step(3, 5, "处理双库和本站缓存"):
@@ -424,9 +491,9 @@ def rollback_from_target(cfg, tag, pair, old):
         # 两种回滚都会切换构建资源哈希。
         clean_page_cache()
     with step(4, 5, "启动目标版本并验活"):
-        start(cfg, tag)
+        options = {"changes": changes} if changes is not None else {}
+        start(cfg, tag, **options)
         validate_candidate(cfg, tag)
-        WEB_SWITCH.unlink(missing_ok=True)
         atomic(ACCEPTED, tag.encode())
     with step(5, 5, "确认回退后的公网状态"):
         if pair:
@@ -438,8 +505,11 @@ def rollback_from_target(cfg, tag, pair, old):
 
 def status(cfg):
     live = marker(LIVE)
-    say(f"公网状态 {'开放 ' + live if live else '维护'}，HTTPS HTTP {gateway_code(cfg)}")
-    say(f"运行版本 {actual_tag(cfg) or '无完整三端'}，已验候选 {marker(ACCEPTED) or '无'}")
+    public = "切换中，请求仍转发" if live and PENDING.exists() else ("开放 " + live if live else "维护")
+    say(f"公网状态 {public}，HTTPS HTTP {gateway_code(cfg)}")
+    say(f"运行版本 {actual_tag(cfg) or '无匹配发布'}，已验候选 {marker(ACCEPTED) or '无'}")
+    if PENDING.exists():
+        say("有未完成的增量切换，deploy 或 rollback 将先恢复上次版本")
     for service in NAMES:
         try:
             code = ready_code(service)
@@ -498,6 +568,9 @@ def main(args):
         if args.action == "close":
             with step(1, 1, "关闭公网并验证 503"):
                 LIVE.unlink(missing_ok=True)
+                if PENDING.exists():
+                    prior = json.loads(PENDING.read_text(encoding="ascii"))
+                    atomic(PENDING, json.dumps(prior | {"live": False}).encode())
                 require_maintenance(config(read_env(ROOT / ".env")))
             return
         cfg = config(read_env(ROOT / ".env"))

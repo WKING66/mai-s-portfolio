@@ -202,12 +202,12 @@ class GatewayTest(unittest.TestCase):
 
     def test_management_requires_tunnel_listener(self):
         self.serve_page()
-        headers = {"X-Forwarded-Port": str(self.stage), "X-Mai-Ingress": "tunnel"}
+        headers = {"X-Forwarded-Port": str(self.stage), "Forwarded": "host=localhost:8443"}
         blocked = (
             ("GET", "/admin"), ("GET", "/admin/profile"),
             ("GET", "/api/v1/admin/agent/settings/protection"), ("GET", "/api/v1/admin/knowledge"),
-            ("GET", "/api/v1/tags"), ("PATCH", "/api/v1/profile"),
-            ("GET", "/api/v1/projects/42"), ("POST", "/api/v1/projects"),
+            ("GET", "/api/v1/tags"), ("GET", "/api/v1/admin"), ("PATCH", "/api/v1/profile"),
+            ("GET", "/api/v1/projects/42"), ("GET", "/api/v1/blogs/42"), ("POST", "/api/v1/projects"),
             ("GET", "/api/v1/projects?view=MANAGE"), ("GET", "/api/v1/blogs?view=MANAGE"),
             ("GET", "/api/v1/blogs/imports"), ("PATCH", "/api/v1/account/42/access"),
             ("GET", "/api/v1/blogs/42/export?view=MANAGE"),
@@ -219,21 +219,31 @@ class GatewayTest(unittest.TestCase):
                 self.assertEqual(len(self.spring.requests) + len(self.web.requests), before)
                 self.assertEqual(self.request(path, method, port=self.stage)[0], 200)
 
-    def test_public_actions_and_asset_ingress(self):
+    def test_public_actions(self):
         self.serve_page()
         for method, path in (
             ("GET", "/login"), ("GET", "/register"), ("GET", "/account"),
-            ("POST", "/api/v1/auth/register"), ("PUT", "/api/v1/account/avatar"),
+            ("POST", "/api/v1/auth/register"), ("POST", "/api/v1/auth/login"), ("PUT", "/api/v1/account/avatar"),
             ("GET", "/api/v1/profile"), ("GET", "/api/v1/projects?page=1&view=PUBLIC"),
             ("GET", "/api/v1/blogs?view=PUBLIC&keyword=hello%20world"),
+            ("GET", "/api/v1/blogs/meta?slugs=first&slugs=second"),
             ("GET", "/api/v1/blogs/42/export?view=PUBLIC&includeResources=true"),
             ("POST", "/api/v1/blogs/by-slug/example/views"),
         ):
             with self.subTest(method=method, path=path):
                 self.assertEqual(self.request(path, method)[0], 200)
-        for port, supplied, actual in ((self.port, "tunnel", "public"), (self.stage, "public", "tunnel")):
-            self.assertEqual(self.request("/api/v1/assets", "POST", {"X-Mai-Ingress": supplied}, port=port)[0], 200)
-            self.assertEqual(self.spring.requests[-1][2].get_all("X-Mai-Ingress"), [actual])
+
+    def test_public_management_view_is_blocked_for_all_shared_content_reads(self):
+        self.serve_page()
+        for path in ("/api/v1/profile", "/api/v1/projects", "/api/v1/blogs", "/api/v1/blogs/meta",
+                     "/api/v1/blogs/by-slug/example", "/api/v1/blogs/42/export"):
+            for method in ("GET", "HEAD"):
+                with self.subTest(path=path, method=method):
+                    before = len(self.spring.requests)
+                    self.assertEqual(self.request(path + "?view=MANAGE", method)[0], 404)
+                    self.assertEqual(len(self.spring.requests), before)
+                    self.assertEqual(self.request(path + "?view=MANAGE", method, port=self.stage)[0], 200)
+                    self.assertEqual(self.request(path + "?view=PUBLIC", method)[0], 200)
 
     def test_page_grant_and_static_isolation(self):
         for value in ({"Set-Cookie": "id=1"}, {"X-Accel-Expires": "0"}, {"X-Accel-Expires": "1"}):
@@ -254,19 +264,18 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.request("/")[0::2], (503, b"maintenance"))
         self.assertEqual(self.request("/_nuxt/main.js")[0], 503)
 
-    def test_web_switch_bypasses_existing_page_cache_on_both_listeners(self):
+    def test_release_switch_bypasses_existing_page_cache_on_both_listeners(self):
         self.serve_page()
-        self.request("/")
         self.assertEqual(self.request("/")[0::2], (200, b"page"))
         self.assertEqual(len(self.web.requests), 1)
-        (self.gateway / "page-cache-web-switch").touch()
+        (self.gateway / "release-switch").touch()
         self.web.page = (200, b"new page", {"X-Accel-Expires": "480"})
         for port in (self.port, self.stage):
             self.assertEqual(self.request("/", port=port)[0::2], (200, b"new page"))
             self.assertEqual(self.request("/", port=port)[0::2], (200, b"new page"))
         self.assertEqual(len(self.web.requests), 5)
-        self.assertEqual(self.request("/_mai-web-switch", port=self.port)[0], 404)
-        self.assertEqual(self.request("/_mai-web-switch", port=self.stage)[0], 204)
+        self.assertEqual(self.request("/_mai-release-switch", port=self.port)[0], 404)
+        self.assertEqual(self.request("/_mai-release-switch", port=self.stage)[0], 204)
 
     def test_page_expiry(self):
         self.serve_page(**{"X-Accel-Expires": "1"})

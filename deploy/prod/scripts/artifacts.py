@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from database import checksums, parse_checksums
+from release_content import content_id, migration_id
 from runtime import Error, ROOT, NAMES, run, say
 
 ARTIFACTS = ("spring.jar", "ai.tar.gz", "web.tar.gz")
@@ -46,12 +47,12 @@ def _pull_asset(api, assets, token, name, destination):
     fetch(f"{api}/assets/{asset}", token, "application/octet-stream", destination / name)
 
 
-def cached_backends(destination, prior):
+def cached_artifacts(destination, prior):
     if prior is None:
         return set()
     digests = parse_checksums(destination)
     copied = set()
-    for name in ARTIFACTS[:2]:
+    for name in ARTIFACTS:
         path = prior / name
         if not path.is_file():
             continue
@@ -71,7 +72,7 @@ def download(cfg, tag, destination, *, prior=None):
         base = f"https://github.com/{repo}/releases/download/{tag_url}"
         fetch(f"{base}/SHA256SUMS", "", "*/*", destination / "SHA256SUMS")
         names = release_files(destination)
-        cached = cached_backends(destination, prior)
+        cached = cached_artifacts(destination, prior)
         for name in (name for name in names if name not in cached):
             fetch(f"{base}/{name}", "", "*/*", destination / name)
         return
@@ -80,7 +81,7 @@ def download(cfg, tag, destination, *, prior=None):
     assets = {asset["name"]: asset["id"] for asset in metadata["assets"]}
     _pull_asset(api, assets, token, "SHA256SUMS", destination)
     names = release_files(destination)
-    cached = cached_backends(destination, prior)
+    cached = cached_artifacts(destination, prior)
     for name in (name for name in names if name not in cached):
         _pull_asset(api, assets, token, name, destination)
 
@@ -101,17 +102,30 @@ def image_metadata(reference):
     return image_id, digest, recipe
 
 
-def prepare(cfg, tag, *, reuse=False, source=None):
+def prepare(cfg, tag, *, source=None, reuse=False):
     if reuse and images_exist(tag):
-        say("  复用本机回退镜像")
         return
     final = verified_release(cfg, tag, source=source)
     digests = parse_checksums(final)
-    changes = {
-        service: prepare_image(final, tag, service, digests[name], source)
-        for service, name in zip(NAMES, ARTIFACTS)
-    }
-    return changes == {"spring": "same", "ai": "same", "web": "changed"}
+    for service, name in zip(NAMES, ARTIFACTS):
+        prepare_image(final, tag, service, digests[name], source)
+
+
+def changed_migrations(source, target, services):
+    root = ROOT / "artifacts"
+    changed = set()
+    for service, name in zip(NAMES[:2], ARTIFACTS[:2]):
+        if service in services and not same_migration(root, source, target, service, name):
+            changed.add(service)
+    return changed
+
+
+def same_migration(root, source, target, service, name):
+    try:
+        return migration_id(root / source / name, service) == migration_id(root / target / name, service)
+    except Error as error:
+        say(f"  {error}")
+        return False
 
 
 def verified_release(cfg, tag, *, source=None):
@@ -134,25 +148,21 @@ def prepare_image(directory, tag, service, digest, source):
     recipe = hashlib.sha256(dockerfile.read_bytes()).hexdigest()
     reference = image(tag, service)
     existing = image_metadata(reference)
+    payload = content_id(directory / ARTIFACTS[NAMES.index(service)], service, digest)
+    if existing:
+        if existing[1:] not in ((payload, recipe), (digest, recipe), (digest, "")):
+            raise Error(f"镜像 {reference} 已存在但制品或构建配方摘要不符")
+        return
     prior = image_metadata(image(source, service)) if source else None
-    comparable = prior is not None and prior[2] == recipe and len(prior[1]) == 64
-    if existing and (existing[1] != digest or existing[2] not in ("", recipe)):
-        raise Error(f"镜像 {reference} 已存在但制品或构建配方摘要不同")
-    if comparable and prior[1] == digest:
-        if not existing:
-            run("docker", "image", "tag", prior[0], reference)
-        if not existing or existing[0] == prior[0]:
-            return "same"
-    if not existing:
-        # 串行构建以降低峰值。固定标签绑定制品与 Dockerfile，旧标签继续可回滚。
-        say(f"  构建 {service}")
-        run("docker", "build", "--progress", "plain", "--network", "none",
-            "--label", f"org.mai-portfolio.artifact={digest}",
-            "--label", f"org.mai-portfolio.recipe={recipe}",
-            "-f", str(dockerfile), "-t", reference, str(directory))
-    if comparable and prior[1] != digest:
-        return "changed"
-    return "unknown"
+    if prior and prior[2] == recipe and prior[1] in (payload, digest):
+        run("docker", "image", "tag", prior[0], reference)
+        return
+    # Keep the artifact checksum in SHA256SUMS; the image label identifies installed content.
+    say(f"  构建 {service}")
+    run("docker", "build", "--progress", "plain", "--network", "none",
+        "--label", f"org.mai-portfolio.artifact={payload}",
+        "--label", f"org.mai-portfolio.recipe={recipe}",
+        "-f", str(dockerfile), "-t", reference, str(directory))
 
 
 def images_exist(tag):
