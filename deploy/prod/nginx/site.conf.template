@@ -3,6 +3,7 @@ map $server_port $mai_live_file {
     default ${GATEWAY}/live;
     8443 ${GATEWAY}/maintenance.html;
 }
+include mai-media/admin-ingress.conf;
 # 只记录规范化路径及响应元数据。错误日志可能包含原始请求行。
 log_format mai_public '$remote_addr [$time_local] $request_method $uri $status $body_bytes_sent '
                      '$request_time cache=$upstream_cache_status';
@@ -34,6 +35,7 @@ server {
     access_log /var/log/nginx/mai-portfolio.access.log mai_public;
     error_log /dev/null;
     include mai-media/headers.conf;
+    if ($mai_admin_denied) { return 404; }
     return 308 https://${SITE_HOST}$request_uri;
 }
 server {
@@ -67,6 +69,9 @@ server {
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-Host "";
     proxy_set_header Forwarded "";
+    proxy_set_header X-Mai-Ingress $mai_ingress;
+
+    if ($mai_admin_denied) { return 404; }
 
     location ^~ /internal { return 404; }
     location = /health { return 404; }

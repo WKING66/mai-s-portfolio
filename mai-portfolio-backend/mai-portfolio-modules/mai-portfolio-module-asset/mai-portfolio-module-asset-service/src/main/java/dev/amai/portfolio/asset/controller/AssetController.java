@@ -21,6 +21,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
@@ -62,7 +63,13 @@ public class AssetController {
                             + "ATTACHMENT 要求 OWNER：最多 64 MiB，以下载文件保存。图片校验重编码后上传，返回私有媒体路径；后续由具体业务接口绑定。",
             parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<AssetVo> upload(
-            @RequestPart("file") MultipartFile file, @RequestParam AssetUsage usage) {
+            @RequestPart("file") MultipartFile file,
+            @RequestParam AssetUsage usage,
+            @Parameter(hidden = true) @RequestHeader(value = "X-Mai-Ingress", required = false) String ingress) {
+        // multipart 用途由 Spring 解析；生产代理覆盖入口头，公网仅保留访客头像上传。
+        if ("public".equals(ingress) && usage != AssetUsage.AVATAR) {
+            throw new ApiException(ApiErrorCode.NOT_FOUND, "资源不存在");
+        }
         // 用途授权在入口完成；上传 Service 只处理文件校验与归档。
         if (usage == AssetUsage.AVATAR) {
             limitAvatarUpload();

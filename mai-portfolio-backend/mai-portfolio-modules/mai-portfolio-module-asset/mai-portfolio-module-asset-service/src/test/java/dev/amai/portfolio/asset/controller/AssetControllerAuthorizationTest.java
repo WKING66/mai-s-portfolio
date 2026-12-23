@@ -1,5 +1,6 @@
 package dev.amai.portfolio.asset.controller;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
@@ -25,11 +26,21 @@ class AssetControllerAuthorizationTest {
             stp.when(() -> StpUtil.checkRole(AuthConstants.OWNER_ROLE))
                     .thenThrow(new ApiException(ApiErrorCode.FORBIDDEN, "owner required"));
             for (var usage : java.util.List.of(AssetUsage.IMAGE, AssetUsage.ATTACHMENT)) {
-                assertThatThrownBy(() -> controller.upload(null, usage))
+                assertThatThrownBy(() -> controller.upload(null, usage, "tunnel"))
                         .isInstanceOf(ApiException.class);
             }
             verifyNoInteractions(assetService, limiter);
         }
+    }
+
+    @Test
+    void publicIngressHidesOwnerUploadsBeforeInvokingFileService() {
+        for (AssetUsage usage : java.util.List.of(AssetUsage.IMAGE, AssetUsage.ATTACHMENT)) {
+            assertThatThrownBy(() -> controller.upload(null, usage, "public"))
+                    .isInstanceOfSatisfying(ApiException.class,
+                            error -> assertThat(error.code()).isEqualTo(ApiErrorCode.NOT_FOUND));
+        }
+        verifyNoInteractions(assetService, limiter);
     }
 
     @Test
@@ -38,7 +49,7 @@ class AssetControllerAuthorizationTest {
             stp.when(StpUtil::getLoginIdAsLong).thenReturn(27L);
             when(limiter.fixedWindow("asset-avatar-upload", "27", 5, 600)).thenReturn(true);
 
-            controller.upload(null, AssetUsage.AVATAR);
+            controller.upload(null, AssetUsage.AVATAR, "public");
 
             stp.verify(StpUtil::getLoginIdAsLong);
             verify(assetService).upload(null, AssetUsage.AVATAR);

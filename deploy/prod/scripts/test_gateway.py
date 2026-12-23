@@ -36,6 +36,8 @@ class Upstream(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.serve()
 
+    do_POST = do_PATCH = do_PUT = do_GET
+
     def serve(self):
         self.server.requests.append((self.command, self.path, self.headers))
         status, body, headers = 200, b"original image", {"Cache-Control": PUBLIC_CC}
@@ -182,20 +184,56 @@ class GatewayTest(unittest.TestCase):
                         {"Cookie": "portfolio-theme=dark; portfolio_session=s1"}, {"Authorization": "Bearer t"}):
             self.assert_bypass("/", headers)
         for path in ("/blog?", "/blog?page=2", "/blog/", "/blog/Upper", "/blog/a--b", "/blog/%61",
-                     "/admin", "/blog/" + "a" * 161):
+                     "/blog/" + "a" * 161):
             self.assert_bypass(path, {})
+        self.assert_bypass("/admin/profile", {}, port=self.stage)
         (self.gateway / "page-cache-bypass").touch()
         self.assert_bypass("/", {"Cookie": "portfolio-theme=dark"})
 
-    def assert_bypass(self, path, headers):
+    def assert_bypass(self, path, headers, *, port=None):
         before = len(self.web.requests)
         for _ in range(2):
-            self.assertEqual(self.request(path, headers=headers | {"X-Mai-Page-Bypass": "0"})[0], 200)
+            self.assertEqual(self.request(path, headers=headers | {"X-Mai-Page-Bypass": "0"}, port=port)[0], 200)
             upstream = self.web.requests[-1][2]
             self.assertEqual(upstream["X-Mai-Page-Bypass"], "1", path)
             for key, value in headers.items():
                 self.assertEqual(upstream[key], value)
         self.assertEqual(len(self.web.requests), before + 2)
+
+    def test_management_requires_tunnel_listener(self):
+        self.serve_page()
+        headers = {"X-Forwarded-Port": str(self.stage), "X-Mai-Ingress": "tunnel"}
+        blocked = (
+            ("GET", "/admin"), ("GET", "/admin/profile"),
+            ("GET", "/api/v1/admin/agent/settings/protection"), ("GET", "/api/v1/admin/knowledge"),
+            ("GET", "/api/v1/tags"), ("PATCH", "/api/v1/profile"),
+            ("GET", "/api/v1/projects/42"), ("POST", "/api/v1/projects"),
+            ("GET", "/api/v1/projects?view=MANAGE"), ("GET", "/api/v1/blogs?view=MANAGE"),
+            ("GET", "/api/v1/blogs/imports"), ("PATCH", "/api/v1/account/42/access"),
+            ("GET", "/api/v1/blogs/42/export?view=MANAGE"),
+        )
+        for method, path in blocked:
+            with self.subTest(method=method, path=path):
+                before = len(self.spring.requests) + len(self.web.requests)
+                self.assertEqual(self.request(path, method, headers)[0], 404)
+                self.assertEqual(len(self.spring.requests) + len(self.web.requests), before)
+                self.assertEqual(self.request(path, method, port=self.stage)[0], 200)
+
+    def test_public_actions_and_asset_ingress(self):
+        self.serve_page()
+        for method, path in (
+            ("GET", "/login"), ("GET", "/register"), ("GET", "/account"),
+            ("POST", "/api/v1/auth/register"), ("PUT", "/api/v1/account/avatar"),
+            ("GET", "/api/v1/profile"), ("GET", "/api/v1/projects?page=1&view=PUBLIC"),
+            ("GET", "/api/v1/blogs?view=PUBLIC&keyword=hello%20world"),
+            ("GET", "/api/v1/blogs/42/export?view=PUBLIC&includeResources=true"),
+            ("POST", "/api/v1/blogs/by-slug/example/views"),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.request(path, method)[0], 200)
+        for port, supplied, actual in ((self.port, "tunnel", "public"), (self.stage, "public", "tunnel")):
+            self.assertEqual(self.request("/api/v1/assets", "POST", {"X-Mai-Ingress": supplied}, port=port)[0], 200)
+            self.assertEqual(self.spring.requests[-1][2].get_all("X-Mai-Ingress"), [actual])
 
     def test_page_grant_and_static_isolation(self):
         for value in ({"Set-Cookie": "id=1"}, {"X-Accel-Expires": "0"}, {"X-Accel-Expires": "1"}):
