@@ -254,6 +254,20 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(self.request("/")[0::2], (503, b"maintenance"))
         self.assertEqual(self.request("/_nuxt/main.js")[0], 503)
 
+    def test_web_switch_bypasses_existing_page_cache_on_both_listeners(self):
+        self.serve_page()
+        self.request("/")
+        self.assertEqual(self.request("/")[0::2], (200, b"page"))
+        self.assertEqual(len(self.web.requests), 1)
+        (self.gateway / "page-cache-web-switch").touch()
+        self.web.page = (200, b"new page", {"X-Accel-Expires": "480"})
+        for port in (self.port, self.stage):
+            self.assertEqual(self.request("/", port=port)[0::2], (200, b"new page"))
+            self.assertEqual(self.request("/", port=port)[0::2], (200, b"new page"))
+        self.assertEqual(len(self.web.requests), 5)
+        self.assertEqual(self.request("/_mai-web-switch", port=self.port)[0], 404)
+        self.assertEqual(self.request("/_mai-web-switch", port=self.stage)[0], 204)
+
     def test_page_expiry(self):
         self.serve_page(**{"X-Accel-Expires": "1"})
         for code in (403, 404, 429, 502):

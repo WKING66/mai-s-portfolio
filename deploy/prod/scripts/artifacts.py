@@ -1,5 +1,7 @@
 """可信 Release 制品的下载、校验与顺序构建。"""
+import hashlib
 import json
+import shutil
 import tempfile
 from pathlib import Path
 from urllib.parse import quote
@@ -44,7 +46,23 @@ def _pull_asset(api, assets, token, name, destination):
     fetch(f"{api}/assets/{asset}", token, "application/octet-stream", destination / name)
 
 
-def download(cfg, tag, destination):
+def cached_backends(destination, prior):
+    if prior is None:
+        return set()
+    digests = parse_checksums(destination)
+    copied = set()
+    for name in ARTIFACTS[:2]:
+        path = prior / name
+        if not path.is_file():
+            continue
+        measured = run("sha256sum", str(path), label=f"核对本地制品 {name}").decode().split()[0]
+        if measured == digests[name]:
+            shutil.copyfile(path, destination / name)
+            copied.add(name)
+    return copied
+
+
+def download(cfg, tag, destination, *, prior=None):
     repo = cfg["GITHUB_REPO"]
     token = cfg["GITHUB_TOKEN"]
     tag_url = quote(tag, safe="")
@@ -52,21 +70,51 @@ def download(cfg, tag, destination):
     if not token:
         base = f"https://github.com/{repo}/releases/download/{tag_url}"
         fetch(f"{base}/SHA256SUMS", "", "*/*", destination / "SHA256SUMS")
-        for name in release_files(destination):
+        names = release_files(destination)
+        cached = cached_backends(destination, prior)
+        for name in (name for name in names if name not in cached):
             fetch(f"{base}/{name}", "", "*/*", destination / name)
         return
     api = f"https://api.github.com/repos/{repo}/releases"
     metadata = json.loads(fetch(f"{api}/tags/{tag_url}", token, "application/vnd.github+json"))
     assets = {asset["name"]: asset["id"] for asset in metadata["assets"]}
     _pull_asset(api, assets, token, "SHA256SUMS", destination)
-    for name in release_files(destination):
+    names = release_files(destination)
+    cached = cached_backends(destination, prior)
+    for name in (name for name in names if name not in cached):
         _pull_asset(api, assets, token, name, destination)
 
 
-def prepare(cfg, tag, *, reuse=False):
+def image_metadata(reference):
+    try:
+        output = run("docker", "image", "inspect", "--format",
+                     '{{.Id}} {{index .Config.Labels "org.mai-portfolio.artifact"}} '
+                     '{{index .Config.Labels "org.mai-portfolio.recipe"}}',
+                     reference, quiet=True, timeout=10).decode().strip()
+    except Error:
+        # 区分标签不存在与 Docker 查询失败，避免把一次 inspect 超时当作可覆盖旧标签。
+        if run("docker", "image", "ls", "--quiet", reference, quiet=True, timeout=10).strip():
+            raise
+        return None
+    image_id, _, labels = output.partition(" ")
+    digest, _, recipe = labels.partition(" ")
+    return image_id, digest, recipe
+
+
+def prepare(cfg, tag, *, reuse=False, source=None):
     if reuse and images_exist(tag):
         say("  复用本机回退镜像")
         return
+    final = verified_release(cfg, tag, source=source)
+    digests = parse_checksums(final)
+    changes = {
+        service: prepare_image(final, tag, service, digests[name], source)
+        for service, name in zip(NAMES, ARTIFACTS)
+    }
+    return changes == {"spring": "same", "ai": "same", "web": "changed"}
+
+
+def verified_release(cfg, tag, *, source=None):
     root = ROOT / "artifacts"
     root.mkdir(exist_ok=True)
     final = root / tag
@@ -75,27 +123,36 @@ def prepare(cfg, tag, *, reuse=False):
     else:
         with tempfile.TemporaryDirectory(prefix=".download-", dir=root) as temp:
             candidate = Path(temp)
-            download(cfg, tag, candidate)
+            download(cfg, tag, candidate, prior=root / source if source else None)
             checksums(candidate, release_files(candidate))
             candidate.rename(final)
-    # 串行构建将峰值留给本机应用。用制品摘要标签拒绝覆盖同 tag 的已有镜像。
-    for service, name in zip(NAMES, ARTIFACTS):
-        digest = run("sha256sum", str(final / name)).decode().split()[0]
-        reference = image(tag, service)
-        try:
-            existing = run("docker", "image", "inspect", "--format",
-                           '{{index .Config.Labels "org.mai-portfolio.artifact"}}',
-                           reference, quiet=True, timeout=10).decode().strip()
-        except Error:
-            existing = None
-        if existing is not None:
-            if existing != digest:
-                raise Error(f"镜像 {reference} 已存在但摘要不同")
-            continue
+    return final
+
+
+def prepare_image(directory, tag, service, digest, source):
+    dockerfile = ROOT.parent / f"test-4c4g/docker/{service}.Dockerfile"
+    recipe = hashlib.sha256(dockerfile.read_bytes()).hexdigest()
+    reference = image(tag, service)
+    existing = image_metadata(reference)
+    prior = image_metadata(image(source, service)) if source else None
+    comparable = prior is not None and prior[2] == recipe and len(prior[1]) == 64
+    if existing and (existing[1] != digest or existing[2] not in ("", recipe)):
+        raise Error(f"镜像 {reference} 已存在但制品或构建配方摘要不同")
+    if comparable and prior[1] == digest:
+        if not existing:
+            run("docker", "image", "tag", prior[0], reference)
+        if not existing or existing[0] == prior[0]:
+            return "same"
+    if not existing:
+        # 串行构建以降低峰值。固定标签绑定制品与 Dockerfile，旧标签继续可回滚。
         say(f"  构建 {service}")
         run("docker", "build", "--progress", "plain", "--network", "none",
-            "--label", f"org.mai-portfolio.artifact={digest}", "-f",
-            str(ROOT.parent / f"test-4c4g/docker/{service}.Dockerfile"), "-t", reference, str(final))
+            "--label", f"org.mai-portfolio.artifact={digest}",
+            "--label", f"org.mai-portfolio.recipe={recipe}",
+            "-f", str(dockerfile), "-t", reference, str(directory))
+    if comparable and prior[1] != digest:
+        return "changed"
+    return "unknown"
 
 
 def images_exist(tag):

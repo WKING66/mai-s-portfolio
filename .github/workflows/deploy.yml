@@ -97,9 +97,43 @@ jobs:
           echo "sha=$INPUT_SHA" >> "$GITHUB_OUTPUT"
           echo "tag=test4c4g-${INPUT_SHA:0:12}" >> "$GITHUB_OUTPUT"
 
+  reuse-backends:
+    name: Reuse verified backend assets for frontend-only changes
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      source: ${{ steps.reuse.outputs.source }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s .github/scripts -p test_reuse_release_backends.py
+      - id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          previous=$(timeout 60s gh release list --exclude-drafts --limit 50 --json tagName,isPrerelease \
+            --jq "map(select(.isPrerelease and (.tagName | test(\"^test4c4g-[0-9a-f]{12}$\")) and .tagName != \"$TAG\")) | first | .tagName // empty" || true)
+          source=$(python3 .github/scripts/reuse_release_backends.py --source-tag "$previous" \
+            --target-sha "$SHA" --output-dir "$RUNNER_TEMP/reused")
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.reuse.outputs.source != ''
+        with:
+          name: reused-backends
+          path: ${{ runner.temp }}/reused/
+          if-no-files-found: error
+
   build-spring:
     name: build spring
-    needs: resolve
+    needs: [resolve, reuse-backends]
+    if: needs.reuse-backends.outputs.source == ''
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -157,7 +191,8 @@ jobs:
 
   build-ai:
     name: build ai
-    needs: resolve
+    needs: [resolve, reuse-backends]
+    if: needs.reuse-backends.outputs.source == ''
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -196,7 +231,13 @@ jobs:
     name: Publish verified test pre-release
     permissions:
       contents: write
-    needs: [resolve, build-spring, build-web, build-ai]
+    needs: [resolve, reuse-backends, build-spring, build-web, build-ai]
+    if: >-
+      ${{ !cancelled() && needs.resolve.result == 'success' && needs.reuse-backends.result == 'success'
+          && needs.build-web.result == 'success'
+          && ((needs.reuse-backends.outputs.source != ''
+               && needs.build-spring.result == 'skipped' && needs.build-ai.result == 'skipped')
+              || (needs.build-spring.result == 'success' && needs.build-ai.result == 'success')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -208,13 +249,15 @@ jobs:
           SHA: ${{ needs.resolve.outputs.sha }}
           TAG: ${{ needs.resolve.outputs.tag }}
           NOTE: ${{ inputs.note }}
+          REUSED_FROM: ${{ needs.reuse-backends.outputs.source }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/assets"
           for f in spring.jar web.tar.gz ai.tar.gz; do test -f "$f" || { echo "::error::缺少产物 $f"; exit 1; }; done
           jq -n --arg sha "$SHA" --arg tag "$TAG" --arg note "$NOTE" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg runner "$(uname -m)" \
-            '{gitSha:$sha,tag:$tag,builtAt:$ts,builtBy:"github-actions",cdManaged:true,arch:$runner,note:$note}' > manifest.json
+            --arg runner "$(uname -m)" --arg source "$REUSED_FROM" \
+            '{gitSha:$sha,tag:$tag,builtAt:$ts,builtBy:"github-actions",cdManaged:true,arch:$runner,note:$note}
+             + if $source == "" then {} else {reusedFrom: {"spring.jar": $source, "ai.tar.gz": $source}} end' > manifest.json
           sha256sum spring.jar web.tar.gz ai.tar.gz manifest.json > SHA256SUMS
           ls -l
           cat SHA256SUMS

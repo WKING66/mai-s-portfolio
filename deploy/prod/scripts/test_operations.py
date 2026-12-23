@@ -47,7 +47,7 @@ class HelpTest(unittest.TestCase):
     def test_subcommand_help_explains_options_and_effects(self):
         expected = {
             "init": ("tag", "初始站长密码"),
-            "deploy": ("tag", "--stage", "验活后保持公网 503"),
+            "deploy": ("tag", "--stage", "--full", "仅 Web 变更", "验活后保持公网 503"),
             "rollback": ("tag", "--with-db", "--yes", "覆盖归档后的写入"),
             "cache": ("--clean", "--bypass", "--restore", "--status", "先旁路页面缓存"),
         }
@@ -207,6 +207,29 @@ class ArtifactsTest(unittest.TestCase):
                     with self.assertRaisesRegex(Error, "SHA256SUMS"):
                         database.checksums(root, artifacts.release_files(root))
 
+    def test_download_reuses_verified_local_backend_bytes_and_refetches_changed_asset(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            prior, destination = root / "v2", root / "v3"
+            prior.mkdir()
+            destination.mkdir()
+            payload = self._build_release_payload(artifacts.ARTIFACTS)
+            (prior / "spring.jar").write_bytes(payload["spring.jar"])
+            (prior / "ai.tar.gz").write_bytes(b"old ai")
+            calls = []
+            download = self._make_curl(payload, calls)
+
+            def run(*args, **kwargs):
+                if args[0] == "sha256sum":
+                    return database.run(*args, **kwargs)
+                return download(*args, **kwargs)
+
+            with patch.object(artifacts, "run", side_effect=run):
+                artifacts.download(CFG | {"GITHUB_TOKEN": ""}, "v3", destination, prior=prior)
+            database.checksums(destination, artifacts.release_files(destination))
+            self.assertEqual([command[-1].rsplit("/", 1)[-1] for command, _ in calls],
+                             ["SHA256SUMS", "ai.tar.gz", "web.tar.gz"])
+
     def test_offline_prepare_supports_three_and_four_file_releases(self):
         for label, names in (
             ("legacy-3-files", artifacts.ARTIFACTS),
@@ -226,12 +249,50 @@ class ArtifactsTest(unittest.TestCase):
                         raise Error("not cached")
                     return b""
 
-                with patch.object(artifacts, "ROOT", root), patch.object(artifacts, "run", side_effect=fake_run):
+                with patch.object(artifacts, "ROOT", root), patch.object(artifacts, "run", side_effect=fake_run), \
+                        patch.object(artifacts, "prepare_image") as build:
                     artifacts.prepare(CFG, "v1.0")
+                    self.assertEqual(build.call_count, 3)
                 if artifacts.METADATA in names:
                     (tag_dir / artifacts.METADATA).unlink()
                     with self.assertRaises(Error), patch.object(artifacts, "ROOT", root):
                         artifacts.prepare(CFG, "v1.0")
+
+    def test_prepare_reuses_only_identical_backend_images(self):
+        for change, expected, builds in (
+            ("web", True, ["web"]), ("spring", False, ["spring", "web"]),
+            ("ai-recipe", False, ["ai", "web"]), ("legacy", False, ["spring", "ai", "web"]),
+        ):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch) / "prod"
+                root.mkdir()
+                recipes = root.parent / "test-4c4g" / "docker"
+                recipes.mkdir(parents=True)
+                destination = root / "artifacts" / "v3"
+                destination.mkdir(parents=True)
+                payload = self._build_release_payload(artifacts.ARTIFACTS)
+                for name, content in payload.items():
+                    (destination / name).write_bytes(content)
+                prior = {}
+                for service, name in zip(runtime.NAMES, artifacts.ARTIFACTS):
+                    recipe = b"FROM fixture\n"
+                    (recipes / f"{service}.Dockerfile").write_bytes(recipe)
+                    digest = hashlib.sha256(payload[name]).hexdigest()
+                    if service in ("web", change):
+                        digest = "0" * 64
+                    recipe_digest = hashlib.sha256(recipe).hexdigest()
+                    if change in (f"{service}-recipe", "legacy"):
+                        recipe_digest = ""
+                    prior[artifacts.image("v2", service)] = (f"fixture-{service}", digest, recipe_digest)
+                docker = Mock(return_value=b"")
+                with patch.object(artifacts, "ROOT", root), patch.object(artifacts, "run", docker), \
+                        patch.object(artifacts, "image_metadata", side_effect=prior.get):
+                    self.assertIs(artifacts.prepare(CFG, "v3", source="v2"), expected)
+                commands = [call.args for call in docker.call_args_list]
+                self.assertEqual([Path(cmd[cmd.index("-f") + 1]).stem for cmd in commands if cmd[1] == "build"],
+                                 builds)
+                self.assertEqual([cmd[-1] for cmd in commands if cmd[:3] == ("docker", "image", "tag")],
+                                 [artifacts.image("v3", service) for service in runtime.NAMES if service not in builds])
 
     def test_release_checksums_reject_extra_missing_and_duplicate_entries(self):
         bad_manifests = (
@@ -315,6 +376,7 @@ class OperationTest(unittest.TestCase):
         self.patch(mai, "PAGE_CACHE", self.temp / "pages")
         self.patch(mai, "GATEWAY", self.temp / "gateway")
         self.patch(mai, "PAGE_BYPASS", mai.GATEWAY / "page-cache-bypass")
+        self.patch(mai, "WEB_SWITCH", self.temp / "page-cache-web-switch")
         self.page = mai.PAGE_CACHE / "a" / "page"
         self.page.parent.mkdir(parents=True)
         self.live.write_text("v2", encoding="ascii")
@@ -410,6 +472,7 @@ class OperationTest(unittest.TestCase):
         for fn in mocks:
             self.patch(mai, fn, getattr(actions, fn))
         actions.actual_tag.return_value = "v2"
+        actions.prepare.return_value = False
         actions.current_images.return_value = set()
         actions.gateway_code.side_effect = lambda *args, **kwargs: (
             "200" if self.live.exists() or kwargs.get("port") == 8443 else "503"
@@ -539,6 +602,92 @@ class OperationTest(unittest.TestCase):
                 self.assertEqual(self.live.exists(), not staged)
                 self.assertEqual(self.accepted.read_text(), "v3")
                 hooks.start.assert_called_once_with(CFG, "v3", migrate=True, password=None)
+
+    def web_deploy_hooks(self):
+        hooks = self.stub_operation(("actual_tag", "prepare", "start", "backup_pair", "compose",
+                                     "gateway_code", "current_images", "assert_stopped", "validate_candidate",
+                                     "compose_matches", "release_matches"))
+        hooks.prepare.return_value = True
+        hooks.compose_matches.return_value = True
+        hooks.release_matches.return_value = True
+        hooks.gateway_code.side_effect = lambda _cfg, path="/", **kwargs: (
+            "204" if path == "/_mai-web-switch" else
+            "200" if self.live.exists() or kwargs.get("port") == 8443 else "503"
+        )
+        return hooks
+
+    def test_web_deploy_recreates_only_web_and_preserves_manual_cache_bypass(self):
+        hooks = self.web_deploy_hooks()
+        self.page.touch()
+        mai.GATEWAY.mkdir()
+        mai.PAGE_BYPASS.touch()
+
+        def compose_hook(*_):
+            self.assertTrue(mai.WEB_SWITCH.exists())
+            self.assertEqual(mai.marker(self.live), "v2")
+        hooks.compose.side_effect = compose_hook
+        mai.deploy(CFG, "v3", staged=False)
+        hooks.prepare.assert_called_once_with(CFG, "v3", source="v2")
+        hooks.compose.assert_called_once_with(CFG, "v3", "up", "-d", "--no-deps", "--force-recreate", "web")
+        hooks.start.assert_not_called()
+        hooks.backup_pair.assert_not_called()
+        self.assertFalse(self.page.exists())
+        self.assertFalse(mai.WEB_SWITCH.exists())
+        self.assertTrue(mai.PAGE_BYPASS.exists())
+        self.assertEqual((mai.marker(self.live), mai.marker(self.accepted)), ("v3", "v3"))
+        self.assertEqual(mai.history(), {"current": "v3", "previous": "v2"})
+
+    def test_web_deploy_uses_full_path_when_configuration_or_gateway_is_unknown(self):
+        for reason in ("config", "gateway", "image", "full", "stage", "backend"):
+            with self.subTest(reason=reason):
+                self.live.write_text("v2")
+                self.accepted.write_text("v2")
+                self.history.write_text('{"current":"v2","previous":"v1"}')
+                hooks = self.web_deploy_hooks()
+                if reason == "config":
+                    hooks.compose_matches.return_value = False
+                if reason == "gateway":
+                    probe = hooks.gateway_code.side_effect
+                    hooks.gateway_code.side_effect = lambda cfg, path="/", **kwargs: (
+                        "404" if path == "/_mai-web-switch" else probe(cfg, path, **kwargs)
+                    )
+                if reason == "image":
+                    hooks.release_matches.return_value = False
+                if reason == "backend":
+                    hooks.prepare.return_value = False
+                mai.deploy(CFG, "v3", staged=reason == "stage", full=reason == "full")
+                hooks.backup_pair.assert_called_once_with(CFG, "release", "v2")
+                hooks.start.assert_called_once_with(CFG, "v3", migrate=True, password=None)
+
+    def test_incremental_failure_restores_previous_web_or_closes_public(self):
+        for recovery_ok in (True, False):
+            with self.subTest(recovery_ok=recovery_ok):
+                self.live.write_text("v2")
+                self.accepted.write_text("v2")
+                hooks = self.web_deploy_hooks()
+                hooks.validate_candidate.side_effect = [Error("candidate failed"),
+                                                         None if recovery_ok else Error("recovery failed")]
+                with self.assertRaisesRegex(Error, "candidate failed" if recovery_ok else "recovery failed"):
+                    mai.deploy(CFG, "v3", staged=False)
+                self.assertEqual([call.args[1] for call in hooks.compose.call_args_list], ["v3", "v2"])
+                hooks.backup_pair.assert_not_called()
+                self.assertEqual(mai.history(), {"current": "v2", "previous": "v1"})
+                self.assertEqual(self.live.exists(), recovery_ok)
+                self.assertEqual(self.accepted.exists(), recovery_ok)
+                self.assertEqual(mai.WEB_SWITCH.exists(), not recovery_ok)
+
+    def test_release_version_matches_aliases_after_web_only_deploy(self):
+        old_refs = {mai.image("v2", name) for name in ("spring", "ai")} | {mai.image("v3", "web")}
+        self.patch(mai, "current_images", Mock(return_value=old_refs))
+        details = {name: (f"id-{name}", mai.image("v2", name), "hash") for name in runtime.NAMES}
+        details["web"] = ("id-web", mai.image("v3", "web"), "hash")
+        self.patch(mai, "containers", Mock(return_value=details))
+        metadata = self.patch(mai, "image_metadata", Mock(side_effect=[
+            ("id-spring", "", ""), ("id-ai", "", ""), ("id-web", "", ""), ("unrelated", "", ""),
+        ]))
+        self.assertEqual(mai.actual_tag(CFG), "v3")
+        self.assertIsNone(mai.actual_tag(CFG))
+        self.assertEqual(metadata.call_args_list[-1].args, (mai.image("v3", "spring"),))
 
     def test_redis_scan_uses_only_site_prefix(self):
         reset = self.patch(database, "redis", Mock(side_effect=["97", "0"]))

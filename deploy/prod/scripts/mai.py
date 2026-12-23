@@ -13,7 +13,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-from artifacts import image, prepare
+from artifacts import image, image_metadata, prepare
 from database import assert_stopped, backup_pair, clear_redis, restore, verified_target
 from runtime import (
     BOOTSTRAP, CACHE, GATEWAY, PAGE_CACHE, PAGE_BYPASS, NAMES, ROOT, SECRET_NAMES, STATE, TAG, Error,
@@ -24,6 +24,7 @@ from setup_host import KEYS, dedicated_user, setup
 LIVE = GATEWAY / "live"
 ACCEPTED = STATE / "accepted"
 HISTORY = STATE / "releases.json"
+WEB_SWITCH = GATEWAY / "page-cache-web-switch"
 
 
 def tag_arg(value):
@@ -42,6 +43,7 @@ def parser():
             "  sudo mai status                 查看站点和三端状态\n"
             "  sudo mai open                   验活后开启公网访问\n"
             "  sudo mai close                  切换到公网 503 维护页\n"
+            "  sudo mai deploy v1.2.0          仅 Web 变更时自动尝试增量更新\n"
             "  sudo mai deploy v1.2.0 --stage  发版后保持维护，隔离验收后执行 sudo mai open\n"
             "  sudo mai cache --clean          清理匿名页面缓存"
         ),
@@ -74,10 +76,11 @@ def parser():
     init.add_argument("tag", type=tag_arg, help="首次部署的发布标签。")
     deploy = commands.add_parser(
         "deploy", help="发布指定版本",
-        description="校验发布制品，进入维护并归档停写双库，启动新版本，验活后默认自动开放公网。",
+        description="校验发布制品。仅 Web 变更且当前版本与网关满足条件时增量更新；其余进入维护并归档停写双库。验活后默认自动开放公网。",
     )
     deploy.add_argument("tag", type=tag_arg, help="待发布版本的发布标签。")
     deploy.add_argument("--stage", action="store_true", help="验活后保持公网 503，隔离验收后用 mai open 开放。")
+    deploy.add_argument("--full", action="store_true", help="强制进入 503，停写、归档双库并执行全量部署。")
     rollback = commands.add_parser(
         "rollback", help="回退版本，可同时恢复双库",
         description="仅回退代码时沿用现有双库，验活后自动开放。恢复双库时验活后保持公网 503，等待人工验收。",
@@ -120,7 +123,7 @@ def page_status():
         with contextlib.suppress(FileNotFoundError):
             size += path.stat().st_size
             count += 1
-    mode = "BYPASS" if PAGE_BYPASS.is_file() else "ACTIVE"
+    mode = "BYPASS" if PAGE_BYPASS.is_file() or WEB_SWITCH.is_file() else "ACTIVE"
     say(f"页面缓存 {mode} files={count} bytes={size}")
 
 
@@ -156,10 +159,48 @@ def current_images(cfg, tag, *, include_stopped=False):
 
 def actual_tag(cfg):
     refs = current_images(cfg, "inspect", include_stopped=True)
-    tags = {ref.rpartition(":")[2] for ref in refs}
-    if len(tags) == 1 and refs == {image(next(iter(tags)), target) for target in NAMES}:
-        return tags.pop()
+    web_refs = [ref for ref in refs if ref.startswith("mai-portfolio-prod-web:")]
+    if len(web_refs) != 1:
+        return None
+    tag = web_refs[0].rpartition(":")[2]
+    if refs == {image(tag, target) for target in NAMES} or release_matches(cfg, tag, include_stopped=True):
+        return tag
     return None
+
+
+def containers(cfg, tag, *, include_stopped=False):
+    options = ["--all"] if include_stopped else []
+    ids = compose(cfg, tag, "ps", *options, "-q", *NAMES).decode().split()
+    if len(ids) != len(NAMES):
+        return {}
+    details = run(
+        "docker", "inspect", "--format",
+        '{{index .Config.Labels "com.docker.compose.service"}} {{.Image}} {{.Config.Image}} '
+        '{{index .Config.Labels "com.docker.compose.config-hash"}}', *ids,
+    ).decode().splitlines()
+    return {service: (image_id, reference, config_hash)
+            for service, image_id, reference, config_hash in (line.split(" ", 3) for line in details)}
+
+
+def release_matches(cfg, tag, *, include_stopped=False):
+    # 增量发版后 Spring / AI 容器仍持有创建时的引用，目标标签必须指向相同的不可变镜像。
+    running = containers(cfg, tag, include_stopped=include_stopped)
+    if set(running) != set(NAMES):
+        return False
+    return all((meta := image_metadata(image(tag, service))) and meta[0] == running[service][0]
+               for service in NAMES)
+
+
+def compose_matches(cfg, tag):
+    running = containers(cfg, tag)
+    if set(running) != set(NAMES):
+        return False
+    for service, (_, reference, config_hash) in running.items():
+        creation_tag = reference.rpartition(":")[2]
+        output = compose(cfg, creation_tag, "config", "--hash", service).decode().split()
+        if output != [service, config_hash]:
+            return False
+    return True
 
 
 def require_maintenance(cfg):
@@ -217,7 +258,7 @@ def start(cfg, tag, *, migrate=False, password=None):
 
 
 def validate_candidate(cfg, tag):
-    if current_images(cfg, tag) != {image(tag, name) for name in NAMES}:
+    if not release_matches(cfg, tag):
         raise Error("运行中的三端版本与候选不一致")
     for service in NAMES:
         wait_ready(cfg, tag, service)
@@ -253,12 +294,66 @@ def open_gate(cfg):
     say(f"  {tag} 已开放")
 
 
-def deploy(cfg, tag, *, staged, password=None):
+def incremental_source(tag, old, *, staged, full):
+    if staged or full or not old or old == tag or WEB_SWITCH.exists():
+        return None
+    return old if old == marker(LIVE) == marker(ACCEPTED) == history().get("current") else None
+
+
+def can_switch_web(cfg, old):
+    return (release_matches(cfg, old) and compose_matches(cfg, old)
+            and gateway_code(cfg, "/_mai-web-switch", port=8443) == "204")
+
+
+def switch_web(cfg, tag):
+    compose(cfg, tag, "up", "-d", "--no-deps", "--force-recreate", "web")
+    validate_candidate(cfg, tag)
+    if gateway_code(cfg) != "200" or gateway_code(cfg, "/healthz") != "200":
+        raise Error("Web 切换后公网首页或 healthz 未通过")
+    clean_page_cache()
+
+
+def deploy_web(cfg, tag, old):
+    # 独立旁路标记保留运维手动旁路状态。公网继续服务，缓存清理跨越整个 Web 切换。
+    versions = history()
+    atomic(WEB_SWITCH, b"bypass\n", 0o644)
+    try:
+        switch_web(cfg, tag)
+        atomic(ACCEPTED, tag.encode())
+        atomic(LIVE, (tag + "\n").encode(), 0o644)
+        atomic(HISTORY, json.dumps({"current": tag, "previous": old}).encode())
+    except (Error, OSError, ValueError, KeyboardInterrupt):
+        recover_web(cfg, old, versions)
+        raise
+    WEB_SWITCH.unlink()
+
+
+def recover_web(cfg, old, versions):
+    try:
+        atomic(WEB_SWITCH, b"bypass\n", 0o644)
+        switch_web(cfg, old)
+        atomic(ACCEPTED, old.encode())
+        atomic(LIVE, (old + "\n").encode(), 0o644)
+        atomic(HISTORY, json.dumps(versions).encode())
+        WEB_SWITCH.unlink()
+        say(f"  已恢复 Web {old}")
+    except (Error, OSError, ValueError, KeyboardInterrupt) as error:
+        LIVE.unlink(missing_ok=True)
+        ACCEPTED.unlink(missing_ok=True)
+        raise Error(f"Web 自动恢复失败，已关闭公网：{error}") from error
+
+
+def deploy(cfg, tag, *, staged, password=None, full=False):
     with step(1, 6, f"准备并验证 {tag} 制品"):
-        prepare(cfg, tag)
         old = actual_tag(cfg)
+        source = incremental_source(tag, old, staged=staged, full=full)
+        web_only = prepare(cfg, tag, source=source) if source else prepare(cfg, tag)
         # 仅为已验活的旧版本轮换发版归档，首次启动或部分失败的现场单独保留。
         backup_kind = "release" if old and old == marker(ACCEPTED) else "rescue"
+    if web_only and source and can_switch_web(cfg, source):
+        with step(2, 2, "仅更新 Web 并验活"):
+            deploy_web(cfg, tag, source)
+        return
     with step(2, 6, "切 503 并停止应用写入"):
         quiesce(cfg, tag)
     with step(3, 6, "归档发版前停写双库"):
@@ -267,6 +362,7 @@ def deploy(cfg, tag, *, staged, password=None):
         start(cfg, tag, migrate=True, password=password)
     with step(5, 6, "核验三端和隔离 HTTPS"):
         validate_candidate(cfg, tag)
+        WEB_SWITCH.unlink(missing_ok=True)
         atomic(ACCEPTED, tag.encode())
     with step(6, 6, "确认公网状态"):
         if staged:
@@ -330,6 +426,7 @@ def rollback_from_target(cfg, tag, pair, old):
     with step(4, 5, "启动目标版本并验活"):
         start(cfg, tag)
         validate_candidate(cfg, tag)
+        WEB_SWITCH.unlink(missing_ok=True)
         atomic(ACCEPTED, tag.encode())
     with step(5, 5, "确认回退后的公网状态"):
         if pair:
@@ -360,7 +457,7 @@ def status(cfg):
 
 def dispatch(cfg, args):
     if args.action == "deploy":
-        deploy(cfg, args.tag, staged=args.stage)
+        deploy(cfg, args.tag, staged=args.stage, full=args.full)
     elif args.action == "init":
         if not sys.stdin.isatty():
             raise Error("mai init 需要交互终端输入站长密码")
