@@ -189,19 +189,7 @@ public class AgentAiClient implements AutoCloseable {
             request.setEntity(new ByteArrayEntity(jsonMapper.writeValueAsBytes(submission), ContentType.APPLICATION_JSON));
             return control(request, budget, Accepted.class);
         } catch (HttpClientErrorException error) {
-            String code = rejectionCode(error, submission.requestId());
-            if (error.getStatusCode().value() == 409) {
-                if (ACCEPTANCE_EXPIRED.equals(code)) {
-                    throw new AcceptanceExpired(error);
-                }
-                if (REQUEST_CONFLICT.equals(code)) {
-                    throw new RequestConflict(error);
-                }
-            }
-            if (error.getStatusCode().value() == 429 && CAPACITY_EXHAUSTED.equals(code)) {
-                throw new CapacityRejected(error);
-            }
-            throw error;
+            throw submissionFailure(error, rejectionCode(error, submission.requestId()));
         } catch (HttpServerErrorException error) {
             if (error.getStatusCode().value() == 503
                     && MODEL_UNAVAILABLE.equals(rejectionCode(error, submission.requestId()))) {
@@ -211,6 +199,21 @@ public class AgentAiClient implements AutoCloseable {
         } catch (JacksonException error) {
             throw new RestClientException("Cannot encode AI execution submission", error);
         }
+    }
+
+    private static RestClientException submissionFailure(HttpClientErrorException error, String code) {
+        if (error.getStatusCode().value() == 409) {
+            if (ACCEPTANCE_EXPIRED.equals(code)) {
+                return new AcceptanceExpired(error);
+            }
+            if (REQUEST_CONFLICT.equals(code)) {
+                return new RequestConflict(error);
+            }
+        }
+        if (error.getStatusCode().value() == 429 && CAPACITY_EXHAUSTED.equals(code)) {
+            return new CapacityRejected(error);
+        }
+        return error;
     }
 
     /** 上游在同一次 HTTP 请求中确认没有可用模型。 */
@@ -338,23 +341,7 @@ public class AgentAiClient implements AutoCloseable {
         ScheduledFuture<?> cancellation = executionTimeouts.schedule(
                 (Runnable) request::cancel, timeout.toNanos(), TimeUnit.NANOSECONDS);
         try {
-            return executionHttpClient.execute(request, response -> {
-                byte[] body = response.getEntity() == null ? new byte[0] : EntityUtils.toByteArray(response.getEntity());
-                HttpStatusCode status = HttpStatusCode.valueOf(response.getCode());
-                if (status.is4xxClientError()) {
-                    throw HttpClientErrorException.create(
-                            status, response.getReasonPhrase(), HttpHeaders.EMPTY, body, StandardCharsets.UTF_8);
-                }
-                if (!status.is2xxSuccessful()) {
-                    throw HttpServerErrorException.create(
-                            status, response.getReasonPhrase(), HttpHeaders.EMPTY, body, StandardCharsets.UTF_8);
-                }
-                T value = jsonMapper.readValue(body, responseType);
-                if (value == null) {
-                    throw new RestClientException("AI execution response has no body");
-                }
-                return value;
-            });
+            return executionHttpClient.execute(request, response -> decodeControl(response, responseType));
         } catch (ConnectException | ConnectTimeoutException error) {
             throw new ConnectionNotEstablished(error);
         } catch (IOException | JacksonException error) {
@@ -362,6 +349,24 @@ public class AgentAiClient implements AutoCloseable {
         } finally {
             cancellation.cancel(false);
         }
+    }
+
+    private <T> T decodeControl(ClassicHttpResponse response, Class<T> responseType) throws IOException {
+        byte[] body = response.getEntity() == null ? new byte[0] : EntityUtils.toByteArray(response.getEntity());
+        HttpStatusCode status = HttpStatusCode.valueOf(response.getCode());
+        if (status.is4xxClientError()) {
+            throw HttpClientErrorException.create(
+                    status, response.getReasonPhrase(), HttpHeaders.EMPTY, body, StandardCharsets.UTF_8);
+        }
+        if (!status.is2xxSuccessful()) {
+            throw HttpServerErrorException.create(
+                    status, response.getReasonPhrase(), HttpHeaders.EMPTY, body, StandardCharsets.UTF_8);
+        }
+        T value = jsonMapper.readValue(body, responseType);
+        if (value == null) {
+            throw new RestClientException("AI execution response has no body");
+        }
+        return value;
     }
 
     /**
@@ -401,9 +406,7 @@ public class AgentAiClient implements AutoCloseable {
         String line;
         while ((line = reader.readLine()) != null) {
             if (line.isEmpty()) {
-                if (event != null && !data.isEmpty()) {
-                    receive.accept(event, data.toString());
-                }
+                dispatchEvent(event, data, receive);
                 event = null;
                 data.setLength(0);
             } else if (line.startsWith(":")) {
@@ -416,6 +419,12 @@ public class AgentAiClient implements AutoCloseable {
                 }
                 data.append(line.substring(SSE_DATA_PREFIX.length()));
             }
+        }
+    }
+
+    private static void dispatchEvent(String event, StringBuilder data, BiConsumer<String, String> receive) {
+        if (event != null && !data.isEmpty()) {
+            receive.accept(event, data.toString());
         }
     }
 

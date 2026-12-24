@@ -355,6 +355,20 @@ class Executions:
         # 正文追加和心跳事务可以并发，较早开始的事务不能缩短已确认的数据库租期。
         return func.greatest(col(Execution.lease_expires_at), self.lease_expiry())
 
+    async def _previous_submission(
+        self, session: AsyncSession, request: SubmitExecution, input_hash: str,
+    ) -> Snapshot | None:
+        # 1. 先查已受理记录。过期后的合法重试也必须取到原记录。
+        await lock_submission(session, request.request_id)
+        previous = (await session.exec(
+            select(Execution).where(col(Execution.request_id) == request.request_id)
+        )).one_or_none()
+        if previous is not None:
+            if previous.input_hash != input_hash:
+                raise ExecutionRejected(409, "REQUEST_CONFLICT", "Request ID is in use.")
+            return self.snapshot(previous)
+        return None
+
     async def submit(self, request: SubmitExecution) -> Snapshot:
         """在请求锁内去重并提交租约，随后才调度本实例的任务。"""
         # 无摘录的旧请求继续使用原散列，可恢复升级前已受理的执行。
@@ -364,15 +378,9 @@ class Executions:
         async with control_budget("submit"), self.submission_slot():
             started = loop.time()
             async with short_transaction(self.sessions, "submit") as session:
-                # 1. 先查已受理记录。过期后的合法重试也必须取到原记录。
-                await lock_submission(session, request.request_id)
-                previous = (await session.exec(
-                    select(Execution).where(col(Execution.request_id) == request.request_id)
-                )).one_or_none()
+                previous = await self._previous_submission(session, request, input_hash)
                 if previous is not None:
-                    if previous.input_hash != input_hash:
-                        raise ExecutionRejected(409, "REQUEST_CONFLICT", "Request ID is in use.")
-                    return self.snapshot(previous)
+                    return previous
 
                 # 2. 固定受理时的模型及三槽位提示词快照。读配置耗时计入同一受理窗口。
                 await self.check_acceptance(session, request.accept_before)
@@ -841,15 +849,36 @@ class Executions:
                 # 保留上游错误类型，刷完尾段再交给执行错误处理。
                 stream_error = error
             finally:
-                async with body.changed:
-                    body.closed = True
-                    body.changed.notify()
-                    # 停止入口负责提交尾段，失权或强制取消时保留最后一次已确认快照。
-                    task = asyncio.current_task()
-                    if task is not None and not task.cancelling():
-                        await self.flush_body(execution_id, body)
+                await self._close_stream_body(execution_id, body)
         if stream_error is not None:
             raise stream_error
+
+    async def _close_stream_body(self, execution_id: int, body: BodyBatch) -> None:
+        async with body.changed:
+            body.closed = True
+            body.changed.notify()
+            # 停止入口负责提交尾段，失权或强制取消时保留最后一次已确认快照。
+            task = asyncio.current_task()
+            if task is not None and not task.cancelling():
+                await self.flush_body(execution_id, body)
+
+    async def _start_owned(self, execution_id: int, body: BodyBatch) -> bool:
+        """持锁确认租约与受理状态，数据库推进成功后才允许消费模型流。"""
+        async with body.changed:
+            if body.lost or body.status != ExecutionCode.ACCEPTED:
+                return False
+            async with short_transaction(self.sessions, "start") as session:
+                started = await session.scalar(
+                    update(Execution)
+                    .where(*self.owned_execution(execution_id, ExecutionCode.ACCEPTED))
+                    .values(status=ExecutionCode.RUNNING)
+                    .returning(col(Execution.id))
+                )
+            if started is None:
+                self.lose_ownership(execution_id, body, "start_rejected")
+                return False
+            body.status = ExecutionCode.RUNNING
+            return True
 
     async def run(
         self,
@@ -864,20 +893,8 @@ class Executions:
             async with self.workers:
                 if timing is not None:
                     timing.slot_acquired_ms = timing.elapsed_ms()
-                async with body.changed:
-                    if body.lost or body.status != ExecutionCode.ACCEPTED:
-                        return
-                    async with short_transaction(self.sessions, "start") as session:
-                        started = await session.scalar(
-                            update(Execution)
-                            .where(*self.owned_execution(execution_id, ExecutionCode.ACCEPTED))
-                            .values(status=ExecutionCode.RUNNING)
-                            .returning(col(Execution.id))
-                        )
-                    if started is None:
-                        self.lose_ownership(execution_id, body, "start_rejected")
-                        return
-                    body.status = ExecutionCode.RUNNING
+                if not await self._start_owned(execution_id, body):
+                    return
                 if timing is not None:
                     timing.running_committed_ms = timing.elapsed_ms()
                 # 2. 首块立即保存，后续合批；订阅者只读取已提交的正文。
@@ -896,18 +913,7 @@ class Executions:
             log_database_unavailable("run", error)
             self.lose_ownership(execution_id, body, "transition_unconfirmed")
         except Exception as error:  # noqa: BLE001 - 任务边界统一脱敏
-            # 只记录异常类型链，区分 DNS 超时和传输失败，避免输出密钥、请求体或供应商响应。
-            cause = error.__cause__
-            causes: list[str] = []
-            while cause is not None and len(causes) < 4:
-                causes.append(type(cause).__name__)
-                cause = cause.__cause__
-            logger.warning(
-                "execution failed id=%s type=%s causes=%s",
-                execution_id,
-                type(error).__name__,
-                " -> ".join(causes) or "-",
-            )
+            self._log_failure(execution_id, error)
             reason, error_code = self.failure_result(error, body)
             try:
                 async with body.changed:
@@ -932,17 +938,39 @@ class Executions:
             return reason or FinishReason.UNAVAILABLE, "EXECUTION_FAILED"
         return FinishReason.INTERNAL_ERROR, "EXECUTION_FAILED"
 
+    @staticmethod
+    def _log_failure(execution_id: int, error: Exception) -> None:
+        # 只记录异常类型链，区分 DNS 超时和传输失败，避免输出密钥、请求体或供应商响应。
+        cause = error.__cause__
+        causes: list[str] = []
+        while cause is not None and len(causes) < 4:
+            causes.append(type(cause).__name__)
+            cause = cause.__cause__
+        logger.warning(
+            "execution failed id=%s type=%s causes=%s",
+            execution_id,
+            type(error).__name__,
+            " -> ".join(causes) or "-",
+        )
+
+    def _initial_progress(self, initial: Snapshot, execution_id: int) -> tuple[BodyBatch | None, Progress | None, int]:
+        """已发正文的订阅不补发阶段；空正文从快照所含阶段之后追赶。"""
+        if initial.text:
+            return None, None, 0
+        body = self.body_batches.get(execution_id)
+        progress = initial.public_progress
+        sent = 0
+        if body is not None and progress is not None and progress in body.progress:
+            sent = body.progress.index(progress) + 1
+        return body, progress, sent
+
     async def events(
         self, initial: Snapshot
     ) -> AsyncIterator[
         tuple[Literal["snapshot", "progress", "sources", "delta", "terminal"], Snapshot | Progress | Sources | Delta]
     ]:
         execution_id = int(initial.execution_id)
-        body = self.body_batches.get(execution_id) if not initial.text else None
-        progress = initial.public_progress if not initial.text else None
-        sent = 0
-        if body is not None and progress is not None and progress in body.progress:
-            sent = body.progress.index(progress) + 1
+        body, progress, sent = self._initial_progress(initial, execution_id)
         yield "snapshot", initial
         if progress is not None:
             yield "progress", progress
@@ -950,34 +978,14 @@ class Executions:
         previous = initial.text
         previous_sources = initial.sources
         snapshot = initial
-        loop = asyncio.get_running_loop()
-        retry_deadline: float | None = None
-        delay = 0.25
         while snapshot.status in ACTIVE:
-            await asyncio.sleep(delay)
-            deadline = retry_deadline if retry_deadline is not None else loop.time() + SSE_FAILURE_BUDGET
-            try:
-                async with asyncio.timeout_at(deadline):
-                    snapshot = await self.get(execution_id)
-            except ExecutionRejected as error:
-                if error.status != 503:
-                    return
-                retry_deadline = deadline
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    logger.warning("execution_sse_poll_budget_expired id=%s", execution_id)
-                    return
-                delay = min(delay * 2, 1.25, remaining)
-                continue
-            except TimeoutError:
-                logger.warning("execution_sse_poll_budget_expired id=%s", execution_id)
+            polled = await self._poll_snapshot(execution_id)
+            if polled is None:
                 return
-            retry_deadline = None
-            delay = 0.25
-            if body is not None:
-                for stage in body.progress[sent:]:
-                    sent += 1
-                    yield "progress", stage
+            snapshot = polled
+            for stage in body.progress[sent:] if body is not None else ():
+                sent += 1
+                yield "progress", stage
             if snapshot.status not in ACTIVE and (
                 snapshot.sources[:len(previous_sources)] != previous_sources or not snapshot.text.startswith(previous)
             ):
@@ -995,3 +1003,28 @@ class Executions:
                 yield "delta", delta
                 previous = snapshot.text
         yield "terminal", snapshot
+
+    async def _poll_snapshot(self, execution_id: int) -> Snapshot | None:
+        """每次成功读取后重置预算，仅对 503 退避；失败时结束订阅，不伪造终态。"""
+        loop = asyncio.get_running_loop()
+        retry_deadline: float | None = None
+        delay = 0.25
+        while True:
+            await asyncio.sleep(delay)
+            deadline = retry_deadline if retry_deadline is not None else loop.time() + SSE_FAILURE_BUDGET
+            try:
+                async with asyncio.timeout_at(deadline):
+                    return await self.get(execution_id)
+            except ExecutionRejected as error:
+                if error.status != 503:
+                    return None
+                retry_deadline = deadline
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    logger.warning("execution_sse_poll_budget_expired id=%s", execution_id)
+                    return None
+                delay = min(delay * 2, 1.25, remaining)
+                continue
+            except TimeoutError:
+                logger.warning("execution_sse_poll_budget_expired id=%s", execution_id)
+                return None

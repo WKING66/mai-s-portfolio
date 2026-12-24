@@ -148,14 +148,18 @@ public class DocumentAuthSnapshot {
         Access citationAccess = sourceEntry == null ? null : sourceEntry.access();
         Long currentChangeSeq = sourceEntry == null ? null : sourceEntry.seq();
         Long readyChangeSeq = sourceEntry == null ? null : sourceEntry.readySeq();
-        // 常规修订期间队列序号已前进而新向量尚未入库，此时旧生效版本继续可引用；
-        // 既不等于当前序号也不等于生效序号的僵尸代际仍被拒绝。
-        boolean authorized = citationAccess != null && citationAccess.permitted()
-                && (longEquals(currentChangeSeq, item.changeSeq()) || longEquals(readyChangeSeq, item.changeSeq()));
+        boolean authorized = canCite(item, sourceEntry, citationAccess);
         return new Decision(item.sourceType(), item.sourceId(), item.changeSeq(), authorized, currentChangeSeq,
                 readyChangeSeq, authorized ? citationAccess.title() : null,
                 authorized && citationAccess.visibilityLevel() == DocumentVisibilityLevel.L1 ? citationAccess.slug() : null,
                 citationAccess == null ? null : citationAccess.visibilityLevel().code());
+    }
+
+    private static boolean canCite(Candidate item, Entry sourceEntry, Access citationAccess) {
+        // 常规修订期间队列序号已前进而新向量尚未入库，此时旧生效版本继续可引用；
+        // 既不等于当前序号也不等于生效序号的僵尸代际仍被拒绝。
+        return citationAccess != null && citationAccess.permitted()
+                && (longEquals(sourceEntry.seq(), item.changeSeq()) || longEquals(sourceEntry.readySeq(), item.changeSeq()));
     }
 
     private Map<SourceKey, Entry> snapshot(List<Long> candidateIds) {
@@ -167,6 +171,11 @@ public class DocumentAuthSnapshot {
                 return entries;
             }
         }
+    }
+
+    private static boolean requiresFormalContent(KnowledgeSyncQueueDO row, DocumentKnowledgeSource.Access documentAccess) {
+        return row.getSourceType() == DOCUMENT.code() && row.getAction() == KnowledgeSyncAction.BUILD.code()
+                && documentAccess != null && documentAccess.indexable();
     }
 
     private Map<SourceKey, Entry> load(List<Long> candidateIds) {
@@ -187,11 +196,7 @@ public class DocumentAuthSnapshot {
                 .collect(Collectors.toMap(BlogKnowledgeSource.Metadata::documentId, Function.identity()));
         // 2. 仅加载有构建目标且仍符合索引资格的文档正式正文。
         List<Long> formalDocumentIds = queueRows.stream()
-                .filter(row -> {
-                    DocumentKnowledgeSource.Access documentAccess = documentKnowledgeAccessMap.get(row.getSourceId());
-                    return row.getSourceType() == DOCUMENT.code() && row.getAction() == KnowledgeSyncAction.BUILD.code()
-                            && documentAccess != null && documentAccess.indexable();
-                })
+                .filter(row -> requiresFormalContent(row, documentKnowledgeAccessMap.get(row.getSourceId())))
                 .map(KnowledgeSyncQueueDO::getSourceId)
                 .toList();
 

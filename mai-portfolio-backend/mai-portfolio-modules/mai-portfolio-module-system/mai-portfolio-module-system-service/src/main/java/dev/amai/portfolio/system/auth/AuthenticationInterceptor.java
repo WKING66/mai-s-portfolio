@@ -69,15 +69,12 @@ public class AuthenticationInterceptor implements HandlerInterceptor, WebMvcConf
         boolean sessionEndpoint = AuthConstants.AUTH_SESSION_PATH.equals(path);
         String method = request.getMethod();
         boolean safeMethod = SAFE_METHODS.contains(method);
-        boolean credentialsEndpoint =
-                sessionEndpoint && ("GET".equals(method) || "POST".equals(method))
-                        || AuthConstants.AUTH_REGISTER_PATH.equals(path) && "POST".equals(method);
+        boolean credentialsEndpoint = isCredentialsEndpoint(sessionEndpoint, path, method);
         // 角色/页面路径不再决定领域分类；接口注解及写操作决定是否进入认证边界。
         HandlerMethod endpoint = handler instanceof HandlerMethod mapped ? mapped : null;
         boolean ownerView = isOwnerView(request, endpoint);
-        boolean anonymousConversation = endpoint != null
-                && AnnotatedElementUtils.hasAnnotation(endpoint.getMethod(), AnonymousConversation.class);
-        boolean protectedEndpoint = anonymousConversation || !safeMethod || requiresSession(endpoint) || ownerView;
+        boolean anonymousConversation = allowsAnonymousConversation(endpoint);
+        boolean protectedEndpoint = needsProtection(endpoint, anonymousConversation, safeMethod, ownerView);
         if (!credentialsEndpoint && !protectedEndpoint) {
             return true;
         }
@@ -94,6 +91,30 @@ public class AuthenticationInterceptor implements HandlerInterceptor, WebMvcConf
             }
             return true;
         }
+        requireIdentity(sessionEndpoint, method, ownerView);
+        // 4. 写操作采用恒定时间比较核对 CSRF。
+        if (!safeMethod) {
+            verifyCsrf(request);
+        }
+        return true;
+    }
+
+    private static boolean isCredentialsEndpoint(boolean sessionEndpoint, String path, String method) {
+        return sessionEndpoint && ("GET".equals(method) || "POST".equals(method))
+                || AuthConstants.AUTH_REGISTER_PATH.equals(path) && "POST".equals(method);
+    }
+
+    private static boolean allowsAnonymousConversation(HandlerMethod endpoint) {
+        return endpoint != null
+                && AnnotatedElementUtils.hasAnnotation(endpoint.getMethod(), AnonymousConversation.class);
+    }
+
+    private boolean needsProtection(HandlerMethod endpoint, boolean anonymousConversation,
+            boolean safeMethod, boolean ownerView) {
+        return anonymousConversation || !safeMethod || requiresSession(endpoint) || ownerView;
+    }
+
+    private static void requireIdentity(boolean sessionEndpoint, String method, boolean ownerView) {
         // 3. 注销只需有效登录；其他受保护入口直接读取 Redis 身份上下文。
         if (sessionEndpoint && "DELETE".equals(method)) {
             StpUtil.getLoginIdAsLong();
@@ -104,22 +125,21 @@ public class AuthenticationInterceptor implements HandlerInterceptor, WebMvcConf
         if (ownerView) {
             StpUtil.checkRole(AuthConstants.OWNER_ROLE);
         }
-        // 4. 写操作采用恒定时间比较核对 CSRF。
-        if (!safeMethod) {
-            String expected = CsrfToken.current();
-            String supplied = request.getHeader(AuthConstants.CSRF_HEADER_NAME);
-            if (expected == null
-                    || supplied == null
-                    || expected.isBlank()
-                    || supplied.isBlank()
-                    || !MessageDigest.isEqual(
-                            expected.getBytes(StandardCharsets.UTF_8),
-                            supplied.getBytes(StandardCharsets.UTF_8))) {
-                throw new ApiException(
-                        ApiErrorCode.CSRF_INVALID, SystemMessageConstants.CSRF_INVALID);
-            }
+    }
+
+    private static void verifyCsrf(HttpServletRequest request) {
+        String expected = CsrfToken.current();
+        String supplied = request.getHeader(AuthConstants.CSRF_HEADER_NAME);
+        if (expected == null
+                || supplied == null
+                || expected.isBlank()
+                || supplied.isBlank()
+                || !MessageDigest.isEqual(
+                        expected.getBytes(StandardCharsets.UTF_8),
+                        supplied.getBytes(StandardCharsets.UTF_8))) {
+            throw new ApiException(
+                    ApiErrorCode.CSRF_INVALID, SystemMessageConstants.CSRF_INVALID);
         }
-        return true;
     }
 
     private void enforceHttpsIfRequired(HttpServletRequest request) {

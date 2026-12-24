@@ -697,10 +697,9 @@ class ConfiguredChat:
             tools.extend((SITE_PROFILE_TOOL, PUBLIC_PROJECTS_TOOL))
         return tools
 
-    async def _execute_tools(
+    def _tool_requests(
         self, planned: PlannedTools, request_id: UUID | None,
-    ) -> ToolExecutionResults:
-        """单步并发执行第一拍选定的全部合法只读工具，单项抛错或超时独立隔离降级，不影响其余工具返回。"""
+    ) -> tuple[list[str], list[Awaitable[object]]]:
         tasks: list[Awaitable[object]] = []
         labels: list[str] = []
 
@@ -721,7 +720,25 @@ class ConfiguredChat:
             for keyword in planned.project_keywords:
                 labels.append("project")
                 tasks.append(self.portfolio.list_public_projects(keyword))
+        return labels, tasks
 
+    @staticmethod
+    def _tool_output(label: str, output: object) -> object:
+        """单项失败转为对应类型的不可用结果，取消仍传播给执行任务。"""
+        if isinstance(output, asyncio.CancelledError):
+            raise output
+        if isinstance(output, BaseException):
+            logger.warning("chat_tool_failed tool=%s type=%s", label, type(output).__name__)
+            if label == "search":
+                return RetrievalResult("unavailable")
+            return PortfolioToolResult("unavailable")
+        return output
+
+    async def _execute_tools(
+        self, planned: PlannedTools, request_id: UUID | None,
+    ) -> ToolExecutionResults:
+        """单步并发执行第一拍选定的全部合法只读工具，单项抛错或超时独立隔离降级，不影响其余工具返回。"""
+        labels, tasks = self._tool_requests(planned, request_id)
         if not tasks:
             return ToolExecutionResults(tools_unavailable=True)
 
@@ -731,17 +748,7 @@ class ConfiguredChat:
         profile: PortfolioToolResult | None = None
         project_results: list[PortfolioToolResult] = []
         for label, output in zip(labels, outputs, strict=True):
-            if isinstance(output, asyncio.CancelledError):
-                raise output
-            if isinstance(output, BaseException):
-                logger.warning("chat_tool_failed tool=%s type=%s", label, type(output).__name__)
-                if label == "search":
-                    retrieval = RetrievalResult("unavailable")
-                elif label == "profile":
-                    profile = PortfolioToolResult("unavailable")
-                elif label == "project":
-                    project_results.append(PortfolioToolResult("unavailable"))
-                continue
+            output = self._tool_output(label, output)
             if label == "search" and isinstance(output, RetrievalResult):
                 retrieval = output
             elif label == "profile" and isinstance(output, PortfolioToolResult):
@@ -800,27 +807,57 @@ class ConfiguredChat:
             if not (has_body or CitationProtocol.has_visible_body(tail)):
                 self.final_text = ""
                 self.sources.clear()
-            if self.usage_status == 2 and not self.unknown_usage and outcome == "completed":
-                self.usage_status = 1
-            if self.input_tokens is not None:
-                # 仅按实际报告了缓存指标的拍次输入量计算命中率，避免把缺报拍次误算为零命中。
-                ratio = (
-                    round(self.cached_tokens / self.observed_input_tokens, 4)
-                    if self.cached_tokens is not None and self.observed_input_tokens > 0
-                    else None
-                )
-                logger.info(
-                    "chat_kv_cache scope=turn request_id=%s execution_id=%s "
-                    "input_tokens=%s observed_input_tokens=%s cached_tokens=%s "
-                    "cache_hit_ratio=%s observed_beats=%s total_beats=%s",
-                    self._request_id, self._execution_id, self.input_tokens,
-                    self.observed_input_tokens, self.cached_tokens, ratio,
-                    self.observed_beats, self.total_beats,
-                )
+            self._finish_usage(outcome)
             if self.knowledge is not None:
                 log_stage(request_id, "generate", started, outcome)
         if tail:
             yield tail
+
+    def _finish_usage(self, outcome: str) -> None:
+        if self.usage_status == 2 and not self.unknown_usage and outcome == "completed":
+            self.usage_status = 1
+        if self.input_tokens is not None:
+            # 仅按实际报告了缓存指标的拍次输入量计算命中率，避免把缺报拍次误算为零命中。
+            ratio = (
+                round(self.cached_tokens / self.observed_input_tokens, 4)
+                if self.cached_tokens is not None and self.observed_input_tokens > 0
+                else None
+            )
+            logger.info(
+                "chat_kv_cache scope=turn request_id=%s execution_id=%s "
+                "input_tokens=%s observed_input_tokens=%s cached_tokens=%s "
+                "cache_hit_ratio=%s observed_beats=%s total_beats=%s",
+                self._request_id, self._execution_id, self.input_tokens,
+                self.observed_input_tokens, self.cached_tokens, ratio,
+                self.observed_beats, self.total_beats,
+            )
+
+    async def _site_catalog(self, request_id: UUID | None, started: float) -> SiteCatalog | None:
+        if self.catalog_client is not None:
+            try:
+                return await self.catalog_client.site_catalog()
+            except (HTTPError, TimeoutError, ValidationError) as error:
+                log_stage(request_id, "site_catalog", started, type(error).__name__)
+        return None
+
+    async def _route_tools(
+        self, tool_chunks: list[ToolCallChunk], available_tool_names: frozenset[str],
+        on_progress: Callable[[Progress], None] | None, request_id: UUID | None,
+    ) -> ToolExecutionResults:
+        planned = parse_tool_calls(tool_chunks, allowed_tools=set(available_tool_names))
+        if planned.is_empty:
+            return ToolExecutionResults(tools_unavailable=True)
+        if on_progress is not None:
+            on_progress(Progress.stage("tool"))
+        return await self._execute_tools(planned, request_id)
+
+    @staticmethod
+    def _tool_fallback(error: ExecutionRejected) -> list[ToolCallChunk]:
+        """只有模型明确不支持工具时才允许第二拍无工具降级。"""
+        if error.code != "MODEL_TOOLS_UNAVAILABLE":
+            raise error
+        # 空调用与未能规划有效工具相同，均在第二拍告知模型工具不可用。
+        return []
 
     async def _stream_turn(
         self, state: ChatState, citations: StreamingCitations, thinking: Callable[[], None],
@@ -830,12 +867,7 @@ class ConfiguredChat:
         started = monotonic()
         tools = self._available_tools()
         available_tool_names = frozenset(tool["function"]["name"] for tool in tools)
-        catalog: SiteCatalog | None = None
-        if self.catalog_client is not None:
-            try:
-                catalog = await self.catalog_client.site_catalog()
-            except (HTTPError, TimeoutError, ValidationError) as error:
-                log_stage(request_id, "site_catalog", started, type(error).__name__)
+        catalog = await self._site_catalog(request_id, started)
 
         tool_results: ToolExecutionResults | None = None
         shared_history: list[BaseMessage] | None = None
@@ -852,7 +884,6 @@ class ConfiguredChat:
             )
             messages = [messages[0], *shared_history, messages[-1]]
             tool_chunks: list[ToolCallChunk] | None = None
-            tools_unavailable = False
             try:
                 async with aclosing(self.routing.stream_chat(
                     self.candidates, messages, self.record_usage, on_thinking=thinking, timing=timing,
@@ -864,25 +895,14 @@ class ConfiguredChat:
                         elif chunk.text:
                             yield chunk.text
             except ExecutionRejected as error:
-                if error.code != "MODEL_TOOLS_UNAVAILABLE":
-                    raise
-                tools_unavailable = True
+                tool_chunks = self._tool_fallback(error)
 
-            if tool_chunks is None and not tools_unavailable:
+            if tool_chunks is None:
                 return
 
             # 第一拍的成功只代表工具路由成功，不应成为后续工具执行或第二拍生成故障的终态原因。
             self.diagnostics.finish_reason = None
-            if tools_unavailable:
-                tool_results = ToolExecutionResults(tools_unavailable=True)
-            else:
-                planned = parse_tool_calls(tool_chunks or [], allowed_tools=set(available_tool_names))
-                if planned.is_empty:
-                    tool_results = ToolExecutionResults(tools_unavailable=True)
-                else:
-                    if on_progress is not None:
-                        on_progress(Progress.stage("tool"))
-                    tool_results = await self._execute_tools(planned, request_id)
+            tool_results = await self._route_tools(tool_chunks, available_tool_names, on_progress, request_id)
 
             self._current_beat = 2
             self.total_beats = 2

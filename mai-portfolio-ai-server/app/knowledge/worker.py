@@ -124,20 +124,7 @@ class KnowledgeWorker:
         回执的非 409 异常和任务取消向上抛出。
         """
         try:
-            # 1. 构建与续租并行，等待聊天资源或调用向量服务期间也需维持租约。
-            build = asyncio.create_task(self.apply(claim))
-            heartbeat = asyncio.create_task(self.renew(claim))
-            try:
-                done, _ = await asyncio.wait((build, heartbeat), return_when=asyncio.FIRST_COMPLETED)
-                # 两个任务同时结束时先处理续租结果，避免用已失效的租约回执。
-                if heartbeat in done:
-                    heartbeat.result()
-                count, space_key = build.result()
-            finally:
-                for task in (build, heartbeat):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(build, heartbeat, return_exceptions=True)
+            count, space_key = await self._apply_with_lease(claim)
         except LeaseLost:
             logger.warning("knowledge_sync_lease_lost queue_id=%s", claim.queue_id)
             return
@@ -165,6 +152,22 @@ class KnowledgeWorker:
         # 2. 本地事务结束后向 Java 回执。回执失败时，重领任务可复用已提交版本。
         if await self._report(claim, "complete", chunkCount=count) and space_key is not None:
             await self.store.release(claim, space_key)
+
+    async def _apply_with_lease(self, claim: Claim) -> tuple[int, bytes | None]:
+        # 1. 构建与续租并行，等待聊天资源或调用向量服务期间也需维持租约。
+        build = asyncio.create_task(self.apply(claim))
+        heartbeat = asyncio.create_task(self.renew(claim))
+        try:
+            done, _ = await asyncio.wait((build, heartbeat), return_when=asyncio.FIRST_COMPLETED)
+            # 两个任务同时结束时先处理续租结果，避免用已失效的租约回执。
+            if heartbeat in done:
+                heartbeat.result()
+            return build.result()
+        finally:
+            for task in (build, heartbeat):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(build, heartbeat, return_exceptions=True)
 
     async def _report(
         self, claim: Claim, operation: Literal["complete", "fail"], **fields: int | bool,
