@@ -104,6 +104,30 @@ export function immersiveSlashTarget(state: EditorState): ImmersiveMenuTarget | 
 }
 
 /** 菜单属于本次新输入的斜杠；退出后，定位或继续编辑同一个斜杠都不重新激活。 */
+function resolveSlash(
+  tr: Transaction,
+  old: EditorState,
+  activeSlash: ImmersiveMenuTarget | null,
+  next: ImmersiveMenuTarget | null,
+) {
+  if (!next) {
+    return null
+  }
+  if (activeSlash) {
+    return next.from === tr.mapping.map(activeSlash.from, -1) ? next : null
+  }
+  if (next.query || tr.getMeta('uiEvent') === 'paste' || isHistoryTransaction(tr)) {
+    return null
+  }
+  return existingSlash(tr, old, next.from) ? null : next
+}
+function existingSlash(tr: Transaction, old: EditorState, from: number) {
+  const before = tr.mapping.invert().map(from, 1)
+  return (
+    old.doc.textBetween(before, Math.min(before + 1, old.doc.content.size)) === '/' &&
+    tr.mapping.map(before, 1) === from
+  )
+}
 export function advanceImmersiveMenu(
   tr: Transaction,
   previous: ImmersiveMenuTarget | null,
@@ -114,30 +138,16 @@ export function advanceImmersiveMenu(
   if (explicit !== undefined) {
     return explicit
   }
-  if (previous && previous.kind !== 'slash' && !tr.docChanged) {
-    return tr.selectionSet ? null : previous
+  const slash = previous?.kind === 'slash' ? previous : null
+  if (!tr.docChanged) {
+    if (!tr.selectionSet) {
+      return previous
+    }
+    if (!slash) {
+      return null
+    }
   }
-  if (!tr.docChanged && !tr.selectionSet) {
-    return previous
-  }
-  if (!previous && !tr.docChanged) {
-    return null
-  }
-  const next = immersiveSlashTarget(state)
-  if (!next) {
-    return null
-  }
-  if (previous?.kind === 'slash') {
-    return next.from === tr.mapping.map(previous.from, -1) ? next : null
-  }
-  if (next.query || tr.getMeta('uiEvent') === 'paste' || isHistoryTransaction(tr)) {
-    return null
-  }
-  const before = tr.mapping.invert().map(next.from, 1)
-  const sameSlash =
-    old.doc.textBetween(before, Math.min(before + 1, old.doc.content.size)) === '/' &&
-    tr.mapping.map(before, 1) === next.from
-  return sameSlash ? null : next
+  return resolveSlash(tr, old, slash, immersiveSlashTarget(state))
 }
 export function openImmersiveMenu(editor: Editor, position: number) {
   const line = currentLineStart(editor.state)
@@ -166,6 +176,38 @@ export function nextImmersiveMenuIndex(disabled: boolean[], current: number, dir
   }
   return -1
 }
+function prepareBlock(editor: Editor, chain: ChainedCommands, target: ImmersiveMenuTarget) {
+  const node = editor.state.doc.nodeAt(target.from)
+  if (!node) {
+    return null
+  }
+  // 加号指向已有块时在该位置之前插入；空正文直接复用，取消菜单从不写入临时字符。
+  if (node.type.name !== 'paragraph' || node.content.size) {
+    chain = chain.insertContentAt(target.from, { type: 'paragraph' })
+  }
+  chain = chain.setTextSelection(target.from + 1)
+  return chain
+}
+function splitSoftBreak(chain: ChainedCommands, target: ImmersiveMenuTarget) {
+  // 先在软换行处拆成同一列表项里的独立段落，再插入块；前一行和其他列表项保留。
+  chain = chain
+    .deleteRange({ from: target.from - 1, to: target.from })
+    .setTextSelection(target.from - 1)
+    .splitBlock()
+  if (target.kind === 'line') {
+    chain = chain.command(({ tr, commands }) => {
+      if (!tr.selection.$from.parent.content.size) {
+        return true
+      }
+      const before = tr.selection.$from.before()
+      return (
+        commands.insertContentAt(before, { type: 'paragraph' }) &&
+        commands.setTextSelection(before + 1)
+      )
+    })
+  }
+  return chain
+}
 function insertionChain(
   editor: Editor,
   target: ImmersiveMenuTarget,
@@ -173,44 +215,26 @@ function insertionChain(
 ): ChainedCommands | null {
   let chain = editor.chain()
   let afterSoftBreak = false
-  if (target.kind === 'slash') {
-    chain = chain.deleteRange({ from: target.from, to: target.to }).setTextSelection(target.from)
-  } else if (target.kind === 'line') {
-    chain = chain.setTextSelection(target.from)
-  }
-  if (target.kind !== 'block') {
-    const resolved = editor.state.doc.resolve(target.from)
-    if (resolved.nodeBefore?.type.name === 'hardBreak') {
-      afterSoftBreak = true
-      // 先在软换行处拆成同一列表项里的独立段落，再插入块；前一行和其他列表项保留。
-      chain = chain
-        .deleteRange({ from: target.from - 1, to: target.from })
-        .setTextSelection(target.from - 1)
-        .splitBlock()
-      if (target.kind === 'line') {
-        chain = chain.command(({ tr, commands }) => {
-          if (!tr.selection.$from.parent.content.size) {
-            return true
-          }
-          const before = tr.selection.$from.before()
-          return (
-            commands.insertContentAt(before, { type: 'paragraph' }) &&
-            commands.setTextSelection(before + 1)
-          )
-        })
-      }
-    }
-  } else {
-    const node = editor.state.doc.nodeAt(target.from)
-    if (!node) {
+  if (target.kind === 'block') {
+    const prepared = prepareBlock(editor, chain, target)
+    if (!prepared) {
       return null
     }
-    // 加号指向已有块时在该位置之前插入；空正文直接复用，取消菜单从不写入临时字符。
-    if (node.type.name !== 'paragraph' || node.content.size) {
-      chain = chain.insertContentAt(target.from, { type: 'paragraph' })
+    chain = prepared
+  } else {
+    if (target.kind === 'slash') {
+      chain = chain.deleteRange({ from: target.from, to: target.to }).setTextSelection(target.from)
+    } else if (target.kind === 'line') {
+      chain = chain.setTextSelection(target.from)
     }
-    chain = chain.setTextSelection(target.from + 1)
+    afterSoftBreak = editor.state.doc.resolve(target.from).nodeBefore?.type.name === 'hardBreak'
+    if (afterSoftBreak) {
+      chain = splitSoftBreak(chain, target)
+    }
   }
+  return applyCommand(chain, item, afterSoftBreak)
+}
+function applyCommand(chain: ChainedCommands, item: ImmersiveCommandItem, afterSoftBreak: boolean) { // pr-gate: allow-complexity 各插入命令与 Tiptap 操作一一对应，集中维护分派表以便核对覆盖范围。
   switch (item.kind) {
     case 'paragraph':
       return chain.command(({ tr, commands }) => {

@@ -26,28 +26,12 @@ export function restoreAnonymousConversation(storage?: Storage): string | undefi
   try {
     const browserStorage = storage ?? localStorage
     // 清理旧版账号问答缓存，账号历史统一从服务端读取。
-    const oldKeys = Array.from({ length: browserStorage.length }, (_, index) =>
-      browserStorage.key(index),
-    )
-    for (const key of oldKeys) {
-      if (key?.startsWith('portfolio-agent:account:')) {
-        browserStorage.removeItem(key)
-      }
-    }
+    clearAccountKeys(browserStorage)
     const saved = browserStorage.getItem(ANONYMOUS_CONVERSATION_KEY)
     if (!saved) {
       return
     }
-    let id: unknown = saved
-    if (saved.startsWith('{')) {
-      try {
-        const legacy: unknown = JSON.parse(saved)
-        id = typeof legacy === 'object' && legacy !== null && 'id' in legacy ? legacy.id : null
-      } catch {
-        browserStorage.removeItem(ANONYMOUS_CONVERSATION_KEY)
-        return
-      }
-    }
+    const id = readStoredId(saved)
     if (typeof id !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(id)) {
       browserStorage.removeItem(ANONYMOUS_CONVERSATION_KEY)
       return
@@ -58,6 +42,29 @@ export function restoreAnonymousConversation(storage?: Storage): string | undefi
   } catch {
     // 存储不可用时，当前页面仍通过内存状态参与服务端会话。
     return
+  }
+}
+
+function clearAccountKeys(browserStorage: Storage) {
+  const oldKeys = Array.from({ length: browserStorage.length }, (_, index) =>
+    browserStorage.key(index),
+  )
+  for (const key of oldKeys) {
+    if (key?.startsWith('portfolio-agent:account:')) {
+      browserStorage.removeItem(key)
+    }
+  }
+}
+
+function readStoredId(saved: string): unknown {
+  if (!saved.startsWith('{')) {
+    return saved
+  }
+  try {
+    const legacy: unknown = JSON.parse(saved)
+    return typeof legacy === 'object' && legacy !== null && 'id' in legacy ? legacy.id : null
+  } catch {
+    return null
   }
 }
 

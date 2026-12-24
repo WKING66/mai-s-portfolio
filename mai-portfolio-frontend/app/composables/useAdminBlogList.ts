@@ -5,7 +5,7 @@ import {
   ADMIN_PAGE_SIZES,
   type AdminStatusFilter,
 } from '../constants/admin'
-import { blogDeletionBlocker } from '../utils/blog/lifecycle'
+import { assertPublishableDraft, blogDeletionBlocker } from '../utils/blog/lifecycle'
 import { BLOG_FIRST_PAGE } from '../constants/blogs'
 import { useFeedback } from './useFeedback'
 import { createBlogPersistence } from '../utils/editor/session/blogPersistence'
@@ -39,22 +39,7 @@ export function useAdminBlogList() {
         keyword: appliedKeyword.value,
         ...(appliedFilter.value === 'ALL' ? {} : { status: appliedFilter.value }),
       })
-      for (const [id, deletion] of deletions) {
-        const current = result.value.items.find((article) => article.id === id)
-        if (current && current.revision !== deletion.revision) {
-          deletions.delete(id)
-        }
-      }
-      for (const [id, session] of sessions) {
-        // 重读已确认新修订时，旧状态请求不能再阻止用户操作当前版本。
-        const current = result.value.items.find((article) => article.id === id)
-        if (
-          session.conflicted.value ||
-          (current && current.revision !== session.post.value?.revision)
-        ) {
-          sessions.delete(id)
-        }
-      }
+      reconcileBlogActions(result.value.items)
     } catch (cause) {
       result.value = null
       error.value = cause instanceof Error ? cause.message : '文章列表读取失败。'
@@ -62,6 +47,25 @@ export function useAdminBlogList() {
       pending.value = false
     }
   }
+
+  function reconcileBlogActions(items: BlogCard[]) {
+    for (const [id, deletion] of deletions) {
+      if (items.some((article) => article.id === id && article.revision !== deletion.revision)) {
+        deletions.delete(id)
+      }
+    }
+    for (const [id, session] of sessions) {
+      // 重读已确认新修订时，旧状态请求不能再阻止用户操作当前版本。
+      const current = items.find((article) => article.id === id)
+      if (
+        session.conflicted.value ||
+        (current && current.revision !== session.post.value?.revision)
+      ) {
+        sessions.delete(id)
+      }
+    }
+  }
+
   async function search() {
     if (pending.value) {
       return
@@ -101,15 +105,8 @@ export function useAdminBlogList() {
         if (post.revision !== article.revision) {
           throw new Error('文章已被更新，请刷新列表并核对后再操作。')
         }
-        if (
-          action === 'publish' &&
-          (!post.hasDraft ||
-            !post.resourcesReady ||
-            !(post.title ?? '').trim() ||
-            !post.slug ||
-            !post.content.trim())
-        ) {
-          throw new Error('请先保存完整的标题、文章地址和正文，并处理未就绪资源，再发布草稿。')
+        if (action === 'publish') {
+          assertPublishableDraft(post)
         }
         session = createBlogPersistence(api, post, () => {})
         sessions.set(article.id, session)

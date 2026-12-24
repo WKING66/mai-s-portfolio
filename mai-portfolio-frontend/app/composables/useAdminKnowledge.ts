@@ -1,5 +1,5 @@
 import { ref, shallowRef } from 'vue'
-import { useBlogApi, type BlogRevisionInput } from '../api/blogs'
+import { useBlogApi, type Blog, type BlogRevisionInput } from '../api/blogs'
 import {
   KNOWLEDGE_ADMIN_HTTP_STATUS,
   useKnowledgeAdminApi,
@@ -17,7 +17,7 @@ import {
 } from '../api/knowledgeAdmin'
 import { ApiRequestError } from '../api/request'
 import { ADMIN_DEFAULT_PAGE_SIZE, ADMIN_PAGE_SIZES } from '../constants/admin'
-import { blogDeletionBlocker } from '../utils/blog/lifecycle'
+import { assertPublishableDraft, blogDeletionBlocker } from '../utils/blog/lifecycle'
 import { createBlogPersistence } from '../utils/editor/session/blogPersistence'
 import { visibilityOptionByLevel } from '../utils/knowledge/presentation'
 import { useFeedback } from './useFeedback'
@@ -183,7 +183,6 @@ export function useAdminKnowledge() {
       vectorRefreshing.value = false
     }
   }
-
   async function loadFailedCleanups(nextPage = failedCleanupsPageNumber.value) {
     const current = ++failedCleanupsGeneration
     failedCleanupsPending.value = true
@@ -198,17 +197,15 @@ export function useAdminKnowledge() {
         return
       }
       // 并发处理或对账导致当前页落空且前序仍有数据时，仅回退重拉一次尾页，避免停在空页且无分页入口。
-      if (result.items.length === 0 && result.total > 0 && nextPage > FIRST_PAGE) {
-        const lastPage = Math.max(FIRST_PAGE, Math.ceil(result.total / FAILED_CLEANUPS_PAGE_SIZE))
-        if (lastPage < nextPage) {
-          failedCleanupsPageNumber.value = lastPage
-          result = await api.failedCleanups({
-            page: lastPage,
-            size: FAILED_CLEANUPS_PAGE_SIZE,
-          })
-          if (current !== failedCleanupsGeneration) {
-            return
-          }
+      const lastPage = cleanupFallback(result, nextPage)
+      if (lastPage !== undefined) {
+        failedCleanupsPageNumber.value = lastPage
+        result = await api.failedCleanups({
+          page: lastPage,
+          size: FAILED_CLEANUPS_PAGE_SIZE,
+        })
+        if (current !== failedCleanupsGeneration) {
+          return
         }
       }
       failedCleanupsPage.value = result
@@ -216,13 +213,23 @@ export function useAdminKnowledge() {
       if (current !== failedCleanupsGeneration) {
         return
       }
-      failedCleanupsError.value =
-        cause instanceof Error ? cause.message : '失败清理任务列表读取失败。'
+      failedCleanupsError.value = readErrorMessage(cause, '失败清理任务列表读取失败。')
     } finally {
       if (current === failedCleanupsGeneration) {
         failedCleanupsPending.value = false
       }
     }
+  }
+
+  function readErrorMessage(cause: unknown, fallback: string) {
+    return cause instanceof Error ? cause.message : fallback
+  }
+
+  function cleanupFallback(result: KnowledgeFailedCleanupPage, nextPage: number) {
+    const lastPage = Math.max(FIRST_PAGE, Math.ceil(result.total / FAILED_CLEANUPS_PAGE_SIZE))
+    return result.items.length === 0 && result.total > 0 && lastPage < nextPage
+      ? lastPage
+      : undefined
   }
 
   async function loadDocuments(nextPage = page.value) {
@@ -231,65 +238,77 @@ export function useAdminKnowledge() {
     page.value = nextPage
     listError.value = ''
     try {
-      const baseQuery = {
-        size: pageSize.value,
-        keyword: appliedKeyword.value,
-        ...(appliedPublishStatus.value === 'ALL'
-          ? {}
-          : { publishStatus: appliedPublishStatus.value }),
-        ...(appliedVisibility.value === 'ALL' ? {} : { visibilityLevel: appliedVisibility.value }),
-        ...(appliedIndexStatus.value === 'ALL' ? {} : { indexStatus: appliedIndexStatus.value }),
-      }
-      let result = await api.documents({
-        page: nextPage,
-        ...baseQuery,
-      })
-      if (current !== listGeneration) {
+      const result = await readDocumentPage(nextPage, current)
+      if (!result || current !== listGeneration) {
         return
       }
-      // 删除或筛选结果缩减导致当前页落空或页码越界时，统一回退重拉一次最后一页非空页。
-      if (result.total > 0 && nextPage > FIRST_PAGE) {
-        const lastPage = Math.max(FIRST_PAGE, Math.ceil(result.total / pageSize.value))
-        if (lastPage < nextPage) {
-          page.value = lastPage
-          result = await api.documents({
-            page: lastPage,
-            ...baseQuery,
-          })
-          if (current !== listGeneration) {
-            return
-          }
-        }
-      } else if (result.total === 0 && nextPage > FIRST_PAGE) {
-        page.value = FIRST_PAGE
-        result = { ...result, page: FIRST_PAGE }
-      }
       documentsPage.value = result
-      for (const [blogId, deletion] of blogDeletions) {
-        const currentDoc = result.items.find((item) => item.blogId === blogId)
-        if (currentDoc && currentDoc.revision !== deletion.revision) {
-          blogDeletions.delete(blogId)
-        }
-      }
-      for (const [blogId, session] of blogSessions) {
-        // 重读确认新修订号或已冲突时清理旧会话，避免阻塞后续基于最新修订的状态操作。
-        const currentDoc = result.items.find((item) => item.blogId === blogId)
-        if (
-          session.conflicted.value ||
-          (currentDoc && currentDoc.revision !== session.post.value?.revision)
-        ) {
-          blogSessions.delete(blogId)
-        }
-      }
+      reconcileBlogActions(result)
     } catch (cause) {
       if (current !== listGeneration) {
         return
       }
       documentsPage.value = null
-      listError.value = cause instanceof Error ? cause.message : '文档索引列表读取失败。'
+      listError.value = readErrorMessage(cause, '文档索引列表读取失败。')
     } finally {
       if (current === listGeneration) {
         listPending.value = false
+      }
+    }
+  }
+
+  async function readDocumentPage(nextPage: number, current: number) {
+    const baseQuery = documentFilters()
+    let result = await api.documents({
+      page: nextPage,
+      ...baseQuery,
+    })
+    if (current !== listGeneration) {
+      return
+    }
+    // 删除或筛选结果缩减导致当前页落空或页码越界时，统一回退重拉一次最后一页非空页。
+    const lastPage = Math.max(FIRST_PAGE, Math.ceil(result.total / pageSize.value))
+    if (result.total === 0 && nextPage > FIRST_PAGE) {
+      page.value = FIRST_PAGE
+      result = { ...result, page: FIRST_PAGE }
+    } else if (result.total > 0 && lastPage < nextPage) {
+      page.value = lastPage
+      result = await api.documents({
+        page: lastPage,
+        ...baseQuery,
+      })
+    }
+    return result
+  }
+
+  function documentFilters() {
+    return {
+      size: pageSize.value,
+      keyword: appliedKeyword.value,
+      ...(appliedPublishStatus.value === 'ALL'
+        ? {}
+        : { publishStatus: appliedPublishStatus.value }),
+      ...(appliedVisibility.value === 'ALL' ? {} : { visibilityLevel: appliedVisibility.value }),
+      ...(appliedIndexStatus.value === 'ALL' ? {} : { indexStatus: appliedIndexStatus.value }),
+    }
+  }
+
+  function reconcileBlogActions(result: KnowledgeDocumentPage) {
+    for (const [blogId, deletion] of blogDeletions) {
+      if (
+        result.items.some((item) => item.blogId === blogId && item.revision !== deletion.revision)
+      ) {
+        blogDeletions.delete(blogId)
+      }
+    }
+    for (const [blogId, session] of blogSessions) {
+      // 重读确认新修订号或已冲突时清理旧会话，避免阻塞后续基于最新修订的状态操作。
+      const currentDoc = result.items.find((item) => item.blogId === blogId)
+      if (
+        session.conflicted.value ||
+        (currentDoc && currentDoc.revision !== session.post.value?.revision)
+      ) {
+        blogSessions.delete(blogId)
       }
     }
   }
@@ -405,26 +424,35 @@ export function useAdminKnowledge() {
       await refreshAll()
       return true
     } catch (cause) {
-      if (cause instanceof ApiRequestError && cause.code === 'SOURCE_NOT_QUEUED') {
-        feedback.info(`文档 #${item.sourceId} 的清理任务已完成或已移出队列，正在刷新列表。`)
-        failedCleanupsPageNumber.value = nextCleanupPage
-        await refreshAll()
-      } else if (cause instanceof ApiRequestError && cause.code === 'SOURCE_NOT_TERMINAL') {
-        feedback.info(`文档 #${item.sourceId} 的清理任务已在重新处理中，正在刷新列表。`)
-        await refreshAll()
-      } else {
-        feedback.error(cause, '重试清理任务失败，请重试。')
-        if (
-          cause instanceof ApiRequestError &&
-          (cause.status === KNOWLEDGE_ADMIN_HTTP_STATUS.NOT_FOUND ||
-            cause.status === KNOWLEDGE_ADMIN_HTTP_STATUS.CONFLICT)
-        ) {
-          await refreshAll()
-        }
-      }
+      await handleCleanupFailure(cause, item, nextCleanupPage)
       return false
     } finally {
       removeId(retryingCleanupIds, item.sourceId)
+    }
+  }
+
+  async function handleCleanupFailure(
+    cause: unknown,
+    item: KnowledgeFailedCleanup,
+    nextCleanupPage: number,
+  ) {
+    const code = cause instanceof ApiRequestError ? cause.code : undefined
+    if (code === 'SOURCE_NOT_QUEUED') {
+      feedback.info(`文档 #${item.sourceId} 的清理任务已完成或已移出队列，正在刷新列表。`)
+      failedCleanupsPageNumber.value = nextCleanupPage
+      await refreshAll()
+    } else if (code === 'SOURCE_NOT_TERMINAL') {
+      feedback.info(`文档 #${item.sourceId} 的清理任务已在重新处理中，正在刷新列表。`)
+      await refreshAll()
+    } else {
+      feedback.error(cause, '重试清理任务失败，请重试。')
+      if (
+        cause instanceof ApiRequestError &&
+        (cause.status === KNOWLEDGE_ADMIN_HTTP_STATUS.NOT_FOUND ||
+          cause.status === KNOWLEDGE_ADMIN_HTTP_STATUS.CONFLICT)
+      ) {
+        await refreshAll()
+      }
     }
   }
 
@@ -511,22 +539,10 @@ export function useAdminKnowledge() {
         if (post.revision !== doc.revision) {
           throw new Error('文章已被更新，请刷新列表并核对后再操作。')
         }
-        if (
-          action === 'publish' &&
-          (!post.hasDraft ||
-            !post.resourcesReady ||
-            !(post.title ?? '').trim() ||
-            !post.slug ||
-            !post.content.trim())
-        ) {
-          throw new Error('请先保存完整的标题、文章地址和正文，并处理未就绪资源，再发布草稿。')
+        if (action === 'publish') {
+          assertPublishableDraft(post)
         }
-        if (action === 'restore' && (!post.hasPublished || post.status === 'PUBLISHED')) {
-          throw new Error('当前文章不满足恢复上架条件，请刷新列表后核对。')
-        }
-        if (action === 'unpublish' && post.status !== 'PUBLISHED') {
-          throw new Error('文章当前未处于已发布状态，请刷新列表后核对。')
-        }
+        assertStatusTransition(post, action)
         session = createBlogPersistence(blogApi, post, () => {})
         blogSessions.set(blogId, session)
       }
@@ -538,6 +554,18 @@ export function useAdminKnowledge() {
     }
     await refreshAll()
     return true
+  }
+
+  function assertStatusTransition(
+    post: Pick<Blog, 'status' | 'hasPublished'>,
+    action: KnowledgeBlogAction,
+  ) {
+    if (action === 'restore' && (!post.hasPublished || post.status === 'PUBLISHED')) {
+      throw new Error('当前文章不满足恢复上架条件，请刷新列表后核对。')
+    }
+    if (action === 'unpublish' && post.status !== 'PUBLISHED') {
+      throw new Error('文章当前未处于已发布状态，请刷新列表后核对。')
+    }
   }
 
   async function removeBlog(doc: KnowledgeDocumentIndex): Promise<boolean> {
@@ -552,12 +580,7 @@ export function useAdminKnowledge() {
       throw new Error(blocker)
     }
     const blogId = doc.blogId
-    const previous = blogDeletions.get(blogId)
-    const body =
-      previous?.revision === doc.revision
-        ? previous
-        : { revision: doc.revision, requestId: crypto.randomUUID() }
-    blogDeletions.set(blogId, body)
+    const body = deletionRequest(blogId, doc)
     addId(mutatingBlogIds, doc.id)
     try {
       await blogApi.remove(blogId, body)
@@ -565,12 +588,7 @@ export function useAdminKnowledge() {
       blogSessions.delete(blogId)
       feedback.success('文章已删除。')
     } catch (cause) {
-      if (
-        cause instanceof ApiRequestError &&
-        cause.status &&
-        cause.status >= 400 &&
-        cause.status < 500
-      ) {
+      if (isClientError(cause)) {
         blogDeletions.delete(blogId)
       }
       throw cause
@@ -580,6 +598,22 @@ export function useAdminKnowledge() {
     // 按当前最新筛选与当前页刷新；若当前页落空或越界，由 loadDocuments 统一回退到最后一页非空页。
     await refreshAll()
     return true
+  }
+
+  function deletionRequest(blogId: number, doc: KnowledgeDocumentIndex) {
+    const previous = blogDeletions.get(blogId)
+    const body =
+      previous?.revision === doc.revision
+        ? previous
+        : { revision: doc.revision, requestId: crypto.randomUUID() }
+    blogDeletions.set(blogId, body)
+    return body
+  }
+
+  function isClientError(cause: unknown) {
+    return (
+      cause instanceof ApiRequestError && cause.status && cause.status >= 400 && cause.status < 500
+    )
   }
 
   function dismissSyncResult() {

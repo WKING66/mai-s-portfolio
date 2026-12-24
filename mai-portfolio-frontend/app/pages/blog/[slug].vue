@@ -62,6 +62,21 @@ if (import.meta.client) {
   onScopeDispose(() => {
     reportedVisit = undefined
   })
+
+  function applyViewCount(visit: { slug: string }, count: unknown) {
+    const { slug } = visit
+    const currentArticle = activeArticle.value
+    if (
+      typeof count === 'number' &&
+      reportedVisit === visit &&
+      articleSlug.value === slug &&
+      currentArticle?.slug === slug
+    ) {
+      currentArticle.viewCount = count
+      triggerRef(blogResponse)
+    }
+  }
+
   watch(
     [articleSlug, () => activeArticle.value?.slug],
     async ([slug, loadedSlug], [previousSlug]) => {
@@ -74,16 +89,7 @@ if (import.meta.client) {
       const visit = { slug }
       reportedVisit = visit
       const count = await reportBlogView(slug).catch(() => null)
-      const currentArticle = activeArticle.value
-      if (
-        typeof count === 'number' &&
-        reportedVisit === visit &&
-        articleSlug.value === slug &&
-        currentArticle?.slug === slug
-      ) {
-        currentArticle.viewCount = count
-        triggerRef(blogResponse)
-      }
+      applyViewCount(visit, count)
     },
     { immediate: true },
   )

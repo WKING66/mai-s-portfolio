@@ -175,14 +175,16 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
   const canCancelWait = computed(() =>
     Boolean(activeTurn.value && !hasVisibleBody(activeTurn.value.text)),
   )
+  const writingConversation = computed(() => generating.value || clearing.value)
+  const conversationBusy = computed(
+    () => writingConversation.value || restoring.value || opening.value,
+  )
+
   const canClearContent = computed(
     () =>
       Boolean(conversationId.value) &&
       turns.value.length > 0 &&
-      !generating.value &&
-      !restoring.value &&
-      !opening.value &&
-      !clearing.value &&
+      !conversationBusy.value &&
       !turns.value.some((turn) => isActiveTurnStatus(turn.status)),
   )
 
@@ -382,13 +384,8 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
-  // 执行单轮问答流式生命周期：维护首字计时器、异步所有权校验、事件回填与四类收尾路径。
-  async function runTurn(runState: ActiveRun, owner: number): Promise<SendTurnOutcome> {
-    const { turn, controller: runController } = runState
-    // 异步所有权判断：仅当代际一致、仍为当前活动轮次且未被用户主动取消时才允许回写状态。
-    // 超时也会触发 abort，但仍需由本轮结算回滚；只有接收 SSE 事件时额外检查 signal.aborted。
-    const ownsRun = () =>
-      owner === generation && activeRun === runState && !runState.cancelledByUser
+  function beginProgress(runState: ActiveRun) {
+    const { turn } = runState
     const alreadyHasVisibleText = hasVisibleBody(turn.text)
     progress.value = {
       requestId: turn.requestId,
@@ -401,13 +398,23 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     if (!alreadyHasVisibleText) {
       startFirstTokenTimer(runState)
     }
+  }
 
-    function recordStage(stage: ChatPublicProgress, options?: { fromSnapshot?: boolean }) {
+  // 执行单轮问答流式生命周期：维护首字计时器、异步所有权校验、事件回填与四类收尾路径。
+  async function runTurn(runState: ActiveRun, owner: number): Promise<SendTurnOutcome> {
+    const { turn, controller: runController } = runState
+    // 异步所有权判断：仅当代际一致、仍为当前活动轮次且未被用户主动取消时才允许回写状态。
+    // 超时也会触发 abort，但仍需由本轮结算回滚；只有接收 SSE 事件时额外检查 signal.aborted。
+    const ownsRun = () =>
+      owner === generation && activeRun === runState && !runState.cancelledByUser
+    beginProgress(runState)
+
+    function recordStage(stage: ChatPublicProgress, origin: 'snapshot' | 'progress') {
       const state = progress.value
       if (!state || state.requestId !== turn.requestId) {
         return
       }
-      if (state.outputStarted && !options?.fromSnapshot) {
+      if (state.outputStarted && origin !== 'snapshot') {
         return
       }
       if (!state.stages.some((item) => item.kind === stage.kind)) {
@@ -430,9 +437,24 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       }
     }
 
+    function applySnapshot(snapshot: ChatSnapshot) {
+      apply(turn, snapshot)
+      if (receivedTerminal || !isActiveTurnStatus(turn.status)) {
+        clearFirstTokenTimer(runState)
+        finishProgress(turn)
+      } else {
+        if (snapshot.publicProgress) {
+          recordStage(snapshot.publicProgress, 'snapshot')
+        }
+        if (hasVisibleBody(turn.text)) {
+          markOutputStarted()
+        }
+      }
+    }
+
     let receivedReceipt = false
     let receivedTerminal = false
-    const receive: Parameters<typeof api.resume>[1] = (event) => {
+    const receive: Parameters<typeof api.resume>[1] = (event) => { // pr-gate: allow-complexity SSE 事件共用停止屏障、收据和终态标志，集中核对协议顺序。
       if (receivedTerminal || !ownsRun() || runController.signal.aborted) {
         return
       }
@@ -448,7 +470,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
           break
         case 'progress':
           if (isActiveTurnStatus(turn.status)) {
-            recordStage(event.value)
+            recordStage(event.value, 'progress')
           }
           break
         case 'sources':
@@ -459,18 +481,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         case 'snapshot':
         case 'terminal':
           receivedTerminal = event.kind === 'terminal'
-          apply(turn, event.value)
-          if (event.kind === 'terminal' || !isActiveTurnStatus(turn.status)) {
-            clearFirstTokenTimer(runState)
-            finishProgress(turn)
-          } else {
-            if (event.value.publicProgress) {
-              recordStage(event.value.publicProgress, { fromSnapshot: true })
-            }
-            if (hasVisibleBody(turn.text)) {
-              markOutputStarted()
-            }
-          }
+          applySnapshot(event.value)
           break
         case 'delta':
           if (!isActiveTurnStatus(turn.status)) {
@@ -486,6 +497,10 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
           }
           break
       }
+    }
+
+    function shouldRestoreReceipt() {
+      return receivedReceipt && !receivedTerminal && !runState.timedOut
     }
 
     let failureCause: unknown
@@ -516,7 +531,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
 
     // 已收到服务端收据但流提前闭合（非首字超时）：单次查证已落库终态，避免把已完成的回答误判为断流。
-    if (receivedReceipt && !receivedTerminal && !runState.timedOut) {
+    if (shouldRestoreReceipt()) {
       await restoreAfterReceipt(runState, owner)
     }
     if (!ownsRun()) {
@@ -527,34 +542,22 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     // 结算时重新读取额度，覆盖终态、限额拒绝及未收到收据的断流。
     void refreshDailyQuota()
 
+    return settleTurn(runState, failureCause)
+  }
+
+  function settleTurn(runState: ActiveRun, failureCause: unknown): SendTurnOutcome {
+    const { turn } = runState
     // 1. 服务端已返回明确终态（completed / interrupted / failed）。
     if (!isActiveTurnStatus(turn.status)) {
-      finishProgress(turn)
-      if (turn.status === 'failed' && turn.errorMes && !isOfflineFallbackCode(turn.errorCode)) {
-        error.value = turn.errorMes
-      }
-      if (turn.status === 'completed') {
-        return { status: 'completed' }
-      }
-      return { status: turn.status === 'interrupted' ? 'interrupted' : 'failed' }
+      return terminalOutcome(turn)
     }
 
     // 2. 明确业务拒绝或确认离线：保留气泡和服务端提示，无须回填输入框。
     // 仅在提交阶段未绑定执行编号且容量耗尽（CAPACITY_EXHAUSTED）落败时静默取消原请求号，
     // 避免误停 CHAT_STREAM_BUSY 对应的仍在运行执行。
     if (!runState.timedOut && isDefiniteAgentRejection(failureCause)) {
-      if (
-        runState.fromSend &&
-        !turn.executionId &&
-        !hasVisibleBody(turn.text) &&
-        failureCause.code === AGENT_ERROR_CODE.CAPACITY_EXHAUSTED
-      ) {
-        silentCancelTurn(runState.conversation, turn.requestId)
-      }
-      failTurn(turn, failureCause)
-      return { status: 'failed' }
+      return rejectTurn(runState, failureCause)
     }
-
     // 3. 首字已出后断流：保留已生成正文并提示中断，不撤回气泡、不覆盖输入框、不进入恢复轮询。
     if (hasVisibleBody(turn.text)) {
       turn.status = 'interrupted'
@@ -564,6 +567,36 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return { status: 'interrupted' }
     }
 
+    return interruptBeforeOutput(runState)
+  }
+
+  function terminalOutcome(turn: SavedTurn): SendTurnOutcome {
+    finishProgress(turn)
+    if (turn.status === 'failed' && turn.errorMes && !isOfflineFallbackCode(turn.errorCode)) {
+      error.value = turn.errorMes
+    }
+    if (turn.status === 'completed') {
+      return { status: 'completed' }
+    }
+    return { status: turn.status === 'interrupted' ? 'interrupted' : 'failed' }
+  }
+
+  function rejectTurn(runState: ActiveRun, failureCause: AgentChatError): SendTurnOutcome {
+    const { turn } = runState
+    if (
+      runState.fromSend &&
+      !turn.executionId &&
+      !hasVisibleBody(turn.text) &&
+      failureCause.code === AGENT_ERROR_CODE.CAPACITY_EXHAUSTED
+    ) {
+      silentCancelTurn(runState.conversation, turn.requestId)
+    }
+    failTurn(turn, failureCause)
+    return { status: 'failed' }
+  }
+
+  function interruptBeforeOutput(runState: ActiveRun): SendTurnOutcome {
+    const { turn, controller: runController } = runState
     // 4. 首字未出阶段超时或网络异常：中止请求、后台静默取消、撤回临时气泡并解锁提交。
     runController.abort()
     silentCancelTurn(runState.conversation, turn.requestId)
@@ -636,7 +669,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
 
   // 打开指定会话并恢复历史记录；用 generation 与 openSequence 拦截并发切换导致的旧响应回写。
   async function open(id?: string) {
-    if (generating.value || clearing.value) {
+    if (writingConversation.value) {
       return
     }
     const target = id ?? restoreAnonymousConversation()
@@ -653,13 +686,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       if (!ownsOpen()) {
         return
       }
-      error.value = ''
-      conversationId.value = target
-      turns.value = result.turns.map(normalizeTurn)
-      conversationTitle.value = firstPageTitle(result.turns, result.title)
-      olderCursor.value = result.olderCursor ?? null
-      remember()
-      resumeOpenedTurn(target, owner)
+      applyOpenedConversation(target, owner, result)
     } catch (failure) {
       if (ownsOpen()) {
         throw failure
@@ -669,6 +696,20 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         opening.value = false
       }
     }
+  }
+
+  function applyOpenedConversation(
+    target: string,
+    owner: number,
+    result: Awaited<ReturnType<typeof api.read>>,
+  ) {
+    error.value = ''
+    conversationId.value = target
+    turns.value = result.turns.map(normalizeTurn)
+    conversationTitle.value = firstPageTitle(result.turns, result.title)
+    olderCursor.value = result.olderCursor ?? null
+    remember()
+    resumeOpenedTurn(target, owner)
   }
 
   function firstPageTitle(page: SavedTurn[], title?: string) {
@@ -768,22 +809,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     )
   }
 
-  async function send(text: string, options?: SendTurnOptions): Promise<SendTurnOutcome> {
-    // 1. 统一换行符并拦截忙态、空问题或超出提问/摘录字数上限的输入，避免并发提交。
-    const question = text.replace(/\r\n?/g, '\n').trim()
-    const quoteText = options?.quote ? options.quote.replace(/\r\n?/g, '\n').trim() : ''
-    if (
-      restoring.value ||
-      opening.value ||
-      clearing.value ||
-      generating.value ||
-      !question ||
-      question.length > ASSISTANT_QUESTION_LIMIT ||
-      quoteText.length > ASSISTANT_QUOTE_LIMIT
-    ) {
-      return { status: 'ignored' }
-    }
-
+  function buildSubmission(question: string, quoteText: string, options?: SendTurnOptions) {
     // 2. 组装独立摘录字段、展示用提问文本与本轮幂等请求体（quote 不挤占 question 额度）。
     const source = quoteText ? normalizeAssistantQuoteSource(options?.source) : undefined
     const requestId = crypto.randomUUID()
@@ -796,6 +822,25 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       ...(quoteText ? { quote: quoteText } : {}),
       ...(source ? { source } : {}),
     }
+    return { submitBody, displayQuestion }
+  }
+
+  async function send(text: string, options?: SendTurnOptions): Promise<SendTurnOutcome> {
+    // 1. 统一换行符并拦截忙态、空问题或超出提问/摘录字数上限的输入，避免并发提交。
+    if (conversationBusy.value) {
+      return { status: 'ignored' }
+    }
+    const question = text.replace(/\r\n?/g, '\n').trim()
+    const quoteText = options?.quote ? options.quote.replace(/\r\n?/g, '\n').trim() : ''
+    if (
+      !question ||
+      question.length > ASSISTANT_QUESTION_LIMIT ||
+      quoteText.length > ASSISTANT_QUOTE_LIMIT
+    ) {
+      return { status: 'ignored' }
+    }
+    const { displayQuestion, submitBody } = buildSubmission(question, quoteText, options)
+    const { requestId } = submitBody
 
     // 3. 先落本地 pending 临时气泡，绑定当前代际与独立 AbortController 后交由 runTurn 消费流。
     turns.value.push({
@@ -833,12 +878,30 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
    */
   async function stop() {
     const runState = activeRun
-    const turn = runState?.turn ?? turns.value.find((item) => isActiveTurnStatus(item.status))
+    const turn = runState
+      ? runState.turn
+      : turns.value.find((item) => isActiveTurnStatus(item.status))
     if (!turn) {
       return
     }
     const hasText = hasVisibleBody(turn.text)
     const conversation = runState?.conversation ?? conversationId.value
+    interruptLocally(turn, runState)
+
+    if (!hasText || !turn.executionId) {
+      silentCancelTurn(conversation, turn.requestId)
+      return
+    }
+    try {
+      await api.stop(turn.executionId)
+    } catch {
+      // 前端已立刻停止追加并解锁提交，停止通知失败不阻塞或干扰后续提问。
+    } finally {
+      void refreshDailyQuota()
+    }
+  }
+
+  function interruptLocally(turn: SavedTurn, runState?: ActiveRun) {
     if (runState) {
       runState.cancelledByUser = true
       clearFirstTokenTimer(runState)
@@ -851,22 +914,6 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     error.value = ''
     generating.value = false
     runState?.controller.abort()
-
-    if (!hasText) {
-      silentCancelTurn(conversation, turn.requestId)
-      return
-    }
-    if (turn.executionId) {
-      try {
-        await api.stop(turn.executionId)
-      } catch {
-        // 前端已立刻停止追加并解锁提交，停止通知失败不阻塞或干扰后续提问。
-      } finally {
-        void refreshDailyQuota()
-      }
-      return
-    }
-    silentCancelTurn(conversation, turn.requestId)
   }
 
   async function clearContent() {
@@ -875,11 +922,13 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       return false
     }
     const owner = generation
+    const ownsClear = () => owner === generation && id === conversationId.value
+
     cancelOlderRead()
     clearing.value = true
     try {
       const result = await api.clearContent(id)
-      if (owner !== generation || id !== conversationId.value) {
+      if (!ownsClear()) {
         return false
       }
       turns.value = result.turns.map(normalizeTurn)
@@ -897,16 +946,10 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
       remember()
       return true
     } catch (failure) {
-      if (owner !== generation || id !== conversationId.value) {
+      if (!ownsClear()) {
         return false
       }
-      if (failure instanceof AgentChatError && failure.status === AGENT_HTTP_STATUS.CONFLICT) {
-        throw new AgentChatError(
-          '当前会话正在生成回复，请先停止生成，再清空聊天内容。',
-          AGENT_HTTP_STATUS.CONFLICT,
-        )
-      }
-      throw failure
+      throw clearContentError(failure)
     } finally {
       if (owner === generation) {
         clearing.value = false
@@ -914,8 +957,18 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
     }
   }
 
+  function clearContentError(failure: unknown) {
+    if (failure instanceof AgentChatError && failure.status === AGENT_HTTP_STATUS.CONFLICT) {
+      return new AgentChatError(
+        '当前会话正在生成回复，请先停止生成，再清空聊天内容。',
+        AGENT_HTTP_STATUS.CONFLICT,
+      )
+    }
+    return failure
+  }
+
   async function newConversation() {
-    if (!loggedIn.value || generating.value || restoring.value || opening.value || clearing.value) {
+    if (!loggedIn.value || conversationBusy.value) {
       return
     }
     const owner = generation
@@ -1065,24 +1118,7 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         return true
       }
 
-      const claimed = await restoreClaimedConversation()
-      if (owner !== generation) {
-        return false
-      }
-      if (claimed) {
-        await open(claimed)
-        return true
-      }
-      const restored = await restoreRememberedAccountConversation(owner)
-      if (owner !== generation || restored) {
-        return restored
-      }
-      await loadHistory()
-      const latestConversation = histories.value[0]
-      if (owner === generation && latestConversation) {
-        await open(latestConversation.conversationId)
-      }
-      return true
+      return await restoreAccount(owner)
     } catch (failure) {
       if (owner === generation) {
         error.value = failure instanceof Error ? failure.message : '无法恢复会话。'
@@ -1093,6 +1129,27 @@ function createSiteAssistantSession(scope: EffectScope, onDispose: () => void) {
         restoring.value = false
       }
     }
+  }
+
+  async function restoreAccount(owner: number) {
+    const claimed = await restoreClaimedConversation()
+    if (owner !== generation) {
+      return false
+    }
+    if (claimed) {
+      await open(claimed)
+      return true
+    }
+    const restored = await restoreRememberedAccountConversation(owner)
+    if (owner !== generation || restored) {
+      return restored
+    }
+    await loadHistory()
+    const latestConversation = histories.value[0]
+    if (owner === generation && latestConversation) {
+      await open(latestConversation.conversationId)
+    }
+    return true
   }
 
   async function readStatus() {

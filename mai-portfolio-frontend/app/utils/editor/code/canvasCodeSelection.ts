@@ -26,23 +26,36 @@ export const CanvasCodeSelection = Extension.create({
           view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos,
       }
     }
-    function showSelection(view: EditorView) {
-      const selection = view.state.selection
-      if (!(selection instanceof TextSelection) || selection.empty) {
+    function nativePosition(view: EditorView, node: globalThis.Node | null, offset: number) {
+      return endpoint(
+        node,
+        offset,
+        node && view.dom.contains(node) ? view.posAtDOM(node, offset) : -1,
+      )
+    }
+    function syncNativeSelection(
+      view: EditorView,
+      selection: Selection,
+      fromInput?: CanvasCodeInput,
+      toInput?: CanvasCodeInput,
+    ) {
+      const native = view.dom.ownerDocument.getSelection()
+      if (!native) {
         return
       }
-      const entries = canvasCodeInputEntries(editor)
-      const fromInput = entries.find(({ input }) => {
-        const range = input.range()
-        return range && selection.anchor >= range.from && selection.anchor <= range.to
-      })?.input
-      const toInput = entries.find(({ input }) => {
-        const range = input.range()
-        return range && selection.head >= range.from && selection.head <= range.to
-      })?.input
-      if ((!fromInput && !toInput) || fromInput === toInput) {
+      const currentAnchor = nativePosition(view, native.anchorNode, native.anchorOffset)
+      const currentHead = nativePosition(view, native.focusNode, native.focusOffset)
+      if (currentAnchor === selection.anchor && currentHead === selection.head) {
         return
       }
+      const anchor = fromInput?.domAtPosition(selection.anchor) ?? view.domAtPos(selection.anchor)
+      const head = toInput?.domAtPosition(selection.head) ?? view.domAtPos(selection.head)
+      native.setBaseAndExtent(anchor.node, anchor.offset, head.node, head.offset)
+    }
+    function syncCodeSelections(
+      entries: ReturnType<typeof canvasCodeInputEntries>,
+      selection: Selection,
+    ) {
       for (const { input } of entries) {
         const range = input.range()
         if (range && selection.to >= range.from && selection.from <= range.to) {
@@ -53,30 +66,27 @@ export const CanvasCodeSelection = Extension.create({
           )
         }
       }
-      const native = view.dom.ownerDocument.getSelection()
-      if (!native) {
+    }
+    function showSelection(view: EditorView) {
+      const selection = view.state.selection
+      if (!(selection instanceof TextSelection) || selection.empty) {
         return
       }
-      const currentAnchor = endpoint(
-        native.anchorNode,
-        native.anchorOffset,
-        native.anchorNode && view.dom.contains(native.anchorNode)
-          ? view.posAtDOM(native.anchorNode, native.anchorOffset)
-          : -1,
-      )
-      const currentHead = endpoint(
-        native.focusNode,
-        native.focusOffset,
-        native.focusNode && view.dom.contains(native.focusNode)
-          ? view.posAtDOM(native.focusNode, native.focusOffset)
-          : -1,
-      )
-      if (currentAnchor === selection.anchor && currentHead === selection.head) {
+      const entries = canvasCodeInputEntries(editor)
+      function inputContaining(position: number) {
+        return entries.find(({ input }) => {
+          const range = input.range()
+          return range && position >= range.from && position <= range.to
+        })?.input
+      }
+      const fromInput = inputContaining(selection.anchor)
+      const toInput = inputContaining(selection.head)
+      // 两端同属一个输入区（或都在正文）时，由原生编辑器持有选区。
+      if (fromInput === toInput) {
         return
       }
-      const anchor = fromInput?.domAtPosition(selection.anchor) ?? view.domAtPos(selection.anchor)
-      const head = toInput?.domAtPosition(selection.head) ?? view.domAtPos(selection.head)
-      native.setBaseAndExtent(anchor.node, anchor.offset, head.node, head.offset)
+      syncCodeSelections(entries, selection)
+      syncNativeSelection(view, selection, fromInput, toInput)
     }
     return [
       new Plugin({
@@ -125,10 +135,7 @@ export const CanvasCodeSelection = Extension.create({
               return
             }
             const target = point(view, event)
-            if (
-              target.position === undefined ||
-              (!drag.active && ((!drag.input && !target.input) || drag.input === target.input))
-            ) {
+            if (target.position === undefined || (!drag.active && drag.input === target.input)) {
               return
             }
             drag.active = true

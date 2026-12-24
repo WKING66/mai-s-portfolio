@@ -357,6 +357,34 @@ function workbenchKeydown(event: KeyboardEvent) {
     saveDraft()
   }
 }
+async function previewDraft() {
+  // 只在用户离开编辑时导出当前草稿；不保存服务器，也不销毁编辑器的撤销记录。
+  const currentEditor = editor.value
+  const document = currentEditor?.state.doc
+  // 导出完成后复核编辑器实例仍存活且文档未在异步期间被改写，避免用过期快照进入预览。
+  const markdown = await canvas.exportMarkdown()
+  if (!currentEditor || currentEditor.isDestroyed || currentEditor !== editor.value) {
+    return
+  }
+  if (currentEditor.state.doc !== document) {
+    throw new Error('准备预览期间正文又有修改，请再次点击预览草稿以查看最新内容。')
+  }
+  // 冻结编辑态并记录当前滚动偏移，随后切至只读预览并将画布滚回顶部。
+  readingMarkdown.value = markdown
+  editingScrollTop = canvasPane.value ? canvasPane.value.scrollTop : 0
+  tocOpen.value = false
+  currentEditor.setEditable(false, false)
+  isEditing.value = false
+  await nextTick()
+  canvasPane.value?.scrollTo({ top: 0, behavior: 'instant' })
+}
+async function resumeEditing() {
+  // 返回编辑态并恢复离开预览前保存的画布滚动位置。
+  isEditing.value = true
+  editor.value?.setEditable(true, false)
+  await nextTick()
+  canvasPane.value?.scrollTo({ top: editingScrollTop, behavior: 'instant' })
+}
 // 在沉浸编辑与阅读预览间切换：离开编辑前导出当前快照并核对文档未在异步导出期间变动，保留原滚动位置与撤销栈。
 async function toggleEditing() {
   if (!ready.value || waitForPaste() || preparingReading.value) {
@@ -365,25 +393,7 @@ async function toggleEditing() {
   if (isEditing.value) {
     preparingReading.value = true
     try {
-      // 只在用户离开编辑时导出当前草稿；不保存服务器，也不销毁编辑器的撤销记录。
-      const currentEditor = editor.value
-      const document = currentEditor?.state.doc
-      // 导出完成后复核编辑器实例仍存活且文档未在异步期间被改写，避免用过期快照进入预览。
-      const markdown = await canvas.exportMarkdown()
-      if (!currentEditor || currentEditor.isDestroyed || currentEditor !== editor.value) {
-        return
-      }
-      if (currentEditor.state.doc !== document) {
-        throw new Error('准备预览期间正文又有修改，请再次点击预览草稿以查看最新内容。')
-      }
-      // 冻结编辑态并记录当前滚动偏移，随后切至只读预览并将画布滚回顶部。
-      readingMarkdown.value = markdown
-      editingScrollTop = canvasPane.value?.scrollTop ?? 0
-      tocOpen.value = false
-      editor.value?.setEditable(false, false)
-      isEditing.value = false
-      await nextTick()
-      canvasPane.value?.scrollTo({ top: 0, behavior: 'instant' })
+      await previewDraft()
     } catch (cause) {
       toast.add({
         title: '暂时无法打开阅读预览',
@@ -394,11 +404,7 @@ async function toggleEditing() {
       preparingReading.value = false
     }
   } else {
-    // 返回编辑态并恢复离开预览前保存的画布滚动位置。
-    isEditing.value = true
-    editor.value?.setEditable(true, false)
-    await nextTick()
-    canvasPane.value?.scrollTo({ top: editingScrollTop, behavior: 'instant' })
+    await resumeEditing()
   }
 }
 function validateMetadata(state: typeof settingsDraft) {
@@ -759,6 +765,15 @@ function preserveTocFocus(event: MouseEvent) {
     event.preventDefault()
   }
 }
+function alignNavigation(element: Node | null) {
+  if (element instanceof HTMLElement && canvasPane.value) {
+    const offset =
+      element.getBoundingClientRect().top - canvasPane.value.getBoundingClientRect().top - 24
+    if (Math.abs(offset) > 1) {
+      canvasPane.value.scrollTop += offset
+    }
+  }
+}
 async function navigatePosition(position: number) {
   const current = editor.value
   if (!current || !ready.value) {
@@ -776,13 +791,7 @@ async function navigatePosition(position: number) {
   await nextTick()
   const block = current.state.selection.$from.depth ? current.state.selection.$from.before(1) : 0
   const element = current.view.nodeDOM(block)
-  if (element instanceof HTMLElement && canvasPane.value) {
-    const offset =
-      element.getBoundingClientRect().top - canvasPane.value.getBoundingClientRect().top - 24
-    if (Math.abs(offset) > 1) {
-      canvasPane.value.scrollTop += offset
-    }
-  }
+  alignNavigation(element)
   current.view.focus()
   if (element instanceof HTMLElement) {
     navigationHighlight = highlightImmersivePosition(element)

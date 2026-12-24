@@ -126,8 +126,7 @@ export function useProjectEditor(projectId?: number) {
       feedback.success(PROJECT_MESSAGES.saved)
       return project.id
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : PROJECT_MESSAGES.saveFailed
-      feedback.error(error, PROJECT_MESSAGES.saveFailed)
+      reportSaveFailure(error)
       return null
     } finally {
       activeOperation.value = null
@@ -141,6 +140,10 @@ export function useProjectEditor(projectId?: number) {
     await load(true)
   }
 
+  function reportSaveFailure(error: unknown) {
+    errorMessage.value = error instanceof Error ? error.message : PROJECT_MESSAGES.saveFailed
+    feedback.error(error, PROJECT_MESSAGES.saveFailed)
+  }
   async function transition(publish: boolean): Promise<boolean> {
     // 1. 发布/下架只能针对已保存内容；此限制不代替 OWNER 鉴权。
     if (
@@ -160,8 +163,7 @@ export function useProjectEditor(projectId?: number) {
       feedback.success(publish ? PROJECT_MESSAGES.published : PROJECT_MESSAGES.unpublished)
       return true
     } catch (error) {
-      errorMessage.value = error instanceof Error ? error.message : PROJECT_MESSAGES.saveFailed
-      feedback.error(error, PROJECT_MESSAGES.saveFailed)
+      reportSaveFailure(error)
       return false
     } finally {
       activeOperation.value = null

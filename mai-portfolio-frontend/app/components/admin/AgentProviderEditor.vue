@@ -25,18 +25,7 @@ async function save() {
   pending.value = true
   error.value = ''
   try {
-    const result = await api.saveProvider(
-      {
-        title: title.value.trim(),
-        providerCode: providerCode.value.trim(),
-        apiProtocol: 1,
-        baseUrl: baseUrl.value.trim(),
-        walletKey: walletKey.value.trim() || null,
-        apiKey: apiKey.value || undefined,
-        expectedRevision: props.provider?.revision,
-      },
-      props.provider?.id,
-    )
+    const result = await api.saveProvider(payload(), props.provider?.id)
     if (!result) {
       throw new Error('供应商未保存，请稍后重试。')
     }
@@ -48,6 +37,19 @@ async function save() {
     pending.value = false
   }
 }
+
+function payload(): Parameters<typeof api.saveProvider>[0] {
+  return {
+    title: title.value.trim(),
+    providerCode: providerCode.value.trim(),
+    apiProtocol: 1,
+    baseUrl: baseUrl.value.trim(),
+    walletKey: walletKey.value.trim() || null,
+    apiKey: apiKey.value || undefined,
+    expectedRevision: props.provider?.revision,
+  }
+}
+
 onBeforeUnmount(() => {
   apiKey.value = ''
 })

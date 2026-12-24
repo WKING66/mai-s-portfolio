@@ -56,6 +56,14 @@ export function findCanvasText(document: DocumentNode, query: string): CanvasTex
   return matches
 }
 
+function validateReplacement(editor: Editor, document: DocumentNode, value: string) {
+  if (editor.isDestroyed || !editor.isEditable || editor.state.doc !== document) {
+    throw new Error('正文已变化，请等待查找更新后重试。')
+  }
+  if (/[\r\n]/.test(value)) {
+    throw new Error('替换内容支持空格，不支持换行。')
+  }
+}
 /** 一次批量替换只提交一个原文档事务，前后都隔开历史分组；不重建 Markdown/JSON。 */
 export function replaceCanvasText(
   editor: Editor,
@@ -64,12 +72,7 @@ export function replaceCanvasText(
   value: string,
   all = false,
 ) {
-  if (editor.isDestroyed || !editor.isEditable || editor.state.doc !== document) {
-    throw new Error('正文已变化，请等待查找更新后重试。')
-  }
-  if (/[\r\n]/.test(value)) {
-    throw new Error('替换内容支持空格，不支持换行。')
-  }
+  validateReplacement(editor, document, value)
   const changes = matches.filter((match) => document.textBetween(match.from, match.to) !== value)
   if (!changes.length) {
     return 0
@@ -153,6 +156,64 @@ export function createCanvasSearch(options: {
     highlight.paint(ranges, active)
     return active
   }
+  function stillCurrent(editor: Editor | null, current: number): editor is Editor {
+    return !!editor && current === revision && editor.state.doc === snapshot
+  }
+  async function revealHit(editor: Editor, match: CanvasTextMatch, current: number) {
+    await options.reveal(match.from)
+    if (!stillCurrent(editor, current)) {
+      return
+    }
+    if (match.code !== undefined) {
+      editor.view
+        .nodeDOM(match.code)
+        ?.dispatchEvent(new Event('document-search-reveal', { bubbles: true }))
+      // 节点展开交由 Vue；让布局先应用，保留搜索框焦点。
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    }
+  }
+  async function scrollCodeHit(
+    editor: Editor,
+    match: CanvasTextMatch,
+    current: number,
+    range?: Range,
+  ) {
+    const entry = canvasCodeInputEntries(editor).find(({ input }) => {
+      const range = input.range()
+      return range && match.from >= range.from && match.to <= range.to
+    })
+    if (entry) {
+      const view = entry.host.ownerDocument.defaultView!
+      const outside = { top: view.scrollY, left: view.scrollX }
+      entry.input.revealSearch(match.from - entry.input.range()!.from)
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      if (!stillCurrent(editor, current)) {
+        return
+      }
+      // CodeMirror 可滚动自己的代码视口；外层页面位置由画布定位持有。
+      view.scrollTo({ ...outside, behavior: 'instant' })
+      const start = entry.input.domAtPosition(match.from)
+      const end = entry.input.domAtPosition(match.to)
+      if (start && end) {
+        const located = entry.host.ownerDocument.createRange()
+        located.setStart(start.node, start.offset)
+        located.setEnd(end.node, end.offset)
+        scrollTextRange(located, options.scrollRoot())
+      }
+    } else if (range) {
+      scrollTextRange(range, options.scrollRoot())
+    }
+  }
+  function anchorHistory(editor: Editor, match?: CanvasTextMatch) {
+    if (match && editor.isEditable && editor.state.doc === snapshot) {
+      // 历史记录当前命中，而不是打开查找前遗留的旧光标；Undo 不再拉回文首。
+      editor.view.dispatch(
+        editor.state.tr
+          .setSelection(TextSelection.near(editor.state.doc.resolve(match.from)))
+          .setMeta('addToHistory', false),
+      )
+    }
+  }
   return {
     find(value) {
       revision++
@@ -165,54 +226,23 @@ export function createCanvasSearch(options: {
       const editor = options.editor()
       const match = matches[index]
       const current = revision
-      if (!editor || editor.state.doc !== snapshot) {
+      if (!stillCurrent(editor, current)) {
         return
       }
-      if (locate && match) {
-        await options.reveal(match.from)
-        if (current !== revision || editor.state.doc !== snapshot) {
+      const target = locate ? match : undefined
+      if (target) {
+        await revealHit(editor, target, current)
+        if (!stillCurrent(editor, current)) {
           return
         }
-        if (match.code !== undefined) {
-          editor.view
-            .nodeDOM(match.code)
-            ?.dispatchEvent(new Event('document-search-reveal', { bubbles: true }))
-          // 节点展开交由 Vue；让布局先应用，保留搜索框焦点。
-          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-        }
-      }
-      if (current !== revision || editor.state.doc !== snapshot) {
-        return
       }
       const range = paint(index)
-      if (locate && match?.code !== undefined) {
-        const entry = canvasCodeInputEntries(editor).find(({ input }) => {
-          const range = input.range()
-          return range && match.from >= range.from && match.to <= range.to
-        })
-        if (entry) {
-          const view = entry.host.ownerDocument.defaultView!
-          const outside = { top: view.scrollY, left: view.scrollX }
-          entry.input.revealSearch(match.from - entry.input.range()!.from)
-          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-          if (current !== revision || editor.state.doc !== snapshot) {
-            return
-          }
-          // CodeMirror 可滚动自己的代码视口；外层页面位置由画布定位持有。
-          view.scrollTo({ ...outside, behavior: 'instant' })
-          const start = entry.input.domAtPosition(match.from)
-          const end = entry.input.domAtPosition(match.to)
-          if (start && end) {
-            const located = entry.host.ownerDocument.createRange()
-            located.setStart(start.node, start.offset)
-            located.setEnd(end.node, end.offset)
-            scrollTextRange(located, options.scrollRoot())
-          }
+      if (target) {
+        if (target.code !== undefined) {
+          await scrollCodeHit(editor, target, current, range)
         } else if (range) {
           scrollTextRange(range, options.scrollRoot())
         }
-      } else if (locate && range) {
-        scrollTextRange(range, options.scrollRoot())
       }
     },
     replace(index, value, all) {
@@ -222,14 +252,7 @@ export function createCanvasSearch(options: {
       }
       const match = matches[index]
       const nextPosition = match ? match.from + value.length : 0
-      if (match && editor.isEditable && editor.state.doc === snapshot) {
-        // 历史记录当前命中，而不是打开查找前遗留的旧光标；Undo 不再拉回文首。
-        editor.view.dispatch(
-          editor.state.tr
-            .setSelection(TextSelection.near(editor.state.doc.resolve(match.from)))
-            .setMeta('addToHistory', false),
-        )
-      }
+      anchorHistory(editor, match)
       const selected = match ? [match] : []
       const replaced = replaceCanvasText(editor, snapshot, all ? matches : selected, value, all)
       lastReplacementWasAll = all

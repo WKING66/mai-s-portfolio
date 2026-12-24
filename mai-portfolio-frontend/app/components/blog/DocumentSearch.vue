@@ -64,32 +64,22 @@ function dragMove(event: PointerEvent) {
 function dragEnd() {
   drag = null
 }
+const steps = new Map<string, [number, number]>([
+  ['ArrowLeft', [-1, 0]],
+  ['ArrowRight', [1, 0]],
+  ['ArrowUp', [0, -1]],
+  ['ArrowDown', [0, 1]],
+])
 function movePanel(event: KeyboardEvent) {
-  if (
-    event.target !== event.currentTarget ||
-    !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)
-  ) {
+  const stepDirection = steps.get(event.key)
+  if (event.target !== event.currentTarget || !stepDirection) {
     return
   }
   const rect = panel.value?.getBoundingClientRect()
   if (rect) {
     event.preventDefault()
     const step = event.shiftKey ? 40 : 10
-    let x = 0
-    let y = 0
-    if (event.key === 'ArrowLeft') {
-      x = -step
-    }
-    if (event.key === 'ArrowRight') {
-      x = step
-    }
-    if (event.key === 'ArrowUp') {
-      y = -step
-    }
-    if (event.key === 'ArrowDown') {
-      y = step
-    }
-    placePanel(rect.left + x, rect.top + y)
+    placePanel(rect.left + stepDirection[0] * step, rect.top + stepDirection[1] * step)
   }
 }
 watch(replacing, async () => {
@@ -178,7 +168,7 @@ async function open(replace = false) {
     schedule(true, 0)
   }
   await nextTick()
-  searchInput.value?.focus({ preventScroll: true })
+  focusSearch()
   searchInput.value?.select()
 }
 function close(focus = true) {
@@ -228,6 +218,27 @@ async function move(direction: -1 | 1) {
   index.value = nextTextMatch(index.value, total.value, direction)
   await props.adapter.activate(index.value, true)
 }
+function focusSearch() {
+  searchInput.value?.focus({ preventScroll: true })
+}
+function activeSearch(current: number) {
+  return current === version && opened.value
+}
+function recordHistory(action: typeof historyAction.value, changed = true) {
+  if (changed) {
+    historyAction.value = action
+  }
+  historyFields = { query: query.value, replacement: replacement.value }
+}
+async function replacementFailed(cause: unknown, current: number) {
+  if (!activeSearch(current)) {
+    return
+  }
+  message.value = cause instanceof Error ? cause.message : '本次替换未完成，正文已保留。'
+  clearTimeout(timer)
+  await refresh(false)
+}
+
 async function replace(all: boolean) {
   if (cannotReplace.value || !props.adapter.replace) {
     return
@@ -238,24 +249,18 @@ async function replace(all: boolean) {
     const result = props.adapter.replace(index.value, replacement.value, all)
     clearTimeout(timer)
     current = ++version
-    historyAction.value = result.replaced ? 'undo' : historyAction.value
-    historyFields = { query: query.value, replacement: replacement.value }
+    recordHistory('undo', result.replaced > 0)
     total.value = result.total
     index.value = result.next
     // 替换按钮可能随零命中禁用，主动保留面板焦点，使紧接着的 Ctrl+Z 有效。
-    searchInput.value?.focus({ preventScroll: true })
+    focusSearch()
     await props.adapter.activate(index.value, !all && result.replaced > 0)
-    if (current !== version || !opened.value) {
+    if (!activeSearch(current)) {
       return
     }
     message.value = result.replaced ? `已替换 ${result.replaced} 处，可撤销。` : '正文没有变化。'
   } catch (cause) {
-    if (!opened.value || current !== version) {
-      return
-    }
-    message.value = cause instanceof Error ? cause.message : '本次替换未完成，正文已保留。'
-    clearTimeout(timer)
-    await refresh(false)
+    await replacementFailed(cause, current)
   } finally {
     if (current === version) {
       busy.value = false
@@ -271,46 +276,64 @@ async function history(direction: 'undo' | 'redo') {
   const current = ++version
   total.value = result.total
   index.value = result.next
-  searchInput.value?.focus({ preventScroll: true })
+  focusSearch()
   await props.adapter.activate(index.value, result.locate)
-  if (current !== version || !opened.value) {
+  if (!activeSearch(current)) {
     return
   }
   busy.value = false
-  historyFields = { query: query.value, replacement: replacement.value }
-  historyAction.value = direction === 'undo' ? 'redo' : 'undo'
+  recordHistory(direction === 'undo' ? 'redo' : 'undo')
   message.value = direction === 'undo' ? '本次替换已撤销。' : '本次替换已重做。'
+}
+function openShortcut(event: KeyboardEvent) {
+  const target = event.target instanceof Element ? event.target : null
+  if (target?.closest('[role="dialog"]') && !panel.value?.contains(target)) {
+    return
+  }
+  event.preventDefault()
+  void open(event.shiftKey)
+}
+function ownsHistory(target: EventTarget | null) {
+  if (!(target instanceof Element) || !panel.value?.contains(target)) {
+    return false
+  }
+  // 输入框改字后保留原生撤销，避免误撤正文。
+  return (
+    !(target instanceof HTMLInputElement) ||
+    (historyFields?.query === query.value && historyFields?.replacement === replacement.value)
+  )
+}
+function historyShortcut(event: KeyboardEvent) {
+  if (!opened.value || !historyAction.value || !ownsHistory(event.target)) {
+    return
+  }
+  event.preventDefault()
+  const direction = event.shiftKey || event.key.toLowerCase() === 'y' ? 'redo' : 'undo'
+  if (direction === historyAction.value) {
+    void history(direction)
+  }
+}
+function isCommandShortcut(event: KeyboardEvent) {
+  return (event.ctrlKey || event.metaKey) && !event.altKey
 }
 function keydown(event: KeyboardEvent) {
   if (event.isComposing || event.defaultPrevented) {
     return
   }
-  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f') {
-    const target = event.target instanceof Element ? event.target : null
-    if (target?.closest('[role="dialog"]') && !panel.value?.contains(target)) {
-      return
-    }
-    event.preventDefault()
-    void open(event.shiftKey)
-  } else if (
-    opened.value &&
-    historyAction.value &&
-    !event.altKey &&
-    (event.ctrlKey || event.metaKey) &&
-    ['z', 'y'].includes(event.key.toLowerCase()) &&
-    event.target instanceof Element &&
-    panel.value?.contains(event.target) &&
-    (!(event.target instanceof HTMLInputElement) ||
-      (historyFields?.query === query.value && historyFields?.replacement === replacement.value))
-  ) {
-    event.preventDefault()
-    const direction = event.shiftKey || event.key.toLowerCase() === 'y' ? 'redo' : 'undo'
-    if (direction === historyAction.value) {
-      void history(direction)
-    }
-  } else if (opened.value && event.key === 'Escape') {
+  if (event.key === 'Escape' && opened.value) {
     event.preventDefault()
     close()
+    return
+  }
+  if (!isCommandShortcut(event)) {
+    return
+  }
+  const key = event.key.toLowerCase()
+  if (key === 'f') {
+    return openShortcut(event)
+  }
+  if (['z', 'y'].includes(key)) {
+    return historyShortcut(event)
   }
 }
 function pasteText(event: ClipboardEvent) {

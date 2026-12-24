@@ -74,8 +74,9 @@ export function startEditorPerformance(editor: Editor) {
     if (event.ctrlKey || event.metaKey || event.altKey) {
       return
     }
-    if (event.key.length === 1 || event.isComposing || event.key === 'Process') {
-      sample(event, event.isComposing || event.key === 'Process' ? 'composition' : 'character')
+    const composing = event.isComposing || event.key === 'Process'
+    if (event.key.length === 1 || composing) {
+      sample(event, composing ? 'composition' : 'character')
     }
   }
   function beforeInput(event: InputEvent) {
@@ -120,24 +121,28 @@ export function startEditorPerformance(editor: Editor) {
       actions.push({ time: Math.round(lastScroll - started), kind: 'scroll' })
     }
   }
-  function click(event: MouseEvent) {
-    if (!recording || actions.length >= 80 || !(event.target instanceof Element)) {
-      return
-    }
-    const element = event.target.closest('button,a,[role="button"]')
-    const label = element?.getAttribute('aria-label') || ''
+  function actionKind(element: Element) {
+    const label = element.getAttribute('aria-label') ?? ''
     let kind: string | undefined
     if (label.startsWith('收起章节') || label.startsWith('展开章节')) {
       kind = 'chapter'
     } else if (label === '原位编辑公式') {
       kind = 'formula'
-    } else if (label === '收起代码' || label === '展开全部代码') {
+    } else if (['收起代码', '展开全部代码'].includes(label)) {
       kind = 'code-fold'
-    } else if (element?.getAttribute('aria-haspopup') === 'menu') {
+    } else if (element.getAttribute('aria-haspopup') === 'menu') {
       kind = 'menu'
-    } else if (element?.closest('.blog-toc-scroll')) {
+    } else if (element.closest('.blog-toc-scroll')) {
       kind = 'toc'
     }
+    return kind
+  }
+  function click(event: MouseEvent) {
+    if (!recording || actions.length >= 80 || !(event.target instanceof Element)) {
+      return
+    }
+    const element = event.target.closest('button,a,[role="button"]')
+    const kind = element && actionKind(element)
     if (kind) {
       actions.push({ time: Math.round(performance.now() - started), kind })
     }
@@ -246,6 +251,28 @@ export function startEditorPerformance(editor: Editor) {
   pane?.addEventListener('scroll', scroll, { passive: true })
   editor.on('beforeTransaction', beforeTransaction)
   editor.on('transaction', transaction)
+  function detachProbes() {
+    observer?.disconnect()
+    if (!editor.isDestroyed && view.props.dispatchTransaction === dispatchProbe) {
+      view.setProps({ dispatchTransaction: dispatch })
+    }
+    document.removeEventListener('keydown', key, true)
+    document.removeEventListener('beforeinput', beforeInput, true)
+    document.removeEventListener('input', input, true)
+    document.removeEventListener('click', click, true)
+    pane?.removeEventListener('scroll', scroll)
+    editor.off('beforeTransaction', beforeTransaction)
+    editor.off('transaction', transaction)
+    if (editor.getJSON === jsonProbe) {
+      editor.getJSON = json
+    }
+    if (editor.getMarkdown === markdownProbe) {
+      editor.getMarkdown = markdown
+    }
+    if (editor.getText === textProbe) {
+      editor.getText = text
+    }
+  }
   let result: string | undefined
   return {
     stop() {
@@ -253,26 +280,7 @@ export function startEditorPerformance(editor: Editor) {
         return result
       }
       recording = false
-      observer?.disconnect()
-      if (!editor.isDestroyed && view.props.dispatchTransaction === dispatchProbe) {
-        view.setProps({ dispatchTransaction: dispatch })
-      }
-      document.removeEventListener('keydown', key, true)
-      document.removeEventListener('beforeinput', beforeInput, true)
-      document.removeEventListener('input', input, true)
-      document.removeEventListener('click', click, true)
-      pane?.removeEventListener('scroll', scroll)
-      editor.off('beforeTransaction', beforeTransaction)
-      editor.off('transaction', transaction)
-      if (editor.getJSON === jsonProbe) {
-        editor.getJSON = json
-      }
-      if (editor.getMarkdown === markdownProbe) {
-        editor.getMarkdown = markdown
-      }
-      if (editor.getText === textProbe) {
-        editor.getText = text
-      }
+      detachProbes()
       result = JSON.stringify({
         elapsed: Math.round(performance.now() - started),
         visibility: document.visibilityState,

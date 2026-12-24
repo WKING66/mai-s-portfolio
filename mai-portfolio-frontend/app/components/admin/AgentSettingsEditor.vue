@@ -83,21 +83,30 @@ async function read() {
     if (!result) {
       throw new Error('未能读取模型目录，请重试。')
     }
-    if (!reloadRequested && !disposed) {
+    if (canApplyCatalog()) {
       catalog.value = result
     }
   } catch (failure) {
-    if (!reloadRequested && !disposed) {
+    if (canApplyCatalog()) {
       error.value = failure instanceof Error ? failure.message : '配置中心暂不可用。'
     }
   } finally {
     pending.value = false
-    if (reloadRequested && !disposed) {
-      reloadRequested = false
-      void read()
-    }
+    flushReload()
   }
 }
+
+function canApplyCatalog() {
+  return !reloadRequested && !disposed
+}
+
+function flushReload() {
+  if (reloadRequested && !disposed) {
+    reloadRequested = false
+    void read()
+  }
+}
+
 function editProvider(provider?: AgentProvider) {
   providerToEdit.value = provider
   providerOpen.value = true

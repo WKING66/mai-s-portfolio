@@ -164,16 +164,22 @@ function handlePendingKeyDown(event: KeyboardEvent) {
   if (event.defaultPrevented || event.altKey || isTextInputTarget(event.target)) {
     return
   }
-  const isJumpTopOrBottomShortcut =
-    (event.ctrlKey && !event.metaKey && (event.key === 'Home' || event.key === 'End')) ||
-    (event.metaKey && !event.ctrlKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))
   if (
-    !isJumpTopOrBottomShortcut &&
+    !isPageJump(event) &&
     (event.ctrlKey || event.metaKey || !SCROLL_INTENT_KEYS.has(event.key))
   ) {
     return
   }
   cancelPendingRealignment()
+}
+
+function isPageJump(event: KeyboardEvent) {
+  if (event.ctrlKey === event.metaKey) {
+    return false
+  }
+  return event.ctrlKey
+    ? event.key === 'Home' || event.key === 'End'
+    : event.key === 'ArrowUp' || event.key === 'ArrowDown'
 }
 
 function attachRealignmentListeners() {

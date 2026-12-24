@@ -1,11 +1,19 @@
 import { Extension, type Command } from '@tiptap/core'
 import type { Node as DocumentNode } from '@tiptap/pm/model'
-import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import { type Transaction, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { ReplaceStep } from '@tiptap/pm/transform'
 import { chapterAncestors, headingParent } from '../../blog/chapters'
 import { collectEditorHeadings, type EditorHeading } from './editorOutline'
 
+function canMapChapters(transaction: Transaction) {
+  return (
+    transaction.docChanged &&
+    !transaction.getMeta(IMMERSIVE_CHAPTER_KEY) &&
+    transaction.getMeta('immersive-plain-text') &&
+    transaction.steps.every((step) => step instanceof ReplaceStep)
+  )
+}
 export interface ImmersiveChapter extends EditorHeading {
   bodyFrom: number
   end: number
@@ -189,12 +197,7 @@ export const ImmersiveChapters = Extension.create<{ notice: (message: string) =>
               return previous
             }
             // 同段输入不改变标题层级；映射位置，并仅替换确实变化的标题按钮。
-            if (
-              transaction.docChanged &&
-              !transaction.getMeta(IMMERSIVE_CHAPTER_KEY) &&
-              transaction.getMeta('immersive-plain-text') &&
-              transaction.steps.every((step) => step instanceof ReplaceStep)
-            ) {
+            if (canMapChapters(transaction)) {
               const chapters = previous.chapters.map((chapter) => ({
                 ...chapter,
                 position: transaction.mapping.map(chapter.position),
@@ -237,16 +240,12 @@ export const ImmersiveChapters = Extension.create<{ notice: (message: string) =>
                   .remove(decorations.find().filter((item) => changedIds.has(item.spec.chapterId)))
                   .add(transaction.doc, decorate(transaction.doc, changed, collapsed, false).find())
               }
-              if (collapsed.size !== previous.collapsed.size) {
-                // 折叠标题被清空时，同步撤掉原生隐藏装饰，不能留下不可见正文。
-                decorations = decorate(transaction.doc, chapters, collapsed)
+              if (collapsed.size === previous.collapsed.size) {
+                return { chapters, collapsed: previous.collapsed, decorations }
               }
-              return {
-                chapters,
-                collapsed:
-                  collapsed.size === previous.collapsed.size ? previous.collapsed : collapsed,
-                decorations,
-              }
+              // 折叠标题被清空时，同步撤掉原生隐藏装饰，不能留下不可见正文。
+              decorations = decorate(transaction.doc, chapters, collapsed)
+              return { chapters, collapsed, decorations }
             }
             const chapters = transaction.docChanged
               ? buildImmersiveChapters(
