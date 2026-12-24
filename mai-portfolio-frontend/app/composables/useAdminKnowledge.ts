@@ -1,6 +1,7 @@
 import { ref, shallowRef } from 'vue'
 import { useBlogApi, type BlogRevisionInput } from '../api/blogs'
 import {
+  KNOWLEDGE_ADMIN_HTTP_STATUS,
   useKnowledgeAdminApi,
   type KnowledgeBackfillResult,
   type KnowledgeDashboard,
@@ -351,7 +352,10 @@ export function useAdminKnowledge() {
     } catch (cause) {
       feedback.error(cause, '修改文档可见等级失败，请重试。')
       // 乐观锁冲突时回源刷新，确保列表持有最新修订号。
-      if (cause instanceof ApiRequestError && cause.status === 409) {
+      if (
+        cause instanceof ApiRequestError &&
+        cause.status === KNOWLEDGE_ADMIN_HTTP_STATUS.CONFLICT
+      ) {
         await loadDocuments(page.value)
       }
       return false
@@ -372,7 +376,11 @@ export function useAdminKnowledge() {
       return true
     } catch (cause) {
       feedback.error(cause, '重试同步任务失败，请重试。')
-      if (cause instanceof ApiRequestError && (cause.status === 404 || cause.status === 409)) {
+      if (
+        cause instanceof ApiRequestError &&
+        (cause.status === KNOWLEDGE_ADMIN_HTTP_STATUS.NOT_FOUND ||
+          cause.status === KNOWLEDGE_ADMIN_HTTP_STATUS.CONFLICT)
+      ) {
         await refreshAll()
       }
       return false
@@ -406,7 +414,11 @@ export function useAdminKnowledge() {
         await refreshAll()
       } else {
         feedback.error(cause, '重试清理任务失败，请重试。')
-        if (cause instanceof ApiRequestError && (cause.status === 404 || cause.status === 409)) {
+        if (
+          cause instanceof ApiRequestError &&
+          (cause.status === KNOWLEDGE_ADMIN_HTTP_STATUS.NOT_FOUND ||
+            cause.status === KNOWLEDGE_ADMIN_HTTP_STATUS.CONFLICT)
+        ) {
           await refreshAll()
         }
       }

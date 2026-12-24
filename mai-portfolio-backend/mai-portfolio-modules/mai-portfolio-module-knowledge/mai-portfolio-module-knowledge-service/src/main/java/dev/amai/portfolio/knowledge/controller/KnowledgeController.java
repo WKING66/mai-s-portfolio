@@ -64,7 +64,11 @@ public class KnowledgeController {
 
             @Size(min = 1, max = 1)
             @Schema(description = "允许处理的来源类型编码，仅支持文档（1），省略时处理文档")
-            List<@NotNull @Min(1) @Max(1) Integer> sourceTypes) {}
+            List<
+                    @NotNull
+                    @Min(1)
+                    @Max(1)
+                    Integer> sourceTypes) {}
 
     @Schema(description = "续租时回传的租约身份")
     public record LeaseInput(
@@ -172,7 +176,10 @@ public class KnowledgeController {
             @NotNull
             @Size(max = 50)
             @Schema(description = "最多 50 条待校验候选引用")
-            List<@NotNull @Valid AuthItem> items) {}
+            List<
+                    @NotNull
+                    @Valid
+                    AuthItem> items) {}
 
     @Schema(description = "手动重试请求")
     public record RetryInput(
@@ -191,7 +198,11 @@ public class KnowledgeController {
     public record BackfillInput(
             @Size(min = 1, max = 1)
             @Schema(description = "补录只扫描所选知识源类型。当前仅支持文档（1），省略时扫描文档")
-            List<@NotNull @Min(1) @Max(1) Integer> sourceTypes,
+            List<
+                    @NotNull
+                    @Min(1)
+                    @Max(1)
+                    Integer> sourceTypes,
 
             @Schema(description = "是否仅统计可入队数")
             boolean dryRun) {}
@@ -200,10 +211,17 @@ public class KnowledgeController {
     public record ReconcileInput(
             @Size(min = 1, max = 1)
             @Schema(description = "对账只检查所选知识源类型。当前仅支持文档（1），省略时对账文档")
-            List<@NotNull @Min(1) @Max(1) Integer> sourceTypes,
+            List<
+                    @NotNull
+                    @Min(1)
+                    @Max(1)
+                    Integer> sourceTypes,
 
             @Schema(description = "所选类型内的来源 ID，省略时检查该类型的当前来源与历史入队来源")
-            List<@NotNull @Positive Long> sourceIds) {}
+            List<
+                    @NotNull
+                    @Positive
+                    Long> sourceIds) {}
 
     @Schema(description = "续租结果")
     public record Renewal(

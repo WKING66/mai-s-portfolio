@@ -42,7 +42,10 @@ public record BlogPropertiesRequest(
         //标签 ID 列表，空列表清空标签
         @NotNull
         @Size(max = MAX_TAGS)
-        List<@NotNull @Positive Long> tagIds,
+        List<
+                @NotNull
+                @Positive
+                Long> tagIds,
 
         //是否允许访客下载，必须明确提交
         @NotNull

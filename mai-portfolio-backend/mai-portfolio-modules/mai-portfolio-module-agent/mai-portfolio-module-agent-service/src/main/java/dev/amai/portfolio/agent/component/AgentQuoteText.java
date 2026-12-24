@@ -24,14 +24,29 @@ public final class AgentQuoteText {
     }
 
     private static String sourceLabel(QuoteSource source) {
-        String title = source.title() == null ? "" : source.title().replaceAll("(?U)\\s+", " ").strip();
-        title = SLUG_SUFFIX.matcher(title).replaceFirst("").strip();
-        return switch (source.type()) {
-            case "blog" -> title.isEmpty() ? "博客文章" : "博客文章《" + title + "》";
-            case "project" -> title.isEmpty() ? "项目" : "项目《" + title + "》";
-            case "page" -> title.isEmpty() ? "网页内容" : "网页内容 · " + title;
+        return formatLabel(source.type(), cleanTitle(source.title()));
+    }
+
+    private static String cleanTitle(String sourceTitle) {
+        String title = sourceTitle == null ? "" : sourceTitle.replaceAll("(?U)\\s+", " ").strip();
+        return SLUG_SUFFIX.matcher(title).replaceFirst("").strip();
+    }
+
+    private static String formatLabel(String type, String title) {
+        return switch (type) {
+            case "blog" -> "博客文章" + quotedTitle(title);
+            case "project" -> "项目" + quotedTitle(title);
+            case "page" -> "网页内容" + pageSuffix(title);
             case "assistant" -> "对话记录";
             default -> throw new IllegalArgumentException("Unsupported quote source type");
         };
+    }
+
+    private static String quotedTitle(String title) {
+        return title.isEmpty() ? "" : "《" + title + "》";
+    }
+
+    private static String pageSuffix(String title) {
+        return title.isEmpty() ? "" : " · " + title;
     }
 }
