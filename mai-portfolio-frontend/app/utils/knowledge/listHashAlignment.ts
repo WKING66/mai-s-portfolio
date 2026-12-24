@@ -48,16 +48,16 @@ function hasMatchingSavedSnapshot(raw: string | null | undefined, currentPath: s
     return Boolean(
       parsed &&
       parsed.path === currentPath &&
-      typeof parsed.top === 'number' &&
-      Number.isFinite(parsed.top) &&
-      parsed.top >= 0 &&
-      typeof parsed.left === 'number' &&
-      Number.isFinite(parsed.left) &&
-      parsed.left >= 0,
+      isScrollOffset(parsed.top) &&
+      isScrollOffset(parsed.left),
     )
   } catch {
     return false
   }
+}
+
+function isScrollOffset(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
 /**

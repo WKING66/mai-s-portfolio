@@ -14,20 +14,7 @@ export function useSiteNavigation() {
   let navigationTarget: SiteSection | null = null
   let settledNavigationY: number | null = null
 
-  function readVisibleSection() {
-    pendingFrameId = 0
-    if (route.path !== '/') {
-      return
-    }
-    // 1. 只测量首页栏目；每帧合并滚动与尺寸变化请求。
-    const sectionPositions = SITE_NAVIGATION.flatMap((item) => {
-      const element = document.getElementById(item.id)
-      return element ? [{ id: item.id, top: element.getBoundingClientRect().top }] : []
-    })
-    const isAtPageBottom =
-      window.scrollY > 0 &&
-      window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4
-    // 滚动条拖动也会产生位置变化；定位完成后离开该位置即恢复自动高亮。
+  function followNavigation(sectionPositions: { id: SiteSection }[]) {
     if (settledNavigationY !== null && Math.abs(window.scrollY - settledNavigationY) > 4) {
       navigationTarget = null
       settledNavigationY = null
@@ -45,21 +32,39 @@ export function useSiteNavigation() {
         settledNavigationY = window.scrollY
       }
       visibleSectionId.value = navigationTarget
+      return true
+    }
+    return false
+  }
+
+  function readingOffset(first?: SiteSection) {
+    const element = first && document.getElementById(first)
+    const margin = element ? parseFloat(getComputedStyle(element).scrollMarginTop) : 0
+    return (
+      margin || (document.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0) + 24
+    )
+  }
+
+  function readVisibleSection() {
+    pendingFrameId = 0
+    if (route.path !== '/') {
       return
     }
-    // 2. 与锚点共用 CSS 定位线；顶部判定会让底部短栏目永远无法成为当前项。
-    const firstSection = sectionPositions[0] && document.getElementById(sectionPositions[0].id)
-    const readingLine = firstSection
-      ? parseFloat(getComputedStyle(firstSection).scrollMarginTop)
-      : 0
-    // 页面底部仍允许联系成为当前项，不必为定位在页尾增加空白。
+    // 1. 只测量首页栏目；每帧合并滚动与尺寸变化请求。
+    const sectionPositions = SITE_NAVIGATION.flatMap((item) => {
+      const element = document.getElementById(item.id)
+      return element ? [{ id: item.id, top: element.getBoundingClientRect().top }] : []
+    })
+    const isAtPageBottom =
+      window.scrollY > 0 &&
+      window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4
+    // 滚动条拖动也会产生位置变化；定位完成后离开该位置即恢复自动高亮。
+    if (followNavigation(sectionPositions)) {
+      return
+    }
     visibleSectionId.value =
-      visibleSection(
-        sectionPositions,
-        readingLine ||
-          (document.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0) + 24,
-        isAtPageBottom,
-      ) ?? navigationSection(route.path, route.hash)
+      visibleSection(sectionPositions, readingOffset(sectionPositions[0]?.id), isAtPageBottom) ??
+      navigationSection(route.path, route.hash)
   }
 
   // 滚动期间每帧最多测量一次，卸载时移除监听，避免跨路由重复监听和残留高亮。

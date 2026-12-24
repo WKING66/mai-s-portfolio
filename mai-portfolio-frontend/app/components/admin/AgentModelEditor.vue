@@ -49,24 +49,7 @@ async function save() {
   pending.value = true
   error.value = ''
   try {
-    const result = await api.saveModel(
-      {
-        modelProviderId: props.provider.id,
-        modelNickname: nickname.value.trim(),
-        modelKey: modelKey.value.trim(),
-        modelType: type.value,
-        config:
-          type.value === 1
-            ? {
-                maxOutputTokens: Number(maxOutputTokens.value),
-                enableThink: thinkingValues[thinkingMode.value],
-              }
-            : { dimensions: dimensions.value ? Number(dimensions.value) : null },
-        isActive: isActive.value,
-        expectedRevision: props.model?.revision,
-      },
-      props.model?.id,
-    )
+    const result = await api.saveModel(payload(), props.model?.id)
     if (!result) {
       throw new Error('模型未保存，请稍后重试。')
     }
@@ -75,6 +58,24 @@ async function save() {
     error.value = failure instanceof Error ? failure.message : '模型未保存，输入已保留。'
   } finally {
     pending.value = false
+  }
+}
+
+function payload(): Parameters<typeof api.saveModel>[0] {
+  return {
+    modelProviderId: props.provider.id,
+    modelNickname: nickname.value.trim(),
+    modelKey: modelKey.value.trim(),
+    modelType: type.value,
+    config:
+      type.value === 1
+        ? {
+            maxOutputTokens: Number(maxOutputTokens.value),
+            enableThink: thinkingValues[thinkingMode.value],
+          }
+        : { dimensions: dimensions.value ? Number(dimensions.value) : null },
+    isActive: isActive.value,
+    expectedRevision: props.model?.revision,
   }
 }
 </script>

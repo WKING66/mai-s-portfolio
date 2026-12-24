@@ -34,25 +34,22 @@ watch(
     navigationOpen.value = false
   },
 )
+
+function matchesPage(path: string) {
+  return route.path === path || route.path.startsWith(path + '/')
+}
+
 const activePage = computed(() => {
-  if (
-    route.path === ADMIN_PATHS.knowledge ||
-    route.path.startsWith(ADMIN_PATHS.knowledge + '/') ||
-    route.path === ADMIN_PATHS.blogs ||
-    route.path.startsWith(ADMIN_PATHS.blogs + '/')
-  ) {
+  if (matchesPage(ADMIN_PATHS.knowledge) || matchesPage(ADMIN_PATHS.blogs)) {
     return ADMIN_PATHS.knowledge
   }
   if (route.path === ADMIN_PATHS.profile) {
     return ADMIN_PATHS.profile
   }
-  if (route.path === ADMIN_PATHS.projects || route.path.startsWith(ADMIN_PATHS.projects + '/')) {
+  if (matchesPage(ADMIN_PATHS.projects)) {
     return ADMIN_PATHS.projects
   }
-  if (
-    route.path === ADMIN_PATHS.agentSettings ||
-    route.path.startsWith(ADMIN_PATHS.agentSettings + '/')
-  ) {
+  if (matchesPage(ADMIN_PATHS.agentSettings)) {
     return ADMIN_PATHS.agentSettings
   }
   return null

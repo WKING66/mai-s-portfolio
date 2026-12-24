@@ -1,4 +1,4 @@
-import type { BlogCard } from '../../api/blogs'
+import type { Blog, BlogCard } from '../../api/blogs'
 import type { KnowledgeDocumentStatus } from '../../api/knowledgeAdmin'
 
 export interface BlogDeletionCandidate {
@@ -21,4 +21,17 @@ export function blogDeletionBlocker(article: BlogDeletionCandidate): string {
     return '缺少有效修订号，请刷新列表后重试。'
   }
   return ''
+}
+
+/** 两个管理列表发布前都需核对完整草稿，避免使用列表摘要判断资源状态。 */
+export function assertPublishableDraft(post: Blog) {
+  if (
+    !post.hasDraft ||
+    !post.resourcesReady ||
+    !(post.title ?? '').trim() ||
+    !post.slug ||
+    !post.content.trim()
+  ) {
+    throw new Error('请先保存完整的标题、文章地址和正文，并处理未就绪资源，再发布草稿。')
+  }
 }

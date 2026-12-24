@@ -50,10 +50,8 @@ function move(event: PointerEvent) {
   }
 }
 function keyboard(event: KeyboardEvent) {
-  const step = event.shiftKey ? 10 : 2
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-    const direction = props.side === 'right' ? -1 : 1
-    setWidth(percentage.value + (event.key === 'ArrowRight' ? step : -step) * direction)
+    resizeByArrow(event)
   } else if (event.key === 'Home') {
     setWidth(bounds.value.minimum)
   } else if (event.key === 'End') {
@@ -65,6 +63,12 @@ function keyboard(event: KeyboardEvent) {
   }
   event.preventDefault()
   event.stopPropagation()
+}
+
+function resizeByArrow(event: KeyboardEvent) {
+  const step = event.shiftKey ? 10 : 2
+  const direction = props.side === 'right' ? -1 : 1
+  setWidth(percentage.value + (event.key === 'ArrowRight' ? step : -step) * direction)
 }
 
 // 2. 用容器尺寸限定目录与正文的可用宽度；小屏仍由原有目录抽屉接管。

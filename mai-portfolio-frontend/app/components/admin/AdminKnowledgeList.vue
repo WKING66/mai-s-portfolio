@@ -122,17 +122,9 @@ function handleVisibilityFilterChange(value: unknown) {
 }
 
 function handleIndexStatusFilterChange(value: unknown) {
-  if (
-    value === 'ALL' ||
-    value === 'DISABLED' ||
-    value === 'NOT_QUEUED' ||
-    value === 'PENDING' ||
-    value === 'SYNCING' ||
-    value === 'RETRYING' ||
-    value === 'SYNCED' ||
-    value === 'FAILED'
-  ) {
-    emit('update:indexStatusFilter', value)
+  const option = KNOWLEDGE_INDEX_STATUS_FILTERS.find((item) => item.value === value)
+  if (option) {
+    emit('update:indexStatusFilter', option.value)
   }
 }
 </script>
