@@ -3,6 +3,26 @@ import type { Node as DocumentNode } from '@tiptap/pm/model'
 import { Plugin, type Transaction } from '@tiptap/pm/state'
 import { ReplaceStep } from '@tiptap/pm/transform'
 import { serializeEditorDocument } from '../markdown/markdownOutput'
+function checkRoundtrip(editor: Editor, transaction: Transaction): ImmersiveRejection | undefined {
+  try {
+    const markdown = validateImmersiveChange(editor, transaction)
+    if (markdown !== undefined) {
+      transaction.setMeta('immersive-markdown', markdown)
+    }
+  } catch (cause) {
+    const node = transaction.doc.resolve(
+      Math.min(transaction.selection.from, transaction.doc.content.size),
+    ).parent
+    return {
+      reason:
+        '节点 ' +
+        node.type.name +
+        ' 无法安全往返：' +
+        (cause instanceof Error ? cause.message : '结构不受支持'),
+      position: transaction.selection.from,
+    }
+  }
+}
 
 export interface ImmersiveRejection {
   reason: string
@@ -104,27 +124,11 @@ export const ImmersiveMarkdownGuard = Extension.create<{
           if (plainText) {
             // 同一文本块的纯文字替换不能改变表格结构；不重复扫描整篇已导入文档。
             transaction.setMeta('immersive-plain-text', true)
+            return true
           }
-          let failure = plainText ? undefined : immersiveDocumentProblem(transaction.doc)
-          if (!failure && !plainText && this.options.roundtrip) {
-            try {
-              const markdown = validateImmersiveChange(editor, transaction)
-              if (markdown !== undefined) {
-                transaction.setMeta('immersive-markdown', markdown)
-              }
-            } catch (cause) {
-              const node = transaction.doc.resolve(
-                Math.min(transaction.selection.from, transaction.doc.content.size),
-              ).parent
-              failure = {
-                reason:
-                  '节点 ' +
-                  node.type.name +
-                  ' 无法安全往返：' +
-                  (cause instanceof Error ? cause.message : '结构不受支持'),
-                position: transaction.selection.from,
-              }
-            }
+          let failure = immersiveDocumentProblem(transaction.doc)
+          if (!failure && this.options.roundtrip) {
+            failure = checkRoundtrip(editor, transaction)
           }
           if (!failure) {
             return true

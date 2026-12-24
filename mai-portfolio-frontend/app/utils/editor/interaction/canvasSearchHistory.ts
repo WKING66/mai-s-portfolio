@@ -1,7 +1,15 @@
 import { Extension } from '@tiptap/core'
-import { Plugin, PluginKey } from '@tiptap/pm/state'
+import { type Transaction, type EditorState, Plugin, PluginKey } from '@tiptap/pm/state'
 import { isHistoryTransaction, undoDepth, redoDepth } from '@tiptap/pm/history'
 import { scrollTextRect } from '../../search/domSearch'
+function branchesHistory(transaction: Transaction, oldState: EditorState) {
+  return (
+    transaction.docChanged &&
+    !isHistoryTransaction(transaction) &&
+    transaction.getMeta('addToHistory') !== false &&
+    redoDepth(oldState)
+  )
+}
 
 type SearchScroll = 'keep' | 'locate'
 interface SearchHistoryState {
@@ -30,9 +38,9 @@ export const CanvasSearchHistory = Extension.create<{
         state: {
           init: () => ({ entries: new Map() }),
           apply(transaction, state, oldState) {
-            const meta = transaction.getMeta(CANVAS_SEARCH_HISTORY) as SearchHistoryMeta | undefined
+            const meta: SearchHistoryMeta = transaction.getMeta(CANVAS_SEARCH_HISTORY) ?? {}
             let entries = state.entries
-            const shift = meta?.shift ?? 0
+            const shift = meta.shift ?? 0
             if (shift) {
               entries = new Map(
                 [...entries]
@@ -40,19 +48,14 @@ export const CanvasSearchHistory = Extension.create<{
                   .filter(([index]) => index > 0),
               )
             }
-            if (meta?.replacement !== undefined && meta.depth !== undefined) {
+            if (meta.replacement !== undefined && meta.depth !== undefined) {
               entries = new Map(entries).set(meta.depth, meta.replacement ? 'keep' : 'locate')
-            } else if (
-              transaction.docChanged &&
-              !isHistoryTransaction(transaction) &&
-              transaction.getMeta('addToHistory') !== false &&
-              redoDepth(oldState)
-            ) {
+            } else if (branchesHistory(transaction, oldState)) {
               // 撤销后开始新输入，旧的 redo 分支随 PM history 一起失效。
               const depth = undoDepth(oldState)
               entries = new Map([...entries].filter(([index]) => index <= depth))
             }
-            return { entries, scroll: meta?.scroll }
+            return { entries, scroll: meta.scroll }
           },
         },
         appendTransaction(transactions, oldState, newState) {

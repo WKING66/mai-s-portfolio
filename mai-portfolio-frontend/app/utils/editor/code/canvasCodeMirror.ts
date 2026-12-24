@@ -11,6 +11,7 @@ import {
   drawSelection,
   keymap,
   lineNumbers,
+  type ViewUpdate,
   type DecorationSet,
 } from '@codemirror/view'
 import { defaultKeymap, indentWithTab } from '@codemirror/commands'
@@ -21,7 +22,7 @@ import { undo, redo } from '@tiptap/pm/history'
 import { exitCode } from '@tiptap/pm/commands'
 import { highlightCodeInWorker } from '../../markdown/code/codeHighlightClient'
 import { codePaint } from '../interaction/immersiveDecorations'
-import type { CanvasCodeInput } from './canvasCodeInput'
+import { codeNodeInfo, type CanvasCodeInput } from './canvasCodeInput'
 
 /** 代码的局部 ChangeSet 直接转换为原文章事务；不导出、替换整篇文档。 */
 export function codeMirrorTransaction(
@@ -99,14 +100,13 @@ export function mountCanvasCodeMirror(host: HTMLElement, props: NodeViewProps): 
   function position() {
     return props.getPos()
   }
+  function canMoveWithinCode(direction: -1 | 1, unit: 'char' | 'line', head: number) {
+    const edge = unit === 'line' ? input.state.doc.lineAt(head) : { from: head, to: head }
+    return direction < 0 ? edge.from > 0 : edge.to < input.state.doc.length
+  }
   function outside(direction: -1 | 1, unit: 'char' | 'line', extend = false) {
     const main = input.state.selection.main
-    const edge =
-      unit === 'line' ? input.state.doc.lineAt(main.head) : { from: main.head, to: main.head }
-    if (
-      (!extend && !main.empty) ||
-      (direction < 0 ? edge.from > 0 : edge.to < input.state.doc.length)
-    ) {
+    if ((!extend && !main.empty) || canMoveWithinCode(direction, unit, main.head)) {
       return false
     }
     const start = position()
@@ -277,50 +277,58 @@ export function mountCanvasCodeMirror(host: HTMLElement, props: NodeViewProps): 
           ) {
             scheduleHighlight()
           }
-          if (
-            synchronizing ||
-            (!update.docChanged && !update.selectionSet && !update.focusChanged) ||
-            !input.hasFocus
-          ) {
-            return
-          }
-          if (!update.docChanged && outerSelection()) {
-            return
-          }
-          const start = position()
-          if (typeof start !== 'number') {
-            return
-          }
-          const main = update.state.selection.main
-          const selection = editor.state.selection
-          if (
-            !update.docChanged &&
-            selection.anchor === start + 1 + main.anchor &&
-            selection.head === start + 1 + main.head
-          ) {
-            return
-          }
-          const tr = codeMirrorTransaction(editor, start, update.changes, main.anchor, main.head)
-          if (!tr) {
-            reconcileDocument()
-            return
-          }
-          synchronizing = true
-          try {
-            editor.view.dispatch(tr)
-          } finally {
-            synchronizing = false
-          }
-          if (editor.state.doc !== tr.doc) {
-            reconcileDocument()
-          }
-          if (update.docChanged) {
-            scheduleHighlight()
+          if (shouldForward(update)) {
+            forwardInput(update)
           }
         }),
       ],
     }),
   })
+  function forwardInput(update: ViewUpdate) {
+    const start = position()
+    if (typeof start !== 'number') {
+      return
+    }
+    const main = update.state.selection.main
+    if (!update.docChanged && selectionMatches(start, main)) {
+      return
+    }
+
+    const tr = codeMirrorTransaction(editor, start, update.changes, main.anchor, main.head)
+    if (!tr) {
+      reconcileDocument()
+      return
+    }
+    synchronizing = true
+    try {
+      editor.view.dispatch(tr)
+    } finally {
+      synchronizing = false
+    }
+    if (editor.state.doc !== tr.doc) {
+      reconcileDocument()
+    }
+    if (update.docChanged) {
+      scheduleHighlight()
+    }
+  }
+  function selectionMatches(start: number, main: { anchor: number; head: number }) {
+    const selection = editor.state.selection
+    return selection.anchor === start + 1 + main.anchor && selection.head === start + 1 + main.head
+  }
+  function shouldForward(update: ViewUpdate): boolean {
+    if (
+      synchronizing ||
+      (!update.docChanged && !update.selectionSet && !update.focusChanged) ||
+      !input.hasFocus
+    ) {
+      return false
+    }
+    if (!update.docChanged && outerSelection()) {
+      return false
+    }
+    return true
+  }
   function outerSelection() {
     const start = position()
     const selection = editor.state.selection
@@ -380,6 +388,23 @@ export function mountCanvasCodeMirror(host: HTMLElement, props: NodeViewProps): 
       }
     })
   }
+  function textChange(current: string, source: string) {
+    let from = 0,
+      oldEnd = current.length,
+      newEnd = source.length
+    while (from < oldEnd && from < newEnd && current.charCodeAt(from) === source.charCodeAt(from)) {
+      from++
+    }
+    while (
+      oldEnd > from &&
+      newEnd > from &&
+      current.charCodeAt(oldEnd - 1) === source.charCodeAt(newEnd - 1)
+    ) {
+      oldEnd--
+      newEnd--
+    }
+    return { from, to: oldEnd, insert: source.slice(from, newEnd) }
+  }
   function syncNode(next: Node, force = false) {
     if (!force && next === node) {
       return
@@ -389,37 +414,20 @@ export function mountCanvasCodeMirror(host: HTMLElement, props: NodeViewProps): 
       node = next
       return
     }
-    const oldLanguage = String(node.attrs.language || '')
+    const oldLanguage = codeNodeInfo(node)
     node = next
     const source = next.textContent
     const current = input.state.doc.toString()
     if (source !== current) {
-      let from = 0,
-        oldEnd = current.length,
-        newEnd = source.length
-      while (
-        from < oldEnd &&
-        from < newEnd &&
-        current.charCodeAt(from) === source.charCodeAt(from)
-      ) {
-        from++
-      }
-      while (
-        oldEnd > from &&
-        newEnd > from &&
-        current.charCodeAt(oldEnd - 1) === source.charCodeAt(newEnd - 1)
-      ) {
-        oldEnd--
-        newEnd--
-      }
+      const changes = textChange(current, source)
       synchronizing = true
       try {
-        input.dispatch({ changes: { from, to: oldEnd, insert: source.slice(from, newEnd) } })
+        input.dispatch({ changes })
       } finally {
         synchronizing = false
       }
       scheduleHighlight()
-    } else if (oldLanguage !== String(next.attrs.language || '')) {
+    } else if (oldLanguage !== codeNodeInfo(next)) {
       scheduleHighlight()
     }
     syncSelection()
@@ -436,7 +444,7 @@ export function mountCanvasCodeMirror(host: HTMLElement, props: NodeViewProps): 
     highlight = controller
     timer = setTimeout(async () => {
       const source = input.state.doc.toString()
-      const language = String(node.attrs.language || '').split(/\s/)[0] || ''
+      const language = codeNodeInfo(node).split(/\s/)[0] || ''
       try {
         const result = await highlightCodeInWorker(source, language, controller.signal)
         const paint = () => {

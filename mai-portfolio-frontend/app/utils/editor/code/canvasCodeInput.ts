@@ -40,6 +40,12 @@ export function canvasCodeInputEntries(editor: Editor) {
   })
 }
 
+export function codeNodeInfo(node: Node) {
+  return String(node.attrs.language || '')
+}
+function isMermaid(node: Node) {
+  return codeNodeInfo(node).split(/\s/)[0] === 'mermaid'
+}
 /** 代码编辑器由 NodeView 管理；文章数据、撤销和块选区仍由 PM 事务持有。 */
 export function canvasCodeInputRenderer(native: NodeViewRenderer): NodeViewRenderer {
   return (props) => {
@@ -48,11 +54,10 @@ export function canvasCodeInputRenderer(native: NodeViewRenderer): NodeViewRende
     if (!nodeView.dom) {
       return nodeView
     }
-    if (String(props.node.attrs.language || '').split(/\s/)[0] === 'mermaid') {
+    if (isMermaid(props.node)) {
       const update = nodeView.update?.bind(nodeView)
       nodeView.update = (node, decorations, innerDecorations) =>
-        String(node.attrs.language || '').split(/\s/)[0] === 'mermaid' &&
-        Boolean(update?.(node, decorations, innerDecorations))
+        isMermaid(node) && Boolean(update?.(node, decorations, innerDecorations))
       return nodeView
     }
     const host = () => nodeView.dom.querySelector<HTMLElement>('[data-canvas-code-input]')
@@ -63,7 +68,7 @@ export function canvasCodeInputRenderer(native: NodeViewRenderer): NodeViewRende
     Object.defineProperty(nodeView, 'contentDOM', { get: () => null })
     const update = nodeView.update?.bind(nodeView)
     nodeView.update = (node, decorations, innerDecorations) => {
-      if (String(node.attrs.language || '').split(/\s/)[0] === 'mermaid') {
+      if (isMermaid(node)) {
         return false
       }
       const accepted = update?.(node, decorations, innerDecorations) ?? false

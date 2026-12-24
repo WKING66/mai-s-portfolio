@@ -77,6 +77,27 @@ export function complexSelectionDecorations(state: EditorState): Decoration[] {
 
 export const IMMERSIVE_HIGHLIGHT_READY = 'immersive-highlight-ready'
 export const IMMERSIVE_CODE_EXPANDED = 'immersive-code-expanded'
+function adjacentNode(state: EditorState, direction: -1 | 1) {
+  let position = state.selection.from
+  let resolved = state.doc.resolve(position)
+  let candidate = neighbor(resolved, direction)
+  // 段落边界同样允许进入相邻的块公式，不要求先用鼠标选中原子节点。
+  if (!candidate && resolved.parent.isTextblock && resolved.depth > 0) {
+    const atEdge =
+      direction === 1
+        ? resolved.parentOffset === resolved.parent.content.size
+        : resolved.parentOffset === 0
+    if (atEdge) {
+      position = direction === 1 ? resolved.after() : resolved.before()
+      resolved = state.doc.resolve(position)
+      candidate = neighbor(resolved, direction)
+    }
+  }
+  return { candidate, position }
+}
+function neighbor(resolved: EditorState['selection']['$from'], direction: -1 | 1) {
+  return direction === 1 ? resolved.nodeAfter : resolved.nodeBefore
+}
 export const ImmersiveDecorations = Extension.create({
   name: 'immersiveDecorations',
   priority: 1000,
@@ -89,21 +110,7 @@ export const ImmersiveDecorations = Extension.create({
       if (!state.selection.empty) {
         return false
       }
-      let position = state.selection.from
-      let resolved = state.doc.resolve(position)
-      let candidate = direction === 1 ? resolved.nodeAfter : resolved.nodeBefore
-      // 段落边界同样允许进入相邻的块公式，不要求先用鼠标选中原子节点。
-      if (!candidate && resolved.depth > 0 && resolved.parent.isTextblock) {
-        const atEdge =
-          direction === 1
-            ? resolved.parentOffset === resolved.parent.content.size
-            : resolved.parentOffset === 0
-        if (atEdge) {
-          position = direction === 1 ? resolved.after() : resolved.before()
-          resolved = state.doc.resolve(position)
-          candidate = direction === 1 ? resolved.nodeAfter : resolved.nodeBefore
-        }
-      }
+      const { candidate, position } = adjacentNode(state, direction)
       if (!candidate?.type.name.startsWith('preservedMath')) {
         return false
       }
@@ -167,16 +174,12 @@ export const ImmersiveDecorations = Extension.create({
         return false
       })
     }
-    function paintCode(
-      state: EditorState,
+    function codeIdentity(
       node: DocumentNode,
       position: number,
-      previous?: DecorationSet,
-      restoring = false,
+      restoring: boolean,
       expandedIds?: ReadonlySet<string>,
     ) {
-      const decorations: Decoration[] = []
-      const result = cache.get(node)
       const key = sourceKey(node)
       const id =
         nodeIdentities.get(node) ||
@@ -188,53 +191,85 @@ export const ImmersiveDecorations = Extension.create({
       if (expandedIds?.has(id)) {
         expandedCodes.add(node)
       }
+      return id
+    }
+    function selectionInside(state: EditorState, node: DocumentNode, position: number) {
+      const inside =
+        (state.selection.from > position && state.selection.from < position + node.nodeSize) ||
+        (state.selection.to > position && state.selection.to < position + node.nodeSize)
+      return inside
+    }
+    function visibleCode(node: DocumentNode, inside: boolean) {
+      const source = node.textContent
+      const previewOnly =
+        !expandedCodes.has(node) && !inside && source.split('\n').length > CODE_FOLD.threshold
+      let end = node.content.size
+      if (previewOnly) {
+        end = 0
+        for (let line = 0; line < CODE_FOLD.previewLines; line++) {
+          const next = source.indexOf('\n', end)
+          end = next < 0 ? source.length : next + 1
+        }
+      }
+      return { end, previewOnly }
+    }
+    function paintTokens(
+      decorations: Decoration[],
+      node: DocumentNode,
+      position: number,
+      result: CodePaint,
+      inside: boolean,
+      previous?: DecorationSet,
+    ) {
+      const { end, previewOnly } = visibleCode(node, inside)
+      result.tokens.forEach((token) => {
+        if (token.from < end && token.to <= node.content.size) {
+          decorations.push(
+            Decoration.inline(
+              position + 1 + token.from,
+              position + 1 + Math.min(token.to, end),
+              { style: token.style },
+              {
+                immersiveToken: true,
+                immersiveTokenStyle: token.style,
+              },
+            ),
+          )
+        }
+      })
+      if (result.partial && !previewOnly && previous) {
+        const paintedTo = position + 1 + (result.tokens.at(-1)?.to ?? 0)
+        // 未处理到的旧颜色保持原位；分批补色不先删除整个尾部再下一帧重建。
+        decorations.push(
+          ...previous
+            .find(paintedTo, position + node.nodeSize - 1, (spec) => Boolean(spec.immersiveToken))
+            .filter((item) => item.from >= paintedTo),
+        )
+      }
+    }
+    function paintCode(
+      state: EditorState,
+      node: DocumentNode,
+      position: number,
+      previous?: DecorationSet,
+      restoring = false,
+      expandedIds?: ReadonlySet<string>,
+    ) {
+      const decorations: Decoration[] = []
+      const result = cache.get(node)
+      const id = codeIdentity(node, position, restoring, expandedIds)
+      const style = result?.style || palette
       decorations.push(
         Decoration.node(
           position,
           position + node.nodeSize,
-          { style: result?.style || palette },
-          { immersiveBlockId: id, immersivePaletteStyle: result?.style || palette },
+          { style },
+          { immersiveBlockId: id, immersivePaletteStyle: style },
         ),
       )
-      const inside =
-        (state.selection.from > position && state.selection.from < position + node.nodeSize) ||
-        (state.selection.to > position && state.selection.to < position + node.nodeSize)
+      const inside = selectionInside(state, node, position)
       if (result) {
-        const source = node.textContent
-        const previewOnly =
-          !expandedCodes.has(node) && !inside && source.split('\n').length > CODE_FOLD.threshold
-        let end = node.content.size
-        if (previewOnly) {
-          end = 0
-          for (let line = 0; line < CODE_FOLD.previewLines; line++) {
-            const next = source.indexOf('\n', end)
-            end = next < 0 ? source.length : next + 1
-          }
-        }
-        for (const token of result.tokens) {
-          if (token.from < end && token.to <= node.content.size) {
-            decorations.push(
-              Decoration.inline(
-                position + 1 + token.from,
-                position + 1 + Math.min(token.to, end),
-                { style: token.style },
-                {
-                  immersiveToken: true,
-                  immersiveTokenStyle: token.style,
-                },
-              ),
-            )
-          }
-        }
-        if (result.partial && !previewOnly && previous) {
-          const paintedTo = position + 1 + (result.tokens.at(-1)?.to || 0)
-          // 未处理到的旧颜色保持原位；分批补色不先删除整个尾部再下一帧重建。
-          decorations.push(
-            ...previous
-              .find(paintedTo, position + node.nodeSize - 1, (spec) => Boolean(spec.immersiveToken))
-              .filter((item) => item.from >= paintedTo),
-          )
-        }
+        paintTokens(decorations, node, position, result, inside, previous)
       } else if (previous) {
         decorations.push(
           ...previous.find(position + 1, position + node.nodeSize - 1, (spec) =>
@@ -336,6 +371,15 @@ export const ImmersiveDecorations = Extension.create({
         .remove(previous.find(from, to, (spec) => Boolean(spec.immersiveComplexSelection)))
         .add(state.doc, complexSelectionDecorations(state))
     }
+    function inheritCodeState(node: DocumentNode, next: DocumentNode) {
+      if (expandedCodes.has(node)) {
+        expandedCodes.add(next)
+      }
+      const id = nodeIdentities.get(node)
+      if (id) {
+        nodeIdentities.set(next, id)
+      }
+    }
     function mapCodeNodes(transaction: Transaction) {
       const mapped = new Map<number, DocumentNode>()
       const restored = new Set<number>()
@@ -349,13 +393,7 @@ export const ImmersiveDecorations = Extension.create({
         if (node !== next) {
           codeRevision++
         }
-        if (expandedCodes.has(node)) {
-          expandedCodes.add(next)
-        }
-        const id = nodeIdentities.get(node)
-        if (id) {
-          nodeIdentities.set(next, id)
-        }
+        inheritCodeState(node, next)
         if (node !== next && cache.has(next)) {
           restored.add(nextPosition)
         }
@@ -364,6 +402,49 @@ export const ImmersiveDecorations = Extension.create({
       codeNodes = mapped
       return restored
     }
+    function updateExpansion(expanded: { position: number; value: boolean } | undefined) {
+      if (expanded) {
+        const node = codeNodes.get(expanded.position)
+        if (node) {
+          if (expanded.value) {
+            expandedCodes.add(node)
+          } else {
+            expandedCodes.delete(node)
+          }
+        }
+      }
+    }
+    function paintDocumentChange(
+      transaction: Transaction,
+      previous: DecorationSet,
+      old: EditorState,
+      state: EditorState,
+    ) {
+      identities = new Map(
+        [...identities].map(([position, id]) => [transaction.mapping.map(position, -1), id]),
+      )
+      if (transaction.getMeta('immersive-plain-text')) {
+        const restored = mapCodeNodes(transaction)
+        const mapped = previous.map(transaction.mapping, state.doc)
+        const before = new Set(
+          [...selectionCodes(old)].map((position) => transaction.mapping.map(position, -1)),
+        )
+        const after = selectionCodes(state)
+        const changed = new Set(
+          [...before, ...after].filter((position) => before.has(position) !== after.has(position)),
+        )
+        for (const position of restored) {
+          changed.add(position)
+        }
+        // 同一代码块内输入只映射现有颜色，停笔后的后台结果再替换这个块的 token。
+        return refreshSelection(replaceCodes(mapped, state, changed), old, state, transaction)
+      }
+      return paint(
+        state,
+        previous.map(transaction.mapping, state.doc),
+        isHistoryTransaction(transaction),
+      )
+    }
     return [
       new Plugin({
         key,
@@ -371,54 +452,12 @@ export const ImmersiveDecorations = Extension.create({
           init: (_, state) => paint(state),
           apply: (transaction, previous, old, state) => {
             const expanded = transaction.getMeta(IMMERSIVE_CODE_EXPANDED)
-            if (expanded) {
-              const node = codeNodes.get(expanded.position)
-              if (node) {
-                if (expanded.value) {
-                  expandedCodes.add(node)
-                } else {
-                  expandedCodes.delete(node)
-                }
-              }
-            }
+            updateExpansion(expanded)
             if (transaction.getMeta('immersive-source')) {
               preserveSourceIdentities(old.doc, state.doc)
             }
             if (transaction.docChanged) {
-              identities = new Map(
-                [...identities].map(([position, id]) => [
-                  transaction.mapping.map(position, -1),
-                  id,
-                ]),
-              )
-              if (transaction.getMeta('immersive-plain-text')) {
-                const restored = mapCodeNodes(transaction)
-                const mapped = previous.map(transaction.mapping, state.doc)
-                const before = new Set(
-                  [...selectionCodes(old)].map((position) => transaction.mapping.map(position, -1)),
-                )
-                const after = selectionCodes(state)
-                const changed = new Set(
-                  [...before, ...after].filter(
-                    (position) => before.has(position) !== after.has(position),
-                  ),
-                )
-                for (const position of restored) {
-                  changed.add(position)
-                }
-                // 同一代码块内输入只映射现有颜色，停笔后的后台结果再替换这个块的 token。
-                return refreshSelection(
-                  replaceCodes(mapped, state, changed),
-                  old,
-                  state,
-                  transaction,
-                )
-              }
-              return paint(
-                state,
-                previous.map(transaction.mapping, state.doc),
-                isHistoryTransaction(transaction),
-              )
+              return paintDocumentChange(transaction, previous, old, state)
             }
             if (expanded) {
               return replaceCodes(previous, state, new Set([expanded.position]))
@@ -481,12 +520,7 @@ export const ImmersiveDecorations = Extension.create({
             }
             completed.add(node)
           }
-          function schedule() {
-            if (!readyForHighlight()) {
-              return
-            }
-            // 索引由事务映射维护；调度不再遍历整篇正文，各代码块独立取消和防抖。
-            const live = new Set(codeNodes.values())
+          function cancelRemoved(live: Set<DocumentNode>) {
             for (const [node, job] of jobs) {
               if (!live.has(node)) {
                 job.controller.abort()
@@ -494,6 +528,14 @@ export const ImmersiveDecorations = Extension.create({
                 jobs.delete(node)
               }
             }
+          }
+          function schedule() {
+            if (!readyForHighlight()) {
+              return
+            }
+            // 索引由事务映射维护；调度不再遍历整篇正文，各代码块独立取消和防抖。
+            const live = new Set(codeNodes.values())
+            cancelRemoved(live)
             for (const node of live) {
               if (
                 completed.has(node) ||
