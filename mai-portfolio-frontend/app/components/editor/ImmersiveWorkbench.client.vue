@@ -357,7 +357,6 @@ function workbenchKeydown(event: KeyboardEvent) {
     saveDraft()
   }
 }
-// 在沉浸编辑与阅读预览间切换：离开编辑前导出当前快照并核对文档未在异步导出期间变动，保留原滚动位置与撤销栈。
 async function previewDraft() {
   // 只在用户离开编辑时导出当前草稿；不保存服务器，也不销毁编辑器的撤销记录。
   const currentEditor = editor.value
@@ -370,14 +369,11 @@ async function previewDraft() {
   if (currentEditor.state.doc !== document) {
     throw new Error('准备预览期间正文又有修改，请再次点击预览草稿以查看最新内容。')
   }
-  await enterReading(markdown)
-}
-async function enterReading(markdown: string) {
   // 冻结编辑态并记录当前滚动偏移，随后切至只读预览并将画布滚回顶部。
   readingMarkdown.value = markdown
-  editingScrollTop = canvasPane.value?.scrollTop ?? 0
+  editingScrollTop = canvasPane.value ? canvasPane.value.scrollTop : 0
   tocOpen.value = false
-  editor.value?.setEditable(false, false)
+  currentEditor.setEditable(false, false)
   isEditing.value = false
   await nextTick()
   canvasPane.value?.scrollTo({ top: 0, behavior: 'instant' })
@@ -389,6 +385,7 @@ async function resumeEditing() {
   await nextTick()
   canvasPane.value?.scrollTo({ top: editingScrollTop, behavior: 'instant' })
 }
+// 在沉浸编辑与阅读预览间切换：离开编辑前导出当前快照并核对文档未在异步导出期间变动，保留原滚动位置与撤销栈。
 async function toggleEditing() {
   if (!ready.value || waitForPaste() || preparingReading.value) {
     return

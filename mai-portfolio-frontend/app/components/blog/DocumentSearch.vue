@@ -313,6 +313,9 @@ function historyShortcut(event: KeyboardEvent) {
     void history(direction)
   }
 }
+function isCommandShortcut(event: KeyboardEvent) {
+  return (event.ctrlKey || event.metaKey) && !event.altKey
+}
 function keydown(event: KeyboardEvent) {
   if (event.isComposing || event.defaultPrevented) {
     return
@@ -322,11 +325,9 @@ function keydown(event: KeyboardEvent) {
     close()
     return
   }
-  if ((event.ctrlKey || event.metaKey) && !event.altKey) {
-    handleShortcut(event)
+  if (!isCommandShortcut(event)) {
+    return
   }
-}
-function handleShortcut(event: KeyboardEvent) {
   const key = event.key.toLowerCase()
   if (key === 'f') {
     return openShortcut(event)

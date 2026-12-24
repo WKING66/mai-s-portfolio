@@ -122,7 +122,19 @@ function overlapsPanel(rect: TextRect, panel: DOMRect) {
     (rect.left < panel.right && rect.right > panel.left)
   )
 }
-function visibleBounds(rect: TextRect, element: HTMLElement, top: number, bottom: number) {
+function searchViewport(
+  rect: TextRect,
+  element: HTMLElement,
+  view: Window,
+  scrollRoot?: HTMLElement | null,
+) {
+  const pane = scrollRoot
+    ? scrollRoot.getBoundingClientRect()
+    : { top: 0, bottom: view.innerHeight }
+  const headerBottom =
+    element.ownerDocument.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0
+  let top = Math.max(headerBottom, pane.top) + 16
+  let bottom = Math.min(pane.bottom, view.innerHeight) - 16
   const panel = element.ownerDocument
     .querySelector('[data-document-search-panel]')
     ?.getBoundingClientRect()
@@ -137,22 +149,6 @@ function visibleBounds(rect: TextRect, element: HTMLElement, top: number, bottom
     }
   }
   return { top, bottom }
-}
-function searchViewport(
-  rect: TextRect,
-  element: HTMLElement,
-  view: Window,
-  scrollRoot?: HTMLElement | null,
-) {
-  const pane = scrollRoot?.getBoundingClientRect() ?? { top: 0, bottom: view.innerHeight }
-  const headerBottom =
-    element.ownerDocument.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0
-  return visibleBounds(
-    rect,
-    element,
-    Math.max(headerBottom, pane.top) + 16,
-    Math.min(pane.bottom, view.innerHeight) - 16,
-  )
 }
 export function scrollTextRect(
   rect: TextRect,
