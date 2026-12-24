@@ -130,11 +130,15 @@ public class PublicSiteCatalogSnapshot {
                 existing = new BlogEntry(title, new ArrayList<>(), slug, row.summary());
                 entries.put(row.documentId(), existing);
             }
-            if (row.tag() != null && existing.tags().size() < BLOG_TAG_LIMIT && budget.include(row.tag())) {
-                existing.tags().add(row.tag());
-            }
+            includeTag(existing, row.tag(), budget);
         }
         return List.copyOf(entries.values());
+    }
+
+    private static void includeTag(BlogEntry entry, String tag, TextBudget budget) {
+        if (tag != null && entry.tags().size() < BLOG_TAG_LIMIT && budget.include(tag)) {
+            entry.tags().add(tag);
+        }
     }
 
     /** 按目录顺序纳入完整摘要，装不下的摘要不扣减后续条目的预算。 */

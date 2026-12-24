@@ -141,99 +141,136 @@ class KnowledgeStore:
         expected_key: bytes | None = None,
     ) -> int:
         """原子推进空间内水位。离线构建只可写非活跃空间，增量任务须匹配读取的指针。"""
+        count = self._validate_manifest(action, space, chunks)
+
+        async with database_connection(self.engine, "knowledge_apply", write=True, seconds=8) as connection:
+            # 2. 锁定全局空间指针并核对写入边界：离线构建禁止写活跃空间，增量任务须与读取时的活跃空间一致。
+            pointer = await self._pointer(connection, lock=True)
+            active_key = pointer.space_key
+            space_key = self._write_key(space, active_key, expected_key, action, offline)
+
+            params = _source_params(source, space_key)
+            if action == 1 and active_key is None and not offline:
+                await self._check_withdrawal(connection, source)
+
+            advanced = await self._advance(connection, params, action, count)
+            # 水位未推进时仅接受一致重试，冲突或过期任务不得覆盖已提交内容。
+            if not advanced:
+                if chunks:
+                    committed = await self._committed_count(
+                        connection, source, space_key, [item.chunk for item in chunks],
+                    )
+                    if committed is None:
+                        raise KnowledgeValidationError("Missing committed knowledge state.")
+                    if not offline and active_key is None and space is not None:
+                        await self._activate(connection, space)
+                    return committed
+                await self._check_inactive(connection, params, source)
+            # 5. 按动作落地切块数据：构建批量插入并按需激活首建空间；撤回(2)保留最新代际清理更早切块；
+            #    清除(3)跨空间停用并清空同一来源 change_seq <= :seq 的本次及更早代际载荷（保留更新代际）。
+            if chunks:
+                await self._insert_chunks(connection, params, chunks, offline)
+                if not offline and active_key is None and space is not None:
+                    await self._activate(connection, space)
+            else:
+                await self._retire_chunks(connection, params, action)
+        return count
+
+    @staticmethod
+    def _validate_manifest(action: int, space: EmbeddingSpace | None, chunks: list[PreparedChunk] | None) -> int:
         # 1. 构建动作（action=1）入口先校验向量空间存在且切块序号从 0 严格连续。
         count = len(chunks or [])
         if action == 1 and (space is None or not chunks or any(
             item.chunk.ordinal != ordinal for ordinal, item in enumerate(chunks)
         )):
             raise KnowledgeValidationError("Invalid knowledge chunk manifest.")
-
-        async with database_connection(self.engine, "knowledge_apply", write=True, seconds=8) as connection:
-            # 2. 锁定全局空间指针并核对写入边界：离线构建禁止写活跃空间，增量任务须与读取时的活跃空间一致。
-            pointer = await self._pointer(connection, lock=True)
-            active_key = pointer.space_key
-            space_key = space.space_key if space is not None else active_key or _EMPTY_SPACE_KEY
-            if (offline and space_key == active_key) or (not offline and active_key != expected_key):
-                raise ExecutionRejected(409, "KNOWLEDGE_SPACE_CHANGED", "Knowledge space changed during the operation.")
-            if not offline and action == 1 and active_key is not None and space_key != active_key:
-                raise ExecutionRejected(409, "KNOWLEDGE_SPACE_CHANGED", "Build must use the active knowledge space.")
-
-            params = _source_params(source, space_key)
-            if action == 1 and active_key is None and not offline:
-                # 没有可匹配旧空间的历史停用水位依然能拒绝落后的首建任务。
-                legacy_seq = await connection.scalar(text(f"""
-                    SELECT change_seq FROM knowledge_source_state WHERE {_SCOPE}
-                """), _source_params(source, _EMPTY_SPACE_KEY))
-                if legacy_seq is not None and legacy_seq >= source.change_seq:
-                    raise StaleSequenceError("Stale knowledge sequence behind a withdrawal.")
-
-            # 3. 仅当新 change_seq 严格大于当前水位时推进来源状态行。
-            advanced = await connection.scalar(text("""
-                INSERT INTO knowledge_source_state
-                    (space_key, source_type, source_id, change_seq, is_active, chunk_count)
-                VALUES (:space_key, :source_type, :source_id, :seq, :active, :count)
-                ON CONFLICT (space_key, source_type, source_id) DO UPDATE
-                SET change_seq = excluded.change_seq, is_active = excluded.is_active,
-                    chunk_count = excluded.chunk_count, applied_at = now()
-                WHERE knowledge_source_state.change_seq < excluded.change_seq
-                RETURNING change_seq
-            """), {**params, "active": action == 1, "count": count})
-
-            # 4. 水位未推进时处理并发重试与冲突：同序号且载荷一致按幂等返回，落后序号或状态冲突显式报错。
-            if advanced is None:
-                if chunks:
-                    committed = await self._committed_count(
-                        connection, source, space_key, [item.chunk for item in chunks],
-                    )
-                    if committed is not None:
-                        if not offline and active_key is None and space is not None:
-                            await self._activate(connection, space)
-                        return committed
-                    raise KnowledgeValidationError("Missing committed knowledge state.")
-                row = (await connection.execute(text(f"""
-                    SELECT change_seq, is_active FROM knowledge_source_state WHERE {_SCOPE}
-                """), params)).one()
-                if row.change_seq > source.change_seq:
-                    raise StaleSequenceError("Stale knowledge sequence behind current state.")
-                if row.is_active:
-                    raise KnowledgeValidationError("Conflicting knowledge state for the same sequence.")
-            # 5. 按动作落地切块数据：构建批量插入并按需激活首建空间；撤回(2)保留最新代际清理更早切块；
-            #    清除(3)跨空间停用并清空同一来源 change_seq <= :seq 的本次及更早代际载荷（保留更新代际）。
-            if chunks:
-                await connection.execute(text("""
-                    INSERT INTO knowledge_chunk
-                        (space_key, source_type, source_id, change_seq, ordinal, chunk_text, embedding)
-                    SELECT :space_key, :source_type, :source_id, :seq,
-                           batch.ordinal, batch.chunk_text, CAST(batch.embedding AS public.vector)
-                    FROM unnest(CAST(:ordinals AS integer[]), CAST(:texts AS text[]), CAST(:vectors AS text[]))
-                         AS batch(ordinal, chunk_text, embedding)
-                """), {
-                    **params, "ordinals": [item.chunk.ordinal for item in chunks],
-                    "texts": [item.chunk.text for item in chunks], "vectors": [item.vector.to_text() for item in chunks],
-                })
-                if offline:
-                    # 离线空间没有等候 Java 回执的已读代际。
-                    await connection.execute(text(_CLEAR + " AND change_seq < :seq"), params)
-                elif active_key is None and space is not None:
-                    await self._activate(connection, space)
-            elif action == 2:
-                await connection.execute(text(_CLEAR + f"""
-                    AND change_seq < (SELECT max(change_seq) FROM knowledge_chunk
-                                      WHERE {_SCOPE} AND cleared_at IS NULL)
-                """), params)
-            elif action == 3:
-                # 所有空间都停用已被彻底清除的来源水位，保留较新的版本。
-                await connection.execute(text("""
-                    UPDATE knowledge_source_state SET is_active = false, chunk_count = 0, applied_at = now()
-                    WHERE source_type = :source_type AND source_id = :source_id
-                      AND change_seq <= :seq AND is_active
-                """), params)
-                await connection.execute(text("""
-                    UPDATE knowledge_chunk SET chunk_text = NULL, embedding = NULL, cleared_at = now()
-                    WHERE source_type = :source_type AND source_id = :source_id
-                      AND change_seq <= :seq AND cleared_at IS NULL
-                """), params)
         return count
+
+    @staticmethod
+    def _write_key(
+        space: EmbeddingSpace | None, active_key: bytes | None, expected_key: bytes | None, action: int, offline: bool,
+    ) -> bytes:
+        space_key = space.space_key if space is not None else active_key or _EMPTY_SPACE_KEY
+        if (offline and space_key == active_key) or (not offline and active_key != expected_key):
+            raise ExecutionRejected(409, "KNOWLEDGE_SPACE_CHANGED", "Knowledge space changed during the operation.")
+        if not offline and action == 1 and active_key is not None and space_key != active_key:
+            raise ExecutionRejected(409, "KNOWLEDGE_SPACE_CHANGED", "Build must use the active knowledge space.")
+        return space_key
+
+    @staticmethod
+    async def _check_withdrawal(connection: AsyncConnection, source: SourceVersion) -> None:
+        # 没有可匹配旧空间的历史停用水位依然能拒绝落后的首建任务。
+        legacy_seq = await connection.scalar(text(f"""
+            SELECT change_seq FROM knowledge_source_state WHERE {_SCOPE}
+        """), _source_params(source, _EMPTY_SPACE_KEY))
+        if legacy_seq is not None and legacy_seq >= source.change_seq:
+            raise StaleSequenceError("Stale knowledge sequence behind a withdrawal.")
+
+    @staticmethod
+    async def _advance(connection: AsyncConnection, params: dict[str, int | bytes], action: int, count: int) -> bool:
+        # 3. 仅当新 change_seq 严格大于当前水位时推进来源状态行。
+        advanced = await connection.scalar(text("""
+            INSERT INTO knowledge_source_state
+                (space_key, source_type, source_id, change_seq, is_active, chunk_count)
+            VALUES (:space_key, :source_type, :source_id, :seq, :active, :count)
+            ON CONFLICT (space_key, source_type, source_id) DO UPDATE
+            SET change_seq = excluded.change_seq, is_active = excluded.is_active,
+                chunk_count = excluded.chunk_count, applied_at = now()
+            WHERE knowledge_source_state.change_seq < excluded.change_seq
+            RETURNING change_seq
+        """), {**params, "active": action == 1, "count": count})
+        return advanced is not None
+
+    @staticmethod
+    async def _check_inactive(
+        connection: AsyncConnection, params: dict[str, int | bytes], source: SourceVersion,
+    ) -> None:
+        row = (await connection.execute(text(f"""
+            SELECT change_seq, is_active FROM knowledge_source_state WHERE {_SCOPE}
+        """), params)).one()
+        if row.change_seq > source.change_seq:
+            raise StaleSequenceError("Stale knowledge sequence behind current state.")
+        if row.is_active:
+            raise KnowledgeValidationError("Conflicting knowledge state for the same sequence.")
+
+    @staticmethod
+    async def _insert_chunks(
+        connection: AsyncConnection, params: dict[str, int | bytes], chunks: list[PreparedChunk], offline: bool,
+    ) -> None:
+        await connection.execute(text("""
+            INSERT INTO knowledge_chunk
+                (space_key, source_type, source_id, change_seq, ordinal, chunk_text, embedding)
+            SELECT :space_key, :source_type, :source_id, :seq,
+                   batch.ordinal, batch.chunk_text, CAST(batch.embedding AS public.vector)
+            FROM unnest(CAST(:ordinals AS integer[]), CAST(:texts AS text[]), CAST(:vectors AS text[]))
+                 AS batch(ordinal, chunk_text, embedding)
+        """), {
+            **params, "ordinals": [item.chunk.ordinal for item in chunks],
+            "texts": [item.chunk.text for item in chunks], "vectors": [item.vector.to_text() for item in chunks],
+        })
+        if offline:
+            # 离线空间没有等候 Java 回执的已读代际。
+            await connection.execute(text(_CLEAR + " AND change_seq < :seq"), params)
+
+    @staticmethod
+    async def _retire_chunks(connection: AsyncConnection, params: dict[str, int | bytes], action: int) -> None:
+        if action == 2:
+            await connection.execute(text(_CLEAR + f"""
+                AND change_seq < (SELECT max(change_seq) FROM knowledge_chunk
+                                  WHERE {_SCOPE} AND cleared_at IS NULL)
+            """), params)
+        elif action == 3:
+            # 所有空间都停用已被彻底清除的来源水位，保留较新的版本。
+            await connection.execute(text("""
+                UPDATE knowledge_source_state SET is_active = false, chunk_count = 0, applied_at = now()
+                WHERE source_type = :source_type AND source_id = :source_id
+                  AND change_seq <= :seq AND is_active
+            """), params)
+            await connection.execute(text("""
+                UPDATE knowledge_chunk SET chunk_text = NULL, embedding = NULL, cleared_at = now()
+                WHERE source_type = :source_type AND source_id = :source_id
+                  AND change_seq <= :seq AND cleared_at IS NULL
+            """), params)
 
     async def release(self, confirmed: SourceVersion, space_key: bytes) -> None:
         """Java 确认 BUILD 后，清理其空间仍活动的来源的早期代际。"""

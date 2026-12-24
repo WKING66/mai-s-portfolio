@@ -124,61 +124,92 @@ public class KnowledgeProjections {
     }
 
     private static int scanUrlEnd(String text, int start, int bodyStart) {
-        int len = text.length();
         if (startsAngleDestination(text, start)) {
-            int end = bodyStart;
-            while (end < len) {
-                if (isMarkdownEscape(text, end)) {
-                    end += 2;
-                    continue;
-                }
-                char ch = text.charAt(end);
-                if (ch == '>') {
-                    return end;
-                }
-                if (Character.isWhitespace(ch) || ch == '<' || ch == '"' || ch == '\'') {
-                    break;
-                }
-                end++;
+            int closing = angleDestinationEnd(text, bodyStart);
+            if (closing >= 0) {
+                return closing;
             }
         }
+        // 未闭合的尖括号按普通 URL 重新扫描，恢复括号配对规则。
+        return plainUrlEnd(text, bodyStart);
+    }
+
+    private static int angleDestinationEnd(String text, int bodyStart) {
         int end = bodyStart;
-        int parenDepth = 0;
-        int hostStart = bodyStart;
-        boolean bracketedHost = false;
-        while (end < len) {
+        while (end < text.length()) {
+            if (isMarkdownEscape(text, end)) {
+                end += 2;
+                continue;
+            }
+            char ch = text.charAt(end);
+            if (ch == '>') {
+                return end;
+            }
+            if (isUrlDelimiter(ch)) {
+                break;
+            }
+            end++;
+        }
+        return -1;
+    }
+
+    private static boolean isUrlDelimiter(char ch) {
+        return Character.isWhitespace(ch) || ch == '<' || ch == '"' || ch == '\'';
+    }
+
+    private static int plainUrlEnd(String text, int bodyStart) {
+        int end = bodyStart;
+        UrlBoundary boundary = new UrlBoundary(bodyStart);
+        while (end < text.length()) {
             boolean escaped = isMarkdownEscape(text, end);
             int next = end + (escaped ? 2 : 1);
             char ch = text.charAt(next - 1);
-            if (!escaped) {
-                if (Character.isWhitespace(ch) || ch == '<' || ch == '>' || ch == '"' || ch == '\''
-                        || (ch == ']' && !bracketedHost)) {
-                    break;
-                }
-                if (ch == '(') {
-                    parenDepth++;
-                } else if (ch == ')') {
-                    if (parenDepth == 0) {
-                        break;
-                    }
-                    parenDepth--;
-                }
+            if (!escaped && boundary.endsAt(ch)) {
+                break;
             }
+            boundary.trackHost(ch, end, next);
+            end = next;
+        }
+        return end;
+    }
 
+    /** 每个普通 URL 独立跟踪路径括号和主机边界，转义字符也会推进主机位置。 */
+    private static final class UrlBoundary {
+        private int parenDepth;
+
+        private int hostStart;
+
+        private boolean bracketedHost;
+
+        private UrlBoundary(int bodyStart) {
+            hostStart = bodyStart;
+        }
+
+        private boolean endsAt(char ch) {
+            if (ch == '(') {
+                parenDepth++;
+            } else if (ch == ')') {
+                if (parenDepth == 0) {
+                    return true;
+                }
+                parenDepth--;
+            }
+            return isUrlDelimiter(ch) || ch == '>' || (ch == ']' && !bracketedHost);
+        }
+
+        private void trackHost(char ch, int end, int next) {
             // 主机从协议后或用户信息分隔符后开始，只有该处开启的方括号可跨过右括号。
             if (hostStart >= 0) {
                 if (ch == '[' && end == hostStart) {
                     bracketedHost = true;
                 } else if (ch == '@' && !bracketedHost) {
                     hostStart = next;
-                } else if (ch == '/' || ch == '?' || ch == '#' || ch == ']') {
+                } else if ("/?#]".indexOf(ch) >= 0) {
                     hostStart = -1;
                     bracketedHost = false;
                 }
             }
-            end = next;
         }
-        return end;
     }
 
     private static boolean startsAngleDestination(String text, int start) {
@@ -198,7 +229,10 @@ public class KnowledgeProjections {
         if (text.charAt(index) != '\\' || index + 1 == text.length()) {
             return false;
         }
-        char next = text.charAt(index + 1);
+        return isAsciiPunctuation(text.charAt(index + 1));
+    }
+
+    private static boolean isAsciiPunctuation(char next) {
         return (next >= '!' && next <= '/') || (next >= ':' && next <= '@')
                 || (next >= '[' && next <= '`') || (next >= '{' && next <= '~');
     }
@@ -220,36 +254,8 @@ public class KnowledgeProjections {
 
     private static void append(StringBuilder json, Object value) {
         switch (value) {
-            case Map<?, ?> fields -> {
-                TreeMap<String, Object> orderedFields = new TreeMap<String, Object>(UTF8_ORDER);
-                fields.forEach((key, field) -> {
-                    if (field != null) {
-                        orderedFields.put((String) key, field);
-                    }
-                });
-                json.append('{');
-                boolean first = true;
-                for (Map.Entry<String, Object> projectionField : orderedFields.entrySet()) {
-                    if (!first) {
-                        json.append(',');
-                    }
-                    first = false;
-                    quote(json, projectionField.getKey());
-                    json.append(':');
-                    append(json, projectionField.getValue());
-                }
-                json.append('}');
-            }
-            case List<?> items -> {
-                json.append('[');
-                for (int index = 0; index < items.size(); index++) {
-                    if (index != 0) {
-                        json.append(',');
-                    }
-                    quote(json, (String) items.get(index));
-                }
-                json.append(']');
-            }
+            case Map<?, ?> fields -> appendObject(json, fields);
+            case List<?> items -> appendStrings(json, items);
             case String text -> quote(json, text);
             case Integer integer -> json.append(integer);
             case Long integer -> json.append(integer);
@@ -258,27 +264,64 @@ public class KnowledgeProjections {
         }
     }
 
+    private static void appendObject(StringBuilder json, Map<?, ?> fields) {
+        TreeMap<String, Object> orderedFields = new TreeMap<String, Object>(UTF8_ORDER);
+        fields.forEach((key, field) -> {
+            if (field != null) {
+                orderedFields.put((String) key, field);
+            }
+        });
+        json.append('{');
+        boolean first = true;
+        for (Map.Entry<String, Object> projectionField : orderedFields.entrySet()) {
+            if (!first) {
+                json.append(',');
+            }
+            first = false;
+            quote(json, projectionField.getKey());
+            json.append(':');
+            append(json, projectionField.getValue());
+        }
+        json.append('}');
+    }
+
+    private static void appendStrings(StringBuilder json, List<?> items) {
+        json.append('[');
+        for (int index = 0; index < items.size(); index++) {
+            if (index != 0) {
+                json.append(',');
+            }
+            quote(json, (String) items.get(index));
+        }
+        json.append(']');
+    }
+
     private static void quote(StringBuilder json, String text) {
         json.append('"');
         for (int index = 0; index < text.length(); index++) {
-            char character = text.charAt(index);
-            switch (character) {
-                case '"' -> json.append("\\\"");
-                case '\\' -> json.append("\\\\");
-                case '\b' -> json.append("\\b");
-                case '\f' -> json.append("\\f");
-                case '\n' -> json.append("\\n");
-                case '\r' -> json.append("\\r");
-                case '\t' -> json.append("\\t");
-                default -> {
-                    if (character < 32) {
-                        json.append("\\u").append(HexFormat.of().toHexDigits(character));
-                    } else {
-                        json.append(character);
-                    }
-                }
-            }
+            appendEscaped(json, text.charAt(index));
         }
         json.append('"');
+    }
+
+    private static void appendEscaped(StringBuilder json, char character) {
+        switch (character) {
+            case '"' -> json.append("\\\"");
+            case '\\' -> json.append("\\\\");
+            case '\b' -> json.append("\\b");
+            case '\f' -> json.append("\\f");
+            case '\n' -> json.append("\\n");
+            case '\r' -> json.append("\\r");
+            case '\t' -> json.append("\\t");
+            default -> appendLiteral(json, character);
+        }
+    }
+
+    private static void appendLiteral(StringBuilder json, char character) {
+        if (character < 32) {
+            json.append("\\u").append(HexFormat.of().toHexDigits(character));
+        } else {
+            json.append(character);
+        }
     }
 }

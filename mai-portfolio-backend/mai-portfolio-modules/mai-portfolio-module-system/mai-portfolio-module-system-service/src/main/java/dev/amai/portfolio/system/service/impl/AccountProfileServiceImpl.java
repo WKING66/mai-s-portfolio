@@ -160,7 +160,7 @@ public class AccountProfileServiceImpl implements AccountProfileService {
     @Transactional
     public void updateAccess(long accountId, AccountAccessRequest request) {
         // 1. 只选择路径中的目标账号；入口已经限制为 OWNER，Service 不重复查角色。
-        var account = userAccountMapper.selectForUpdate(accountId);
+        UserAccountDO account = userAccountMapper.selectForUpdate(accountId);
         if (account == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "账号不存在");
         }
@@ -176,6 +176,10 @@ public class AccountProfileServiceImpl implements AccountProfileService {
                             request.status() == null ? null : request.status().code())
                     .set(UserAccountDO::getUpdatedAt, LocalDateTime.now(ZoneOffset.UTC)));
         }
+        registerAccessLogout(accountId, request, typeChanged);
+    }
+
+    private static void registerAccessLogout(long accountId, AccountAccessRequest request, boolean typeChanged) {
         // 3. 数据库成功提交后注销全部登录；失败回滚不能把仍有权限的用户意外踢下线。
         // 对已停用账号再次执行停用也注销，确保这次明确的停用操作清掉可能残留的旧会话。
         if (typeChanged || request.status() == AccountStatus.DISABLED) {

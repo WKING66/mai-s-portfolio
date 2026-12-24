@@ -84,6 +84,23 @@ async def clean_expired_answers(executions: Executions, health: BackgroundHealth
             await asyncio.sleep(3600)
 
 
+async def _configured_chat(
+    session: AsyncSession, settings: Settings, routing: ModelRouting, knowledge: KnowledgeRag | None,
+    portfolio: PortfolioMcp | None, catalog_client: KnowledgeClient | None,
+) -> tuple[ConfiguredChat, PromptSnapshot] | None:
+    candidates = await load_candidates(session, settings.config_encryption_key, RouteType.CHAT_REPLY)
+    if not candidates:
+        return None
+    if not routing.available(candidates):
+        raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
+    return (
+        ConfiguredChat(
+            routing, candidates, knowledge=knowledge, portfolio=portfolio, catalog_client=catalog_client,
+        ),
+        await active_prompts(session),
+    )
+
+
 def create_app(settings: Settings) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -108,17 +125,7 @@ def create_app(settings: Settings) -> FastAPI:
             app.state.background_health = health
 
             async def configured_chat(session: AsyncSession) -> tuple[ConfiguredChat, PromptSnapshot] | None:
-                candidates = await load_candidates(session, settings.config_encryption_key, RouteType.CHAT_REPLY)
-                if not candidates:
-                    return None
-                if not routing.available(candidates):
-                    raise ExecutionRejected(503, "MODEL_UNAVAILABLE", "模型服务暂不可用。")
-                return (
-                    ConfiguredChat(
-                        routing, candidates, knowledge=knowledge, portfolio=portfolio, catalog_client=catalog_client,
-                    ),
-                    await active_prompts(session),
-                )
+                return await _configured_chat(session, settings, routing, knowledge, portfolio, catalog_client)
 
             async def embedding_candidates() -> list[Candidate]:
                 async with read_session(sessions, "embedding_candidates") as session:

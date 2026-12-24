@@ -134,11 +134,7 @@ public class AgentProtectionService {
     private TemplateView saveFaq(SiteStaticTemplate row, TemplateInput input) {
         // 1. 校验 FAQ 键格式（禁止占用 system_ 前缀）、启用状态与别名数量上限，并标准化别名。
         String key = input.templateKey();
-        if ((input.kind() != null && input.kind() != TemplateKind.FAQ) || key == null
-                || !KEY.matcher(key).matches() || key.startsWith("system_") || input.enabled() == null
-                || input.aliases() == null || input.aliases().size() > MAX_ALIASES) {
-            throw invalid("请检查 FAQ 模板键、启用状态和别名数量。");
-        }
+        validateFaq(input, key);
         Map<String, Boolean> aliases = normalizeAliases(input.aliases());
         if (input.enabled() && !aliases.containsValue(true)) {
             throw invalid("启用 FAQ 至少需要一个启用的别名。");
@@ -155,6 +151,17 @@ public class AgentProtectionService {
         }
         synchronizeAliases(row.getId(), aliases);
         return templateView(row, rulesFor(row.getId()));
+    }
+
+    private static void validateFaq(TemplateInput input, String key) {
+        if ((input.kind() != null && input.kind() != TemplateKind.FAQ) || !validFaqKey(key) || input.enabled() == null
+                || input.aliases() == null || input.aliases().size() > MAX_ALIASES) {
+            throw invalid("请检查 FAQ 模板键、启用状态和别名数量。");
+        }
+    }
+
+    private static boolean validFaqKey(String key) {
+        return key != null && KEY.matcher(key).matches() && !key.startsWith("system_");
     }
 
     private static Map<String, Boolean> normalizeAliases(List<AliasInput> inputs) {
@@ -231,12 +238,7 @@ public class AgentProtectionService {
      */
     public BlockView saveBlock(Long id, BlockInput input) {
         // 先校验匹配模式、优先级范围及标准化短语，再在串行写锁事务内落库并刷新内存快照。
-        if (input.mode() == null || (input.mode() != CONTAINS && input.mode() != WORD)
-                || input.priority() == null || input.priority() < 0 || input.priority() > 999
-                || input.enabled() == null) {
-            throw invalid("请检查黑名单模式、优先级和启用状态。");
-        }
-        String phrase = requirePhrase(input.mode(), input.phrase());
+        String phrase = validatedBlockPhrase(input);
         return write(() -> {
             AgentMatchRule row = id == null ? new AgentMatchRule() : requireBlock(id);
             row.setMode(input.mode());
@@ -250,6 +252,15 @@ public class AgentProtectionService {
             }
             return blockView(row);
         });
+    }
+
+    private static String validatedBlockPhrase(BlockInput input) {
+        if (input.mode() == null || (input.mode() != CONTAINS && input.mode() != WORD)
+                || input.priority() == null || input.priority() < 0 || input.priority() > 999
+                || input.enabled() == null) {
+            throw invalid("请检查黑名单模式、优先级和启用状态。");
+        }
+        return requirePhrase(input.mode(), input.phrase());
     }
 
     /** 幂等软删除黑名单规则，指向 FAQ 别名的 ID 不执行写入。 */
