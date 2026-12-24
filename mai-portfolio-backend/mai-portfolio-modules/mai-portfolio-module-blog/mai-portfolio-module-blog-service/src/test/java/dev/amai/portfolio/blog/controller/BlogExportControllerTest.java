@@ -1,16 +1,16 @@
 package dev.amai.portfolio.blog.controller;
 
-import dev.amai.portfolio.blog.service.DocumentImportTaskService;
-import dev.amai.portfolio.blog.enums.ContentStage;
+import dev.amai.portfolio.document.api.DocumentImportTaskService;
+import dev.amai.portfolio.document.enums.ContentStage;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import dev.amai.portfolio.blog.entity.domain.Document;
-import dev.amai.portfolio.blog.entity.domain.DocumentExport;
 import dev.amai.portfolio.blog.service.BlogService;
-import dev.amai.portfolio.blog.service.DocumentExportService;
+import dev.amai.portfolio.document.api.DocumentExportService;
+import dev.amai.portfolio.document.entity.domain.Document;
+import dev.amai.portfolio.document.entity.domain.DocumentExport;
 import java.util.List;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -29,7 +29,7 @@ class BlogExportControllerTest {
                 includeResources ? "application/zip" : "text/markdown;charset=UTF-8",
                 output -> output.write(1));
         when(blogService.exportDocument(3, "MANAGE")).thenReturn(document);
-        when(documentExportService.prepare(document, includeResources)).thenReturn(plan);
+        when(documentExportService.prepare(document, includeResources, true)).thenReturn(plan);
 
         var response = new BlogController(blogService, documentExportService, mock(DocumentImportTaskService.class)).export(3, "MANAGE", includeResources);
 
@@ -37,6 +37,6 @@ class BlogExportControllerTest {
         assertThat(header).contains("filename*=UTF-8''");
         assertThat(ContentDisposition.parse(header).getFilename()).isEqualTo(filename);
         assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
-        verify(documentExportService).prepare(document, includeResources);
+        verify(documentExportService).prepare(document, includeResources, true);
     }
 }

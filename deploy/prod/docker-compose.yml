@@ -1,0 +1,82 @@
+# 三个应用共用宿主回环。公网端口由宿主 Nginx 管理。
+name: mai-portfolio-prod
+x-runtime: &runtime
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+x-app: &app
+  <<: *runtime
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  network_mode: host
+services:
+  spring:
+    <<: *app
+    image: "mai-portfolio-prod-spring:${RELEASE:?RELEASE required}"
+    mem_limit: 1050m
+    user: "${SPRING_UID:?SPRING_UID required}:${SPRING_GID:?SPRING_GID required}"
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      SPRING_CONFIG_IMPORT: optional:configtree:/run/mai-bootstrap/
+      MEDIA_DELIVERY_MODE: proxy
+      MEDIA_PATH_SECRET: "${MEDIA_PATH_SECRET:?MEDIA_PATH_SECRET required}"
+      SITE_ORIGIN: "${NUXT_PUBLIC_SITE_URL:?NUXT_PUBLIC_SITE_URL required}"
+      MEDIA_STORAGE: oss
+      OSS_ENDPOINT: "${OSS_ENDPOINT:?OSS_ENDPOINT required}"
+      OSS_BUCKET_NAME: "${OSS_BUCKET_NAME:?OSS_BUCKET_NAME required}"
+      OSS_KEY_PREFIX: "${OSS_KEY_PREFIX:-}"
+      OSS_ACCESS_KEY_ID: "${OSS_ACCESS_KEY_ID:?OSS_ACCESS_KEY_ID required}"
+      OSS_ACCESS_KEY_SECRET: "${OSS_ACCESS_KEY_SECRET:?OSS_ACCESS_KEY_SECRET required}"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD required}"
+      ADMIN_ALLOWED_ORIGINS: "${NUXT_PUBLIC_SITE_URL:?NUXT_PUBLIC_SITE_URL required}"
+      SITE_GUIDE_AI_TOKEN: "${AI_SERVER_TOKEN:?AI_SERVER_TOKEN required}"
+      SERVER_ADDRESS: 127.0.0.1
+      JAVA_TOOL_OPTIONS: -XX:+UseSerialGC
+      # 给已受理轮次的续订留出线程，避免新提交占满 SSE 执行器。
+      SITE_GUIDE_CHAT_STREAMS_MAX_NEW: "12"
+      SITE_GUIDE_CHAT_STREAMS_RESUME_RESERVE: "4"
+      # Nginx 覆盖客户端转发头，Tomcat 仅信任宿主回环。
+      SERVER_TOMCAT_REMOTEIP_INTERNALPROXIES: '127\.0\.0\.1'
+      SPRING_DATASOURCE_DRUID_URL: "jdbc:postgresql://127.0.0.1:5432/${SITE_DB_NAME:?SITE_DB_NAME required}"
+      SPRING_DATASOURCE_DRUID_USERNAME: "${SITE_DB_USER:?SITE_DB_USER required}"
+      SPRING_DATASOURCE_DRUID_PASSWORD: "${SITE_DB_PASSWORD:?SITE_DB_PASSWORD required}"
+      REDIS_HOST: 127.0.0.1
+      REDIS_KEY_PREFIX: mai-portfolio
+      REDIS_DATABASE: '0'
+      SITE_GUIDE_AI_BASE_URL: http://127.0.0.1:9344
+      AUTH_RSA_PRIVATE_KEY_LOCATION: file:/run/mai-auth/private.pem
+      API_LOG_ENABLED: "false"
+      LOG_FILE: /tmp/mai-portfolio.log
+      LOG_TOTAL_SIZE_CAP: 30MB
+    volumes:
+      - "${AUTH_RSA_PRIVATE_KEY_PATH:?AUTH_RSA_PRIVATE_KEY_PATH required}:/run/mai-auth/private.pem:ro"
+      - "${BOOTSTRAP_DIR:?BOOTSTRAP_DIR required}:/run/mai-bootstrap:ro"
+  ai:
+    <<: *app
+    image: "mai-portfolio-prod-ai:${RELEASE:?RELEASE required}"
+    mem_limit: 640m
+    command: [python, -m, uvicorn, app.main:app_factory, --factory, --host, 127.0.0.1, --port, "9344"]
+    environment:
+      AI_DB_SCHEMA: site_guide
+      AI_SERVER_TOKEN: "${AI_SERVER_TOKEN:?AI_SERVER_TOKEN required}"
+      CONFIG_ENCRYPTION_KEY: "${CONFIG_ENCRYPTION_KEY:?CONFIG_ENCRYPTION_KEY required}"
+      DATABASE_URL: "${DATABASE_URL:?DATABASE_URL required}"
+      JAVA_BACKEND_BASE_URL: http://127.0.0.1:9333
+      AI_ENVIRONMENT: "prod"
+      # 与 Java 的新提交上限对齐，短队列吸收瞬时突发。
+      EXECUTION_CONCURRENCY: "12"
+      EXECUTION_QUEUE_LIMIT: "4"
+      KNOWLEDGE_SYNC_ENABLED: "true"
+      KNOWLEDGE_RAG_ENABLED: "true"
+  web:
+    <<: *app
+    image: "mai-portfolio-prod-web:${RELEASE:?RELEASE required}"
+    mem_limit: 512m
+    environment:
+      NUXT_PUBLIC_SITE_URL: "${NUXT_PUBLIC_SITE_URL:?NUXT_PUBLIC_SITE_URL required}"
+      HOST: 127.0.0.1
+      # 2C4G 宿主机内存充裕，放宽 Node 老生代上限以减少 SSR 压测期间的高频 GC 吞吐损失。
+      NODE_OPTIONS: --max-old-space-size=384
+      NUXT_BACKEND_URL: http://127.0.0.1:9333
+      NUXT_PUBLIC_AUTH_RSA_PUBLIC_KEY: "${NUXT_PUBLIC_AUTH_RSA_PUBLIC_KEY:?Derive public key with production launcher}"

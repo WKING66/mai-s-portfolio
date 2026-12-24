@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { BLOG_RESOURCES, resolveBlogResource } from '../../utils/blogResources'
+import { BLOG_RESOURCES, resolveBlogResource } from '../../utils/blog/resources'
 defineOptions({ inheritAttrs: false })
 const props = defineProps<{ src?: string; alt?: string; title?: string }>()
 const resources = inject(BLOG_RESOURCES, ref([]))
@@ -29,14 +29,14 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <!-- 单张图片不注册全局滚动/键盘监听；长文章的图片使用原生延迟加载。 -->
+  <!-- 单张图片使用原生 img 避免引入 ProseImg 携带的 motion-v；长文章的图片使用原生延迟加载。 -->
   <!-- span 保持 Markdown 段落内合法结构；预留加载高度防止 0 高图片被全部当作首屏。 -->
   <span v-if="source" ref="frame" class="blog-image-frame" :data-loading="!isLoaded">
-    <ProseImg
+    <img
       :src="source"
       :alt="alt || ''"
       :title="title"
-      :zoom="false"
+      class="rounded-md"
       loading="lazy"
       decoding="async"
       @load="isLoaded = true"
@@ -45,6 +45,7 @@ onBeforeUnmount(() => {
   </span>
   <span
     v-else
+    data-document-search-ignore
     role="status"
     class="my-4 block rounded-lg border border-default bg-muted p-4 text-sm text-muted"
     >{{ alt || '图片' }} · 资源暂不可用</span

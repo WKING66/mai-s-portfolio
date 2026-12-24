@@ -5,7 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import cn.dev33.satoken.dao.SaTokenDao;
 import cn.dev33.satoken.stp.StpUtil;
 import dev.amai.portfolio.security.session.NamespacedSaTokenDao;
-import dev.amai.portfolio.system.service.PasswordCryptoService;
+import dev.amai.portfolio.system.manager.CredentialManager;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -29,10 +29,12 @@ class RedisAuthFlowTest extends AuthKeyTestSupport {
     @Test
     void fixedKeyLoginAndRedisSessionWorkAcrossTwoInstances() throws Exception {
         String prefix = "mai-portfolio:auth-test:" + UUID.randomUUID();
-        try (var first = start(prefix); var second = start(prefix)) {
+        try (var sessionState = SaTokenTestState.capture();
+                var first = start(prefix);
+                var second = start(prefix)) {
             try {
-                assertThat(first.getBean(PasswordCryptoService.class))
-                    .isNotSameAs(second.getBean(PasswordCryptoService.class));
+                assertThat(first.getBean(CredentialManager.class))
+                    .isNotSameAs(second.getBean(CredentialManager.class));
                 assertThat(first.getBean(SaTokenDao.class))
                     .isInstanceOf(NamespacedSaTokenDao.class);
                 String body = LoginTestClient.encryptedLoginBody(json, "owner", System.getenv("OWNER_PASSWORD"));
@@ -78,7 +80,6 @@ class RedisAuthFlowTest extends AuthKeyTestSupport {
                 "--spring.autoconfigure.exclude=", "--portfolio.bootstrap.enabled=false",
                 "--spring.flyway.enabled=false", "--portfolio.media.storage=local",
                 "--portfolio.security.rsa-private-key=" + privateKeyLocation(),
-                "--portfolio.security.max-login-attempts-per-client=5",
                 "--portfolio.redis.key-prefix=" + prefix, "--sa-token.cookie.secure=true",
                 "--logging.file.name=" + System.getProperty("java.io.tmpdir") + "/mai-portfolio-tests/auth.log");
     }

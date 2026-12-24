@@ -1,82 +1,99 @@
 <script setup lang="ts">
+import { validateBlogProperties } from '../../utils/blog/properties'
+import DocumentSearch from '../blog/DocumentSearch.vue'
+import BlogArticle from '../blog/BlogArticle.vue'
+import BlogArticleIntro from '../blog/BlogArticleIntro.vue'
+import { createCanvasSearch } from '../../utils/editor/interaction/documentSearch'
+import { CanvasSearchHistory } from '../../utils/editor/interaction/canvasSearchHistory'
 import {
   ImmersiveMarkdownGuard,
   type ImmersiveRejection,
-} from '../../utils/editor/immersiveCapabilities'
+} from '../../utils/editor/interaction/immersiveCapabilities'
 import { Extension, type JSONContent, type Node as TiptapNode } from '@tiptap/core'
 import {
   ImmersiveChapters,
   immersiveChapters,
   revealImmersivePosition,
   IMMERSIVE_CHAPTER_KEY,
-} from '../../utils/editor/immersiveChapters'
-import { visibleToc } from '../../utils/blogChapters'
-import { TextSelection, type Transaction } from '@tiptap/pm/state'
-import type { EditorToolbarItem, FormError } from '@nuxt/ui'
-import { CanvasNodePositions, canvasNodeViewRenderer } from '../../utils/editor/canvasNodePositions'
+} from '../../utils/editor/interaction/immersiveChapters'
+import { visibleToc } from '../../utils/blog/chapters'
+import { NodeSelection, TextSelection, type Transaction } from '@tiptap/pm/state'
+import type { EditorProps } from '@tiptap/pm/view'
+import type { EditorToolbarItem } from '@nuxt/ui'
+import {
+  CanvasNodePositions,
+  canvasNodeViewRenderer,
+} from '../../utils/editor/session/canvasNodePositions'
 import { useMediaQuery, useElementSize } from '@vueuse/core'
-import { PreservedCodeBlock } from '../../utils/editor/markdownExtensions'
+import { PreservedCodeBlock } from '../../utils/editor/markdown/markdownExtensions'
 import { Markdown } from '@tiptap/markdown'
 import {
   CANVAS_EDITOR_EXTENSIONS,
   CANVAS_STARTER_KIT,
   createCanvasMarkdownOptions,
-} from '../../utils/editor/canvasMarkdown'
+} from '../../utils/editor/markdown/canvasMarkdown'
 import {
   collectEditorHeadings,
   editorHeadingTree,
   type EditorHeading,
-} from '../../utils/editor/editorOutline'
+} from '../../utils/editor/interaction/editorOutline'
 import ImmersiveCode from './ImmersiveCode.vue'
+import EditorPerformance from './EditorPerformance.vue'
 import ImmersiveMath from './ImmersiveMath.vue'
 import ImmersiveImage from './ImmersiveImage.vue'
 import { nodeInputRule } from '@tiptap/core'
-import { openImmersiveLink } from '../../utils/editor/immersiveLinks'
-import { openImmersiveMenu } from '../../utils/editor/immersiveCommands'
+import { openImmersiveLink } from '../../utils/editor/interaction/immersiveLinks'
+import { openImmersiveMenu } from '../../utils/editor/interaction/immersiveCommands'
 import {
   ImmersiveParagraphInput,
   ImmersiveTabBoundary,
   continueImmersiveDocument,
-} from '../../utils/editor/immersiveParagraphInput'
-import { ImmersiveSelection } from '../../utils/editor/immersiveSelection'
-import {
-  ImmersivePositionHighlight,
-  IMMERSIVE_POSITION_KEY,
-} from '../../utils/editor/immersivePositionHighlight'
-import { ImmersiveDecorations } from '../../utils/editor/immersiveDecorations'
-import { BLOG_RESOURCES } from '../../utils/blogResources'
+} from '../../utils/editor/interaction/immersiveParagraphInput'
+import { ImmersiveSelection } from '../../utils/editor/interaction/immersiveSelection'
+import { highlightImmersivePosition } from '../../utils/editor/interaction/immersivePositionHighlight'
+import { ImmersiveDecorations } from '../../utils/editor/interaction/immersiveDecorations'
+import { BLOG_RESOURCES } from '../../utils/blog/resources'
 import type { BlogTag, DocumentResource } from '../../api/blogs'
-import type { CanvasMetadata } from '../../utils/editor/canvasSave'
+import type { CanvasMetadata, CanvasPersistence } from '../../utils/editor/session/types'
 import {
   normalizeCanvasResources,
   CANVAS_RESOURCE_PREVIEW,
   insertCanvasFiles,
-} from '../../utils/editor/canvasResources'
-import { BLOG_DOWNLOAD_URL_RELEASE_DELAY_MS, BLOG_INPUT_LIMITS } from '../../constants/blogs'
-import { useCanvasDocument, type CanvasPersistence } from '../../composables/useCanvasDocument'
-import { blogSlugIssue } from '../../utils/blogSlug'
+} from '../../utils/editor/session/canvasResources'
+import { BLOG_DOWNLOAD_URL_RELEASE_DELAY_MS } from '../../constants/blogs'
+import { useCanvasDocument } from '../../composables/useCanvasDocument'
 import {
   IMMERSIVE_CODE_THEMES,
   IMMERSIVE_EDITABLE,
   IMMERSIVE_MATH_PREVIEWS,
+  IMMERSIVE_MATH_LAYOUT,
   IMMERSIVE_OVERLAY_HOST,
   stopImmersiveControlEvent,
-} from '../../utils/editor/immersiveContext'
-import { createMathPreviewQueue } from '../../utils/editor/mathPreviewQueue'
-import { canvasInitializationGuard } from '../../utils/editor/canvasInitialization'
-import { ImmersiveDragScroll } from '../../utils/editor/immersiveDragScroll'
-import { canvasMarkdownClipboard } from '../../utils/editor/canvasClipboard'
+} from '../../utils/editor/session/immersiveContext'
+import { createMathPreviewQueue } from '../../utils/editor/math/mathPreviewQueue'
+import { createMathLayoutObserver } from '../../utils/editor/math/mathLayout'
+import { canvasInitializationGuard } from '../../utils/editor/session/canvasInitialization'
+import { ImmersiveDragScroll } from '../../utils/editor/interaction/immersiveDragScroll'
+import { canvasMarkdownClipboard } from '../../utils/editor/interaction/canvasClipboard'
+import { CANVAS_LOADING } from '../../utils/editor/session/canvasLoading'
+import { CANVAS_CODE_INPUT, canvasCodeInputRenderer } from '../../utils/editor/code/canvasCodeInput'
+import { CanvasCodeSelection } from '../../utils/editor/code/canvasCodeSelection'
+import { mountCanvasCodeMirror } from '../../utils/editor/code/canvasCodeMirror'
 
 const props = defineProps<{
   initialContent: string | JSONContent
   resources?: DocumentResource[]
-  persistence?: CanvasPersistence
+  persistence: CanvasPersistence
   unsaved?: boolean
   stateLabel?: string
   slugLocked?: boolean
   tags?: BlogTag[]
+  publishedAt?: string | null
+  updatedAt?: string | null
 }>()
 const metadata = defineModel<CanvasMetadata>('metadata', { required: true })
+const editorLoading = inject(CANVAS_LOADING, undefined)
+const hasLoadingHost = editorLoading !== undefined
 provide(
   BLOG_RESOURCES,
   computed(() => props.resources ?? []),
@@ -84,16 +101,15 @@ provide(
 provide(IMMERSIVE_CODE_THEMES, reactive(new Map()))
 const mathPreviews = createMathPreviewQueue()
 provide(IMMERSIVE_MATH_PREVIEWS, mathPreviews)
+const mathLayout = createMathLayoutObserver()
+provide(IMMERSIVE_MATH_LAYOUT, mathLayout)
+onBeforeUnmount(() => mathLayout.dispose())
 const overlayHost = useTemplateRef<HTMLElement>('overlayHost')
 provide(IMMERSIVE_OVERLAY_HOST, overlayHost)
-const simulateFailure = ref(false)
-const simulateResourceFailure = ref(false)
 const canvas = useCanvasDocument(
   props.initialContent,
   metadata,
   props.resources ?? [],
-  () => simulateFailure.value,
-  () => simulateResourceFailure.value,
   props.persistence,
 )
 provide(CANVAS_RESOURCE_PREVIEW, canvas.localResources.preview)
@@ -117,6 +133,22 @@ function waitForPaste() {
   return true
 }
 const painted = ref(false)
+watch(
+  [painted, initializationError, loading, loadedBlocks],
+  () => {
+    if (editorLoading) {
+      editorLoading.value =
+        painted.value || initializationError.value
+          ? null
+          : {
+              phase: loading.value ? '正在装载文章' : '正在排版正文',
+              loaded: totalBlocks ? loadedBlocks.value : undefined,
+              total: totalBlocks || undefined,
+            }
+    }
+  },
+  { immediate: true, flush: 'post' },
+)
 let paintFrame = 0
 watch(
   [ready, editor],
@@ -161,6 +193,9 @@ const summary = computed({
   },
 })
 const isEditing = ref(true)
+const preparingReading = ref(false)
+const readingMarkdown = shallowRef('')
+let editingScrollTop = 0
 provide(
   IMMERSIVE_EDITABLE,
   computed(() => isEditing.value && ready.value),
@@ -171,7 +206,7 @@ const tocOpen = ref(false)
 const compact = useMediaQuery('(max-width: 1199px)')
 const canvasPane = useTemplateRef<HTMLElement>('canvasPane')
 const { width: canvasWidth, height: canvasHeight } = useElementSize(canvasPane)
-const desktopTocVisible = computed(() => canvasWidth.value >= 1050)
+const desktopTocVisible = computed(() => !compact.value && canvasWidth.value >= 1050)
 watch(desktopTocVisible, (visible) => {
   if (visible) {
     tocOpen.value = false
@@ -225,18 +260,11 @@ function copyProperties(value: CanvasMetadata) {
   return { ...value, tagIds: Array.from(value.tagIds ?? []) }
 }
 let propertiesBaseline = copyProperties(metadata.value)
-const propertiesDirty = computed(
-  () => Boolean(props.persistence) && !sameProperties(settingsDraft, metadata.value),
-)
+const propertiesDirty = computed(() => !sameProperties(settingsDraft, metadata.value))
 const remoteRights = computed({
-  get: () =>
-    props.persistence ? metadata.value.remoteRightsConfirmed : settingsDraft.remoteRightsConfirmed,
+  get: () => metadata.value.remoteRightsConfirmed,
   set: (value: boolean) => {
-    if (props.persistence) {
-      metadata.value = { ...metadata.value, remoteRightsConfirmed: value }
-    } else {
-      settingsDraft.remoteRightsConfirmed = value
-    }
+    metadata.value = { ...metadata.value, remoteRightsConfirmed: value }
   },
 })
 function cancelSettings() {
@@ -274,6 +302,7 @@ function chooseFiles(event: Event) {
   input.value = ''
 }
 let barObserver: ResizeObserver | undefined
+// 保存当前正文草稿：未就绪或正在解析粘贴时拦截；无实质改动时跳过提示。
 async function saveDraft() {
   if (!ready.value || waitForPaste()) {
     return false
@@ -285,11 +314,12 @@ async function saveDraft() {
   if (!dirty.value) {
     return true
   }
+  // 发起正文保存：服务端判定无实质改动时静默返回，否则按结果与保存期间的新脏状态给出提示。
   const success = await canvas.saved.save()
   if (success && canvas.saved.outcome.value === 'unchanged') {
     return true
   }
-  const savedTitle = props.persistence ? '本次正文已保存' : '模拟保存完成'
+  const savedTitle = '本次正文已保存'
   toast.add({
     id: 'canvas-save',
     title: success ? savedTitle : '当前内容未保存',
@@ -327,98 +357,109 @@ function workbenchKeydown(event: KeyboardEvent) {
     saveDraft()
   }
 }
-function toggleEditing() {
-  if (!ready.value || waitForPaste()) {
+async function previewDraft() {
+  // 只在用户离开编辑时导出当前草稿；不保存服务器，也不销毁编辑器的撤销记录。
+  const currentEditor = editor.value
+  const document = currentEditor?.state.doc
+  // 导出完成后复核编辑器实例仍存活且文档未在异步期间被改写，避免用过期快照进入预览。
+  const markdown = await canvas.exportMarkdown()
+  if (!currentEditor || currentEditor.isDestroyed || currentEditor !== editor.value) {
     return
   }
-  isEditing.value = !isEditing.value
-  editor.value?.setEditable(isEditing.value, false)
+  if (currentEditor.state.doc !== document) {
+    throw new Error('准备预览期间正文又有修改，请再次点击预览草稿以查看最新内容。')
+  }
+  // 冻结编辑态并记录当前滚动偏移，随后切至只读预览并将画布滚回顶部。
+  readingMarkdown.value = markdown
+  editingScrollTop = canvasPane.value ? canvasPane.value.scrollTop : 0
+  tocOpen.value = false
+  currentEditor.setEditable(false, false)
+  isEditing.value = false
+  await nextTick()
+  canvasPane.value?.scrollTo({ top: 0, behavior: 'instant' })
 }
-function validateMetadata(state: typeof settingsDraft): FormError[] {
-  const errors: FormError[] = []
-  if (!props.persistence && !state.title.trim()) {
-    errors.push({ name: 'title', message: '请输入文章标题。' })
-  }
-  if (!props.persistence && !state.slug.trim()) {
-    errors.push({ name: 'slug', message: '请输入文章地址。' })
-  }
-  const slugIssue =
-    props.persistence && state.slug === metadata.value.slug
-      ? ''
-      : blogSlugIssue(state.slug.trim() ? state.slug : '')
-  if (slugIssue) {
-    errors.push({ name: 'slug', message: slugIssue })
-  }
-  if (state.title.length > BLOG_INPUT_LIMITS.title) {
-    errors.push({ name: 'title', message: `标题最多 ${BLOG_INPUT_LIMITS.title} 字。` })
-  }
-  if (state.summary.length > BLOG_INPUT_LIMITS.summary) {
-    errors.push({ name: 'summary', message: `摘要最多 ${BLOG_INPUT_LIMITS.summary} 字。` })
-  }
-  return errors
+async function resumeEditing() {
+  // 返回编辑态并恢复离开预览前保存的画布滚动位置。
+  isEditing.value = true
+  editor.value?.setEditable(true, false)
+  await nextTick()
+  canvasPane.value?.scrollTo({ top: editingScrollTop, behavior: 'instant' })
 }
-async function applySettings() {
-  if (props.persistence) {
-    if (propertiesSaving.value) {
-      return
-    }
-    if (!propertiesDirty.value) {
-      settingsOpen.value = false
-      return
-    }
-    const submitted = copyProperties(settingsDraft)
-    propertiesSaving.value = true
-    propertiesError.value = ''
+// 在沉浸编辑与阅读预览间切换：离开编辑前导出当前快照并核对文档未在异步导出期间变动，保留原滚动位置与撤销栈。
+async function toggleEditing() {
+  if (!ready.value || waitForPaste() || preparingReading.value) {
+    return
+  }
+  if (isEditing.value) {
+    preparingReading.value = true
     try {
-      await props.persistence.saveProperties(submitted)
-      await nextTick()
-      if (sameProperties(settingsDraft, submitted)) {
-        Object.assign(settingsDraft, copyProperties(metadata.value))
-        settingsOpen.value = false
-      }
-      toast.add({
-        title: '文章属性已保存',
-        description: propertiesDirty.value ? '保存期间的新属性修改仍未保存。' : undefined,
-        color: 'success',
-      })
+      await previewDraft()
     } catch (cause) {
-      propertiesError.value = cause instanceof Error ? cause.message : '文章属性未保存，请重试。'
+      toast.add({
+        title: '暂时无法打开阅读预览',
+        description: cause instanceof Error ? cause.message : '当前编辑内容已保留，请重试。',
+        color: 'error',
+      })
     } finally {
-      propertiesSaving.value = false
+      preparingReading.value = false
     }
+  } else {
+    await resumeEditing()
+  }
+}
+function validateMetadata(state: typeof settingsDraft) {
+  return validateBlogProperties({ ...state, tagIds: state.tagIds ?? [] }, metadata.value.slug)
+}
+// 提交文章属性表单：仅当保存期间表单未被继续修改时才回填服务端结果并关闭设置抽屉。
+async function applySettings() {
+  if (propertiesSaving.value) {
     return
   }
-  if (
-    Object.entries(settingsDraft).some(
-      ([key, value]) => metadata.value[key as keyof typeof settingsDraft] !== value,
-    )
-  ) {
-    metadata.value = {
-      ...settingsDraft,
-      ...(settingsDraft.tagIds ? { tagIds: Array.from(settingsDraft.tagIds) } : {}),
-    }
+  if (!propertiesDirty.value) {
+    settingsOpen.value = false
+    return
   }
-  settingsOpen.value = false
+  // 冻结本次提交快照，避免异步保存期间表单继续输入污染提交载荷。
+  const submitted = copyProperties(settingsDraft)
+  propertiesSaving.value = true
+  propertiesError.value = ''
+  try {
+    await props.persistence.saveProperties(submitted)
+    await nextTick()
+    // 仅当保存期间用户未继续改动表单时，才用服务端回填结果同步并关闭抽屉。
+    if (sameProperties(settingsDraft, submitted)) {
+      Object.assign(settingsDraft, copyProperties(metadata.value))
+      settingsOpen.value = false
+    }
+    toast.add({
+      title: '文章属性已保存',
+      description: propertiesDirty.value ? '保存期间的新属性修改仍未保存。' : undefined,
+      color: 'success',
+    })
+  } catch (cause) {
+    propertiesError.value = cause instanceof Error ? cause.message : '文章属性未保存，请重试。'
+  } finally {
+    propertiesSaving.value = false
+  }
 }
+
 watch(settingsOpen, (open) => {
   if (open && !propertiesDirty.value) {
     Object.assign(settingsDraft, copyProperties(metadata.value))
   }
 })
+// 外部 metadata 变更时，仅在设置草稿尚未偏离上次基线时同步，避免覆盖用户未保存的表单输入。
 watch(
   metadata,
   (value) => {
-    if (props.persistence) {
-      if (sameProperties(settingsDraft, propertiesBaseline)) {
-        Object.assign(settingsDraft, copyProperties(value))
-      }
-      propertiesBaseline = copyProperties(value)
-    } else if (ready.value) {
-      canvas.saved.changed(false)
+    if (sameProperties(settingsDraft, propertiesBaseline)) {
+      Object.assign(settingsDraft, copyProperties(value))
     }
+    propertiesBaseline = copyProperties(value)
   },
   { deep: true },
 )
+
 const richEditor = useTemplateRef('richEditor')
 const headings = shallowRef<EditorHeading[]>([])
 let headingPositions: EditorHeading[] = []
@@ -447,12 +488,17 @@ function toggleToc(id: string) {
   tocCollapsedIds.value = next
 }
 const minimumDepth = computed(() => Math.min(6, ...headings.value.map((heading) => heading.depth)))
+provide(CANVAS_CODE_INPUT, mountCanvasCodeMirror)
 const markdownOptions = createCanvasMarkdownOptions()
 const extensions = CANVAS_EDITOR_EXTENSIONS.map((extension) => {
   if (extension === PreservedCodeBlock) {
     return PreservedCodeBlock.extend({
-      addNodeView: () =>
-        canvasNodeViewRenderer(ImmersiveCode, { stopEvent: stopImmersiveControlEvent }),
+      addNodeView() {
+        const native = canvasNodeViewRenderer(ImmersiveCode, {
+          stopEvent: stopImmersiveControlEvent,
+        })
+        return canvasCodeInputRenderer(native)
+      },
     })
   }
   if (extension.name === 'image') {
@@ -482,6 +528,7 @@ const extensions = CANVAS_EDITOR_EXTENSIONS.map((extension) => {
 })
 const rejection = shallowRef<ImmersiveRejection>()
 let lastRejection = ''
+// Markdown 结构护栏拒绝非法编辑时按原因去重弹出错误提示，并提供跳转定位，不改写原文。
 function rejectEdit(failure: ImmersiveRejection) {
   rejection.value = failure
   if (failure.reason !== lastRejection) {
@@ -531,9 +578,10 @@ const editorExtensions = [
   ImmersiveChapters.configure({
     notice: (description) => toast.add({ title: '章节未折叠', description, color: 'warning' }),
   }),
-  ImmersiveDecorations,
-  ImmersivePositionHighlight,
+  ImmersiveDecorations.configure({ ready: () => false }),
+  CanvasCodeSelection,
   ImmersiveSelection,
+  CanvasSearchHistory.configure({ scrollRoot: () => canvasPane.value }),
   ImmersiveDragScroll,
   ImmersiveParagraphInput.configure({
     notice: (description) =>
@@ -610,6 +658,22 @@ function updateHeadings({ transaction }: { transaction?: Transaction } = {}) {
   if (transaction?.getMeta(IMMERSIVE_CHAPTER_KEY)) {
     followPage()
   }
+  presentOutline(transaction)
+}
+let outlineTimer: ReturnType<typeof setTimeout> | undefined
+function presentOutline(transaction?: Transaction) {
+  clearTimeout(outlineTimer)
+  // 输入阶段只同步正确的位置；目录文字和高亮等用户暂未操作的界面，等短暂停顿再更新。
+  // 点击、选区、格式命令和章节折叠仍立即反馈，不延迟 PM 文档、选区或撤销事务。
+  if (transaction?.docChanged && transaction.getMeta('immersive-plain-text')) {
+    outlineTimer = setTimeout(renderOutline, 160)
+  } else {
+    renderOutline()
+  }
+}
+function renderOutline() {
+  outlineTimer = undefined
+  const next = headingPositions
   if (
     next.length !== headings.value.length ||
     next.some((heading, index) => {
@@ -623,14 +687,20 @@ function updateHeadings({ transaction }: { transaction?: Transaction } = {}) {
   ) {
     headings.value = next
   }
-}
-function selectHeading() {
   const position = editor.value?.state.selection.from ?? 0
   activeId.value = headingPositions.findLast((heading) => heading.position <= position)?.id ?? ''
 }
+function selectHeading({ transaction }: { transaction?: Transaction } = {}) {
+  // 内容事务已由 updateHeadings 安排一次呈现，不再因同次 selectionUpdate 重复安排。
+  if (!transaction?.docChanged) {
+    presentOutline(transaction)
+  }
+}
+onBeforeUnmount(() => clearTimeout(outlineTimer))
 watch(
   () => richEditor.value?.editor,
   (instance, _, cleanup) => {
+    clearTimeout(outlineTimer)
     canvas.attach(instance ? markRaw(instance) : null)
     if (!editor.value) {
       return
@@ -663,35 +733,69 @@ watch(ready, (value) => {
     followPage()
   }
 })
-let navigationTimer: ReturnType<typeof setTimeout> | undefined
+let navigationHighlight: Animation | undefined
+// 公式点击直接建立节点选区并由 NodeView 打开输入；不先聚焦长正文又立即转入弹层。
+const selectFormula: NonNullable<EditorProps['handleClickOn']> = (
+  view,
+  _pos,
+  node,
+  position,
+  event,
+  direct,
+) => {
+  if (
+    !direct ||
+    !view.editable ||
+    !node.type.name.startsWith('preservedMath') ||
+    event.ctrlKey ||
+    event.metaKey
+  ) {
+    return false
+  }
+  view.dispatch(
+    view.state.tr
+      .setSelection(NodeSelection.create(view.state.doc, position))
+      .setMeta('pointer', true),
+  )
+  return true
+}
+function preserveTocFocus(event: MouseEvent) {
+  // 鼠标导航保留正文焦点，避免长文先失焦再恢复光标；键盘导航仍可正常聚焦目录。
+  if (event.button === 0 && event.target instanceof Element && event.target.closest('a')) {
+    event.preventDefault()
+  }
+}
+function alignNavigation(element: Node | null) {
+  if (element instanceof HTMLElement && canvasPane.value) {
+    const offset =
+      element.getBoundingClientRect().top - canvasPane.value.getBoundingClientRect().top - 24
+    if (Math.abs(offset) > 1) {
+      canvasPane.value.scrollTop += offset
+    }
+  }
+}
 async function navigatePosition(position: number) {
   const current = editor.value
   if (!current || !ready.value) {
     return
   }
-  current.commands.command(revealImmersivePosition(position))
-  current.view.dispatch(
-    current.state.tr.setSelection(
-      TextSelection.near(
-        current.state.doc.resolve(Math.min(position, current.state.doc.content.size)),
-      ),
-    ),
-  )
+  navigationHighlight?.cancel()
+  // 展开祖先和定位共用一次选区事务；没有折叠祖先时不另外派发空事务。
+  current.commands.command((props) => {
+    revealImmersivePosition(position)(props)
+    props.tr.setSelection(
+      TextSelection.near(props.tr.doc.resolve(Math.min(position, props.tr.doc.content.size))),
+    )
+    return true
+  })
   await nextTick()
   const block = current.state.selection.$from.depth ? current.state.selection.$from.before(1) : 0
   const element = current.view.nodeDOM(block)
-  if (element instanceof HTMLElement && canvasPane.value) {
-    canvasPane.value.scrollTop +=
-      element.getBoundingClientRect().top - canvasPane.value.getBoundingClientRect().top - 24
-  }
+  alignNavigation(element)
   current.view.focus()
-  current.view.dispatch(current.state.tr.setMeta(IMMERSIVE_POSITION_KEY, { from: block }))
-  clearTimeout(navigationTimer)
-  navigationTimer = setTimeout(() => {
-    if (!current.isDestroyed) {
-      current.view.dispatch(current.state.tr.setMeta(IMMERSIVE_POSITION_KEY, null))
-    }
-  }, 1200)
+  if (element instanceof HTMLElement) {
+    navigationHighlight = highlightImmersivePosition(element)
+  }
 }
 async function navigate(id: string) {
   tocOpen.value = false
@@ -709,6 +813,12 @@ async function navigate(id: string) {
 }
 // 2. 所有模式只监听内部画布；根据实际可见标题更新目录，卸载时释放监听。
 function followPage() {
+  // 用户转去观察或滚动时，先完成待呈现的目录，再以可见章节决定高亮。
+  // 避免输入结束的延时任务随后把高亮拉回旧光标所在章节。
+  if (outlineTimer !== undefined) {
+    clearTimeout(outlineTimer)
+    renderOutline()
+  }
   if (frame) {
     return
   }
@@ -731,6 +841,7 @@ function followPage() {
     if (!visibleHeadings.length) {
       return
     }
+    // 按画布顶部偏移二分查找当前最靠下的可见标题，更新目录高亮。
     let low = 0
     let high = visibleHeadings.length - 1
     let current = visibleHeadings[0]!.id
@@ -780,14 +891,16 @@ onBeforeUnmount(() => {
   document.removeEventListener('keydown', workbenchKeydown)
   canvas.dispose()
   mathPreviews.dispose()
-  clearTimeout(navigationTimer)
+  navigationHighlight?.cancel()
   barObserver?.disconnect()
   cancelAnimationFrame(frame)
   finishLeave(false)
 })
 const leaveOpen = ref(false)
 let resolveLeave: ((allow: boolean) => void) | undefined
+// 路由离开守卫：属性保存或粘贴解析中直接阻止；存在未保存正文或属性改动时弹出确认弹窗并挂起导航。
 function requestLeave(): Promise<boolean> {
+  // 1. 属性保存或粘贴解析进行中直接拦截，防止半途丢失异步状态。
   if (propertiesSaving.value) {
     toast.add({ title: '正在保存文章属性，请稍候', color: 'neutral' })
     return Promise.resolve(false)
@@ -795,6 +908,7 @@ function requestLeave(): Promise<boolean> {
   if (waitForPaste()) {
     return Promise.resolve(false)
   }
+  // 2. 正文与属性均无未保存改动时直接放行；已有待确认弹窗时拒绝重复打开。
   if (!dirty.value && !propertiesDirty.value) {
     return Promise.resolve(true)
   }
@@ -811,6 +925,7 @@ function finishLeave(allow: boolean) {
   resolveLeave?.(allow)
   resolveLeave = undefined
 }
+// 弹窗选择“保存并离开”：依次保存未保存的属性与正文，两项均落地且无新改动后才放行离开。
 async function saveAndLeave() {
   const pendingLeave = resolveLeave
   if (propertiesDirty.value) {
@@ -830,7 +945,7 @@ function beforeUnload(event: BeforeUnloadEvent) {
     event.returnValue = ''
   }
 }
-async function exportDemo() {
+async function exportMarkdown() {
   if (waitForPaste()) {
     return
   }
@@ -868,6 +983,14 @@ function acceptResources(resources: DocumentResource[]) {
     )
   }
 }
+const documentSearch = createCanvasSearch({
+  editor: () => editor.value,
+  scrollRoot: () => canvasPane.value,
+  reveal: async (position) => {
+    editor.value?.commands.command(revealImmersivePosition(position))
+    await nextTick()
+  },
+})
 defineExpose({
   requestLeave,
   retryResources,
@@ -885,18 +1008,27 @@ defineExpose({
       <div class="flex min-w-0 flex-wrap items-center gap-2 text-sm">
         <UIcon name="i-lucide-file-pen-line" class="size-4" />
         <span class="font-medium">沉浸写作</span>
-        <UBadge color="neutral" variant="subtle" size="sm">{{
-          stateLabel || '草稿 · 仅本页'
-        }}</UBadge>
+        <UBadge color="neutral" variant="subtle" size="sm">{{ stateLabel || '服务器草稿' }}</UBadge>
         <span class="hidden text-xs text-muted sm:inline" role="status">{{
           pastePending ? '正在解析粘贴内容…' : saveStatus
         }}</span>
+        <UBadge v-if="dirty" color="warning" variant="subtle" size="sm">正文未保存</UBadge>
+        <UBadge v-if="propertiesDirty" color="warning" variant="subtle" size="sm"
+          >属性未保存</UBadge
+        >
       </div>
       <div
         class="flex flex-wrap items-center gap-1"
         :inert="!ready"
         :class="{ 'opacity-50': !ready }"
       >
+        <DocumentSearch
+          v-if="isEditing"
+          :adapter="documentSearch"
+          :replaceable="isEditing"
+          :disabled="!ready || pastePending"
+        />
+        <EditorPerformance v-if="editor" :editor="editor" />
         <input
           ref="fileInput"
           type="file"
@@ -918,7 +1050,7 @@ defineExpose({
           icon="i-lucide-save"
           color="neutral"
           variant="ghost"
-          :aria-label="persistence ? '保存正文' : '保存演示草稿'"
+          aria-label="保存正文"
           :disabled="!ready || (!dirty && !unsaved)"
           :loading="saving"
           @click="saveDraft"
@@ -928,7 +1060,7 @@ defineExpose({
           variant="ghost"
           icon="i-lucide-download"
           aria-label="导出 Markdown"
-          @click="exportDemo"
+          @click="exportMarkdown"
         />
         <UButton
           v-if="compact && isEditing"
@@ -946,12 +1078,12 @@ defineExpose({
           @click="settingsOpen = true"
         />
         <UButton
-          :icon="isEditing ? 'i-lucide-check' : 'i-lucide-pencil'"
+          :icon="isEditing ? 'i-lucide-eye' : 'i-lucide-pencil'"
+          :loading="preparingReading"
           size="sm"
           @click="toggleEditing"
-          >{{ isEditing ? '完成编辑' : '继续编辑' }}</UButton
+          >{{ isEditing ? '预览草稿' : '返回编辑' }}</UButton
         >
-        <UBadge v-if="propertiesDirty" color="warning" variant="subtle">属性未保存</UBadge>
         <slot
           name="actions"
           :dirty="dirty || propertiesDirty"
@@ -963,7 +1095,7 @@ defineExpose({
     <div class="workbench-panes">
       <div class="canvas-stage">
         <div
-          v-if="!painted || initializationError"
+          v-if="initializationError || (!hasLoadingHost && !painted)"
           class="canvas-loading-overlay absolute inset-0 z-30 overflow-auto"
           :role="initializationError ? 'alert' : 'status'"
           aria-live="polite"
@@ -986,18 +1118,34 @@ defineExpose({
           aria-label="沉浸正文画布"
           @pointerup="richPointer"
         >
+          <BlogArticle
+            v-if="!isEditing"
+            :title="title || '未命名草稿'"
+            :summary="summary"
+            :published-at="publishedAt"
+            :updated-at="updatedAt"
+            :markdown="readingMarkdown"
+            :resources="resources"
+            :scroll-root="canvasPane"
+            :shareable="false"
+          />
           <article
+            v-show="isEditing"
             :inert="!ready"
             :aria-busy="loading"
-            class="blog-reading-layout blog-reading-with-header workbench-article"
+            class="blog-reading-layout blog-reading-with-header blog-reading-toc-right blog-reading-article blog-article workbench-article"
             :class="{ 'has-desktop-toc': desktopTocVisible }"
           >
-            <header class="blog-reading-title min-w-0">
-              <h1 class="site-page-title break-words">{{ title || '未命名草稿' }}</h1>
-              <p class="my-6 text-lg leading-8 text-muted">{{ summary }}</p>
-            </header>
+            <BlogArticleIntro
+              class="blog-reading-title min-w-0"
+              :title="title || '未命名草稿'"
+              :summary="summary"
+              :published-at="publishedAt"
+              :updated-at="updatedAt"
+              :shareable="false"
+            />
             <aside v-if="desktopTocVisible" class="blog-reading-toc">
-              <BlogTocResizeHandle />
+              <BlogTocResizeHandle side="right" />
               <h2 class="blog-toc-title">本篇目录</h2>
               <BlogTocTree
                 :links="links"
@@ -1009,6 +1157,7 @@ defineExpose({
                 :touch-directory="false"
                 @toggle="toggleToc"
                 @navigate="navigate"
+                @mousedown="preserveTocFocus"
               />
             </aside>
             <div class="blog-renderer workbench-body min-w-0">
@@ -1018,7 +1167,8 @@ defineExpose({
                 v-memo="[isEditing, ready]"
                 :model-value="editorDocument"
                 content-type="json"
-                :placeholder="persistence ? '从这里开始写作，输入 / 插入内容' : undefined"
+                v-bind="{ injectCSS: false }"
+                placeholder="从这里开始写作，输入 / 插入内容"
                 :markdown="markdownOptions"
                 :starter-kit="CANVAS_STARTER_KIT"
                 :extensions="editorExtensions"
@@ -1026,7 +1176,12 @@ defineExpose({
                 :image="false"
                 :mention="false"
                 :editor-props="{
-                  attributes: { 'aria-label': '直接编辑文章正文', spellcheck: 'false' },
+                  attributes: {
+                    'aria-label': '直接编辑文章正文',
+                    spellcheck: 'false',
+                    writingsuggestions: 'false',
+                  },
+                  handleClickOn: selectFormula,
                   handlePaste: (_view, event) => {
                     const files = Array.from(event.clipboardData?.files ?? [])
                     if (!files.length) {
@@ -1078,7 +1233,7 @@ defineExpose({
           </article>
         </section>
         <UButton
-          v-if="!desktopTocVisible"
+          v-if="isEditing && !desktopTocVisible"
           class="workbench-mobile-toc"
           icon="i-lucide-list-tree"
           color="neutral"
@@ -1110,6 +1265,7 @@ defineExpose({
               :touch-directory="false"
               @toggle="toggleToc"
               @navigate="navigate"
+              @mousedown="preserveTocFocus"
           /></template>
         </USlideover>
       </div>
@@ -1118,11 +1274,7 @@ defineExpose({
     <UModal
       v-model:open="settingsOpen"
       title="文章设置"
-      :description="
-        persistence
-          ? '文章属性单独保存，不会提交或转换正在编辑的正文。'
-          : '这里修改的是当前演示草稿，不会调用保存或发布 API。'
-      "
+      description="文章属性单独保存，不会提交或转换正在编辑的正文。"
       :ui="{ content: 'sm:max-w-2xl' }"
     >
       <template #body>
@@ -1141,55 +1293,20 @@ defineExpose({
           />
           <div class="flex items-center justify-between">
             <span class="text-sm text-muted">文章状态</span
-            ><UBadge color="neutral" variant="subtle">{{ stateLabel || '草稿 · 本地演示' }}</UBadge>
+            ><UBadge color="neutral" variant="subtle">{{ stateLabel || '服务器草稿' }}</UBadge>
           </div>
-          <UFormField name="title" label="文章标题" :required="!persistence"
-            ><UInput v-model="settingsDraft.title" class="w-full"
-          /></UFormField>
-          <UFormField
-            name="slug"
-            label="Slug"
-            description="文章地址独立编辑，不会随标题自动改变。"
-            :required="!persistence"
-            ><UInput v-model="settingsDraft.slug" :disabled="slugLocked" class="w-full"
-          /></UFormField>
-          <UFormField
-            name="summary"
-            label="文章摘要"
-            :hint="settingsDraft.summary.length + '/' + BLOG_INPUT_LIMITS.summary"
-            ><UTextarea v-model="settingsDraft.summary" autoresize :rows="3" class="w-full"
-          /></UFormField>
-          <UFormField v-if="persistence" name="tagIds" label="文章标签">
-            <USelect
-              v-model="settingsDraft.tagIds"
-              multiple
-              :items="(tags ?? []).map((tag) => ({ label: tag.name, value: tag.id }))"
-              class="w-full"
-              placeholder="选择标签"
-            />
-          </UFormField>
+          <BlogPropertiesFields
+            :model-value="{ ...settingsDraft, tagIds: settingsDraft.tagIds ?? [] }"
+            :tags="tags ?? []"
+            :slug-locked="slugLocked"
+            :disabled="propertiesSaving"
+            @update:model-value="Object.assign(settingsDraft, $event)"
+          />
           <div class="space-y-3 border-t border-default pt-4">
-            <h3 class="text-sm font-semibold">发布与下载</h3>
-            <USwitch
-              v-model="settingsDraft.allowDownload"
-              label="允许下载 Markdown"
-              :description="persistence ? '保存后立即生效。' : '这里只更新演示数据。'"
-            />
             <UCheckbox
               v-model="remoteRights"
               label="已确认远程图片与附件的使用权"
               description="用于正文保存时处理远程资源，不作为文章属性提交。"
-            />
-            <USwitch
-              v-if="!persistence"
-              v-model="simulateFailure"
-              label="模拟保存失败（用于验证重试）"
-            />
-            <USwitch
-              v-if="!persistence"
-              v-model="simulateResourceFailure"
-              label="模拟图片与附件处理失败"
-              description="文件仅留在本页，不上传服务器；刷新后不可恢复。"
             />
           </div>
           <div class="flex justify-end gap-2 border-t border-default pt-4">
@@ -1200,11 +1317,8 @@ defineExpose({
               :disabled="propertiesSaving"
               @click="cancelSettings"
               >取消</UButton
-            ><UButton
-              type="submit"
-              :loading="propertiesSaving"
-              :disabled="persistence && !propertiesDirty"
-              >{{ persistence ? '保存属性' : '应用到演示草稿' }}</UButton
+            ><UButton type="submit" :loading="propertiesSaving" :disabled="!propertiesDirty"
+              >保存属性</UButton
             >
           </div>
         </UForm>
@@ -1213,11 +1327,7 @@ defineExpose({
     <UModal
       :open="leaveOpen"
       title="有未保存修改"
-      :description="
-        persistence
-          ? '离开前可以保存当前草稿，或明确放弃未保存修改。'
-          : '当前仅为模拟保存，不会上传服务器。'
-      "
+      description="离开前可以保存当前草稿，或明确放弃未保存修改。"
       :dismissible="false"
       @update:open="
         (open) => {
@@ -1388,9 +1498,59 @@ defineExpose({
   background: transparent;
 }
 .workbench-body :deep(.tiptap) {
+  position: relative;
+  word-wrap: break-word;
+  white-space: break-spaces;
+  font-variant-ligatures: none;
+  font-feature-settings: 'liga' 0;
   padding: 0;
-  font-size: 1.0625rem;
-  line-height: 1.85;
+  font-size: inherit;
+  line-height: inherit;
+}
+/* 保留编辑器的基础排版/间隙光标；选区失焦不通过通配选择器改变整篇后代样式。 */
+.workbench-body :deep(.tiptap [contenteditable='false']) {
+  white-space: normal;
+}
+.workbench-body :deep(.tiptap [contenteditable='false'] [contenteditable='true']) {
+  white-space: pre-wrap;
+}
+.workbench-body :deep(img.ProseMirror-separator) {
+  display: inline !important;
+  border: 0 !important;
+  margin: 0 !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+.workbench-body :deep(.ProseMirror-gapcursor) {
+  display: none;
+  pointer-events: none;
+  position: absolute;
+  margin: 0;
+}
+.workbench-body :deep(.ProseMirror-gapcursor::after) {
+  content: '';
+  display: block;
+  position: absolute;
+  top: -2px;
+  width: 20px;
+  border-top: 1px solid currentColor;
+  animation: canvas-caret-blink 1.1s steps(2, start) infinite;
+}
+
+.workbench-body :deep(.ProseMirror-focused .ProseMirror-gapcursor) {
+  display: block;
+}
+@keyframes canvas-caret-blink {
+  to {
+    visibility: hidden;
+  }
+}
+/* 原生内容块独立布局，折叠/公式切换不反复排版其他块；完整 DOM 和原生选区保持。 */
+.workbench-body :deep(.tiptap > :not(.ProseMirror-widget):not(.ProseMirror-gapcursor)) {
+  contain: layout style;
+}
+.workbench-body :deep(.immersive-chapter-hidden) {
+  display: none !important;
 }
 .workbench-body :deep(.tiptap > :first-child) {
   margin-top: 0;
@@ -1456,27 +1616,11 @@ defineExpose({
   background-color: color-mix(in srgb, var(--site-accent) 10%, transparent);
   border-radius: 0.4rem;
 }
-.workbench-body :deep(.immersive-position-flash) {
-  animation: immersive-locate 1.1s ease-out;
-  border-radius: 0.25rem;
-}
-@keyframes immersive-locate {
-  from {
-    background-color: color-mix(in srgb, var(--site-accent) 16%, transparent);
-  }
-  to {
-    background-color: transparent;
-  }
-}
 .workbench-body :deep(.immersive-math-node.ProseMirror-selectednode),
 .workbench-body :deep(.immersive-math-node.immersive-selected-block) {
   outline: none;
   background: transparent;
   border-radius: 0;
-}
-.workbench-body :deep(.editor-image img) {
-  max-height: 18rem;
-  width: auto;
 }
 .workbench-mobile-toc {
   position: absolute;
@@ -1497,34 +1641,44 @@ defineExpose({
 .workbench-article :deep(.blog-toc-scroll) {
   max-height: max(6rem, calc(var(--immersive-canvas-height) - 3rem));
 }
+.workbench-article > .blog-reading-title {
+  max-width: none;
+  padding-inline-end: 0;
+}
 .workbench-article {
   display: block;
 }
 .workbench-article.has-desktop-toc {
   display: grid;
-  grid-template-columns: var(--blog-toc-width, 18rem) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) var(--blog-toc-width, 14rem);
+  column-gap: 4rem;
 }
 .workbench-article.has-desktop-toc > .blog-reading-title {
-  grid-area: 1 / 2;
+  grid-area: 1 / 1 / 2 / -1;
   padding-inline-end: 0;
 }
 .workbench-article.has-desktop-toc > .workbench-body {
-  grid-area: 2 / 2;
+  grid-area: 2 / 1;
+  margin-top: 3rem;
 }
 .workbench-article.has-desktop-toc > .blog-reading-toc {
-  grid-area: 1 / 1 / span 2;
+  grid-area: 2 / 2;
+  margin-top: 3rem;
   justify-self: stretch;
   border: 0;
-  border-inline-end: 1px solid var(--ui-border);
-  padding: 0 0.75rem 0 0;
+  border-inline-start: 1px solid var(--ui-border);
+  padding: 0 0 0 0.75rem;
 }
 
 @media (max-width: 1199px) {
-  .workbench-article > .blog-reading-title {
-    padding-right: 3rem;
+  .workbench-article > .workbench-body {
+    margin-top: 3rem;
   }
 }
 @media (max-width: 599px) {
+  .canvas-pane {
+    padding-inline: 0;
+  }
   .workbench-actions {
     gap: 0.5rem;
   }
@@ -1537,9 +1691,7 @@ defineExpose({
   scrollbar-color: color-mix(in srgb, var(--ui-text-muted) 28%, transparent) transparent;
   scrollbar-gutter: stable;
 }
-.canvas-pane:hover {
-  scrollbar-color: color-mix(in srgb, var(--ui-text-muted) 50%, transparent) transparent;
-}
+/* scrollbar-color 会继承到整篇正文。悬浮时改变它会使长文中的公式/代码全部重新计算样式。 */
 .canvas-pane::-webkit-scrollbar {
   width: 6px;
   height: 6px;

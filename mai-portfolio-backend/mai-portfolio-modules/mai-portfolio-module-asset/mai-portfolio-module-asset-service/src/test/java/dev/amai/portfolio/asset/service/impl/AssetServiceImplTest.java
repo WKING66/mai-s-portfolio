@@ -65,9 +65,8 @@ class AssetServiceImplTest {
                             "name",
                             "application/octet-stream",
                             12L,
-                            "https://oss.test/file?Signature=secret",
-                            Instant.parse("2030-01-01T00:00:00Z"));
-            when(assets.findReady(19L, usage.assetType())).thenReturn(Optional.of(asset));
+                            "/api/v1/media/private/19");
+            when(assets.findReady(19L, usage.assetType(), AssetView.PRIVATE)).thenReturn(Optional.of(asset));
             byte[] bytes;
             if (usage.assetType() == AssetType.IMAGE) {
                 var output = new ByteArrayOutputStream();
@@ -133,7 +132,7 @@ class AssetServiceImplTest {
                                 new AssetMetadataData(
                                         19L, AssetType.IMAGE, AssetUsage.AVATAR, 8L)));
         assertThatThrownBy(() -> service.resource(19L)).isInstanceOf(ApiException.class);
-        verify(assets, never()).findReady(anyLong(), any(AssetType.class));
+        verify(assets, never()).findReady(anyLong(), any(AssetType.class), any(AssetView.class));
         when(assets.findReadyMetadata(19L)).thenReturn(Optional.empty());
         assertThatThrownBy(() -> service.resource(19L))
                 .isInstanceOfSatisfying(
@@ -148,7 +147,7 @@ class AssetServiceImplTest {
                         Optional.of(
                                 new AssetMetadataData(
                                         19L, AssetType.IMAGE, AssetUsage.AVATAR, 7L)));
-        when(assets.findReady(19L, AssetType.IMAGE))
+        when(assets.findReady(19L, AssetType.IMAGE, AssetView.PRIVATE))
                 .thenReturn(
                         Optional.of(
                                 new AssetResourceData(
@@ -159,9 +158,8 @@ class AssetServiceImplTest {
                                         "image.png",
                                         "image/png",
                                         12L,
-                                        "https://oss.test/new",
-                                        Instant.parse("2030-01-01T00:00:00Z"))));
-        assertThat(service.resource(19L).resourceUrl()).isEqualTo("https://oss.test/new");
+                                        "/api/v1/media/private/19")));
+        assertThat(service.resource(19L).resourceUrl()).isEqualTo("/api/v1/media/private/19");
         verifyNoInteractions(upload);
     }
 }

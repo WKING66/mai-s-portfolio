@@ -1,12 +1,16 @@
 package dev.amai.portfolio;
 
+import static org.mockito.Mockito.mock;
+
 import cn.dev33.satoken.dao.SaTokenDao;
 import cn.dev33.satoken.dao.SaTokenDaoDefaultImpl;
-import dev.amai.portfolio.redis.FixedWindowRateLimiter;
+import dev.amai.portfolio.redis.rate.RedisRateLimiter;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
+import org.redisson.api.RedissonClient;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -16,27 +20,37 @@ import org.springframework.context.annotation.Configuration;
     name = "portfolio.test.in-memory-redis", havingValue = "true", matchIfMissing = true)
 class RedisTestConfiguration {
     @Bean
+    @ConditionalOnMissingBean(RedissonClient.class)
+    RedissonClient testRedissonClient() {
+        return mock(RedissonClient.class);
+    }
+
+    @Bean
     SaTokenDao testSaTokenDao() {
         return new SaTokenDaoDefaultImpl();
     }
 
     @Bean
-    FixedWindowRateLimiter testFixedWindowRateLimiter() {
+    RedisRateLimiter testRedisRateLimiter() {
         return new InMemoryFixedWindowRateLimiter();
     }
 
     private static final class InMemoryFixedWindowRateLimiter
-            implements FixedWindowRateLimiter {
+            extends RedisRateLimiter {
         private final Map<String, Window> windows = new HashMap<>();
 
+        InMemoryFixedWindowRateLimiter() {
+            super(null, null);
+        }
+
         @Override
-        public synchronized boolean tryAcquire(String namespace, String subject,
-                int limit, Duration window) {
+        public synchronized boolean fixedWindow(String namespace, String subject,
+                int limit, int windowSeconds) {
             String key = namespace + ':' + subject;
             Instant now = Instant.now();
             Window current = windows.get(key);
             if (current == null || !now.isBefore(current.expiresAt())) {
-                windows.put(key, new Window(1, now.plus(window)));
+                windows.put(key, new Window(1, now.plusSeconds(windowSeconds)));
                 return true;
             }
             if (current.count() >= limit) {
@@ -47,6 +61,11 @@ class RedisTestConfiguration {
         }
 
         @Override
+        public boolean restoreSlidingWindow(String subject, Duration window, Map<String, Long> history,
+                boolean initialize) {
+            return true;
+        }
+
         public synchronized void reset(String namespace, String subject) {
             windows.remove(namespace + ':' + subject);
         }

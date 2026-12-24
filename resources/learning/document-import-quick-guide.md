@@ -2,7 +2,7 @@
 
 **目标：把一篇 Markdown 和它用到的图片、附件，变成可编辑的博客草稿。** 当前支持 UTF-8 `.md`，DOCX/PDF 尚未启用。
 
-先记住：**数据库存正文及资源关系，OSS 存实际文件；浏览器通过签名链接直接读取 OSS。**
+先记住：**数据库存正文及资源关系，OSS 存实际文件；浏览器使用同源媒体路径。**
 
 ## 1. 一张图看完整过程
 
@@ -14,7 +14,7 @@ flowchart TD
     D --> E["找到图片与附件，复用或上传<br/>DocumentResourceResolver.prepare()"]
     E --> F["正文地址换成 resource://key<br/>得到正文与资源清单"]
     F --> G["一起保存文档草稿、资源关系及导入追踪<br/>BlogServiceImpl.persistNew()"]
-    G --> H["生成签名链接，打开编辑页<br/>DocumentRenderer.resources()"]
+    G --> H["生成同源路径，打开编辑页<br/>DocumentRenderer.resources()"]
     H --> I["浏览器直接从 OSS 加载图片和附件"]
 ```
 
@@ -27,7 +27,7 @@ flowchart TD
 3. **沿正文寻找资源。** 根据 Markdown 语法识别图片和附件，代码块里的示例不会当成资源；普通网页超链接保持原样。
 4. **处理文件并换成稳定引用。** 文件经过统一 Asset 校验和 OSS 上传；正文中的路径替换成 `resource://key`，资源清单记录它对应哪个 Asset。临时签名 URL 不作为正文保存依据。
 5. **保存草稿。** 在同一数据库事务里保存 Document、唯一草稿、资源/标签关系、Blog 和导入结果。以后保存只更新同一草稿，发布时才替换正式正文。
-6. **展示时换取链接。** 根据资源清单生成 OSS 签名 URL，前端直接加载；Spring Boot 不转发普通图片字节。
+6. **展示时换取链接。** 根据资源清单生成同源路径，前端直接加载。代理和直连共用入口，详见[媒体分发](../api/media-delivery.md)。
 
 ## 3. 图片和附件从哪里来
 
@@ -53,12 +53,12 @@ flowchart TD
 
 | 代码入口 | 重点看什么 |
 | --- | --- |
-| [BlogImportPanel.vue](../../mai-portfolio-frontend/app/components/BlogImportPanel.vue) / [useBlogImportSelection.ts](../../mai-portfolio-frontend/app/composables/useBlogImportSelection.ts) | `importDocument()` 发起导入；文件选择逻辑保留相对路径。 |
+| [BlogImportPanel.vue](../../mai-portfolio-frontend/app/components/blog/BlogImportPanel.vue) / [useBlogImportSelection.ts](../../mai-portfolio-frontend/app/composables/useBlogImportSelection.ts) | `importDocument()` 发起导入；文件选择逻辑保留相对路径。 |
 | [BlogServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/service/impl/BlogServiceImpl.java) | `importDocument()` 串起流程，`persistNew()` 保存并处理事务失败。 |
 | [MarkdownProcessor.java](../../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-markdown/src/main/java/dev/amai/portfolio/markdown/MarkdownProcessor.java) | framework 通用入口：严格 UTF-8 解码、提取标题、识别真实链接并改写地址，公式与代码示例不当作资源。 |
-| [DocumentResourceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentResourceResolver.java) | `prepare()` 编排正文规范化与失败补偿。 |
-| [DocumentReferenceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentReferenceResolver.java) / [DocumentResourceLoader.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentResourceLoader.java) | `resolve()` 管去重、复用；`load()` 管资源读取、上传、状态，`referencePath()` 管本地引用路径。 |
-| [DocumentDataUri.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentDataUri.java) / [DocumentRenderer.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentRenderer.java) | `decode()` 处理内嵌图片；`resources()` 生成展示信息。 |
+| [DocumentResourceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentResourceResolver.java) | `prepare()` 编排正文规范化与失败补偿。 |
+| [DocumentReferenceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentReferenceResolver.java) / [DocumentResourceLoader.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentResourceLoader.java) | `resolve()` 管去重、复用；`load()` 管资源读取、上传、状态，`referencePath()` 管本地引用路径。 |
+| [DocumentDataUri.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentDataUri.java) / [DocumentRenderer.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentRenderer.java) | `decode()` 处理内嵌图片；`resources()` 生成展示信息。 |
 
 按流程、引用规则、文件操作分开，是为了让它们各自修改时不牵动整条链路；所有新文件仍复用同一套 Asset 上传能力。
 

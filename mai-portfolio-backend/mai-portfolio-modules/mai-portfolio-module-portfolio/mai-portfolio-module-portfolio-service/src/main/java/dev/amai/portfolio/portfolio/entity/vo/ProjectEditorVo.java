@@ -37,6 +37,6 @@ public record ProjectEditorVo(
 
         LocalDateTime updatedAt,
 
-        @Schema(description = "当前封面与 OSS 签名地址；无图为 null")
+        @Schema(description = "当前封面与私有媒体路径；无图为 null")
         ProjectCoverVo cover
 ) implements ProjectItemVo { }

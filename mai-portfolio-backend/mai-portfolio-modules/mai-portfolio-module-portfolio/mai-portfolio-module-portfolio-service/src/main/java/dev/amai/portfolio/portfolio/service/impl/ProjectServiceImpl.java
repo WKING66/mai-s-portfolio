@@ -1,5 +1,6 @@
 package dev.amai.portfolio.portfolio.service.impl;
 
+import dev.amai.portfolio.asset.api.AssetView;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.ObjectUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
@@ -8,7 +9,9 @@ import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetResourceData;
 import dev.amai.portfolio.asset.api.AssetType;
 import dev.amai.portfolio.asset.api.AssetUsage;
+import dev.amai.portfolio.common.ContentListRequest;
 import dev.amai.portfolio.common.PageRequest;
+import dev.amai.portfolio.common.event.PublicSiteCatalogChanged;
 import dev.amai.portfolio.common.ViewPageVO;
 import dev.amai.portfolio.portfolio.constant.ProjectConstants;
 import dev.amai.portfolio.portfolio.constant.ProjectMessageConstants;
@@ -18,7 +21,6 @@ import dev.amai.portfolio.portfolio.entity.domain.ProjectLinkDO;
 import dev.amai.portfolio.portfolio.entity.domain.ProjectMediaDO;
 import dev.amai.portfolio.portfolio.entity.domain.ProjectTagDO;
 import dev.amai.portfolio.portfolio.entity.request.ProjectLinkRequest;
-import dev.amai.portfolio.portfolio.entity.request.ProjectListRequest;
 import dev.amai.portfolio.portfolio.entity.request.ProjectRequest;
 import dev.amai.portfolio.portfolio.entity.request.ProjectVersionRequest;
 import dev.amai.portfolio.portfolio.entity.vo.ProjectCoverVo;
@@ -51,6 +53,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -65,46 +68,45 @@ public class ProjectServiceImpl implements ProjectService {
     private final TaxonomyQueryService taxonomyQueryService;
     private final ProjectMediaMapper projectMediaMapper;
     private final AssetQueryService assetQueryService;
+    private final ApplicationEventPublisher events;
     public ProjectServiceImpl(
             ProjectMapper projectMapper,
             ProjectLinkMapper projectLinkMapper,
             ProjectTagMapper projectTagMapper,
             TaxonomyQueryService taxonomyQueryService,
             ProjectMediaMapper projectMediaMapper,
-            AssetQueryService assetQueryService) {
+            AssetQueryService assetQueryService,
+            ApplicationEventPublisher events) {
         this.projectMapper = projectMapper;
         this.projectLinkMapper = projectLinkMapper;
         this.projectTagMapper = projectTagMapper;
         this.taxonomyQueryService = taxonomyQueryService;
         this.projectMediaMapper = projectMediaMapper;
         this.assetQueryService = assetQueryService;
+        this.events = events;
     }
 
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public ViewPageVO<ProjectItemVo> list(ProjectListRequest request) {
+    public ViewPageVO<ProjectItemVo> list(ContentListRequest request) {
         // 1. 先确定查询视图；管理视图权限由 Controller 声明并在请求入口校验。
-        ProjectView view = parseView(request.getView());
+        ProjectView view = request.getView() == null ? ProjectView.PUBLIC : ProjectView.valueOf(request.getView());
         int page = request.getPage();
         int defaultSize = view == ProjectView.PUBLIC
                 ? PageRequest.DEFAULT_SIZE : ProjectConstants.MANAGE_PAGE_SIZE;
         int size = request.sizeOrDefault(defaultSize);
 
-        // 2. 公开列表固定为已发布状态，管理列表才接受状态过滤。
-        var query = Wrappers.<ProjectDO>lambdaQuery();
-        if (view == ProjectView.PUBLIC) {
-            if (request.getStatus() != null) {
-                throw invalid(ProjectMessageConstants.INVALID_QUERY);
-            }
-            query.eq(ProjectDO::getStatus, ProjectStatus.PUBLISHED.code());
-        } else if (request.getStatus() != null && !request.getStatus().isBlank()) {
-            query.eq(ProjectDO::getStatus, parseStatus(request.getStatus()).code());
+        // 公开搜索只缩小已发布项目范围；管理列表可选状态，搜索条件不会放宽公开权限。
+        if (view == ProjectView.PUBLIC && request.getStatus() != null) {
+            throw invalid("status 仅用于 MANAGE；公开列表固定返回已发布项目，请移除 status 参数");
         }
-        query.orderByDesc(ProjectDO::getIsFeatured)
-                .orderByAsc(ProjectDO::getSortOrder)
-                .orderByDesc(ProjectDO::getId);
-        // 3. 在同一只读快照内分页并批量装配关联，避免卡片逐条查询。
-        var result = projectMapper.selectPage(new Page<>(page, size), query);
+        Integer status = null;
+        if (view == ProjectView.PUBLIC) {
+            status = ProjectStatus.PUBLISHED.code();
+        } else if (request.getStatus() != null && !request.getStatus().isBlank()) {
+            status = ProjectStatus.valueOf(request.getStatus()).code();
+        }
+        var result = projectMapper.selectListPage(new Page<>(page, size), status, request.getKeyword());
         List<ProjectItemVo> items = projectViews(result.getRecords(), view);
         return new ViewPageVO<>(view.name(), page, size, result.getTotal(), items);
     }
@@ -136,6 +138,8 @@ public class ProjectServiceImpl implements ProjectService {
             throw conflict(ProjectMessageConstants.SLUG_CONFLICT);
         }
         replaceRelations(project.getId(), request);
+        // 项目属于公开目录内容，提交后使目录快照失效。
+        events.publishEvent(new PublicSiteCatalogChanged());
         return get(project.getId());
     }
 
@@ -178,6 +182,7 @@ public class ProjectServiceImpl implements ProjectService {
         }
         // 3. 只替换项目持有的关联，不修改 Asset 或删除 OSS 对象。
         replaceRelations(id, request);
+        events.publishEvent(new PublicSiteCatalogChanged());
         return get(id);
     }
 
@@ -210,7 +215,7 @@ public class ProjectServiceImpl implements ProjectService {
             return get(id);
         }
 
-        // 2. 状态与版本原子更新；下架仅隐藏公开入口，不使已签发的资源地址立即失效。
+        // 下架提交后，公开媒体读入口按当前公开引用重新判断资格。
         var update = Wrappers.<ProjectDO>lambdaUpdate()
                 .eq(ProjectDO::getId, id)
                 .eq(ProjectDO::getVersion, request.version())
@@ -223,6 +228,7 @@ public class ProjectServiceImpl implements ProjectService {
         if (projectMapper.update(null, update) != 1) {
             throw conflict(ProjectMessageConstants.CONFLICT);
         }
+        events.publishEvent(new PublicSiteCatalogChanged());
         return get(id);
     }
 
@@ -328,11 +334,15 @@ public class ProjectServiceImpl implements ProjectService {
     }
 
     /** 一次批量读取关联，避免每张公开卡片分别查询标签与外链。 */
+    private AssetView mediaView(ProjectView view) {
+        return view == ProjectView.MANAGE ? AssetView.PRIVATE : AssetView.PUBLIC;
+    }
+
     private List<ProjectItemVo> projectViews(List<ProjectDO> records, ProjectView view) {
         if (CollUtil.isEmpty(records)) {
             return List.of();
         }
-        // 1. 批量读取封面、外链和标签；资产签名继续复用 Asset 的统一能力。
+        // 1. 批量读取封面、外链和标签；管理视图始终使用私有封面路径。
         List<Long> ids = records.stream()
                 .map(ProjectDO::getId)
                 .toList();
@@ -345,7 +355,7 @@ public class ProjectServiceImpl implements ProjectService {
                 covers.values().stream()
                         .map(ProjectMediaDO::getMediaId)
                         .collect(Collectors.toSet()),
-                AssetType.IMAGE);
+                AssetType.IMAGE, mediaView(view));
         List<ProjectLinkDO> allLinks = projectLinkMapper.selectList(Wrappers.<ProjectLinkDO>lambdaQuery()
                 .in(ProjectLinkDO::getProjectId, ids)
                 .orderByAsc(ProjectLinkDO::getSortOrder, ProjectLinkDO::getId));
@@ -433,22 +443,6 @@ public class ProjectServiceImpl implements ProjectService {
         project.setTimeLabel(clean(request.timeLabel()));
         project.setIsFeatured(Boolean.TRUE.equals(request.featured()) ? 1 : 0);
         project.setSortOrder(ObjectUtil.defaultIfNull(request.sortOrder(), ProjectConstants.INITIAL_SORT_ORDER));
-    }
-
-    private ProjectView parseView(String view) {
-        try {
-            return view == null ? ProjectView.PUBLIC : ProjectView.valueOf(view);
-        } catch (IllegalArgumentException exception) {
-            throw invalid(ProjectMessageConstants.INVALID_QUERY);
-        }
-    }
-
-    private ProjectStatus parseStatus(String status) {
-        try {
-            return ProjectStatus.valueOf(status);
-        } catch (IllegalArgumentException exception) {
-            throw invalid(ProjectMessageConstants.INVALID_QUERY);
-        }
     }
 
     private ProjectLinkType parseLinkType(String type) {

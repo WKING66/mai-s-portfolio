@@ -1,4 +1,11 @@
 # TLS 在同机 Nginx 终止，应用只监听回环地址，不能被公网绕过。
+site-guide:
+  ai-base-url: ${SITE_GUIDE_AI_BASE_URL:}
+  chat-streams:
+    # 限制新提交占用的 SSE 线程，为已受理轮次的续订保留容量。
+    max-new: ${SITE_GUIDE_CHAT_STREAMS_MAX_NEW:12}
+    resume-reserve: ${SITE_GUIDE_CHAT_STREAMS_RESUME_RESERVE:4}
+
 server:
   address: 127.0.0.1
   forward-headers-strategy: native
@@ -9,9 +16,76 @@ server:
       protocol-header: X-Forwarded-Proto
       remote-ip-header: X-Forwarded-For
 
+# 后端生产只提供 API。关闭默认静态映射，避免直接访问 Knife4j 或 Swagger WebJar。
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+knife4j:
+  enable: false
+  production: true
+
+spring:
+  web:
+    resources:
+      add-mappings: false
+  datasource:
+    druid:
+      url: ${SPRING_DATASOURCE_DRUID_URL}
+      username: ${SPRING_DATASOURCE_DRUID_USERNAME}
+      password: ${SPRING_DATASOURCE_DRUID_PASSWORD}
+      stat-view-servlet:
+        enabled: false
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD}
+      database: ${REDIS_DATABASE:0}
+      connect-timeout: ${REDIS_CONNECT_TIMEOUT:3s}
+      timeout: ${REDIS_COMMAND_TIMEOUT:3s}
+
 portfolio:
+  bootstrap:
+    enabled: ${PORTFOLIO_BOOTSTRAP_ENABLED:false}
+    initial-password: ${PORTFOLIO_BOOTSTRAP_INITIAL_PASSWORD:}
   security:
     require-https: true
+    allowed-origins: ${ADMIN_ALLOWED_ORIGINS}
+    rsa-private-key: ${AUTH_RSA_PRIVATE_KEY_LOCATION}
+  redis:
+    key-prefix: ${REDIS_KEY_PREFIX:mai-portfolio}
+  api-log:
+    enabled: true
+    payload-enabled: false
+    max-payload-length: ${API_LOG_MAX_PAYLOAD_LENGTH:2048}
+    additional-sensitive-fields: []
+  site-origin: ${SITE_ORIGIN}
+  media:
+    path-secret: ${MEDIA_PATH_SECRET}
+    storage: ${MEDIA_STORAGE:}
+    local-directory: ${MEDIA_LOCAL_DIRECTORY:.local-media}
+    oss:
+      endpoint: ${OSS_ENDPOINT:}
+      bucket-name: ${OSS_BUCKET_NAME:}
+      key-prefix: ${OSS_KEY_PREFIX:}
+      access-key-id: ${OSS_ACCESS_KEY_ID:}
+      access-key-secret: ${OSS_ACCESS_KEY_SECRET:}
+      connect-timeout: ${OSS_CONNECT_TIMEOUT:5s}
+      socket-timeout: ${OSS_SOCKET_TIMEOUT:30s}
+      max-connections: ${OSS_MAX_CONNECTIONS:20}
+
+logging:
+  # 异常消息和因果链可能回显请求载荷或 SQL 参数，控制台和文件仅输出日志消息。
+  exception-conversion-word: '%nopex'
+  level:
+    # 未匹配路由没有安全的模板，Spring 的 404 日志会直接记录客户端给出的路径。
+    org.springframework.web.servlet.PageNotFound: ERROR
+  logback:
+    rollingpolicy:
+      file-name-pattern: ${LOG_FILE_PATTERN:${LOG_FILE:logs/mai-portfolio.log}.%d{yyyy-MM-dd}.%i.gz}
+      total-size-cap: ${LOG_TOTAL_SIZE_CAP:512MB}
 
 sa-token:
   cookie:

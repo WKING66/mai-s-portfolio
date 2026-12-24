@@ -2,6 +2,17 @@
 
 本契约对应 V8 内容槽位模型及 V9 分类编码，替换旧 `version/documentVersionId` 语义；前端需同步后再做页面联调。前缀均为 `/api/v1`。既有会话、CSRF、OWNER 与错误响应规则不变，错误使用现有 ApiErrorCode。
 
+## 管理列表搜索与分页
+
+`GET /api/v1/blogs` 与 `GET /api/v1/projects` 共用查询参数：
+
+- `view=MANAGE` 需要 OWNER，可选 `status=DRAFT|PUBLISHED`；PUBLIC/MANAGE 均支持 `keyword`。
+- `keyword` 去除首尾空白，空白等同未提供，最多 50 字符；标题或 slug 不区分大小写的字面子串匹配，`%`、`_`、反斜杠不作通配符。
+- 博客按管理卡片的标题搜索：存在草稿就采用草稿标题，即使草稿标题为空，也不回退正式正文；没有草稿才用正式正文。
+- `page`、`size` 继续复用既有分页规范，size 上限 50；前端可传 5/10/20。排序和未指定 size 时的默认值不变。
+- 在数据库分页之前应用筛选，响应 `total` 是筛选后的总数；响应结构不变。
+- PUBLIC 始终只搜索已上架正式正文/已发布项目；PUBLIC 传入 status 返回 422 并提示移除该参数。未知视图、状态及超长关键词的响应明确指出字段和限制；不额外遍历拒绝重复参数。
+
 ## 写入请求
 
 POST /blogs 创建：
@@ -120,8 +131,8 @@ PATCH /blogs/{id}/properties：
 | status | PUBLISHED=上架，DRAFT=未公开（可能从未发布或已下架） |
 | resourcesReady | 本次投影的全部资源是否就绪；false 不等于正文未保存 |
 | tags | 当前槽位的标签 id/name/slug/kind；内容标签不依赖实时标签目录改名 |
-| resources | 保留既有 key/type/status/assetId/resourceUrl/expiresAt/filename/contentType；管理另有 originalUri/errorMessage |
-| previewIssue | 管理正文已保存但资源签名暂不可用时的提示 |
+| resources | 保留既有 key/type/status/assetId/resourceUrl/filename/contentType；管理另有 originalUri/errorMessage |
+| previewIssue | 管理正文已保存但资源投影暂不可用时的提示 |
 
 列表条目也使用 contentId/revision/stage/hasDraft/hasPublished，不再返回旧 version。
 
@@ -137,8 +148,8 @@ PATCH /blogs/{id}/properties：
 - 明确区分“发布草稿”“恢复正式正文”“丢弃草稿”“整篇删除”，不要用 publish 代替 restore。
 - 导入仍不发布；编辑从正式正文初始化时，实际保存才创建草稿。
 - 409 后重新读取管理状态并保留本地编辑，不静默覆盖。仅最近一次已提交的编辑/状态动作可用相同 ID/输入安全重试；如果中间已发生其他写操作，旧请求返回 409，应重新读取并保留本地编辑，不能盲目换 ID 重放旧内容。创建按创建请求标识找回已有文章，导入按导入记录去重；不承诺重放任意历史请求的首次响应，也不新增请求日志表。
-- 资源文件名来自 Asset.filename；普通资源继续浏览器直连签名 URL。
-- 未勾选资源或文章无资源时导出“标题.md”，其中资源是远程签名链接；勾选且有资源时“标题.zip”，包含“标题.md”和平铺的 resources/。现有选择逻辑不改变。
+- 资源文件名来自 Asset.filename；普通资源使用[同源媒体路径](media-delivery.md)。
+- 未勾选资源或文章无资源时导出“标题.md”，其中资源是站点绝对链接，管理视图需登录；勾选且有资源时“标题.zip”，包含“标题.md”和平铺的 resources/。现有选择逻辑不改变。
 
 ## 标签目录
 
@@ -161,4 +172,4 @@ usage：0=AVATAR、1=IMAGE、2=ATTACHMENT。升级时由 V9 转换已有记录�
 
 ## 查询装配
 
-公开详情先 JOIN blog_post、document、document_content 读取唯一正式正文，再分别读取这份 contentId 的资源和标签，最后一次读取图片与附件 Asset 并生成 URL。含两类资源时最多 4 次查询，与资源数量无关；不是把正文和全部一对多关系拼成一条大 JOIN。正文及关系仍处于同一只读事务视图，未发布草稿不参与公开读取；签名 URL 是临时结果，不保存到正文或标签缓存中。
+公开详情缓存未命中时先 JOIN blog_post、document、document_content 读取唯一正式正文，再分别读取这份 contentId 的资源和标签，最后一次读取图片与附件 Asset 并生成 URL。含两类资源时最多 4 次查询，与资源数量无关；不是把正文和全部一对多关系拼成一条大 JOIN。正文及关系仍处于同一只读事务视图，未发布草稿不参与公开读取；只缓存公开投影，发布状态变化后旧缓存失效。

@@ -1,6 +1,5 @@
 package dev.amai.portfolio.system.service.impl;
 
-import dev.amai.portfolio.system.component.NewPasswordPolicy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -20,10 +19,12 @@ import dev.amai.portfolio.asset.api.AssetMetadataData;
 import dev.amai.portfolio.asset.api.AssetUsage;
 import dev.amai.portfolio.system.entity.request.AccountAvatarRequest;
 import dev.amai.portfolio.system.entity.request.AccountAccessRequest;
-import java.time.Instant;
 import dev.amai.portfolio.asset.api.AssetQueryService;
 import dev.amai.portfolio.asset.api.AssetType;
+import dev.amai.portfolio.asset.api.AssetView;
 import dev.amai.portfolio.security.password.PasswordHasher;
+import dev.amai.portfolio.system.manager.CredentialManager;
+import dev.amai.portfolio.system.manager.CredentialTestSupport;
 import dev.amai.portfolio.system.entity.domain.UserAccountDO;
 import dev.amai.portfolio.system.entity.domain.UserProfileDO;
 import dev.amai.portfolio.system.entity.request.AccountPasswordRequest;
@@ -32,7 +33,6 @@ import dev.amai.portfolio.system.enums.AccountStatus;
 import dev.amai.portfolio.system.enums.AccountType;
 import dev.amai.portfolio.system.mapper.UserAccountMapper;
 import dev.amai.portfolio.system.mapper.UserProfileMapper;
-import dev.amai.portfolio.system.service.PasswordCryptoService;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
 import java.io.ByteArrayInputStream;
@@ -60,13 +60,12 @@ class AccountProfileServiceImplTest {
     private final UserAccountMapper accounts = mock(UserAccountMapper.class);
     private final UserProfileMapper profiles = mock(UserProfileMapper.class);
     private final AssetQueryService assets = mock(AssetQueryService.class);
-    private final PasswordCryptoService crypto = mock(PasswordCryptoService.class);
     private final PasswordHasher passwords = mock(PasswordHasher.class);
+    private final CredentialManager crypto = org.mockito.Mockito.spy(CredentialTestSupport.create(passwords));
     private final TestTransactionManager manager = new TestTransactionManager();
     private final TransactionTemplate transaction = new TransactionTemplate(manager);
     private final AccountProfileServiceImpl service = new AccountProfileServiceImpl(
-        accounts, profiles, assets, crypto, passwords,
-        new NewPasswordPolicy());
+        accounts, profiles, assets, crypto);
     private final UserAccountDO account = new UserAccountDO();
 
     @BeforeAll
@@ -90,7 +89,7 @@ class AccountProfileServiceImplTest {
         });
         when(profiles.updateById(any(UserProfileDO.class))).thenReturn(1);
         when(accounts.update(isNull(), any())).thenReturn(1);
-        when(assets.findReady(31L, AssetType.IMAGE)).thenReturn(Optional.of(asset(AssetUsage.AVATAR, 7L)));
+        when(assets.findReady(31L, AssetType.IMAGE, AssetView.PRIVATE)).thenReturn(Optional.of(asset(AssetUsage.AVATAR, 7L)));
         when(assets.lockReady(Set.of(31L))).thenReturn(Map.of(31L, new AssetMetadataData(31L, AssetType.IMAGE, AssetUsage.AVATAR, 7L)));    }
 
     @Test
@@ -121,7 +120,7 @@ class AccountProfileServiceImplTest {
             stp.when(StpUtil::getLoginIdAsLong).thenReturn(7L);
             var result = transaction.execute(status -> service.update(new AccountProfileRequest("  阿霾  ")));
             assertThat(result.nickname()).isEqualTo("阿霾");
-            assertThat(result.avatarUrl()).isEqualTo("https://oss.test/avatar?Signature=secret");
+            assertThat(result.avatarUrl()).isEqualTo("/api/v1/media/private/31");
         }
         verify(accounts).selectForUpdate(7L);
         verify(profiles).updateById(profile);
@@ -169,14 +168,13 @@ class AccountProfileServiceImplTest {
         try (var stp = authenticatedSession()) {
             stp.when(StpUtil::getLoginIdAsLong).thenReturn(7L);
             var result = transaction.execute(status -> service.bindAvatar(new AccountAvatarRequest(31L)));
-            assertThat(result.avatarUrl()).isEqualTo("https://oss.test/avatar?Signature=secret");
-            assertThat(result.avatarExpiresAt()).isEqualTo(Instant.parse("2030-01-01T00:00:00Z"));
+            assertThat(result.avatarUrl()).isEqualTo("/api/v1/media/private/31");
         }
         var saved = ArgumentCaptor.forClass(UserProfileDO.class);
         verify(profiles).insert(saved.capture());
         assertThat(saved.getValue().getAccountId()).isEqualTo(7L);
         assertThat(saved.getValue().getAvatarMediaId()).isEqualTo(31L);
-        verify(assets).findReady(31L, AssetType.IMAGE);
+        verify(assets).findReady(31L, AssetType.IMAGE, AssetView.PRIVATE);
     }
 
     @Test
@@ -197,13 +195,13 @@ class AccountProfileServiceImplTest {
 
     private AssetResourceData asset(AssetUsage usage, Long uploader) {
         return new AssetResourceData(31L, AssetType.IMAGE, usage, uploader, "image.png", "image/png", 12L,
-            "https://oss.test/avatar?Signature=secret", Instant.parse("2030-01-01T00:00:00Z"));
+            "/api/v1/media/private/31");
     }
 
     @Test
     void passwordChangeRevokesRedisSessionsOnlyAfterCommitAndTrimsOnlyNewValue() {
-        when(crypto.decryptPassword("old-cipher")).thenReturn(" old-password ");
-        when(crypto.decryptPassword("new-cipher")).thenReturn(" \u00A0new-password-ab!\uFEFF ");
+        org.mockito.Mockito.doReturn(" old-password ").when(crypto).decryptPassword("old-cipher");
+        org.mockito.Mockito.doReturn(" \u00A0new-password-ab!\uFEFF ").when(crypto).decryptPassword("new-cipher");
         when(passwords.matches(" old-password ", "old-hash")).thenReturn(true);
         when(passwords.encode("new-password-ab!")).thenReturn("new-hash");
         try (var stp = authenticatedSession()) {
@@ -268,8 +266,8 @@ class AccountProfileServiceImplTest {
     @ParameterizedTest
     @ValueSource(strings = {"inside space-ab!", "含中文new-password!", "short-ab!", "newline\npassword-ab!"})
     void newPasswordReusesRegistrationRules(String password) {
-        when(crypto.decryptPassword("old-cipher")).thenReturn("old-password-ab!");
-        when(crypto.decryptPassword("new-cipher")).thenReturn(password);
+        org.mockito.Mockito.doReturn("old-password-ab!").when(crypto).decryptPassword("old-cipher");
+        org.mockito.Mockito.doReturn(password).when(crypto).decryptPassword("new-cipher");
         assertThatThrownBy(() -> transaction.executeWithoutResult(status -> service.changePassword(
             new AccountPasswordRequest("old-cipher", "new-cipher"))))
             .isInstanceOfSatisfying(ApiException.class,
@@ -338,6 +336,22 @@ class AccountProfileServiceImplTest {
     }
 
     @Test
+    void repeatedRoleChangeRevokesStaleOwnerSession() {
+        try (var stp = mockStatic(StpUtil.class)) {
+            var staleSession = new cn.dev33.satoken.session.SaSession("stale-owner");
+            staleSession.set("identity", new dev.amai.portfolio.security.context.AccountContext.Account(
+                    7L, "owner", List.of("OWNER")));
+            stp.when(() -> StpUtil.getSessionByLoginId(7L, false)).thenReturn(staleSession);
+
+            transaction.executeWithoutResult(status -> service.updateAccess(
+                    7L, new AccountAccessRequest(null, AccountType.NORMAL)));
+
+            stp.verify(() -> StpUtil.logout(7L));
+        }
+        verify(accounts, never()).update(isNull(), any());
+    }
+
+    @Test
     void repeatedDisableStillRevokesExistingSessionsWithoutChangingProfile() {
         account.setStatus(AccountStatus.DISABLED.code());
         try (var stp = mockStatic(StpUtil.class)) {
@@ -380,8 +394,8 @@ class AccountProfileServiceImplTest {
     }
 
     private void validPasswordInput() {
-        when(crypto.decryptPassword("old-cipher")).thenReturn("old-password-ab!");
-        when(crypto.decryptPassword("new-cipher")).thenReturn("new-password-ab!");
+        org.mockito.Mockito.doReturn("old-password-ab!").when(crypto).decryptPassword("old-cipher");
+        org.mockito.Mockito.doReturn("new-password-ab!").when(crypto).decryptPassword("new-cipher");
         when(passwords.matches("old-password-ab!", "old-hash")).thenReturn(true);
         when(passwords.encode("new-password-ab!")).thenReturn("new-hash");
     }

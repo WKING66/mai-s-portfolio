@@ -1,5 +1,6 @@
 package dev.amai.portfolio.system.service.impl;
 
+import dev.amai.portfolio.asset.api.AssetView;
 import cn.dev33.satoken.stp.StpUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import dev.amai.portfolio.asset.api.AssetQueryService;
@@ -9,8 +10,7 @@ import dev.amai.portfolio.asset.api.AssetUsage;
 import dev.amai.portfolio.security.SecurityMessageConstants;
 import dev.amai.portfolio.security.context.AccountContext.Account;
 import dev.amai.portfolio.security.context.AccountContext;
-import dev.amai.portfolio.security.password.PasswordHasher;
-import dev.amai.portfolio.system.component.NewPasswordPolicy;
+import dev.amai.portfolio.system.api.AuthConstants;
 import dev.amai.portfolio.system.constant.AccountMessageConstants;
 import dev.amai.portfolio.system.constant.SystemMessageConstants;
 import dev.amai.portfolio.system.convert.AccountConvert;
@@ -22,10 +22,11 @@ import dev.amai.portfolio.system.entity.request.AccountPasswordRequest;
 import dev.amai.portfolio.system.entity.request.AccountProfileRequest;
 import dev.amai.portfolio.system.entity.vo.AccountProfileVo;
 import dev.amai.portfolio.system.enums.AccountStatus;
+import dev.amai.portfolio.system.enums.AccountType;
+import dev.amai.portfolio.system.manager.CredentialManager;
 import dev.amai.portfolio.system.mapper.UserAccountMapper;
 import dev.amai.portfolio.system.mapper.UserProfileMapper;
 import dev.amai.portfolio.system.service.AccountProfileService;
-import dev.amai.portfolio.system.service.PasswordCryptoService;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
 import java.time.LocalDateTime;
@@ -44,23 +45,14 @@ public class AccountProfileServiceImpl implements AccountProfileService {
     private final UserAccountMapper userAccountMapper;
     private final UserProfileMapper userProfileMapper;
     private final AssetQueryService assetQueryService;
-    private final PasswordCryptoService passwordCryptoService;
-    private final PasswordHasher passwordHasher;
-    private final NewPasswordPolicy newPasswordPolicy;
+    private final CredentialManager credentialManager;
 
-    public AccountProfileServiceImpl(
-            UserAccountMapper userAccountMapper,
-            UserProfileMapper userProfileMapper,
-            AssetQueryService assetQueryService,
-            PasswordCryptoService passwordCryptoService,
-            PasswordHasher passwordHasher,
-            NewPasswordPolicy newPasswordPolicy) {
+    public AccountProfileServiceImpl(UserAccountMapper userAccountMapper, UserProfileMapper userProfileMapper,
+            AssetQueryService assetQueryService, CredentialManager credentialManager) {
         this.userAccountMapper = userAccountMapper;
         this.userProfileMapper = userProfileMapper;
         this.assetQueryService = assetQueryService;
-        this.passwordCryptoService = passwordCryptoService;
-        this.passwordHasher = passwordHasher;
-        this.newPasswordPolicy = newPasswordPolicy;
+        this.credentialManager = credentialManager;
     }
 
     /** 读取当前登录账号的昵称和头像地址；与网站首页展示的站长介绍是两份不同资料。 */
@@ -119,13 +111,13 @@ public class AccountProfileServiceImpl implements AccountProfileService {
             throw new IllegalStateException(AccountMessageConstants.PASSWORD_TRANSACTION_REQUIRED);
         }
         // 2. 解密并校验密码，锁定账号后精确匹配旧密码；只规范化新密码。
-        String oldPassword = passwordCryptoService.decryptPassword(request.oldEncryptedPassword());
+        String oldPassword = credentialManager.decryptPassword(request.oldEncryptedPassword());
         String newPassword =
-                newPasswordPolicy.normalize(
-                        passwordCryptoService.decryptPassword(request.newEncryptedPassword()));
+                credentialManager.normalizeNewPassword(
+                        credentialManager.decryptPassword(request.newEncryptedPassword()));
         var identity = AccountContext.currentAccount();
         UserAccountDO account = lockAccount(identity.id());
-        if (!passwordHasher.matches(oldPassword, account.getPasswordHash())) {
+        if (!credentialManager.matches(oldPassword, account.getPasswordHash())) {
             // 422 保留当前登录态，不能把“旧密码输错”误当成会话失效的 401。
             throw invalid(AccountMessageConstants.CURRENT_PASSWORD_INVALID);
         }
@@ -147,7 +139,7 @@ public class AccountProfileServiceImpl implements AccountProfileService {
                                         Math.addExact(account.getCredentialVersion(), 1L))
                                 .set(
                                         UserAccountDO::getPasswordHash,
-                                        passwordHasher.encode(newPassword))
+                                        credentialManager.encode(newPassword))
                                 .set(
                                         UserAccountDO::getUpdatedAt,
                                         LocalDateTime.now(ZoneOffset.UTC)));
@@ -157,7 +149,7 @@ public class AccountProfileServiceImpl implements AccountProfileService {
         }
         // 4. 只有数据库提交成功后才注销 Redis 会话；回滚不影响原登录。
         TransactionSynchronizationManager.registerSynchronization(
-                new LogoutAfterCommit(account.getId()));
+                new LogoutAfterCommit(account.getId(), null));
     }
 
     /**
@@ -168,7 +160,7 @@ public class AccountProfileServiceImpl implements AccountProfileService {
     @Transactional
     public void updateAccess(long accountId, AccountAccessRequest request) {
         // 1. 只选择路径中的目标账号；入口已经限制为 OWNER，Service 不重复查角色。
-        var account = userAccountMapper.selectForUpdate(accountId);
+        UserAccountDO account = userAccountMapper.selectForUpdate(accountId);
         if (account == null) {
             throw new ApiException(ApiErrorCode.NOT_FOUND, "账号不存在");
         }
@@ -184,10 +176,17 @@ public class AccountProfileServiceImpl implements AccountProfileService {
                             request.status() == null ? null : request.status().code())
                     .set(UserAccountDO::getUpdatedAt, LocalDateTime.now(ZoneOffset.UTC)));
         }
+        registerAccessLogout(accountId, request, typeChanged);
+    }
+
+    private static void registerAccessLogout(long accountId, AccountAccessRequest request, boolean typeChanged) {
         // 3. 数据库成功提交后注销全部登录；失败回滚不能把仍有权限的用户意外踢下线。
         // 对已停用账号再次执行停用也注销，确保这次明确的停用操作清掉可能残留的旧会话。
         if (typeChanged || request.status() == AccountStatus.DISABLED) {
-            TransactionSynchronizationManager.registerSynchronization(new LogoutAfterCommit(accountId));
+            TransactionSynchronizationManager.registerSynchronization(new LogoutAfterCommit(accountId, null));
+        } else if (request.type() != null) {
+            // 数据库可能已提交，而前一轮的 Redis 注销失败。同值重试要核对残留的会话角色。
+            TransactionSynchronizationManager.registerSynchronization(new LogoutAfterCommit(accountId, request.type()));
         }
     }
 
@@ -206,11 +205,20 @@ public class AccountProfileServiceImpl implements AccountProfileService {
 
     /** 只服务本类的简单 Spring 提交回调；回滚不会调用 afterCommit。 */
     private record LogoutAfterCommit(
-            long accountId) implements TransactionSynchronization {
+            long accountId,
+
+            AccountType expectedType) implements TransactionSynchronization {
 
         @Override
         public void afterCommit() {
-            StpUtil.logout(accountId);
+            if (expectedType == null) {
+                StpUtil.logout(accountId);
+                return;
+            }
+            boolean sessionIsOwner = AccountContext.roles(accountId).contains(AuthConstants.OWNER_ROLE);
+            if (sessionIsOwner != (expectedType == AccountType.OWNER)) {
+                StpUtil.logout(accountId);
+            }
         }
     }
 
@@ -249,7 +257,7 @@ public class AccountProfileServiceImpl implements AccountProfileService {
                 assetQueryService
                         .findReady(
                                 profile == null ? null : profile.getAvatarMediaId(),
-                                AssetType.IMAGE)
+                                AssetType.IMAGE, AssetView.PRIVATE)
                         .orElse(null));
     }
 

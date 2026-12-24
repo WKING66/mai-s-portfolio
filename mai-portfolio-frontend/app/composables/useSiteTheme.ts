@@ -1,5 +1,5 @@
 import { useCookie, useState } from '#app'
-import { isSiteTheme, THEME_PREFERENCE_KEY, type SiteTheme } from '../utils/siteTheme'
+import { isSiteTheme, THEME_PREFERENCE_KEY, type SiteTheme } from '../utils/site/siteTheme'
 
 /** 主题与认证完全独立；所有路由共用一次初始化，不等接口返回后再切色。 */
 export function useSiteTheme() {
@@ -20,9 +20,6 @@ export function useSiteTheme() {
     document.documentElement.dataset.theme = value
     document.documentElement.classList.toggle('dark', value === 'dark')
     document.documentElement.style.colorScheme = value
-    document.documentElement.style.backgroundColor = getComputedStyle(document.documentElement)
-      .getPropertyValue('--site-bg')
-      .trim()
   }
   function initialize() {
     const paintedTheme = document.documentElement.dataset.theme

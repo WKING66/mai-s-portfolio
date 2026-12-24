@@ -112,28 +112,37 @@ public class AssetUploadComponentImpl implements AssetUploadComponent {
         if (request == null
                 || request.usage() == null
                 || request.uploaderAccountId() < 1
-                || request.content() == null
-                || request.content().length == 0
-                || request.content().length > request.usage().maxBytes()
-                || request.filename() == null
-                || request.filename().isBlank()
-                || request.filename().length() > MAX_FILENAME_LENGTH
-                || request.filename().codePoints().anyMatch(Character::isISOControl)
-                || request.contentType() == null
-                || request.contentType().length() > MAX_CONTENT_TYPE_LENGTH
-                || !MIME.matcher(request.contentType()).matches()
-                || (request.usage().assetType() == AssetType.IMAGE
-                        && (request.width() == null
-                                || request.height() == null
-                                || request.width() < 1
-                                || request.height() < 1
-                                || !(request.filename().endsWith(".png")
-                                        || request.filename().endsWith(".jpg"))))
-                || (request.usage().assetType() != AssetType.IMAGE
-                        && (request.width() != null || request.height() != null))) {
+                || !validContent(request)
+                || !validFilename(request.filename())
+                || !validContentType(request.contentType())
+                || !validDimensions(request)) {
             throw new ApiException(
                     ApiErrorCode.VALIDATION_FAILED, AssetMessageConstants.UPLOAD_INVALID);
         }
+    }
+
+    private static boolean validContent(AssetUploadRequest request) {
+        return request.content() != null && request.content().length > 0
+                && request.content().length <= request.usage().maxBytes();
+    }
+
+    private static boolean validFilename(String filename) {
+        return filename != null && !filename.isBlank() && filename.length() <= MAX_FILENAME_LENGTH
+                && filename.codePoints().noneMatch(Character::isISOControl);
+    }
+
+    private static boolean validContentType(String contentType) {
+        return contentType != null && contentType.length() <= MAX_CONTENT_TYPE_LENGTH
+                && MIME.matcher(contentType).matches();
+    }
+
+    private static boolean validDimensions(AssetUploadRequest request) {
+        if (request.usage().assetType() != AssetType.IMAGE) {
+            return request.width() == null && request.height() == null;
+        }
+        return request.width() != null && request.height() != null
+                && request.width() > 0 && request.height() > 0
+                && (request.filename().endsWith(".png") || request.filename().endsWith(".jpg"));
     }
 
     private MediaAssetDO pendingAsset(AssetUploadRequest request, byte[] bytes, String key) {

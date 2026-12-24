@@ -1,6 +1,6 @@
 # 博客 Document 生命周期
 
-当前只接入 UTF-8 Markdown。DOCX/PDF Parser、历史回滚及 RAG 均未启用。HTTP 契约见 [博客与 Document API](../api/blog-document.md)。
+当前只接入 UTF-8 Markdown。DOCX/PDF Parser 与历史回滚尚未启用。已发布文档可参与[知识同步和检索](../knowledge.md)。HTTP 契约见 [博客与 Document API](../api/blog-document.md)。
 
 ## 事实来源与边界
 
@@ -45,6 +45,8 @@ erDiagram
 
 ## 3. 导入
 
+Java 单实例在 Flyway 完成后、Web 容器接收请求前，由 `DocumentImportStartupRecovery` 执行一次条件更新。上一个进程留下的 `PROCESSING` 记录会转为 `INTERRUPTED`，记录结束时间和 `IMPORT_INTERRUPTED` 原因，并在日志中汇总数量。导入文件只在原同步请求期间可用，因此启动时只更新状态。已有终态保持原结果，管理端可据导入记录决定是否重新提交。
+
 ```mermaid
 sequenceDiagram
     participant UI as 调用端
@@ -53,7 +55,7 @@ sequenceDiagram
     participant P as DocumentParser
     participant R as DocumentResourceResolver
     participant D as DocumentService
-    UI->>B: file / resources / tagIds / requestId
+    UI->>B: file / resources / remoteRightsConfirmed / requestId
     B->>T: begin（独立提交 PROCESSING）
     B->>T: recordSource（独立保存文件摘要）
     B->>P: parse
@@ -87,10 +89,13 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    save[保存] --> prepare[事务外准备资源]
+    save[保存正文] --> prepare[事务外准备资源]
     prepare --> lock[事务内锁 Document / 校验 revision 与 requestId]
     lock --> asset[锁定 READY Asset / 校验引用]
-    asset --> persist[更新唯一草稿 / 差量写资源与标签 / 更新博客设置]
+    asset --> persist[更新唯一草稿的正文和资源]
+    properties[保存属性] --> check[锁定同一文档并核对版本与请求]
+    check -->|有变更| fields[更新属性和标签或设置]
+    fields --> receipt
     persist --> receipt[revision 加一 / 保存重试摘要 / 共同提交]
     publish[发布已保存草稿] --> promote[同一身份锁内校验就绪 / 删除旧正式关系 / 提升草稿]
     down[下架] --> hide[只关闭公开入口]
@@ -140,12 +145,12 @@ sequenceDiagram
 
 ## 核心代码阅读顺序
 
-源码根包：`mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/`。
+从博客模块的 [BlogServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/service/impl/BlogServiceImpl.java) 进入文档模块的 [DocumentServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/service/impl/DocumentServiceImpl.java)。逐文件导航见[导入全链路](../learning/document-import-lifecycle.md)。
 
 | 类/方法 | 实际职责 |
 | --- | --- |
 | `BlogController` | HTTP 输入校验、权限声明、响应与流式导出接入 |
-| `BlogServiceImpl.save/importDocument/persist` | 权限、标签校验、事务外资源准备、短事务提交和提交后投影 |
+| `BlogServiceImpl.saveContent/importDocument/persistNew` | 操作者与标签校验、事务外资源准备、短事务提交和提交后投影 |
 | `DocumentImportTaskServiceImpl.begin/recordSource/failed` | 独立事务保存来源/失败；不随正文回滚消失 |
 | `DocumentImportTaskServiceImpl.succeeded` | 与 Blog、内容及关系同事务提交结果和资源问题 |
 | `DocumentResourceResolver.prepare` | 校验正文、创建单次上下文、规范化引用、准备失败补偿 |
@@ -174,7 +179,7 @@ Windows 反斜杠会规范化；引用路径的百分号编码按引用边界解
 
 1. 文件解析、远程抓取和 OSS 上传发生在数据库写事务之外。
 2. 保存、发布、下架、恢复、丢弃草稿和删除共用 Document 身份行锁与 `revision`，过期请求返回 409。
-3. 保存只更新工作草稿；标题、正文、资源和标签共同提交。公开内容直到发布才改变，下载许可保存后立即改变。
+3. 正文与属性[分别保存](../blog-editing.md)，共用修订号。公开正文直到发布才改变，下载许可保存后立即改变。
 4. 发布校验已保存 slug、标题、正文和资源就绪，在同一事务中删除旧正式关系并提升草稿。恢复不提升草稿。
 5. 单个资源失败允许保留草稿，返回 `resourcesReady=false` 和具体错误；不能发布，也不能宣称资源全部成功。
 6. 整体失败只补偿本次新增且未绑定的资产。补偿持锁检查 Document、项目、账号头像和站点资料引用；不会误删共享资源。
@@ -187,6 +192,6 @@ Windows 反斜杠会规范化；引用路径的百分号编码按引用边界解
 
 V8 迁移旧指针选中的正式正文与当前草稿，保留选中内容及资源的 ID、正文和状态；其他历史版本不进入运行态。删除旧 role/alt_text、指针及版本表前必须有完整外部备份。共享 Asset 不在迁移中删除。
 
-新增格式应扩展 Parser，仍复用当前资源准备、保存和导出主流程。不建立 RAG、Chunk、Embedding、MQ 或通用任务平台。未来检索从已持久化 Document 的正文/资源边界消费，不重新依赖原始文件。
+新增格式应扩展 Parser，仍复用当前资源准备、保存和导出主流程。知识同步消费已发布的 Document 投影，不重新依赖原始文件。
 
 图源码与本文同步维护于 [diagrams/document](diagrams/document/)；它们是同一说明的可编辑副本。

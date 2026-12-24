@@ -4,21 +4,24 @@ export const ADMIN_PATHS = {
   projects: '/admin/projects',
   newProject: '/admin/projects/new',
   profile: '/admin/profile',
+  agentSettings: '/admin/agent-settings',
+  knowledge: '/admin/knowledge',
 } as const
 
 export const ADMIN_NAVIGATION = [
-  { to: ADMIN_PATHS.blogs, label: '博客管理', icon: 'i-lucide-notebook-pen' },
+  { to: ADMIN_PATHS.knowledge, label: '知识与索引', icon: 'i-lucide-database' },
   { to: ADMIN_PATHS.projects, label: '项目管理', icon: 'i-lucide-folder-kanban' },
   { to: ADMIN_PATHS.profile, label: '站长公开资料', icon: 'i-lucide-contact' },
+  { to: ADMIN_PATHS.agentSettings, label: '数字人配置', icon: 'i-lucide-sliders-horizontal' },
 ] as const
 
 export const ADMIN_PROJECT_STATUS = { DRAFT: 'DRAFT', PUBLISHED: 'PUBLISHED' } as const
-export const ADMIN_PROJECT_FILTERS = [
+export const ADMIN_STATUS_FILTERS = [
   { label: '全部状态', value: 'ALL' },
   { label: '草稿', value: ADMIN_PROJECT_STATUS.DRAFT },
   { label: '已发布', value: ADMIN_PROJECT_STATUS.PUBLISHED },
 ] as const
-export type AdminProjectFilter = (typeof ADMIN_PROJECT_FILTERS)[number]['value']
+export type AdminStatusFilter = (typeof ADMIN_STATUS_FILTERS)[number]['value']
 
 export const ADMIN_PROJECT_LINK_TYPES = [
   { label: '代码仓库', value: 'CODE' },
@@ -62,3 +65,10 @@ export const ADMIN_MESSAGES = {
   legacyDateHint: '现有展示时间不是单个日期，未选择新日期或清除前会原样保留：',
   clearDate: '清除日期',
 } as const
+
+/** 管理列表只开放已确认的分页选项，默认展示 10 条。 */
+export const ADMIN_PAGE_SIZES = [5, 10, 20] as const
+export const ADMIN_DEFAULT_PAGE_SIZE = 10
+
+/** 与管理查询 keyword 契约保持一致；用户输入在提交查询时 trim。 */
+export const ADMIN_KEYWORD_MAX_LENGTH = 50

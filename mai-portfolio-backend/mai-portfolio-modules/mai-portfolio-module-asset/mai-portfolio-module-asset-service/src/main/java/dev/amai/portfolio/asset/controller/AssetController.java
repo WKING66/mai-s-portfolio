@@ -7,10 +7,12 @@ import dev.amai.portfolio.asset.entity.vo.AssetVo;
 import dev.amai.portfolio.asset.service.AssetService;
 import dev.amai.portfolio.common.R;
 import dev.amai.portfolio.logging.annotation.ApiLog;
+import dev.amai.portfolio.redis.rate.RedisRateLimiter;
 import dev.amai.portfolio.system.api.AuthConstants;
+import dev.amai.portfolio.web.exception.ApiErrorCode;
+import dev.amai.portfolio.web.exception.ApiException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
-import io.swagger.v3.oas.annotations.enums.ParameterIn;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.http.CacheControl;
@@ -31,14 +33,19 @@ import org.springframework.web.multipart.MultipartFile;
 @SecurityRequirement(name = AuthConstants.OPENAPI_SESSION_SCHEME)
 @Tag(name = "资产", description = "统一文件上传；业务引用绑定由账号、项目等业务能力完成")
 public class AssetController {
-    private final AssetService assetService;
+    private static final int AVATAR_UPLOAD_LIMIT = 5;
+    private static final int AVATAR_UPLOAD_WINDOW_SECONDS = 600;
 
-    public AssetController(AssetService assetService) {
+    private final AssetService assetService;
+    private final RedisRateLimiter redisRateLimiter;
+
+    public AssetController(AssetService assetService, RedisRateLimiter redisRateLimiter) {
         this.assetService = assetService;
+        this.redisRateLimiter = redisRateLimiter;
     }
 
     @GetMapping("/{id}")
-    @Operation(summary = "读取资产信息与新的签名地址", description = "仅上传者或 OWNER 可读；不代理文件字节")
+    @Operation(summary = "读取资产信息与私有媒体路径", description = "仅上传者或 OWNER 可读；文件字节从返回的站内路径读取")
     public ResponseEntity<R<AssetVo>> resource(@PathVariable Long id) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
@@ -52,18 +59,25 @@ public class AssetController {
             description =
                     "AVATAR 仅本人：PNG/JPEG，默认 2 MiB / 2048 像素；"
                             + "IMAGE 要求 OWNER：PNG/JPEG，8 MiB / 4096 像素，封面、截图和博客插图共用；"
-                            + "ATTACHMENT 要求 OWNER：最多 64 MiB，以下载文件保存。图片校验重编码后上传，返回 OSS 签名 URL 与到期时间，不自动绑定、不代理字节。",
-            parameters =
-                    @Parameter(
-                            name = AuthConstants.CSRF_HEADER_NAME,
-                            in = ParameterIn.HEADER,
-                            required = true))
+                            + "ATTACHMENT 要求 OWNER：最多 64 MiB，以下载文件保存。图片校验重编码后上传，返回私有媒体路径；后续由具体业务接口绑定。",
+            parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<AssetVo> upload(
             @RequestPart("file") MultipartFile file, @RequestParam AssetUsage usage) {
         // 用途授权在入口完成；上传 Service 只处理文件校验与归档。
-        if (usage != AssetUsage.AVATAR) {
+        if (usage == AssetUsage.AVATAR) {
+            limitAvatarUpload();
+        } else {
             StpUtil.checkRole(AuthConstants.OWNER_ROLE);
         }
         return R.success(assetService.upload(file, usage));
+    }
+
+    private void limitAvatarUpload() {
+        // 头像在登录后按账号计数，避免共用出口 IP 的用户相互影响，也避免消耗文章素材上传额度。
+        String userId = String.valueOf(StpUtil.getLoginIdAsLong());
+        if (!redisRateLimiter.fixedWindow("asset-avatar-upload", userId,
+                AVATAR_UPLOAD_LIMIT, AVATAR_UPLOAD_WINDOW_SECONDS)) {
+            throw new ApiException(ApiErrorCode.RATE_LIMITED, "头像上传过于频繁，请稍后再试");
+        }
     }
 }

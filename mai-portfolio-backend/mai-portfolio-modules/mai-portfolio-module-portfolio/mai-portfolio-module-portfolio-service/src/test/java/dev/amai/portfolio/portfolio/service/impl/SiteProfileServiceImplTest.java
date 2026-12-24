@@ -18,18 +18,16 @@ class SiteProfileServiceImplTest {
         var row = new SiteConfigDO();
         row.setId(1L); row.setDisplayName("site author"); row.setAvatarMediaId(19L); row.setResumeMediaId(20L);
         row.setUpdatedAt(LocalDateTime.of(2026, 10, 7, 0, 0));
-        when(mapper.selectList(null)).thenReturn(List.of(row));
+        when(mapper.selectList(any())).thenReturn(List.of(row));
         when(taxonomy.featuredTechTags()).thenReturn(List.of());
-        Instant expiry = Instant.parse("2030-01-01T00:00:00Z");
-        when(assets.findReady(19L, AssetType.IMAGE)).thenReturn(Optional.of(new AssetResourceData(19L, AssetType.IMAGE,
-            AssetUsage.IMAGE, null, "image.png", "image/png", 12L, "https://oss.test/avatar", expiry)));
-        when(assets.findReady(20L, AssetType.DOCUMENT)).thenReturn(Optional.of(new AssetResourceData(20L, AssetType.DOCUMENT,
-            AssetUsage.ATTACHMENT, null, "resume.pdf", "application/pdf", 12L, "https://oss.test/resume", expiry)));
-        var result = new SiteProfileServiceImpl(mapper, taxonomy, assets).profile();
+        when(assets.findReady(19L, AssetType.IMAGE, AssetView.PUBLIC)).thenReturn(Optional.of(new AssetResourceData(19L, AssetType.IMAGE,
+            AssetUsage.IMAGE, null, "image.png", "image/png", 12L, "/api/v1/media/public/19/11111111111111111111111111111111")));
+        when(assets.findReady(20L, AssetType.DOCUMENT, AssetView.PUBLIC)).thenReturn(Optional.of(new AssetResourceData(20L, AssetType.DOCUMENT,
+            AssetUsage.ATTACHMENT, null, "resume.pdf", "application/pdf", 12L, "/api/v1/media/public/20/22222222222222222222222222222222")));
+        var result = new SiteProfileServiceImpl(mapper, taxonomy, assets, mock(org.springframework.context.ApplicationEventPublisher.class)).profile();
         assertThat(result.displayName()).isEqualTo("site author");
-        assertThat(result.avatarUrl()).isEqualTo("https://oss.test/avatar");
-        assertThat(result.resumeUrl()).isEqualTo("https://oss.test/resume");
-        assertThat(result.avatarExpiresAt()).isEqualTo(expiry);
+        assertThat(result.avatarUrl()).isEqualTo("/api/v1/media/public/19/11111111111111111111111111111111");
+        assertThat(result.resumeUrl()).isEqualTo("/api/v1/media/public/20/22222222222222222222222222222222");
         assertThat(result.updatedAt()).isEqualTo(row.getUpdatedAt());
     }
 }

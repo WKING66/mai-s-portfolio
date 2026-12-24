@@ -3,20 +3,23 @@ package dev.amai.portfolio;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import jakarta.servlet.http.Cookie;
+import cn.dev33.satoken.stp.StpUtil;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import dev.amai.portfolio.security.password.PasswordHasher;
+import dev.amai.portfolio.system.api.AuthConstants;
 import dev.amai.portfolio.system.entity.domain.UserAccountDO;
 import dev.amai.portfolio.system.enums.AccountStatus;
 import dev.amai.portfolio.system.enums.AccountType;
 import dev.amai.portfolio.system.mapper.UserAccountMapper;
-import dev.amai.portfolio.security.password.PasswordHasher;
+import jakarta.servlet.http.Cookie;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.UUID;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -26,6 +29,8 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -35,6 +40,8 @@ import tools.jackson.databind.json.JsonMapper;
 @EnabledIfEnvironmentVariable(named = "PSQL_PASSWORD", matches = ".+")
 @EnabledIfEnvironmentVariable(named = "OWNER_PASSWORD", matches = ".+")
 class AuthSecurityTest extends AuthKeyTestSupport {
+    private final RequestPostProcessor clientAddress = LoginTestClient.newClientAddress();
+
     @Autowired MockMvc mvc;
     @Autowired JsonMapper json;
     @Autowired UserAccountMapper accounts;
@@ -53,7 +60,7 @@ class AuthSecurityTest extends AuthKeyTestSupport {
             .andExpect(jsonPath("$.data").doesNotExist())
             .andExpect(jsonPath("$.details.length()").value(0));
         String body = LoginTestClient.encryptedLoginBody(json, "owner", testPassword);
-        var login = mvc.perform(post("/api/v1/auth/session")
+        var login = mvc.perform(loginRequest()
                 .header("Origin", "http://127.0.0.1:3000")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(body))
@@ -86,7 +93,7 @@ class AuthSecurityTest extends AuthKeyTestSupport {
 
     @Test
     void invalidLoginInputUsesStableEnvelope() throws Exception {
-        mvc.perform(post("/api/v1/auth/session")
+        mvc.perform(loginRequest()
                 .header("Origin", "http://127.0.0.1:3000")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"username\":\"\",\"encryptedPassword\":\"\"}"))
@@ -97,19 +104,19 @@ class AuthSecurityTest extends AuthKeyTestSupport {
 
     @Test
     void plaintextLoginIsRejectedAndCiphertextDoesNotUseOneTimeState() throws Exception {
-        mvc.perform(post("/api/v1/auth/session")
+        mvc.perform(loginRequest()
                 .header("Origin", "http://127.0.0.1:3000")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"username\":\"owner\",\"password\":\"plain-password\"}"))
             .andExpect(status().isBadRequest());
 
         String encryptedBody = LoginTestClient.encryptedLoginBody(json, "owner", "wrong-password");
-        mvc.perform(post("/api/v1/auth/session")
+        mvc.perform(loginRequest()
                 .header("Origin", "http://127.0.0.1:3000")
                 .contentType(MediaType.APPLICATION_JSON).content(encryptedBody))
             .andExpect(status().isUnauthorized())
             .andExpect(jsonPath("$.code").value("AUTH_INVALID_CREDENTIALS"));
-        mvc.perform(post("/api/v1/auth/session")
+        mvc.perform(loginRequest()
                 .header("Origin", "http://127.0.0.1:3000")
                 .contentType(MediaType.APPLICATION_JSON).content(encryptedBody))
             .andExpect(status().isUnauthorized())
@@ -122,7 +129,7 @@ class AuthSecurityTest extends AuthKeyTestSupport {
         String password = "test-only-normal-password-2026";
         UserAccountDO normal = createNormalAccount(password);
         String body = LoginTestClient.encryptedLoginBody(json, normal.getUsername(), password);
-        var login = mvc.perform(post("/api/v1/auth/session")
+        var login = mvc.perform(loginRequest()
                 .header("Origin", "http://127.0.0.1:3000")
                 .contentType(MediaType.APPLICATION_JSON).content(body))
             .andExpect(status().isOk())
@@ -142,7 +149,7 @@ class AuthSecurityTest extends AuthKeyTestSupport {
             .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("CSRF_INVALID"));
         mvc.perform(delete("/api/v1/auth/session").cookie(cookie).header("X-CSRF-Token", "wrong"))
             .andExpect(status().isForbidden());
-        mvc.perform(post("/api/v1/auth/session").header("Origin", "https://outside.example")
+        mvc.perform(loginRequest().header("Origin", "https://outside.example")
                 .contentType(MediaType.APPLICATION_JSON).content(body))
             .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("ORIGIN_INVALID"));
         mvc.perform(delete("/api/v1/auth/session").cookie(cookie).header("X-CSRF-Token", csrf))
@@ -153,85 +160,125 @@ class AuthSecurityTest extends AuthKeyTestSupport {
     }
 
     @Test
-    @Transactional
-    void disabledNormalAccountCannotLoginOrUseBusinessButCanLogout() throws Exception {
+    void disablingAnAccountRevokesItsSessionAndBlocksNewLogin() throws Exception {
         String password = "test-only-normal-password-2026";
-        UserAccountDO normal = createNormalAccount(password);
-        String body = LoginTestClient.encryptedLoginBody(json, normal.getUsername(), password);
-        var login = mvc.perform(post("/api/v1/auth/session").header("Origin", "http://127.0.0.1:3000")
-                .contentType(MediaType.APPLICATION_JSON).content(body))
-            .andExpect(status().isOk()).andReturn();
-        Cookie cookie = login.getResponse().getCookie("portfolio_session");
-        String csrf = json.readTree(login.getResponse().getContentAsString())
-            .path("data").path("csrfToken").asText();
-        normal.setStatus(AccountStatus.DISABLED.code());
-        accounts.updateById(normal);
-        mvc.perform(post("/api/v1/auth/session").header("Origin", "http://127.0.0.1:3000")
-                .contentType(MediaType.APPLICATION_JSON).content(body))
-            .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("FORBIDDEN"));
-        mvc.perform(get("/api/v1/auth/session").cookie(cookie)).andExpect(status().isForbidden());
-        mvc.perform(get("/api/v1/tags").cookie(cookie)).andExpect(status().isForbidden());
-        mvc.perform(delete("/api/v1/auth/session").cookie(cookie).header("X-CSRF-Token", csrf))
-            .andExpect(status().isOk());
+        UserAccountDO account = createNormalAccount(password);
+        try {
+            String body = LoginTestClient.encryptedLoginBody(json, account.getUsername(), password);
+            LoginSession session = login(body);
+            changeAccessAsOwner(account.getId(), "{\"status\":\"DISABLED\"}");
+
+            assertSessionRevoked(session);
+            mvc.perform(loginRequest().header("Origin", "http://127.0.0.1:3000")
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.code").value("FORBIDDEN"));
+        } finally {
+            removeFixtureAccount(account);
+        }
     }
 
     @Test
-    @Transactional
-    void ownerRoleRevocationOnlyRemovesManagementAccess() throws Exception {
+    void revokingOwnerRoleRequiresLoginAgainWithoutManagementAccess() throws Exception {
         String password = "test-only-admin-password-2026";
-        UserAccountDO owner = findAccount("owner");
-        owner.setPasswordHash(passwords.encode(password));
-        accounts.updateById(owner);
-        String body = LoginTestClient.encryptedLoginBody(json, "owner", password);
-        var login = mvc.perform(post("/api/v1/auth/session").header("Origin", "http://127.0.0.1:3000")
-                .contentType(MediaType.APPLICATION_JSON).content(body))
-            .andExpect(status().isOk()).andReturn();
-        Cookie cookie = login.getResponse().getCookie("portfolio_session");
-        String csrf = json.readTree(login.getResponse().getContentAsString())
-            .path("data").path("csrfToken").asText();
-        mvc.perform(get("/api/v1/tags").cookie(cookie)).andExpect(status().isOk());
-        owner.setType(AccountType.NORMAL.code());
-        accounts.updateById(owner);
-        mvc.perform(get("/api/v1/auth/session").cookie(cookie))
-            .andExpect(status().isOk()).andExpect(jsonPath("$.data.loggedIn").value(true));
-        mvc.perform(get("/api/v1/tags").cookie(cookie)).andExpect(status().isForbidden());
-        mvc.perform(patch("/api/v1/profile").cookie(cookie).header("X-CSRF-Token", csrf)
-                .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
-        owner.setStatus(AccountStatus.DISABLED.code());
-        accounts.updateById(owner);
-        mvc.perform(get("/api/v1/auth/session").cookie(cookie)).andExpect(status().isForbidden());
-        mvc.perform(post("/api/v1/auth/session").header("Origin", "http://127.0.0.1:3000")
-                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
-        mvc.perform(delete("/api/v1/auth/session").cookie(cookie).header("X-CSRF-Token", csrf))
-            .andExpect(status().isOk());
+        UserAccountDO account = createAccount(password, AccountType.OWNER);
+        try {
+            String body = LoginTestClient.encryptedLoginBody(json, account.getUsername(), password);
+            LoginSession original = login(body);
+            mvc.perform(get("/api/v1/tags").cookie(original.cookie())).andExpect(status().isOk());
+
+            changeAccessAsOwner(account.getId(), "{\"type\":\"NORMAL\"}");
+            assertSessionRevoked(original);
+
+            LoginSession replacement = login(body);
+            mvc.perform(get("/api/v1/auth/session").cookie(replacement.cookie()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.loggedIn").value(true))
+                    .andExpect(jsonPath("$.data.roles").isEmpty());
+            mvc.perform(get("/api/v1/tags").cookie(replacement.cookie()))
+                    .andExpect(status().isForbidden());
+            mvc.perform(patch("/api/v1/profile").cookie(replacement.cookie())
+                            .header(AuthConstants.CSRF_HEADER_NAME, replacement.csrf())
+                            .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                    .andExpect(status().isForbidden());
+        } finally {
+            removeFixtureAccount(account);
+        }
+    }
+
+    private void changeAccessAsOwner(long accountId, String body) throws Exception {
+        // 测试方法不持有外层事务，由管理写入实际提交并触发会话注销。
+        LoginSession owner = login(LoginTestClient.encryptedLoginBody(json, "owner", System.getenv("OWNER_PASSWORD")));
+        try {
+            mvc.perform(patch(AuthConstants.ACCOUNT_PATH + "/{accountId}/access", accountId)
+                            .cookie(owner.cookie())
+                            .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf())
+                            .contentType(MediaType.APPLICATION_JSON).content(body))
+                    .andExpect(status().isOk());
+        } finally {
+            mvc.perform(delete(AuthConstants.AUTH_SESSION_PATH).cookie(owner.cookie())
+                            .header(AuthConstants.CSRF_HEADER_NAME, owner.csrf()))
+                    .andExpect(status().isOk());
+        }
+    }
+
+    private void assertSessionRevoked(LoginSession session) throws Exception {
+        mvc.perform(get(AuthConstants.AUTH_SESSION_PATH).cookie(session.cookie()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.loggedIn").value(false));
+        mvc.perform(get("/api/v1/tags").cookie(session.cookie()))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHENTICATED"));
+    }
+
+    private LoginSession login(String body) throws Exception {
+        var response = mvc.perform(loginRequest().header("Origin", "http://127.0.0.1:3000")
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        Cookie cookie = response.getCookie(AuthConstants.SESSION_COOKIE_NAME);
+        assertThat(cookie).isNotNull();
+        String csrf = json.readTree(response.getContentAsString()).path("data").path("csrfToken").asText();
+        return new LoginSession(cookie, csrf);
+    }
+
+    private MockHttpServletRequestBuilder loginRequest() {
+        return post(AuthConstants.AUTH_SESSION_PATH).with(clientAddress);
+    }
+
+    private void removeFixtureAccount(UserAccountDO account) {
+        StpUtil.logout(account.getId());
+        accounts.deleteById(account.getId());
     }
 
     private UserAccountDO createNormalAccount(String password) {
+        return createAccount(password, AccountType.NORMAL);
+    }
+
+    private UserAccountDO createAccount(String password, AccountType type) {
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
-        UserAccountDO normal = new UserAccountDO();
-        normal.setUsername("test-normal-" + java.util.UUID.randomUUID());
-        normal.setType(AccountType.NORMAL.code());
-        normal.setPasswordHash(passwords.encode(password));
-        normal.setStatus(AccountStatus.ENABLED.code());
-        normal.setCreatedAt(now);
-        normal.setUpdatedAt(now);
-        accounts.insert(normal);
-        return normal;
+        UserAccountDO account = new UserAccountDO();
+        account.setUsername("test-auth-" + UUID.randomUUID());
+        account.setType(type.code());
+        account.setPasswordHash(passwords.encode(password));
+        account.setStatus(AccountStatus.ENABLED.code());
+        account.setCreatedAt(now);
+        account.setUpdatedAt(now);
+        accounts.insert(account);
+        return account;
     }
 
     @Test
     @Transactional
-    void deletedAccountInvalidatesTheOldSession() throws Exception {
+    void removedFixtureAccountWithRevokedSessionIsAnonymous() throws Exception {
         String password = "test-only-normal-password-2026";
         UserAccountDO normal = createNormalAccount(password);
         String body = LoginTestClient.encryptedLoginBody(json, normal.getUsername(), password);
-        var login = mvc.perform(post("/api/v1/auth/session").header("Origin", "http://127.0.0.1:3000")
+        var login = mvc.perform(loginRequest().header("Origin", "http://127.0.0.1:3000")
                 .contentType(MediaType.APPLICATION_JSON).content(body))
             .andExpect(status().isOk()).andReturn();
         Cookie cookie = login.getResponse().getCookie("portfolio_session");
-        // 仅删除本事务新建的测试账号，结束时回滚，不删除真实用户。
-        accounts.deleteById(normal.getId());
-        // 已删除账号在认证边界自动注销，会话查询直接返回匿名。
+        // 夹具移除显式撤销会话。普通请求从会话读取身份，库表删除本身不会撤销会话。
+        removeFixtureAccount(normal);
         mvc.perform(get("/api/v1/auth/session").cookie(cookie))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.loggedIn").value(false));
         mvc.perform(get("/api/v1/auth/session").cookie(cookie))
@@ -242,13 +289,13 @@ class AuthSecurityTest extends AuthKeyTestSupport {
     @Test
     void unknownAccountInvalidCiphertextAndMissingOriginAreRejected() throws Exception {
         String body = LoginTestClient.encryptedLoginBody(json, "missing-auth-user", "wrong-password");
-        mvc.perform(post("/api/v1/auth/session").header("Origin", "http://127.0.0.1:3000")
+        mvc.perform(loginRequest().header("Origin", "http://127.0.0.1:3000")
                 .contentType(MediaType.APPLICATION_JSON).content(body))
             .andExpect(status().isUnauthorized()).andExpect(jsonPath("$.code").value("AUTH_INVALID_CREDENTIALS"));
-        mvc.perform(post("/api/v1/auth/session")
+        mvc.perform(loginRequest()
                 .contentType(MediaType.APPLICATION_JSON).content(body))
             .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("ORIGIN_INVALID"));
-        mvc.perform(post("/api/v1/auth/session").header("Origin", "http://127.0.0.1:3000")
+        mvc.perform(loginRequest().header("Origin", "http://127.0.0.1:3000")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"username\":\"owner\",\"encryptedPassword\":\"not-base64\"}"))
             .andExpect(status().isBadRequest())
@@ -257,6 +304,11 @@ class AuthSecurityTest extends AuthKeyTestSupport {
         mvc.perform(get("/api/v1/auth/session/challenge")).andExpect(status().isNotFound());
         mvc.perform(get("/api/auth/public-key")).andExpect(status().isNotFound());
     }
+
+    private record LoginSession(
+            Cookie cookie,
+
+            String csrf) {}
 
     private UserAccountDO findAccount(String username) {
         return accounts.selectOne(Wrappers.<UserAccountDO>lambdaQuery()

@@ -1,60 +1,91 @@
 <script setup lang="ts">
-import BlogCodeBlock from './BlogCodeBlock.vue'
+import DocumentSearch from './DocumentSearch.vue'
+import { createReadingSearch } from '../../utils/blog/readingSearch'
 import BlogImage from './BlogImage.vue'
 import BlogLink from './BlogLink.vue'
 import BlogToc from './BlogToc.vue'
 import BlogTocResizeHandle from './BlogTocResizeHandle.vue'
 import BlogChapter from './BlogChapter.vue'
-import BlogMath from './BlogMath.vue'
 import BlogMathML from './BlogMathML.vue'
-import BlogMermaid from './BlogMermaid.vue'
 import { defineAsyncComponent, hydrateOnIdle, hydrateOnInteraction } from 'vue'
+import { BLOG_CHAPTER_STATE, buildBlogChapters, chapterAncestors } from '../../utils/blog/chapters'
+import { BLOG_PROSE_COMPONENTS } from '../../utils/blog/proseElements'
+import { BLOG_RESOURCES } from '../../utils/blog/resources'
 import {
-  ProseP,
-  ProseH1,
-  ProseH2,
-  ProseH3,
-  ProseH4,
-  ProseStrong,
-  ProseEm,
-  ProseOl,
-  ProseUl,
-  ProseLi,
-  ProseBlockquote,
-  ProseHr,
-  ProseTable,
-  ProseThead,
-  ProseTbody,
-  ProseTr,
-  ProseTh,
-  ProseTd,
-  ProseCode,
-} from '#components'
-import { BLOG_CHAPTER_STATE, buildBlogChapters, chapterAncestors } from '../../utils/blogChapters'
-import { BLOG_RESOURCES } from '../../utils/blogResources'
-import { parseBlogMarkdownInWorker } from '../../utils/blogMarkdownWorker'
+  BlogCodeBlockFallback,
+  BlogMermaidFallback,
+  defineAsyncReadingComponent,
+} from '../../utils/blog/readingFallbacks'
 import type { DocumentResource } from '../../api/blogs'
 import type { TocLink } from 'comark/plugins/toc'
+import { reusePublicMarkdown } from '../../utils/markdown/publicParseCache'
 const props = withDefaults(
   defineProps<{
     markdown: string
+    articleTitle?: string
     resources?: DocumentResource[]
     debounce?: number
+    tocSide?: 'left' | 'right'
+    scrollRoot?: HTMLElement | null
     showToc?: boolean
     progressive?: boolean
-    cacheKey?: string
+    publicVersionKey?: string
   }>(),
-  { debounce: 150, progressive: false, resources: () => [], showToc: false, cacheKey: undefined },
+  {
+    articleTitle: undefined,
+    tocSide: 'left',
+    scrollRoot: undefined,
+    debounce: 150,
+    progressive: false,
+    resources: () => [],
+    showToc: false,
+    publicVersionKey: undefined,
+  },
 )
 const emit = defineEmits<{ toc: [items: TocLink[]] }>()
 // 1. 使用稳定版本键复用 SSR payload；资源投影单独注入，不写入正文 AST。
 const instanceId = useId()
 const isInitiallyHydrating = Boolean(useNuxtApp().isHydrating)
 // 异步页面内 Vue useId 的 SSR/客户端前缀可能不同；业务阅读使用稳定版本键。
-const readerKey = props.cacheKey ?? instanceId
+const readerKey = props.publicVersionKey ?? instanceId
 const initialMarkdown = props.markdown
 provide(BLOG_RESOURCES, toRef(props, 'resources'))
 const bodyRoot = useTemplateRef<HTMLElement>('bodyRoot')
+const bodyVisible = ref(false)
+let visibilityObserver: IntersectionObserver | undefined
+function observeBodyVisibility() {
+  visibilityObserver?.disconnect()
+  if (!bodyRoot.value || !props.showToc) {
+    return
+  }
+  // 正文到达阅读位置才显示入口，首屏底部仅露出正文时仍保持隐藏。
+  const bottomInset = bodyBottomInset()
+  visibilityObserver = new IntersectionObserver(
+    ([entry]) => {
+      bodyVisible.value = entry?.isIntersecting ?? false
+    },
+    { root: props.scrollRoot ?? null, rootMargin: `0px 0px -${bottomInset}px 0px` },
+  )
+  visibilityObserver.observe(bodyRoot.value)
+}
+
+function bodyBottomInset() {
+  const rootHeight = props.scrollRoot?.clientHeight ?? window.innerHeight
+  const headerHeight = props.scrollRoot
+    ? 0
+    : (document.querySelector('.site-header')?.getBoundingClientRect().height ?? 0)
+  return Math.max(0, rootHeight - headerHeight - 48)
+}
+
+onMounted(() => {
+  observeBodyVisibility()
+  window.addEventListener('resize', observeBodyVisibility, { passive: true })
+})
+watch(() => props.scrollRoot, observeBodyVisibility, { flush: 'post' })
+onBeforeUnmount(() => {
+  visibilityObserver?.disconnect()
+  window.removeEventListener('resize', observeBodyVisibility)
+})
 // 所有叶章节共用一个尺寸观察器。使用浏览器已完成的布局结果，不逐帧强制测量。
 let bodyResizeObserver: ResizeObserver | undefined
 const measuredChapterBodies = new Map<
@@ -78,6 +109,8 @@ function applyBodySizes() {
     }
   }
 }
+// 仅对超长文章（>=20000 字符）且浏览器支持 content-visibility 时启用章节高度观测，
+// 用于为离屏章节回填稳定 contain-intrinsic-size，宽度变化时清空旧高度缓存重新测量。
 function observeBody(element: HTMLElement, measured: (height: number) => void) {
   if (
     (!props.showToc && !props.progressive) ||
@@ -151,7 +184,9 @@ let mountFrameId = 0,
   resolveContentMount: (() => void) | undefined,
   contentMountPromise = Promise.resolve()
 let isInitialPreparation = true
-const chapters = computed(() => markRaw(buildBlogChapters(parsedDocument.value?.nodes || [])))
+const chapters = computed(() =>
+  markRaw(buildBlogChapters(parsedDocument.value?.nodes || [], props.articleTitle)),
+)
 // 2. 内容版本变化才准备章节；折叠状态独立于章节树，不触发重新解析。
 function prepareContent() {
   cancelAnimationFrameSafe()
@@ -250,15 +285,18 @@ provide(BLOG_CHAPTER_STATE, {
   toggle: toggleChapter,
   observeBody,
 })
-// 4. SSR 生成完整正文，客户端后续解析交给 Worker，避免阻塞阅读主线程。
-async function parse(markdown: string) {
+// 4. SSR 生成完整正文，客户端仅在实际触发解析时动态加载 Worker，避免 SSR 直达预载解析器。
+async function parseUncached(markdown: string) {
   if (import.meta.server) {
-    const parsedDocument = await (await import('../../utils/markdown')).parseBlogMarkdown(markdown)
+    const parsedDocument = await (
+      await import('../../utils/markdown/parser')
+    ).parseBlogMarkdown(markdown)
     if (!parsedDocument) {
       throw new Error('正文解析失败。')
     }
     return parsedDocument
   }
+  const { parseBlogMarkdownInWorker } = await import('../../utils/markdown/parseClient')
   return parseBlogMarkdownInWorker(markdown)
 }
 const {
@@ -266,6 +304,18 @@ const {
   error: initialError,
   refresh,
 } = await useAsyncData('blog-renderer-' + readerKey, () => parse(props.markdown))
+
+function parse(markdown: string) {
+  // 私有预览只存活于当前阅读器；公开文章才允许复用经过安全解析的纯正文 AST。
+  return props.publicVersionKey
+    ? reusePublicMarkdown(markdown, () => parseUncached(markdown))
+    : parseUncached(markdown)
+}
+if (import.meta.client && isInitiallyHydrating && props.publicVersionKey && initialDocument.value) {
+  // 首次 SSR 已交付 AST，存入浏览器的有界缓存，回访通过接口复核后可直接复用。
+  const document = toRaw(initialDocument.value)
+  void reusePublicMarkdown(initialMarkdown, () => Promise.resolve(document))
+}
 const parsedDocument = shallowRef(
   initialDocument.value ? markRaw(toRaw(initialDocument.value)) : initialDocument.value,
 )
@@ -301,27 +351,22 @@ const ReadingChapter =
         { props: BlogChapter.props },
       )
     : BlogChapter
-// 明确复用官方 Prose，避免长文每个正文节点各套一个异步组件并分批挂载/重排。
+// 公式组件按需异步加载，仅当正文 AST 命中公式节点时才引入 KaTeX 样式与字体声明。
+const BlogMath = defineAsyncComponent(() => import('./BlogMath.vue'))
+// 代码块与图表仅在实际正文出现对应节点时加载；纯文本文章不预载高亮 Worker 客户端、
+// 代码主题选择器或图表全屏弹层等未用依赖；分块加载失败时回退完整纯文本源码。
+const BlogCodeBlock = defineAsyncReadingComponent(
+  () => import('./BlogCodeBlock.vue'),
+  BlogCodeBlockFallback,
+)
+const BlogMermaid = defineAsyncReadingComponent(
+  () => import('./BlogMermaid.vue'),
+  BlogMermaidFallback,
+)
+// 静态正文标签采用零 Proxy 函数式原语（类名与官方 Prose 主题一致），避免每节点实例化 Nuxt UI 代理；
+// strong/em/tbody 本身无额外类名，交由 Comark 直出原生标签。
 const components = markRaw({
-  p: ProseP,
-  h1: ProseH1,
-  h2: ProseH2,
-  h3: ProseH3,
-  h4: ProseH4,
-  strong: ProseStrong,
-  em: ProseEm,
-  ol: ProseOl,
-  ul: ProseUl,
-  li: ProseLi,
-  blockquote: ProseBlockquote,
-  hr: ProseHr,
-  table: ProseTable,
-  thead: ProseThead,
-  tbody: ProseTbody,
-  tr: ProseTr,
-  th: ProseTh,
-  td: ProseTd,
-  code: ProseCode,
+  ...BLOG_PROSE_COMPONENTS,
   pre: BlogCodeBlock,
   img: BlogImage,
   a: BlogLink,
@@ -338,7 +383,7 @@ let parseTimer: ReturnType<typeof setTimeout>,
   parseRevision = 0,
   lastParsedMarkdown = initialMarkdown
 watch(
-  parsedDocument,
+  chapters,
   () => {
     contentCollapsedIds.value = new Set()
     prepareContent()
@@ -379,6 +424,26 @@ async function retry() {
     : initialDocument.value
   error.value = initialError.value ? '正文暂时无法解析，请重新读取。' : ''
 }
+const documentSearch = createReadingSearch({
+  root: () => bodyRoot.value,
+  scrollRoot: () => props.scrollRoot,
+  reveal: async (element) => {
+    await contentMountPromise
+    const next = new Set(contentCollapsedIds.value)
+    let chapter = element.closest('[data-chapter]')
+    while (chapter) {
+      next.delete(chapter.getAttribute('data-chapter')!)
+      chapter = chapter.parentElement?.closest('[data-chapter]') ?? null
+    }
+    if (next.size !== contentCollapsedIds.value.size) {
+      contentCollapsedIds.value = next
+    }
+    element
+      .closest('.blog-code-viewport')
+      ?.dispatchEvent(new Event('document-search-reveal', { bubbles: true }))
+    await nextTick()
+  },
+})
 // 6. 离开阅读器时使异步响应失效，释放观察器、定时器和当前 payload 缓存。
 onBeforeUnmount(() => {
   parseRevision++
@@ -397,6 +462,7 @@ onBeforeUnmount(() => {
     :class="{
       'blog-reader': showToc,
       'blog-reading-layout': showToc && toc.length,
+      'blog-reading-toc-right': tocSide === 'right',
       'blog-reading-with-header': Boolean($slots.header),
     }"
   >
@@ -407,17 +473,28 @@ onBeforeUnmount(() => {
       :data-reading-ready="readingReady"
       :aria-busy="!readingReady"
     >
-      <p v-if="!readingReady" role="status" class="text-sm text-muted">正在准备长文内容…</p>
-      <div v-if="error" role="status" class="mb-4 text-sm text-error">
+      <div
+        v-if="showToc"
+        class="blog-reading-find"
+        :class="{ invisible: !bodyVisible }"
+        data-document-search-ignore
+      >
+        <DocumentSearch :adapter="documentSearch" :disabled="!readingReady" />
+      </div>
+      <p v-if="!readingReady" data-document-search-ignore role="status" class="text-sm text-muted">
+        正在准备长文内容…
+      </p>
+      <div v-if="error" data-document-search-ignore role="status" class="mb-4 text-sm text-error">
         {{ error }} <UButton color="neutral" variant="link" @click="retry">重新解析</UButton>
       </div>
       <Markdown v-if="chapterDocument" :value="chapterDocument" :components="components" />
     </div>
     <aside v-if="showToc && toc.length" class="blog-reading-toc">
-      <BlogTocResizeHandle />
+      <BlogTocResizeHandle :side="tocSide" />
       <BlogToc
         :items="toc"
         :root="bodyRoot"
+        :scroll-root="scrollRoot"
         :reveal="reveal"
         :content-collapsed-ids="contentCollapsedIds"
         :content-ready="readingReady"

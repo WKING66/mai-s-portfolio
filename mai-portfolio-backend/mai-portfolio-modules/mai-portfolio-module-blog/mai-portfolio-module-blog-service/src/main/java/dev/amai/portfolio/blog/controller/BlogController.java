@@ -1,25 +1,32 @@
 package dev.amai.portfolio.blog.controller;
 
 import static dev.amai.portfolio.blog.constant.BlogPolicy.*;
-import static dev.amai.portfolio.blog.constant.DocumentPolicy.REQUEST_ID_PATTERN;
+import static dev.amai.portfolio.document.constant.DocumentPolicy.REQUEST_ID_PATTERN;
 
 import cn.dev33.satoken.annotation.*;
 import cn.hutool.core.collection.CollUtil;
 import dev.amai.portfolio.blog.entity.request.*;
 import dev.amai.portfolio.blog.entity.vo.*;
 import dev.amai.portfolio.blog.enums.BlogAction;
-import dev.amai.portfolio.blog.service.*;
+import dev.amai.portfolio.blog.service.BlogService;
+import dev.amai.portfolio.common.ContentListRequest;
 import dev.amai.portfolio.common.PageRequest;
 import dev.amai.portfolio.common.PageVO;
 import dev.amai.portfolio.common.R;
 import dev.amai.portfolio.common.ViewPageVO;
+import dev.amai.portfolio.document.api.DocumentExportService;
+import dev.amai.portfolio.document.api.DocumentImportTaskService;
+import dev.amai.portfolio.document.entity.vo.DocumentImportTaskVo;
 import dev.amai.portfolio.system.api.AuthConstants;
 import dev.amai.portfolio.system.api.OwnerView;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
-import io.swagger.v3.oas.annotations.enums.ParameterIn;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -54,21 +61,47 @@ public class BlogController {
 
     @OwnerView
     @GetMapping
-    @Operation(summary = "分页读取博客", description = "PUBLIC 默认读取正式正文；MANAGE 需要 OWNER，读取草稿投影。")
+    @Operation(summary = "分页读取博客", description = "PUBLIC 默认读取正式正文；MANAGE 需要 OWNER，可按 status=DRAFT/PUBLISHED 筛选；两种视图均可用 keyword 搜索；keyword 最多50字符，按当前编辑标题或文章标识进行不区分大小写的字面子串搜索。")
     public ResponseEntity<R<ViewPageVO<BlogCardVo>>> list(
-            @RequestParam(defaultValue = PUBLIC_VIEW) String view,
-            @Valid @ParameterObject @ModelAttribute PageRequest pagination) {
+            @Valid @ParameterObject @ModelAttribute ContentListRequest input) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
-                .body(R.success(blogService.list(view, pagination)));
+                .body(R.success(blogService.list(input)));
+    }
+
+    @GetMapping(value = "/meta", produces = MediaType.APPLICATION_JSON_VALUE)
+    @Operation(summary = "读取公开博客元数据",
+            description = "按发布时间和 ID 倒序。省略 slugs 时返回最近 100 篇；传入时最多 50 个标识，未公开或不存在的文章自动省略。")
+    @ApiResponse(responseCode = "200", description = "公开博客元数据", useReturnTypeSchema = true)
+    @ApiResponse(responseCode = "422", description = "标识不合法或超出批量上限",
+            content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE, schema = @Schema(implementation = R.class)))
+    public ResponseEntity<R<List<BlogMetaVo>>> meta(
+            @Valid @ParameterObject @ModelAttribute(binding = false) BlogMetaQuery query) {
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(R.success(blogService.publicMeta(query.selectedSlugs())));
     }
 
     @GetMapping("/by-slug/{slug}")
-    @Operation(summary = "读取公开文章", description = "下架文章返回 404；普通图片直接返回 OSS URL。")
+    @Operation(summary = "读取公开文章", description = "下架文章返回 404；普通图片直接返回 同源媒体路径。")
     public ResponseEntity<R<BlogVo>> article(@PathVariable String slug) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(R.success(blogService.publicArticle(slug)));
+    }
+
+    @PostMapping("/by-slug/{slug}/views")
+    @Operation(summary = "记录公开文章浏览",
+            description = "仅记录浏览器同源请求，开启 HTTPS 要求时必须使用 HTTPS。"
+                    + "每篇文章按登录账号或匿名连接 IP 滚动去重 8 小时。"
+                    + "成功返回新计数，重复、未公开、来源不符或统计异常时返回空。")
+    public ResponseEntity<R<Long>> recordView(
+            @Parameter(description = "公开文章标识") @PathVariable String slug,
+            @Parameter(hidden = true) HttpServletRequest request) {
+        boolean sameOrigin = "same-origin".equals(request.getHeader("Sec-Fetch-Site"));
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(R.ok(blogService.recordPublicView(slug, sameOrigin, request.getRemoteAddr())));
     }
 
     @SaCheckRole(AuthConstants.OWNER_ROLE)
@@ -84,11 +117,7 @@ public class BlogController {
     @PostMapping
     @Operation(
             summary = "新建博客草稿",
-            parameters =
-                    @Parameter(
-                            name = AuthConstants.CSRF_HEADER_NAME,
-                            in = ParameterIn.HEADER,
-                            required = true))
+            parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> create(@Valid @RequestBody BlogRequest input) {
         return R.success(blogService.create(input));
     }
@@ -99,11 +128,7 @@ public class BlogController {
     @Operation(
             summary = "保存草稿正文",
             description = "仅接收 revision/requestId/content/remoteRightsConfirmed；只更新正文及资源，属性与公开正文不变。旧混合请求已收窄，客户端需同步更新。",
-            parameters =
-                    @Parameter(
-                            name = AuthConstants.CSRF_HEADER_NAME,
-                            in = ParameterIn.HEADER,
-                            required = true))
+            parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> save(
             @PathVariable long id,
             @Valid @RequestBody BlogContentRequest input) {
@@ -116,11 +141,7 @@ public class BlogController {
     @Operation(
             summary = "保存文章属性",
             description = "完整属性表单；标题、摘要和标签保存到草稿，下载开关立即生效；不解析正文或重新上传资源。无修改不推进 revision。",
-            parameters =
-                    @Parameter(
-                            name = AuthConstants.CSRF_HEADER_NAME,
-                            in = ParameterIn.HEADER,
-                            required = true))
+            parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> saveProperties(
             @PathVariable long id,
             @Valid @RequestBody BlogPropertiesRequest input) {
@@ -133,11 +154,7 @@ public class BlogController {
     @Operation(
             summary = "导入 Markdown 草稿",
             description = "file 是 UTF-8 .md；resources 按正文相对路径提供本地图片/附件，兼容 Windows 引用分隔符。支持 Base64 data URI 图片，经统一 Asset 校验归档；网络图片须确认使用权。失败资源保留草稿，管理投影返回具体 errorMessage。",
-            parameters =
-                    @Parameter(
-                            name = AuthConstants.CSRF_HEADER_NAME,
-                            in = ParameterIn.HEADER,
-                            required = true))
+            parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> importDocument(
             @RequestPart MultipartFile file,
             @RequestPart(required = false) List<MultipartFile> resources,
@@ -160,11 +177,7 @@ public class BlogController {
     @PostMapping("/{id}/publish")
     @Operation(
             summary = "发布已保存草稿并替换正式正文",
-            parameters =
-                    @Parameter(
-                            name = AuthConstants.CSRF_HEADER_NAME,
-                            in = ParameterIn.HEADER,
-                            required = true))
+            parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> publish(@PathVariable long id, @Valid @RequestBody BlogRevisionRequest input) {
         return R.success(blogService.transition(id, input, BlogAction.PUBLISH));
     }
@@ -174,11 +187,7 @@ public class BlogController {
     @PostMapping("/{id}/unpublish")
     @Operation(
             summary = "下架文章，不删除文档或资源",
-            parameters =
-                    @Parameter(
-                            name = AuthConstants.CSRF_HEADER_NAME,
-                            in = ParameterIn.HEADER,
-                            required = true))
+            parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> unpublish(
             @PathVariable long id, @Valid @RequestBody BlogRevisionRequest input) {
         return R.success(blogService.transition(id, input, BlogAction.UNPUBLISH));
@@ -246,7 +255,7 @@ public class BlogController {
         // Sa-Token 请求上下文由 Security starter 为 REQUEST/ASYNC 绑定，不跨线程复制上下文。
         var exportPlan =
                 documentExportService.prepare(
-                        blogService.exportDocument(id, view), includeResources);
+                        blogService.exportDocument(id, view), includeResources, "MANAGE".equals(view));
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .contentType(MediaType.parseMediaType(exportPlan.contentType()))

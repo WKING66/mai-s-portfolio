@@ -1,12 +1,10 @@
-import { useAssetUrlRefresh } from '../composables/useAssetUrlRefresh'
-import { clearNuxtData, useFetch, useNuxtApp } from '#app'
-import { computed, toValue, watch, type MaybeRefOrGetter } from 'vue'
-import { usePortfolioStore } from '../stores/portfolio'
+import { clearNuxtData, createError, useFetch, useNuxtApp } from '#app'
+import { computed, toValue, type MaybeRefOrGetter } from 'vue'
 import { useManagementStore } from '../stores/management'
 import type { ApiResponse } from './types'
+import { publicFetchTimeoutMs } from './request'
 import { useAuthState } from '../composables/useAuthState'
 import { PROJECT_PATH, PROJECT_MESSAGES } from '../constants/projects'
-import { assetUrlsFresh } from '../utils/assetUrls'
 import { AUTH_ACCESS } from '../constants/auth'
 
 export interface ProjectTag {
@@ -33,7 +31,7 @@ export interface PublicProject {
   timeLabel: string | null
   tags: ProjectTag[]
   links: Pick<ProjectLink, 'type' | 'label' | 'url'>[]
-  cover?: { assetId: number; url: string; alt: string | null; expiresAt: string } | null
+  cover?: { assetId: number; url: string; alt: string | null } | null
 }
 export interface ProjectEditor extends PublicProject {
   links: ProjectLink[]
@@ -50,6 +48,12 @@ export interface ProjectPage<T> {
   size: number
   total: number
   items: T[]
+}
+export interface ProjectManageQuery {
+  page?: number
+  size?: number
+  keyword?: string
+  status?: ProjectEditor['status']
 }
 export interface ProjectInput {
   version?: number
@@ -68,52 +72,30 @@ export interface ProjectInput {
 
 export function usePublicProjects(page: MaybeRefOrGetter<number>, size: number) {
   // 明确 PUBLIC，站长 Cookie 不改变查询范围；不与管理列表共用缓存键。
-  const portfolioStore = usePortfolioStore(useNuxtApp().$pinia)
-  const projectsRevision = portfolioStore.projectsRevision
   const key = () => 'projects:PUBLIC:' + toValue(page) + ':' + size
   const response = useFetch<ApiResponse<ProjectPage<PublicProject>>>(PROJECT_PATH, {
     query: computed(() => ({ view: 'PUBLIC', page: toValue(page), size })),
     key,
-    getCachedData: (cacheKey, nuxtApp) => {
-      const cachedProjects =
-        portfolioStore.projects[cacheKey] ??
-        nuxtApp.payload.data[cacheKey] ??
-        nuxtApp.static.data[cacheKey]
-      return cachedProjects && assetUrlsFresh(cachedProjects) ? cachedProjects : undefined
-    },
-  })
-  useAssetUrlRefresh(
-    () => response.data.value,
-    () => response.refresh(),
-  )
-  watch(
-    response.data,
-    (projectResponse) => {
-      if (
-        portfolioStore.projectsRevision === projectsRevision &&
-        projectResponse?.code === 'OK' &&
-        projectResponse.data?.view === 'PUBLIC'
-      ) {
-        portfolioStore.projects[
-          'projects:PUBLIC:' + projectResponse.data.page + ':' + projectResponse.data.size
-        ] = projectResponse
+    timeout: publicFetchTimeoutMs(),
+    retry: 0,
+    $fetch: globalThis.$fetch,
+    credentials: 'omit',
+    cache: 'no-store',
+    // 只交接本次 SSR 的公开快照；回访须重新核实项目是否仍公开。
+    getCachedData: (cacheKey, nuxtApp, { cause }) =>
+      cause === 'initial' && nuxtApp.isHydrating ? nuxtApp.payload.data[cacheKey] : undefined,
+    transform(projects) {
+      if (projects.code !== 'OK' || projects.data?.view !== 'PUBLIC') {
+        throw createError(PROJECT_MESSAGES.loadFailed)
       }
+      return projects
     },
-    { immediate: true },
-  )
-  return response.then((requestResult) => {
-    const projectResponse = requestResult.data.value
-    if (
-      portfolioStore.projectsRevision === projectsRevision &&
-      projectResponse?.code === 'OK' &&
-      projectResponse.data?.view === 'PUBLIC'
-    ) {
-      portfolioStore.projects[
-        'projects:PUBLIC:' + projectResponse.data.page + ':' + projectResponse.data.size
-      ] = projectResponse
-    }
-    return requestResult
   })
+  // Nuxt 换分页键时可能暂存上一页；仅展示本次核实成功的响应，失败和等待期间均隐藏旧投影。
+  return response.then((result) => ({
+    ...result,
+    data: computed(() => (result.status.value === 'success' ? result.data.value : undefined)),
+  }))
 }
 
 /** 在 setup 时绑定 Nuxt 会话，事件/await 之后不再尝试获取隐式组件上下文。 */
@@ -121,7 +103,6 @@ export function useProjectApi() {
   const authState = useAuthState()
   const nuxtApp = useNuxtApp()
   const managementStore = useManagementStore(nuxtApp.$pinia)
-  const portfolioStore = usePortfolioStore(nuxtApp.$pinia)
   async function projectRequest<T>(
     path: string,
     options: Parameters<typeof $fetch>[1] = {},
@@ -137,15 +118,25 @@ export function useProjectApi() {
     }
     return requestResult
   }
-  function getManagedProjects(page = 1, status = '', force = false) {
+  function getManagedProjects(
+    { page = 1, size = 20, status, keyword = '' }: ProjectManageQuery = {},
+    force = false,
+  ) {
+    const term = keyword.trim()
     const fetcher = () =>
       projectRequest<ProjectPage<ProjectEditor>>(PROJECT_PATH, {
-        query: { view: 'MANAGE', page, size: 20, ...(status ? { status } : {}) },
+        query: {
+          view: 'MANAGE',
+          page,
+          size,
+          ...(status ? { status } : {}),
+          ...(term ? { keyword: term } : {}),
+        },
       })
     if (!authState.canAccess(AUTH_ACCESS.OWNER)) {
       return fetcher()
     }
-    return managementStore.getList(page + ':' + status, fetcher, force)
+    return managementStore.getList(JSON.stringify([page, size, status ?? '', term]), fetcher, force)
   }
   function getProject(id: number, force = false) {
     const fetcher = () => projectRequest<ProjectEditor>(PROJECT_PATH + '/' + id)
@@ -159,7 +150,6 @@ export function useProjectApi() {
   }
   function accept(project: ProjectEditor) {
     managementStore.acceptProject(project)
-    portfolioStore.invalidateProjects()
     nuxtApp.runWithContext(() => clearNuxtData((key) => key.startsWith('projects:PUBLIC:')))
     return project
   }

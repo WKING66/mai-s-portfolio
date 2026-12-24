@@ -33,6 +33,10 @@
         </dependency>
         <dependency>
             <groupId>dev.amai</groupId>
+            <artifactId>mai-portfolio-module-document-service</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>dev.amai</groupId>
             <artifactId>mai-portfolio-module-agent-service</artifactId>
         </dependency>
 
@@ -64,6 +68,10 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-webmvc-test</artifactId>
             <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>dev.amai</groupId>
+            <artifactId>mai-portfolio-module-knowledge-service</artifactId>
         </dependency>
     </dependencies>
     <build>

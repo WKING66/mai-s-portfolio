@@ -10,9 +10,12 @@ import {
   immersiveAxisProblem,
   changeImmersiveTable,
   type ImmersiveTableChange,
-} from '../../utils/editor/immersiveTables'
-import { immersiveAxisSelection, selectImmersiveAxes } from '../../utils/editor/immersiveSelection'
-import { IMMERSIVE_OVERLAY_HOST } from '../../utils/editor/immersiveContext'
+} from '../../utils/editor/interaction/immersiveTables'
+import {
+  immersiveAxisSelection,
+  selectImmersiveAxes,
+} from '../../utils/editor/interaction/immersiveSelection'
+import { IMMERSIVE_OVERLAY_HOST } from '../../utils/editor/session/immersiveContext'
 
 const props = defineProps<{ editor: Editor }>()
 const emit = defineEmits<{ active: [active: boolean] }>()
@@ -245,6 +248,35 @@ function leaveControl(event: PointerEvent) {
     clear()
   }
 }
+function observeTable(table: HTMLTableElement | null) {
+  if (table && props.editor.view.dom.contains(table)) {
+    if (currentTable !== table) {
+      tableObserver?.disconnect()
+      tableObserver?.observe(table)
+    }
+    currentTable = table
+  }
+}
+function nearbyTable(event: PointerEvent) {
+  // 可以直接从外侧进入选择区；只探测指针旁的两个实际 DOM 点，不扫描全文表格。
+  for (const [x, y] of [
+    [event.clientX + 24, event.clientY],
+    [event.clientX, event.clientY + 24],
+  ]) {
+    const candidate = document.elementFromPoint(x!, y!)?.closest<HTMLTableElement>('table')
+    if (candidate && props.editor.view.dom.contains(candidate)) {
+      return candidate
+    }
+  }
+  return null
+}
+function leaveTable() {
+  if (currentTable) {
+    tableObserver?.disconnect()
+    currentTable = null
+    clear()
+  }
+}
 function pointerMove(event: PointerEvent) {
   if (gesture || !(event.target instanceof Element)) {
     return
@@ -259,25 +291,15 @@ function pointerMove(event: PointerEvent) {
   }
   let table = event.target.closest<HTMLTableElement>('table')
   if (!table) {
-    // 可以直接从外侧进入选择区；只探测指针旁的两个实际 DOM 点，不扫描全文表格。
-    for (const [x, y] of [
-      [event.clientX + 24, event.clientY],
-      [event.clientX, event.clientY + 24],
-    ]) {
-      const candidate = document.elementFromPoint(x!, y!)?.closest<HTMLTableElement>('table')
-      if (candidate && props.editor.view.dom.contains(candidate)) {
-        table = candidate
-        break
-      }
+    // 浏览器已命中普通正文块时，无需再做邻点命中检测。elementFromPoint 会强制刷新
+    // 刚被编辑/高亮标脏的长文布局；外侧根容器和 tableWrapper 仍保留手柄探测。
+    if (event.target.closest('.tiptap > *:not(.tableWrapper)')) {
+      leaveTable()
+      return
     }
+    table = nearbyTable(event)
   }
-  if (table && props.editor.view.dom.contains(table)) {
-    if (currentTable !== table) {
-      tableObserver?.disconnect()
-      tableObserver?.observe(table)
-    }
-    currentTable = table
-  }
+  observeTable(table)
   if (!currentTable) {
     return
   }

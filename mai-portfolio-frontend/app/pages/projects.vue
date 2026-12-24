@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { markPublicPage, validList } from '../utils/site/publicPageSsr'
 import { usePublicProjects } from '../api/projects'
 import { PROJECT_MESSAGES, PROJECT_PAGE_SIZE } from '../constants/projects'
 import { createProjectStructuredData, getProjectCanonicalPath } from '#shared/utils/seo'
 import { useReadErrorFeedback } from '../composables/useFeedback'
+
 const route = useRoute()
 // 1. 从路由解析合法页码，仍按实际 API 响应展示分页数据。
 const currentPage = computed(() => {
@@ -15,6 +17,12 @@ const {
   error: projectsError,
   refresh: refreshProjects,
 } = await usePublicProjects(currentPage, PROJECT_PAGE_SIZE)
+if (import.meta.server) {
+  markPublicPage(
+    !Object.keys(route.query).length,
+    validList(projectListResponse.value, projectsError.value),
+  )
+}
 useReadErrorFeedback(() => projectsError.value, PROJECT_MESSAGES.loadFailed)
 const projectPage = computed(() => projectListResponse.value?.data)
 // 3. 分页使用各自规范地址，越界空页不参与索引。
@@ -46,11 +54,17 @@ useHead(() => {
 })
 </script>
 <template>
-  <main class="site-container site-page">
-    <SectionHeading
+  <main
+    class="site-container site-page"
+    data-assistant-content
+    data-assistant-source-type="page"
+    data-assistant-source-title="项目作品"
+  >
+    <UiSectionHeading
       id="all-projects"
       eyebrow="PROJECTS"
       title="项目作品"
+      heading-tag="h1"
       description="从项目贡献与成果，了解我的技术实践。"
     />
     <UButton

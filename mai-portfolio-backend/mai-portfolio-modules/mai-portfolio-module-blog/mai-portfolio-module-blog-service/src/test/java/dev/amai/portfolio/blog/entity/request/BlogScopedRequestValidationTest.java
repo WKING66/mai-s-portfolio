@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.amai.portfolio.validation.ValidationGroups;
 import jakarta.validation.Validation;
+import jakarta.validation.Validator;
 import jakarta.validation.ValidatorFactory;
 import java.util.List;
 import org.junit.jupiter.api.AfterAll;
@@ -39,6 +40,18 @@ class BlogScopedRequestValidationTest {
         assertThat(FACTORY.getValidator().validate(request)).isEmpty();
         assertThat(FACTORY.getValidator().validateProperty(request, "slug", ValidationGroups.Update.class))
                 .isNotEmpty();
+    }
+
+    @Test
+    void createAndPropertiesRequestsEnforceTheSixtyCharacterSummaryLimit() {
+        Validator validator = FACTORY.getValidator();
+        String validSummary = "摘".repeat(60);
+        String longSummary = validSummary + "要";
+
+        assertThat(validator.validateValue(BlogRequest.class, "summary", validSummary)).isEmpty();
+        assertThat(validator.validateValue(BlogPropertiesRequest.class, "summary", validSummary)).isEmpty();
+        assertThat(validator.validateValue(BlogRequest.class, "summary", longSummary)).hasSize(1);
+        assertThat(validator.validateValue(BlogPropertiesRequest.class, "summary", longSummary)).hasSize(1);
     }
 
     @Test

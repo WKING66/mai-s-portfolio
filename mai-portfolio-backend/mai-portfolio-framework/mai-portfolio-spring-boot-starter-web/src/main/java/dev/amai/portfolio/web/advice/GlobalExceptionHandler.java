@@ -12,6 +12,7 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
@@ -24,6 +25,7 @@ import org.springframework.web.method.annotation.HandlerMethodValidationExceptio
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 @RestControllerAdvice
@@ -34,15 +36,19 @@ public class GlobalExceptionHandler {
     /** 显式业务拒绝使用其错误码和 HTTP 状态，不转换为 DTO 校验失败。 */
     @ExceptionHandler(ApiException.class)
     ResponseEntity<R<Void>> handleBusiness(ApiException exception) {
-        return ResponseEntity.status(exception.code().status())
-                .body(R.failure(exception.code().name(), exception.getMessage(), List.of()));
+        var response = ResponseEntity.status(exception.code().status()).contentType(MediaType.APPLICATION_JSON);
+        if (exception.retryAfterSeconds() != null) {
+            response.header(HttpHeaders.RETRY_AFTER, exception.retryAfterSeconds().toString());
+        }
+        return response.body(R.failure(exception.code().name(), exception.getMessage(), List.of()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     ResponseEntity<R<Void>> handleValidation(MethodArgumentNotValidException exception) {
         return validationFailure(
                 exception.getBindingResult().getFieldErrors().stream()
-                        .map(field -> field.getField() + ": " + field.getDefaultMessage())
+                        .map(field -> field.getField() + ": " + (field.isBindingFailure()
+                                ? "参数类型不正确，请按接口要求填写" : field.getDefaultMessage()))
                         .toList());
     }
 
@@ -74,7 +80,7 @@ public class GlobalExceptionHandler {
                 .body(
                         R.failure(
                                 ApiErrorCode.VALIDATION_FAILED.name(),
-                                WebMessageConstants.VALIDATION_FAILED,
+                                details.isEmpty() ? WebMessageConstants.VALIDATION_FAILED : String.join("；", details),
                                 details.stream()
                                         .distinct()
                                         .sorted(Comparator.naturalOrder())
@@ -115,8 +121,9 @@ public class GlobalExceptionHandler {
                                 List.of()));
     }
 
-    @ExceptionHandler(NoResourceFoundException.class)
-    ResponseEntity<R<Void>> handleUnknownRoute(NoResourceFoundException exception) {
+    /** 静态资源映射关闭时由 MVC 直接报告无匹配路由，仍使用统一的 404 响应。 */
+    @ExceptionHandler({NoHandlerFoundException.class, NoResourceFoundException.class})
+    ResponseEntity<R<Void>> handleUnknownRoute() {
         return ResponseEntity.status(HttpStatus.NOT_FOUND)
                 .body(
                         R.failure(
@@ -133,7 +140,7 @@ public class GlobalExceptionHandler {
                 .body(
                         R.failure(
                                 ApiErrorCode.MALFORMED_REQUEST.name(),
-                                WebMessageConstants.MALFORMED_PARAMETER,
+                                "参数 " + exception.getName() + " 格式不正确，请按接口要求提供正确类型",
                                 List.of()));
     }
 
@@ -170,7 +177,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     ResponseEntity<R<Void>> handleUnexpected(Exception exception) {
         // 完整堆栈只写服务端日志；响应不暴露 SQL、路径或第三方服务的内部细节。
-        LOG.error("Unexpected API error", exception);
+        LOG.error("Unexpected API error errorType={}", exception.getClass().getSimpleName(), exception);
         return ResponseEntity.internalServerError()
                 .body(
                         R.failure(

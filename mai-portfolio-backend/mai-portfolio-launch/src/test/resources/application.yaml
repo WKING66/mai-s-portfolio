@@ -6,12 +6,11 @@ portfolio:
   redis:
     # 每个测试上下文使用独立命名空间，避免限流计数污染后续回归。
     key-prefix: mai-portfolio:test:${random.uuid}
+  site-origin: https://example.test
   media:
+    path-secret: "0000000000000000000000000000000000000000000000000000000000000000"
     # 普通回归不依赖外网；真实 OSS 由显式集成测试单独验证。
     storage: local
-  security:
-    # 多个安全回归共享同一 Spring 上下文与回环地址，不让测试量触发生产限流阈值。
-    max-login-attempts-per-client: 256
 
 spring:
   autoconfigure:

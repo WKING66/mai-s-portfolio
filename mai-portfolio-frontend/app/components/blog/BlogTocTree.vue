@@ -3,6 +3,7 @@ import type { TocLink } from 'comark/plugins/toc'
 const props = defineProps<{
   links: TocLink[]
   visibleIds?: Set<string>
+  descendantCounts?: ReadonlyMap<string, number>
   selected: string
   minimumDepth: number
   contentCollapsedIds?: Set<string>
@@ -93,6 +94,7 @@ onBeforeUnmount(() => {
       v-memo="[
         link,
         visibleIds?.has(link.id),
+        descendantCounts?.get(link.id),
         selected === link.id,
         contentCollapsedIds?.has(link.id),
         tocCollapsedIds.has(link.id),
@@ -100,33 +102,54 @@ onBeforeUnmount(() => {
         minimumDepth,
       ]"
       class="blog-toc-row"
-      :style="{ paddingLeft: Math.max(0, link.depth - minimumDepth) * 0.5 + 'rem' }"
+      :class="{ 'is-active': selected === link.id }"
+      :style="{ '--toc-depth': Math.max(0, link.depth - minimumDepth) }"
     >
-      <UButton
-        v-if="link.children?.length && !touchDirectory"
-        class="blog-toc-branch"
-        color="neutral"
-        variant="ghost"
-        size="xs"
-        :disabled="contentCollapsedIds?.has(link.id)"
-        :icon="
-          tocCollapsedIds.has(link.id) || contentCollapsedIds?.has(link.id)
-            ? 'i-lucide-chevron-right'
-            : 'i-lucide-chevron-down'
-        "
-        :aria-expanded="!tocCollapsedIds.has(link.id) && !contentCollapsedIds?.has(link.id)"
-        :aria-label="(tocCollapsedIds.has(link.id) ? '展开目录：' : '收起目录：') + link.text"
-        @click="$emit('toggle', link.id)"
-      />
-      <span v-else class="blog-toc-leaf" />
       <a
         :href="'#' + encodeURIComponent(link.id)"
         :title="link.text"
         :aria-current="selected === link.id ? 'location' : undefined"
         class="blog-toc-link"
         @click.prevent="navigate(link.id)"
-        >{{ link.text }}</a
+        ><span class="blog-toc-text">{{ link.text }}</span></a
       >
+      <button
+        v-if="link.children?.length && !touchDirectory"
+        type="button"
+        class="blog-toc-branch"
+        :disabled="contentCollapsedIds?.has(link.id)"
+        :class="{
+          'blog-toc-branch-collapsed':
+            tocCollapsedIds.has(link.id) || contentCollapsedIds?.has(link.id),
+        }"
+        :aria-expanded="!tocCollapsedIds.has(link.id) && !contentCollapsedIds?.has(link.id)"
+        :aria-label="(tocCollapsedIds.has(link.id) ? '展开目录：' : '收起目录：') + link.text"
+        :title="tocCollapsedIds.has(link.id) ? '展开子目录' : '收起子目录'"
+        @click.stop="$emit('toggle', link.id)"
+      >
+        <span
+          v-if="descendantCounts?.get(link.id)"
+          class="blog-toc-branch-count"
+          aria-hidden="true"
+          >{{ descendantCounts.get(link.id) }}</span
+        >
+        <UIcon name="i-lucide-chevron-down" class="blog-toc-branch-icon" aria-hidden="true" />
+      </button>
     </div>
   </div>
 </template>
+<style scoped>
+.blog-toc-branch-icon {
+  width: 0.875rem;
+  height: 0.875rem;
+  transition: transform 180ms ease;
+}
+.blog-toc-branch-collapsed .blog-toc-branch-icon {
+  transform: rotate(-90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .blog-toc-branch-icon {
+    transition: none;
+  }
+}
+</style>

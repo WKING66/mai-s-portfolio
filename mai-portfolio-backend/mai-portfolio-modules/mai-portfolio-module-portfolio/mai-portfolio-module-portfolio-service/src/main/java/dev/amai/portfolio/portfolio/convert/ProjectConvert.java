@@ -32,7 +32,6 @@ public interface ProjectConvert {
 
     @Mapping(target = "assetId", source = "cover.mediaId")
     @Mapping(target = "url", source = "asset.resourceUrl")
-    @Mapping(target = "expiresAt", source = "asset.expiresAt")
     ProjectCoverVo to(ProjectMediaDO cover, AssetResourceData asset, String alt);
 
     /** 公开投影类型本身不含后台状态、版本和隐藏外链。 */

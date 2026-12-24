@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="dev.amai.portfolio.agent.mapper.AgentConversationMapper">
+    <select id="insertAnonymous" resultType="long" affectData="true" flushCache="true">
+        INSERT INTO agent_conversation (owner_key, anonymous, title, created_at)
+        VALUES (#{owner}, true,
+            '新会话 ' || to_char(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS'),
+            CURRENT_TIMESTAMP)
+        ON CONFLICT (owner_key) WHERE anonymous DO NOTHING RETURNING id
+    </select>
+    <select id="list" resultType="dev.amai.portfolio.agent.entity.AgentConversation">
+        SELECT id, owner_key, anonymous, title, created_at, updated_at FROM agent_conversation
+        WHERE owner_key = #{owner} AND NOT anonymous
+        <if test="cursor != null">
+            AND (updated_at, id) &lt; (
+                SELECT updated_at, id FROM agent_conversation WHERE id = #{cursor} AND owner_key = #{owner}
+            )
+        </if>
+        ORDER BY updated_at DESC, id DESC LIMIT #{limit}
+    </select>
+</mapper>

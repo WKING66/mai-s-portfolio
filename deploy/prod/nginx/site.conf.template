@@ -1,0 +1,171 @@
+# 只有实际监听端口能进入隔离验收，客户端请求头和参数不参与判断。
+map $server_port $mai_live_file {
+    default ${GATEWAY}/live;
+    8443 ${GATEWAY}/maintenance.html;
+}
+include mai-media/admin-ingress.conf;
+# 只记录规范化路径及响应元数据。错误日志可能包含原始请求行。
+log_format mai_public '$remote_addr [$time_local] $request_method $uri $status $body_bytes_sent '
+                     '$request_time cache=$upstream_cache_status';
+include mai-media/media-http.conf;
+include mai-media/page-http.conf;
+# 回环运维探针共用两处 HTTPS 入口，空键让它们跳过公网限流。
+map $remote_addr $mai_health_limit_key {
+    127.0.0.1 "";
+    default $binary_remote_addr;
+}
+limit_req_zone $mai_health_limit_key zone=public_health:1m rate=6r/m;
+server {
+    listen 80;
+    ${IPV6_HTTP}
+    access_log /var/log/nginx/mai-portfolio.access.log mai_public;
+    error_log /dev/null;
+    server_name ${SITE_HOST} ${SITE_ALIAS};
+    location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }
+    if ($mai_admin_denied) { return 404; }
+    location / { return 308 https://${SITE_HOST}$request_uri; }
+}
+server {
+    listen 443 ssl;
+    ${IPV6_HTTPS}
+    http2 on;
+    server_name ${SITE_ALIAS};
+    ssl_certificate ${TLS_CERT};
+    ssl_certificate_key ${TLS_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    access_log /var/log/nginx/mai-portfolio.access.log mai_public;
+    error_log /dev/null;
+    include mai-media/headers.conf;
+    if ($mai_admin_denied) { return 404; }
+    return 308 https://${SITE_HOST}$request_uri;
+}
+server {
+    listen 443 ssl;
+    ${IPV6_HTTPS}
+    listen 127.0.0.1:8443 ssl;
+    http2 on;
+    server_name ${SITE_HOST};
+    ssl_certificate ${TLS_CERT};
+    ssl_certificate_key ${TLS_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    access_log /var/log/nginx/mai-portfolio.access.log mai_public;
+    error_log /dev/null;
+    include mai-media/headers.conf;
+    client_max_body_size 128m;
+
+    gzip on;
+    gzip_vary on;
+    # 显式固定压缩等级与最小阈值，避免宿主机未设置时静默退化为 level 1 造成 HTML/静态资源体积虚增。
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types text/css text/plain text/javascript application/javascript application/json application/xml image/svg+xml;
+    open_file_cache off;
+    proxy_cache off;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host ${SITE_HOST};
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Host "";
+    proxy_set_header Forwarded "";
+
+    if ($mai_admin_denied) { return 404; }
+
+    location ^~ /internal { return 404; }
+    location = /health { return 404; }
+    location ^~ /health/ { return 404; }
+    location ^~ /v3/api-docs { return 404; }
+    location ^~ /swagger-ui { return 404; }
+    location = /doc.html { return 404; }
+    location = /_mai-release-switch {
+        if ($mai_ingress != tunnel) { return 404; }
+        return 204;
+    }
+
+    # 只有切流标记存在且内网探针返回 2xx 才输出固定成功体。
+    location = /healthz {
+        default_type application/json;
+        error_page 401 403 429 500 502 503 504 = @unavailable;
+        if ($request_method != GET) { return 503; }
+        if (!-f $mai_live_file) { return 503; }
+        limit_req zone=public_health burst=3 nodelay;
+        auth_request /_ready;
+        # 在内网探针鉴权通过后返回固定响应，避免公开上游内容和静态文件缓存行为。
+        root ${GATEWAY};
+        try_files /health-probe-no-file @healthy;
+    }
+    location = /_ready {
+        internal;
+        proxy_pass http://127.0.0.1:3000/health/ready;
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 3s;
+    }
+    location @healthy {
+        default_type application/json;
+        include mai-media/headers.conf;
+        add_header Cache-Control no-store always;
+        return 200 '{"status":"ok"}';
+    }
+    location @unavailable {
+        default_type application/json;
+        include mai-media/headers.conf;
+        add_header Cache-Control no-store always;
+        return 503 '{"status":"unavailable"}';
+    }
+
+    error_page 503 /maintenance.html;
+    location = /maintenance.html {
+        internal;
+        root ${GATEWAY};
+        add_header Retry-After 300 always;
+        include mai-media/headers.conf;
+        add_header Cache-Control no-store always;
+    }
+    location ^~ /api/agent/v1/ {
+        if (!-f $mai_live_file) { return 503; }
+        proxy_pass http://127.0.0.1:9333;
+        # 两条 SSE 路径共用此入口，实时发送事件，避免压缩和缓冲延迟。
+        gzip off;
+        proxy_set_header Accept-Encoding "";
+        proxy_set_header Host ${SITE_HOST};
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header Forwarded "";
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
+    }
+    location ^~ /api/_nuxt_icon/ {
+        if (!-f $mai_live_file) { return 503; }
+        proxy_pass http://127.0.0.1:3000;
+    }
+    location ^~ /api/v1/media/public/ {
+        if (!-f $mai_live_file) { return 503; }
+        include mai-media/media-public.conf;
+    }
+    location ^~ /api/v1/media/private/ {
+        if (!-f $mai_live_file) { return 503; }
+        include mai-media/media-private.conf;
+    }
+    location /api/ {
+        if (!-f $mai_live_file) { return 503; }
+        proxy_pass http://127.0.0.1:9333;
+    }
+    location ^~ /_nuxt/ {
+        if (!-f $mai_live_file) { return 503; }
+        proxy_cache off;
+        proxy_pass http://127.0.0.1:3000;
+    }
+    location / {
+        if (!-f $mai_live_file) { return 503; }
+        include mai-media/page-public.conf;
+    }
+}

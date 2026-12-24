@@ -1,5 +1,4 @@
 import { computed, reactive, ref } from 'vue'
-import { useAssetUrlRefresh } from './useAssetUrlRefresh'
 import { useAssetApi } from '../api/assets'
 import {
   useProjectApi,
@@ -17,7 +16,6 @@ export function useProjectEditor(projectId?: number) {
   const assetApi = useAssetApi()
   const feedback = useFeedback()
   const coverPreview = ref<string | null>(null)
-  const coverExpiresAt = ref<string | null>(null)
   const savedProjectId = ref(projectId ?? null)
   const projectForm = reactive<ProjectInput>({
     slug: '',
@@ -36,6 +34,7 @@ export function useProjectEditor(projectId?: number) {
   const projectStatus = ref<ProjectEditor['status']>(ADMIN_PROJECT_STATUS.DRAFT)
   const wasPreviouslyPublished = ref(false)
   const isLoaded = ref(false)
+  const errorMessage = ref('')
   const activeOperation = ref<'load' | 'save' | 'publish' | 'unpublish' | 'upload' | null>(null)
   const isPending = computed(() => activeOperation.value !== null)
   const savedFormSnapshot = ref('')
@@ -63,7 +62,6 @@ export function useProjectEditor(projectId?: number) {
     // 2. 同步版本、发布和封面状态，再记录用于未保存判断的完整表单快照。
     projectStatus.value = project.status
     coverPreview.value = project.cover?.url ?? null
-    coverExpiresAt.value = project.cover?.expiresAt ?? null
     wasPreviouslyPublished.value = project.publishedAt !== null
     savedFormSnapshot.value = JSON.stringify(projectForm)
   }
@@ -74,6 +72,7 @@ export function useProjectEditor(projectId?: number) {
     }
     // 1. 设置互斥状态；两项只读请求都成功后才启用编辑。
     activeOperation.value = 'load'
+    errorMessage.value = ''
     try {
       // 初次失败同样允许重试；两个只读请求完成后才启用编辑器。
       const currentProjectId = savedProjectId.value
@@ -97,6 +96,7 @@ export function useProjectEditor(projectId?: number) {
       // 3. 响应完整后记录干净快照；失败仍保留输入，finally 释放操作锁。
       isLoaded.value = true
     } catch (error) {
+      errorMessage.value = error instanceof Error ? error.message : PROJECT_MESSAGES.loadFailed
       feedback.error(error, PROJECT_MESSAGES.loadFailed)
     } finally {
       activeOperation.value = null
@@ -107,6 +107,10 @@ export function useProjectEditor(projectId?: number) {
     if (!canEditProject.value) {
       return null
     }
+    if (savedProjectId.value !== null && !hasUnsavedChanges.value) {
+      return savedProjectId.value
+    }
+    errorMessage.value = ''
     // 1. 仅已加载且空闲时保存；保留现有版本和全部未保存字段。
     activeOperation.value = 'save'
     try {
@@ -122,7 +126,7 @@ export function useProjectEditor(projectId?: number) {
       feedback.success(PROJECT_MESSAGES.saved)
       return project.id
     } catch (error) {
-      feedback.error(error, PROJECT_MESSAGES.saveFailed)
+      reportSaveFailure(error)
       return null
     } finally {
       activeOperation.value = null
@@ -136,23 +140,31 @@ export function useProjectEditor(projectId?: number) {
     await load(true)
   }
 
-  async function transition(publish: boolean) {
+  function reportSaveFailure(error: unknown) {
+    errorMessage.value = error instanceof Error ? error.message : PROJECT_MESSAGES.saveFailed
+    feedback.error(error, PROJECT_MESSAGES.saveFailed)
+  }
+  async function transition(publish: boolean): Promise<boolean> {
     // 1. 发布/下架只能针对已保存内容；此限制不代替 OWNER 鉴权。
     if (
       !canEditProject.value ||
       hasUnsavedChanges.value ||
-      !projectId ||
+      !savedProjectId.value ||
       projectForm.version === undefined
     ) {
-      return
+      return false
     }
     activeOperation.value = publish ? 'publish' : 'unpublish'
     try {
       // 2. 使用已保存版本执行状态变更，成功后才应用新快照。
-      applyProjectSnapshot(await changeProjectStatus(projectId, projectForm.version, publish))
+      applyProjectSnapshot(
+        await changeProjectStatus(savedProjectId.value, projectForm.version, publish),
+      )
       feedback.success(publish ? PROJECT_MESSAGES.published : PROJECT_MESSAGES.unpublished)
+      return true
     } catch (error) {
-      feedback.error(error, PROJECT_MESSAGES.saveFailed)
+      reportSaveFailure(error)
+      return false
     } finally {
       activeOperation.value = null
     }
@@ -208,7 +220,6 @@ export function useProjectEditor(projectId?: number) {
       const uploadedCover = await assetApi.upload(file, 'IMAGE')
       projectForm.coverMediaId = uploadedCover.id
       coverPreview.value = uploadedCover.resourceUrl
-      coverExpiresAt.value = uploadedCover.expiresAt
       feedback.success(PROJECT_MESSAGES.coverUploaded)
     } catch (error) {
       // 上传失败保留之前的封面和其他未保存输入，不伪装为成功、不清空整个表单。
@@ -224,32 +235,11 @@ export function useProjectEditor(projectId?: number) {
     }
     projectForm.coverMediaId = null
     coverPreview.value = null
-    coverExpiresAt.value = null
   }
-
-  useAssetUrlRefresh(
-    () => ({ expiresAt: coverExpiresAt.value }),
-    async () => {
-      // 刷新签名期间用户可能换封面；只回填仍引用同一资源的表单。
-      const id = projectForm.coverMediaId
-      if (!id) {
-        return
-      }
-      try {
-        const resource = await assetApi.resource(id)
-        if (projectForm.coverMediaId === id) {
-          coverPreview.value = resource.resourceUrl
-          coverExpiresAt.value = resource.expiresAt
-        }
-      } catch (error) {
-        feedback.error(error, PROJECT_MESSAGES.coverFailed)
-        throw error
-      }
-    },
-  )
 
   return {
     form: projectForm,
+    error: errorMessage,
     tags: projectTags,
     status: projectStatus,
     previouslyPublished: wasPreviouslyPublished,

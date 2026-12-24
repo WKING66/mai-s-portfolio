@@ -13,7 +13,7 @@
 - 本文以仓库当前源码为准，覆盖 Markdown 导入、资源归档、博客保存和展示。
 - 导出保留正文与携带资源两种选择；文章标题命名、平铺资源目录及其边界见第 20 节。
 - 当前实际启用的是 **UTF-8 Markdown `.md` 导入**。DOCX、PDF Parser 尚未启用，不在本文中画成已经存在的能力。
-- 这是现有功能的学习说明，不是新方案、验收报告或未来 RAG 设计。
+- 发布后的检索见[知识同步与引用](../knowledge.md)。
 
 正文中的调用、限制和失败行为均按上述代码说明；“为什么这样做”是帮助理解的解释，不能替代实现本身。配置表写的是源码默认值，实际部署可以通过配置改变。
 
@@ -29,7 +29,7 @@ flowchart TD
     B --> C["useBlogApi().importDocument()<br/>打包正文和相对路径"]
     C --> D["AuthenticationInterceptor.preHandle()<br/>登录、账号与 CSRF 检查"]
     D --> E["BlogController.importDocument()<br/>接收 multipart 文件"]
-    E --> F["BlogServiceImpl.importDocument()<br/>OWNER 校验，建立文件清单"]
+    E --> F["BlogServiceImpl.importDocument()<br/>登记来源，建立文件清单"]
     F --> G["MarkdownDocumentParser.parse()<br/>解码、统一换行、提取标题"]
     G --> H["DocumentResourceResolver.prepare()<br/>处理正文中的资源引用"]
     H --> I["BlogServiceImpl.persistNew()<br/>事务保存 Document、草稿、资源关系、Blog 和导入结果"]
@@ -136,7 +136,7 @@ return folderFiles.value
 2. 排除正文自己，只保留正文目录及其子目录里的候选文件。
 3. 去掉正文目录前缀，让资源路径和 Markdown 里的相对写法处在同一个坐标系。
 
-例如选择的是 `notes/posts/article.md`，图片是 `notes/posts/images/a.png`，最终资源路径是 `images/a.png`。`notes/images/a.png` 在正文目录之外，不会因为同名就被收进来。
+假设用户电脑上选择的正文是 `notes/posts/article.md`，图片是 `notes/posts/images/a.png`，最终资源路径是 `images/a.png`。`notes/images/a.png` 在正文目录之外，不会因为同名就被收进来。
 
 ### 4.2 此时哪些操作没有发生
 
@@ -146,7 +146,7 @@ return folderFiles.value
 
 ## 5. 第二步：把“一袋文件”发给后端
 
-`BlogImportPanel.vue.importDocument()` 调用 `useBlogApi().importDocument(file, resources, rights)`。
+[BlogImportPanel.vue](../../mai-portfolio-frontend/app/components/blog/BlogImportPanel.vue) 的 `importDocument()` 调用 `useBlogApi().importDocument(file, resources, rights, requestId)`。选择版本不变时保留 `pendingImport.requestId`，避免响应丢失后重复创建。
 
 ### 核心代码 ②：资源路径不是额外说明，而是上传协议的一部分
 
@@ -155,7 +155,6 @@ const body = new FormData()
 body.append('file', file)
 body.append('remoteRightsConfirmed', String(rights))
 body.append('requestId', requestId) // 同一次重试保持此 UUID
-tagIds.forEach(id => body.append('tagIds', String(id)))
 resources.forEach(({ file, path }) => body.append('resources', file, path))
 return request<Blog>(BLOG_PATH + '/imports', { method: 'POST', body })
 ```
@@ -169,17 +168,18 @@ POST /api/v1/blogs/imports
 Content-Type: multipart/form-data（由浏览器生成 boundary）
 
 file：正文文件
+requestId：本次提交的 UUID
 resources：零个或多个图片/附件，filename 为相对正文的路径
 remoteRightsConfirmed：是否确认允许抓取网络图片
 ```
 
-普通的远程图片确认框不会替你上传本地缺失文件，也不会影响内嵌 Base64 图片。
+后端另接受可选的 `tagIds`，当前导入面板不传，草稿创建后可编辑标签。远程图片确认框不会替你上传本地缺失文件，也不会影响内嵌 Base64 图片。
 
 ### 5.1 谁能发起导入
 
 - 前端 `useBlogApi().request()` 走 `createAuthInterceptor().request()`、`execute()`，按 OWNER 访问策略发请求，写请求带当前 CSRF，携带同源登录凭据。
 - 后端 `AuthenticationInterceptor.preHandle()` 核对传输策略、真实登录态、账号有效性和 CSRF。前端缓存显示“已登录”不能代替这些检查。
-- `BlogController.importDocument()` 带 OWNER 角色注解；`BlogServiceImpl.importDocument()` 又通过 `OwnerAuthorizationServiceImpl.requireOwner()` 守住业务调用边界。
+- `BlogController.importDocument()` 带 OWNER 角色注解；`BlogServiceImpl.importDocument()` 用 `AccountContext.currentAccount().id()` 取得操作者，关联导入任务与资源。
 
 登录或权限失败时，文件不会进入后面的文档归档流程。前端会话包装会处理 401/403 并刷新必要状态，**不会自动重放这次创建请求**，以免创建重复草稿。
 
@@ -380,7 +380,7 @@ if (resource != null) {
 
 ### 10.2 复用已经上传的资产：`asset://id`
 
-编辑页 `BlogEditor.vue.uploadResource()` 先调用 `useAssetApi().upload()` 上传文件，暂时向正文插入 `asset://id`。保存时 `existingAsset()` 检查资产就绪、用途匹配、上传者是当前账号，随后建立文档关系。
+编辑页 [BlogEditor.vue](../../mai-portfolio-frontend/app/components/blog/BlogEditor.vue) 的 `createSessionResources()` 注册上传回调，[canvasResources.ts](../../mai-portfolio-frontend/app/utils/editor/session/canvasResources.ts) 在保存时调用该回调，经 `useAssetApi().upload()` 上传文件并取得 `asset://id`。保存时 `existingAsset()` 检查资产就绪、用途匹配、上传者是当前账号，随后建立文档关系。
 
 它不会重新上传，也不会把这个既有 ID 加进 `newlyCreatedAssets`。OWNER 身份不意味着这里可以跳过上传者归属检查。
 
@@ -535,7 +535,7 @@ OSS 适配器先暂存输入流并核对长度，再上传；`finally` 清理这
 
 - `MarkdownDestinationVisitor.visit(Image)` 把 `image=true` 交给 `DocumentReferenceResolver.resolve()`。
 - `visit(Link)` 把 `image=false` 交给同一个方法。
-- `changed()` 记录**地址真的变化的节点**以及它在原文中的 `SourceSpan` 位置。
+- `changed()` 记录**地址真的变化的节点**以及它在原文中的 `getSourceSpans()` 返回的源码区间。
 - 代码中的 `![示例](a.png)` 属于代码节点，没有被当作图片节点访问，所以不会误上传。
 - 公式中的示例引用也由 starter 当作公式原文保留，不触发资源上传；是否复用、抓取或上传真实资源，仍由博客的 `DocumentReferenceResolver` 决定。
 
@@ -610,7 +610,7 @@ flowchart TD
     F["资源数量或规范化正文容量超限"] --> E
     G["准备成功，进入 BlogServiceImpl.persistNew()"] --> H{"文档/博客事务是否成功？"}
     H -- "失败并回滚" --> I["persistNew() 的 catch<br/>回收 prepared.newlyCreatedAssets()"]
-    H -- "成功" --> J["资源已绑定到内容<br/>进入签名与结果投影"]
+    H -- "成功" --> J["资源已绑定到内容<br/>进入结果投影"]
     E --> K["AssetFileServiceImpl.discardUnbound()"]
     I --> K
     K --> L["逐项检查：ID 存在且上传者相同"]
@@ -661,46 +661,15 @@ Asset 层的 PENDING/FAILED 记录和文档层的 INVALID/FETCH_FAILED 是两套
 
 ## 17. 保存完之后，图片怎样真正显示
 
-`BlogServiceImpl.project()` 调用 `DocumentRenderer.resources(document, manage)`：
-
-1. 按 IMAGE/FILE 汇总资源中的 Asset ID，调用 `AssetQueryServiceImpl.findReady(Set, type)` 批量查询，而不是每个正文节点各查一次。
-2. 只为匹配类型、元数据完整且 READY 的资产生成地址。
-3. `AliyunOssObjectStorage.accessUrl()` 调用 `ossClient.generatePresignedUrl()`，返回 HTTPS URL 与 `expiresAt`；这里不下载图片，也不验证实际对象字节是否仍存在。
-4. `DocumentConvert.to(...)` 组成资源 VO。管理投影额外给出 `originalUri` 和 `errorMessage`；公开投影隐藏这两项。
-
-```mermaid
-sequenceDiagram
-    participant B as BlogServiceImpl
-    participant R as Document<br/>Renderer
-    participant A as AssetQuery<br/>ServiceImpl
-    participant O as AliyunOss<br/>ObjectStorage
-    participant N as Nuxt 展示组件
-    participant S as OSS
-    B->>R: resources(document,<br/>manage)
-    R->>A: findReady(ids,<br/>expectedType)
-    A->>O: accessUrl(storageKey)
-    O-->>A: 临时 HTTPS 地址、expiresAt
-    A-->>R: AssetResourceData
-    R-->>B: DocumentResourceVo 列表
-    B-->>N: BlogVo：稳定正文<br/>+ 资源列表
-    N->>N: resolveBlogResource(<br/>资源引用, resources)
-    N->>S: 浏览器直接加载图片<br/>或访问附件 URL
-    S-->>N: 文件字节
-```
-
-普通 Markdown 展示中，`BlogRenderer.vue` 注入内容资源列表；`BlogImage.vue`、`BlogLink.vue` 调用 `resolveBlogResource()`：先按 key 找当前内容资源，再检查 READY、图片类型及安全 URL，最后设置实际图片地址或附件链接。没有就绪资源则显示占位，不让浏览器把 `resource://` 当真实网络协议发出去。
-
-管理编辑器也利用资源投影展示图片；其“待修复资源”面板在 `BlogEditor.vue` 中优先显示 `resource.errorMessage`。资源 URL 到期刷新由 `useAssetUrlRefresh()` 根据到期时间调度，不是每刷新一次就重新上传。
-
-私有 Bucket 地址有有效期，默认由 `MediaStorageProperties.signedUrlTtl` 决定（源码默认 1 小时）。签名过期只需要获取新投影，不改变正文 key，也不重传文件。
+`DocumentRenderer` 按资源清单批量检查 READY 资产。管理预览生成私有路径，公开正式正文生成带校验码的公开路径。浏览器按原路径请求，默认由网关和 Spring 提供文件，切换直连后由入口签发短链接。详见[媒体分发](../api/media-delivery.md)。
 
 ### 17.1 预览失败，不要误判成草稿没保存
 
-`BlogServiceImpl.persistNew()` 先提交数据库，再调用 `project()`。若管理投影的资源签名发生已知 5xx，`project()` 返回 `previewIssue`，说明正文已保存、预览暂不可用。
+`BlogServiceImpl.persistNew()` 先提交数据库，再调用 `project()`。若管理投影的资源投影发生已知 5xx，`project()` 返回 `previewIssue`，说明正文已保存、预览暂不可用。
 
 若资产元数据当前已找不到，投影会把原来 READY 的资源展示为不可用，并给出“已绑定的资源不存在或尚未就绪，请重新上传”；它不会回写已保存内容的资源状态。
 
-签名生成也不意味着真的请求过 OSS 确认图片存在；例如元数据还在但对象已被外部删除，最终浏览器仍可能加载失败。网络超时或未知错误发生在提交之后时，也不能据响应失败断言数据库完全没有写入。
+路径生成也不意味着真的请求过 OSS 确认图片存在；例如元数据还在但对象已被外部删除，最终浏览器仍可能加载失败。网络超时或未知错误发生在提交之后时，也不能据响应失败断言数据库完全没有写入。
 
 ## 18. 怎么看错误，才知道该改哪里
 
@@ -726,6 +695,8 @@ sequenceDiagram
 这里的 512 字符是诊断摘要容量，不是把任意详细日志都塞进数据库。READY 资源的诊断为空；迁移遗留资源也可能为空。
 
 ## 19. 用一篇原稿完整走一遍
+
+以下是可自行准备的示例目录，文件名只用于演示导入。
 
 目录：
 
@@ -760,8 +731,8 @@ testmarkdown/
 7. 官网链接是普通 HTTP(S) 超链接，不下载、不建 Asset。
 8. 正文中的三个资源地址分别换成 `resource://keyA`、`resource://keyB`、`resource://keyC`。这里的 A/B/C 仅示意，实际新 key 为 UUID。
 9. 一次文档/博客事务保存唯一草稿、三个资源关系、标签和导入结果，再创建未公开博客。
-10. 管理响应给出稳定正文及 A/B/C 的签名地址；浏览器向 OSS 请求图片/附件。
-11. 后续保存继续沿用这些 key，不因重新显示或刷新签名而重复上传。
+10. 管理响应给出稳定正文及 A/B/C 的同源路径；浏览器向站点 请求图片/附件。
+11. 后续保存继续沿用这些 key，不因重新显示或切换分发模式而重复上传。
 
 如果第 5 步缺少本地截图，但第 4、6 步成功：仍可保存草稿，B 是失败资源；A、C 正常绑定。发布前必须处理 B。若数据库提交失败，则回收本次成功返回的 A、C 等新增未绑定资产，历史资产不进入这批回收。
 
@@ -779,7 +750,7 @@ BlogController.export()
 
 | 选择 | 实际输出 | 正文里的资源地址 |
 | --- | --- | --- |
-| 只导出正文 | `.md` | 临时 OSS 签名 URL，有效期过后不能当永久离线地址 |
+| 只导出正文 | `.md` | 站点绝对链接，私有路径需登录 |
 | 包含资源且确有资源 | `.zip` | `resources/安全文件名`，包内真实带文件 |
 | 正文没有资源，即使勾选包含资源 | `.md` | 无资源需要打包 |
 
@@ -789,7 +760,7 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 
 完整写入才 `finish()`；中途失败不把缺资源 ZIP 包装成完整成功文件。流响应已经开始后，不能保证还能变回一个整齐的 JSON 错误响应。
 
-**普通图片展示走浏览器直连；受保护导出为了打包读取字节。二者不是同一个“图片代理接口”。** 导出不会回写正文，不修改 Document 内容，也不要求重新解析原始导入文件。
+**打包导出从存储直接读取字节。** 导出不会回写正文，不修改 Document 内容，也不要求重新解析原始导入文件。
 
 ## 21. 这些限制具体从哪里来
 
@@ -804,7 +775,7 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 | 跟随重定向 | 3 次 | `maxRedirects` |
 | 普通来源地址、资源 key、诊断摘要 | 2048、36、512 字符 | `DocumentPolicy` 与数据库对应列 |
 | data URI 头部 | 128 字符 | `DocumentDataUri.MAX_HEADER_LENGTH`；编码主体另外按容量检查 |
-| 签名 URL 默认有效期 | 1 小时 | `MediaStorageProperties.DEFAULT_SIGNED_URL_TTL`；可配置 |
+| 签名 URL 默认有效期 | 5 分钟 | `MEDIA_SIGNED_URL_TTL`；可配置 |
 
 导入不是全程流式的：当前正文、已选择本地资源、远程图片和 Base64 解码都存在有界的内存字节对象；OSS 适配器另有短期暂存。ZIP 导出才按文件流逐段复制。不能仅因为某处使用了 InputStream，就认定整条导入链路完全不占内存。
 
@@ -814,35 +785,35 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 
 | 文件 | 重点方法 | 先关注什么 |
 | --- | --- | --- |
-| [BlogImportPanel.vue](../../mai-portfolio-frontend/app/components/BlogImportPanel.vue) | `importDocument()、selectFolder()` | 导入按钮、请求锁定、成功/失败提示 |
+| [BlogImportPanel.vue](../../mai-portfolio-frontend/app/components/blog/BlogImportPanel.vue) | `importDocument()、selectFolder()` | 导入按钮、请求锁定、成功/失败提示 |
 | [useBlogImportSelection.ts](../../mai-portfolio-frontend/app/composables/useBlogImportSelection.ts) | `useBlogImportSelection() / importResources` | 选定正文，按正文目录计算资源路径 |
-| [blogs.ts](../../mai-portfolio-frontend/app/api/blogs.ts) | `useBlogApi().importDocument()、save()` | FormData、导入与后续保存请求 |
+| [blogs.ts](../../mai-portfolio-frontend/app/api/blogs.ts) | `useBlogApi().importDocument()、saveContent()、saveProperties()` | FormData、导入与后续保存请求 |
 | [authInterceptor.ts](../../mai-portfolio-frontend/app/api/authInterceptor.ts) | `createAuthInterceptor() 内 request()、execute()` | 会话、CSRF、401/403 与不自动重放 |
 | [BlogController.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/controller/BlogController.java) | `importDocument()、export()` | HTTP 参数及导入/导出响应 |
 | [BlogServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/service/impl/BlogServiceImpl.java) | `importDocument()、persistNew()、saveContent()、saveProperties()、project()` | 导入业务编排，文档/博客事务与结果投影 |
-| [MarkdownDocumentParser.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/MarkdownDocumentParser.java) | `parse()` | 导入格式、容量、错误提示和 Document 输入；委托 framework 处理文本 |
-| [DocumentResourceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentResourceResolver.java) | `prepare()` | 资源准备入口与整次准备失败回收 |
-| [DocumentPreparationContext.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentPreparationContext.java) | `resolvedReference()、recordCreatedAsset()` | 只属于单次准备的去重、输入及补偿状态 |
-| [DocumentReferenceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentReferenceResolver.java) | `resolve()、previousResource()、shouldArchive()` | 哪些引用处理，去重、复用与远程重试 |
-| [DocumentResourceLoader.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentResourceLoader.java) | `load()、input()、existingAsset()、referencePath()、localPath()` | 资源读取、路径查找、资产归属与状态诊断 |
-| [DocumentDataUri.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentDataUri.java) | `matches()、decode()、sourceReference()` | 内嵌图片解码与不保存 Base64 来源 |
+| [MarkdownDocumentParser.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/MarkdownDocumentParser.java) | `parse()` | 导入格式、容量、错误提示和 Document 输入；委托 framework 处理文本 |
+| [DocumentResourceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentResourceResolver.java) | `prepare()` | 资源准备入口与整次准备失败回收 |
+| [DocumentPreparationContext.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentPreparationContext.java) | `resolvedReference()、recordCreatedAsset()` | 只属于单次准备的去重、输入及补偿状态 |
+| [DocumentReferenceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentReferenceResolver.java) | `resolve()、previousResource()、shouldArchive()` | 哪些引用处理，去重、复用与远程重试 |
+| [DocumentResourceLoader.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentResourceLoader.java) | `load()、input()、existingAsset()、referencePath()、localPath()` | 资源读取、路径查找、资产归属与状态诊断 |
+| [DocumentDataUri.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentDataUri.java) | `matches()、decode()、sourceReference()` | 内嵌图片解码与不保存 Base64 来源 |
 | [MarkdownProcessor.java](../../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-markdown/src/main/java/dev/amai/portfolio/markdown/MarkdownProcessor.java) | `normalizeUtf8()、firstHeading()、rewriteDestinations()` | 严格解码、标题提取与地址改写；选择非重叠区间、逆序替换 |
 | [MarkdownDestinationVisitor.java](../../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-markdown/src/main/java/dev/amai/portfolio/markdown/MarkdownDestinationVisitor.java) | `visit(Image)、visit(Link)、changed()` | 遍历真实节点，记录源码位置 |
-| [RemoteResourceFetcher.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/RemoteResourceFetcher.java) | `fetch()、validateUri()` | 共享预算及逐跳请求 |
-| [PublicAddressDnsResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/PublicAddressDnsResolver.java) | `resolve()、publicAddress()` | 实际连接时的公网地址筛选 |
-| [RemoteResourceResponseHandler.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/RemoteResourceResponseHandler.java) | `handleResponse()、readContent()` | 单跳响应、MIME 与有界读取 |
-| [DocumentServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/service/impl/DocumentServiceImpl.java) | `create()、saveContent()、saveProperties()、read()、beginWrite()` | 唯一草稿、正式正文、内容关系和修订 |
-| [DocumentRenderer.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/component/DocumentRenderer.java) | `resources()、resourceError()、markdown()` | 资源展示信息与输出地址替换 |
-| [DocumentExportServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/service/impl/DocumentExportServiceImpl.java) | `prepare()、safeFilename()` | MD/ZIP 输出计划及包内文件路径 |
-| [DocumentConvert.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/convert/DocumentConvert.java) | `to(...)` | 已有对象及数据库编码之间的字段映射 |
-| [DocumentProperties.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-blog/mai-portfolio-module-blog-service/src/main/java/dev/amai/portfolio/blog/config/DocumentProperties.java) | `getMaxContentBytes() 等` | 当前可配置的文档数量、容量和超时 |
+| [RemoteResourceFetcher.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/RemoteResourceFetcher.java) | `fetch()、validateUri()` | 共享预算及逐跳请求 |
+| [PublicAddressDnsResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/PublicAddressDnsResolver.java) | `resolve()、publicAddress()` | 实际连接时的公网地址筛选 |
+| [RemoteResourceResponseHandler.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/RemoteResourceResponseHandler.java) | `handleResponse()、readContent()` | 单跳响应、MIME 与有界读取 |
+| [DocumentServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/service/impl/DocumentServiceImpl.java) | `create()、saveContent()、saveProperties()、read()、beginWrite()` | 唯一草稿、正式正文、内容关系和修订 |
+| [DocumentRenderer.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentRenderer.java) | `resources()、resourceError()、markdown()` | 资源展示信息与输出地址替换 |
+| [DocumentExportServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/service/impl/DocumentExportServiceImpl.java) | `prepare()、safeFilename()` | MD/ZIP 输出计划及包内文件路径 |
+| [DocumentConvert.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/convert/DocumentConvert.java) | `to(...)` | 已有对象及数据库编码之间的字段映射 |
+| [DocumentProperties.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/config/DocumentProperties.java) | `getMaxContentBytes() 等` | 当前可配置的文档数量、容量和超时 |
 | [ImageContentValidator.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/component/ImageContentValidator.java) | `inspect()` | 图片真实格式、尺寸及安全重编码 |
 | [AssetUploadComponentImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/component/AssetUploadComponentImpl.java) | `upload()、pendingAsset()、updateState()` | PENDING/READY/FAILED 与独立短事务 |
 | [AssetFileServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/service/impl/AssetFileServiceImpl.java) | `upload()、discardUnbound()、openReady()` | 统一上传调用、失败回收及导出读流 |
-| [AssetQueryServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/service/impl/AssetQueryServiceImpl.java) | `findReadyMetadata()、findReady(...)` | 既有资产校验、批量就绪资产查询与签名 |
+| [AssetQueryServiceImpl.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-asset/mai-portfolio-module-asset-service/src/main/java/dev/amai/portfolio/asset/service/impl/AssetQueryServiceImpl.java) | `findReadyMetadata()、findReady(...)` | 既有资产校验、批量就绪资产查询与路径投影 |
 | [AliyunOssObjectStorage.java](../../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-storage/src/main/java/dev/amai/portfolio/storage/oss/AliyunOssObjectStorage.java) | `store()、stageAndVerify()、accessUrl()、open()、delete()` | OSS 条件上传、临时地址、读流和删除 |
-| [blogResources.ts](../../mai-portfolio-frontend/app/utils/blogResources.ts) | `resolveBlogResource()、safeBlogUrl()` | 稳定 key 到安全展示 URL |
-| [BlogEditor.vue](../../mai-portfolio-frontend/app/components/BlogEditor.vue) | `uploadResource()、saveDraft()` | 编辑器先上传再绑定，显示具体错误 |
+| [resources.ts](../../mai-portfolio-frontend/app/utils/blog/resources.ts) | `resolveBlogResource()、safeBlogUrl()` | 稳定 key 到安全展示 URL |
+| [BlogEditor.vue](../../mai-portfolio-frontend/app/components/blog/BlogEditor.vue) | `installSession()、received()` | 安装编辑会话并接收保存结果，详见[保存链路](../blog-editing.md) |
 | [V1](../../mai-portfolio-backend/mai-portfolio-launch/src/main/resources/db/postgresql/V1__portfolio_and_document_core.sql) / [V5](../../mai-portfolio-backend/mai-portfolio-launch/src/main/resources/db/postgresql/V5__document_resources.sql) / [V7](../../mai-portfolio-backend/mai-portfolio-launch/src/main/resources/db/postgresql/V7__document_resource_error_message.sql) | `表结构、资源状态扩展、错误原因列` | 历史迁移来源；当前模型见 V8 |
 
 ## 23. 用几句话检查自己是否已经弄明白
@@ -852,9 +823,9 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 3. **同名图片为什么又上传了一份？** 原始新输入并没有实现全站文件名/哈希去重；一次正文去重也只看类型加原始地址。
 4. **草稿导入成功为什么还有图片报错？** 文档允许保存失败引用及原因，给用户继续修复；不代表具备发布条件。
 5. **数据库回滚，OSS 为什么可能还有文件？** 两套系统没有共同事务；现有回收只覆盖已登记、符合条件的新增未绑定资产，还存在清理失败和进程中断边界。
-6. **签名过期为什么不改正文？** 正文存稳定 key，URL 是临时投影，重新获取即可。
+6. **签名过期为什么不改正文？** 正文存稳定 key，浏览器始终请求同源路径，直连时由后端签发短链接。
 7. **普通图片为什么不用后端转发字节？** 浏览器已有临时 OSS 地址；只有导出打包等确有需要的业务才由后端读流。
 
 可以做的纸面练习：画三张小卡片，分别写“旧资产 10”“本次成功上传 20”“本次失败引用无 ID”，模拟一次文档事务失败。正确回收候选只有 20；再加一张“20 已被其他内容绑定”，此时资产层持锁检查引用后应保留文件。无需安装新框架或建立额外演示接口，就能检查你是否理解了补偿边界。
 
-当前最需要掌握的是路径坐标系、稳定引用与临时 URL 的区别、两级资源状态、数据库事务和外部文件副作用。RAG、向量库和未来多格式 Parser 不属于这条已实现导入链路，不能用尚未存在的能力解释今天的行为。
+当前最需要掌握的是路径坐标系、稳定引用与临时 URL 的区别、两级资源状态、数据库事务和外部文件副作用。导入只生成工作草稿。知识同步从发布环节开始。

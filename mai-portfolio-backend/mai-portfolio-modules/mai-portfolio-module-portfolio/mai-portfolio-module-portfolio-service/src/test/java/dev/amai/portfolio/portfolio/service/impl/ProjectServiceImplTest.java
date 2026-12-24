@@ -6,23 +6,24 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import dev.amai.portfolio.asset.api.AssetQueryService;
+import dev.amai.portfolio.common.ContentListRequest;
 import dev.amai.portfolio.portfolio.constant.ProjectMessageConstants;
 import dev.amai.portfolio.portfolio.entity.domain.ProjectDO;
 import dev.amai.portfolio.portfolio.entity.request.ProjectLinkRequest;
-import dev.amai.portfolio.portfolio.entity.request.ProjectListRequest;
 import dev.amai.portfolio.portfolio.entity.request.ProjectRequest;
 import dev.amai.portfolio.portfolio.entity.request.ProjectVersionRequest;
 import dev.amai.portfolio.portfolio.mapper.ProjectLinkMapper;
 import dev.amai.portfolio.portfolio.mapper.ProjectMapper;
-import dev.amai.portfolio.portfolio.mapper.ProjectTagMapper;
 import dev.amai.portfolio.portfolio.mapper.ProjectMediaMapper;
-import dev.amai.portfolio.asset.api.AssetQueryService;
+import dev.amai.portfolio.portfolio.mapper.ProjectTagMapper;
 import dev.amai.portfolio.system.api.TaxonomyQueryService;
 import dev.amai.portfolio.system.api.TechTagOptionData;
 import dev.amai.portfolio.web.exception.ApiException;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.ApplicationEventPublisher;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -34,7 +35,8 @@ class ProjectServiceImplTest {
     private final TaxonomyQueryService taxonomy = mock(TaxonomyQueryService.class);
     private final ProjectMediaMapper media = mock(ProjectMediaMapper.class);
     private final AssetQueryService assets = mock(AssetQueryService.class);
-    private final ProjectServiceImpl service = new ProjectServiceImpl(projects, links, tags, taxonomy, media, assets);
+    private final ApplicationEventPublisher events = mock(ApplicationEventPublisher.class);
+    private final ProjectServiceImpl service = new ProjectServiceImpl(projects, links, tags, taxonomy, media, assets, events);
 
     @BeforeEach
     void catalog() {
@@ -48,20 +50,12 @@ class ProjectServiceImplTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"manage", "INVALID", ""})
-    void rejectsInvalidViewsBeforeQuery(String view) {
-        assertThatThrownBy(() -> service.list(new ProjectListRequest(view, 1, 12, null)))
-            .isInstanceOf(ApiException.class).hasMessage(ProjectMessageConstants.INVALID_QUERY);
-        verifyNoInteractions(projects, links, tags);
-    }
-
-    @Test
-    void rejectsOversizeAndPublicStatusFilter() {
-        assertThatThrownBy(() -> service.list(new ProjectListRequest("PUBLIC", 1, 51, null)))
-            .isInstanceOf(ApiException.class);
-        assertThatThrownBy(() -> service.list(new ProjectListRequest("PUBLIC", 1, 3, "DRAFT")))
-            .isInstanceOf(ApiException.class);
-        verifyNoInteractions(projects, links, tags);
+    @ValueSource(strings = {"DRAFT", "PUBLISHED"})
+    void rejectsPublicStatusFilterBeforeQuery(String status) {
+        assertThatThrownBy(() -> service.list(new ContentListRequest("PUBLIC", 1, 3, status)))
+                .isInstanceOf(ApiException.class)
+                .hasMessageContaining("status 仅用于 MANAGE");
+        verifyNoInteractions(projects, links, tags, taxonomy, media, assets);
     }
 
     @Test
@@ -136,18 +130,17 @@ class ProjectServiceImplTest {
         when(tags.selectList(org.mockito.ArgumentMatchers.any())).thenReturn(List.of());
         var asset = new dev.amai.portfolio.asset.api.AssetResourceData(19L,
             dev.amai.portfolio.asset.api.AssetType.IMAGE, dev.amai.portfolio.asset.api.AssetUsage.IMAGE, 7L,
-            "image.png", "image/png", 12L, "https://oss.test/direct",
-            java.time.Instant.parse("2030-01-01T00:00:00Z"));
-        when(assets.findReady(java.util.Set.of(19L), dev.amai.portfolio.asset.api.AssetType.IMAGE)).thenReturn(java.util.Map.of(19L, asset));
+            "image.png", "image/png", 12L, "/api/v1/media/private/19");
+        when(assets.findReady(java.util.Set.of(19L), dev.amai.portfolio.asset.api.AssetType.IMAGE, dev.amai.portfolio.asset.api.AssetView.PRIVATE)).thenReturn(java.util.Map.of(19L, asset));
         var published = service.get(1L);
         project.setStatus(0);
         var draft = service.get(1L);
         org.assertj.core.api.Assertions.assertThat(draft.cover()).isEqualTo(published.cover());
         org.assertj.core.api.Assertions.assertThat(draft.cover().url()).isEqualTo(asset.resourceUrl());
         org.mockito.Mockito.verify(assets, org.mockito.Mockito.times(2))
-            .findReady(java.util.Set.of(19L), dev.amai.portfolio.asset.api.AssetType.IMAGE);
+            .findReady(java.util.Set.of(19L), dev.amai.portfolio.asset.api.AssetType.IMAGE, dev.amai.portfolio.asset.api.AssetView.PRIVATE);
         org.mockito.Mockito.verify(assets, org.mockito.Mockito.never())
-            .findReady(org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any(dev.amai.portfolio.asset.api.AssetType.class));
+            .findReady(org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any(dev.amai.portfolio.asset.api.AssetType.class), org.mockito.ArgumentMatchers.any(dev.amai.portfolio.asset.api.AssetView.class));
     }
 
     private ProjectRequest input(List<Long> tagIds, List<ProjectLinkRequest> inputLinks) {

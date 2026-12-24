@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { BLOG_CHAPTER_STATE } from '../../utils/blogChapters'
+import { BLOG_CHAPTER_STATE } from '../../utils/blog/chapters'
 import type { ElementNode } from 'comark'
 const props = defineProps<{
   chapterId: string
@@ -61,16 +61,29 @@ onBeforeUnmount(() => stopMeasuring())
       :data-heading-level="level"
     >
       <div v-memo="[__node]" class="blog-chapter-title"><slot name="heading" /></div>
-      <UButton
-        color="neutral"
-        variant="ghost"
-        size="xs"
-        :icon="collapsed ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'"
+      <!-- 使用原生按钮与轻量内联 SVG 替代 UButton，避免长文每章实例化 Nuxt UI 属性代理。 -->
+      <button
+        type="button"
+        class="blog-chapter-toggle inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-lg p-1 text-default transition-colors hover:bg-elevated active:bg-elevated outline-inverted/25 focus-visible:outline-3"
+        :class="{ 'is-collapsed': collapsed }"
         :aria-label="(collapsed ? '展开章节：' : '收起章节：') + title"
         :aria-expanded="!collapsed"
         :aria-controls="bodyId"
         @click="chapterState.toggle(chapterId)"
-      />
+      >
+        <svg
+          class="blog-chapter-chevron size-4 shrink-0"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
     </div>
     <!-- content-visibility 保留渲染状态；折叠时高度为零并 inert，不产生高度动画。 -->
     <div

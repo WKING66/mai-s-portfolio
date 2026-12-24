@@ -6,13 +6,14 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import dev.amai.portfolio.asset.api.AssetFileService;
-import dev.amai.portfolio.blog.component.DocumentRenderer;
-import dev.amai.portfolio.blog.component.DocumentResourceResolver;
-import dev.amai.portfolio.blog.entity.domain.*;
+import dev.amai.portfolio.blog.entity.domain.BlogPostDO;
 import dev.amai.portfolio.blog.entity.request.*;
-import dev.amai.portfolio.blog.enums.*;
 import dev.amai.portfolio.blog.mapper.BlogPostMapper;
-import dev.amai.portfolio.blog.service.DocumentService;
+import dev.amai.portfolio.document.api.DocumentResourcePreparationService;
+import dev.amai.portfolio.document.api.DocumentResourceViewService;
+import dev.amai.portfolio.document.api.DocumentService;
+import dev.amai.portfolio.document.entity.domain.*;
+import dev.amai.portfolio.document.enums.*;
 import dev.amai.portfolio.security.context.AccountContext;
 import dev.amai.portfolio.system.api.TaxonomyQueryService;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
@@ -38,13 +39,13 @@ class BlogPartialSaveTest {
     private static final ValidatorFactory VALIDATION = Validation.buildDefaultValidatorFactory();
     private final BlogPostMapper blogPostMapper = mock(BlogPostMapper.class);
     private final DocumentService documentService = mock(DocumentService.class);
-    private final DocumentResourceResolver resolver = mock(DocumentResourceResolver.class);
-    private final DocumentRenderer renderer = mock(DocumentRenderer.class);
+    private final DocumentResourcePreparationService resolver = mock(DocumentResourcePreparationService.class);
+    private final DocumentResourceViewService renderer = mock(DocumentResourceViewService.class);
     private final AssetFileService files = mock(AssetFileService.class);
     private final TaxonomyQueryService tags = mock(TaxonomyQueryService.class);
     private final PlatformTransactionManager transactions = mock(PlatformTransactionManager.class);
     private final BlogServiceImpl service = new BlogServiceImpl(blogPostMapper, documentService,
-            null, resolver, null, renderer, files, null, tags, null, transactions, VALIDATION.getValidator());
+            null, resolver, null, renderer, files, null, tags, null, transactions, VALIDATION.getValidator(), null, null);
     private final BlogPostDO blog = new BlogPostDO();
     private Document current;
 
@@ -59,10 +60,10 @@ class BlogPartialSaveTest {
         blog.setId(11L);
         blog.setDocumentId(9L);
         blog.setSlug("Legacy.Slug");
-        blog.setStatus(0);
+        blog.setPublishStatus(0);
         blog.setAllowVisitorDownload(1);
         current = document("stored", List.of(), true, false);
-        when(blogPostMapper.selectById(11L)).thenReturn(blog);
+        when(blogPostMapper.selectWithPublication(11L)).thenReturn(blog);
         when(documentService.read(9, true)).thenAnswer(call -> current);
         when(documentService.references(9)).thenReturn(Map.of());
         when(documentService.beginWrite(eq(9L), anyLong(), anyString(), anyString())).thenReturn(true);

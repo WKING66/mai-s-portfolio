@@ -39,8 +39,6 @@ abstract class AuthKeyTestSupport {
     @DynamicPropertySource
     static void fixedRsaKey(DynamicPropertyRegistry registry) {
         registry.add("portfolio.security.rsa-private-key", () -> PRIVATE_KEY_FILE.toUri().toString());
-        // 大量回归共享回环地址；真实分布式限流由双实例测试使用原始阈值单独验证。
-        registry.add("portfolio.security.max-login-attempts-per-client", () -> 256);
     }
 
     static String privateKeyLocation() {

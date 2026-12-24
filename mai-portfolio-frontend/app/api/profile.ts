@@ -1,10 +1,9 @@
-import { useAssetUrlRefresh } from '../composables/useAssetUrlRefresh'
 import { clearNuxtData, useFetch, useNuxtApp } from '#app'
 import { watch } from 'vue'
 import { usePortfolioStore } from '../stores/portfolio'
 import { useManagementStore } from '../stores/management'
-import { assetUrlsFresh } from '../utils/assetUrls'
 import type { ApiResponse } from './types'
+import { publicFetchTimeoutMs } from './request'
 import { useAuthState } from '../composables/useAuthState'
 import { AUTH_ACCESS } from '../constants/auth'
 import { PROFILE_PATHS, PROFILE_MESSAGES, PROFILE_PUBLIC_DATA_KEY } from '../constants/profile'
@@ -19,45 +18,39 @@ export interface TechTagResponse {
 export interface SiteProfileResponse extends UpdateProfileRequest {
   avatarUrl: string | null
   resumeUrl: string | null
-  avatarExpiresAt: string | null
-  resumeExpiresAt: string | null
   techStack: TechTagResponse[]
 }
 
 export function useSiteProfile() {
-  // 1. 公开资料参与 SSR；读取当前应用的缓存并保留其修订号。
+  // SSR 只向公开接口读取资料，使用 Nuxt payload 交给浏览器。
   const portfolioStore = usePortfolioStore(useNuxtApp().$pinia)
   const profileRevision = portfolioStore.profileRevision
   const response = useFetch<ApiResponse<SiteProfileResponse>>(PROFILE_PATHS.api, {
     key: PROFILE_PUBLIC_DATA_KEY,
-    getCachedData: (key, nuxtApp) => {
-      const cachedProfile =
-        portfolioStore.profile ?? nuxtApp.payload.data[key] ?? nuxtApp.static.data[key]
-      return cachedProfile && assetUrlsFresh(cachedProfile) ? cachedProfile : undefined
-    },
-  })
-  // 2. 签名地址即将到期时刷新业务投影，不修改原始资源身份。
-  useAssetUrlRefresh(
-    () => response.data.value,
-    () => response.refresh(),
-  )
-  // 3. 当前修订号才可回填缓存；SSR 在 Promise 完成时做同样校验。
-  watch(
-    response.data,
-    (profileResponse) => {
-      if (portfolioStore.profileRevision === profileRevision && profileResponse?.code === 'OK') {
-        portfolioStore.profile = profileResponse
+    timeout: publicFetchTimeoutMs(),
+    retry: 0,
+    $fetch: globalThis.$fetch,
+    credentials: 'omit',
+    getCachedData: (key, nuxtApp, { cause }) => {
+      if (cause !== 'initial') {
+        return undefined
       }
+      return nuxtApp.isHydrating ? nuxtApp.payload.data[key] : (portfolioStore.profile ?? undefined)
     },
-    { immediate: true },
-  )
-  return response.then((result) => {
-    // SSR watcher 不会持续运行，必须在公开请求完成后把结果写入本请求的 Pinia。
-    if (portfolioStore.profileRevision === profileRevision && result.data.value?.code === 'OK') {
-      portfolioStore.profile = result.data.value
-    }
-    return result
   })
+  if (!import.meta.server) {
+    // 浏览器跨页复用公开资料；编辑成功前启动的请求不能回填旧资料。
+    watch(
+      response.data,
+      (profileResponse) => {
+        if (portfolioStore.profileRevision === profileRevision && profileResponse?.code === 'OK') {
+          portfolioStore.profile = profileResponse
+        }
+      },
+      { immediate: true },
+    )
+  }
+  return response
 }
 
 export interface UpdateProfileRequest {
