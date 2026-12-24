@@ -146,6 +146,21 @@ export function createBlogPersistence(
     }
     return options
   }
+  function transitionPayload(action: Action, options?: BlogTransitionOptions) {
+    // 仅下架动作透传向量清理开关，并与动作名一起参与未决操作指纹比对。
+    const actionExtras: Pick<BlogRevisionInput, 'purgeVectorPayload'> = {}
+    if (action === 'unpublish' && options?.purgeVectorPayload === true) {
+      actionExtras.purgeVectorPayload = true
+    }
+    const fingerprint = JSON.stringify([action, actionExtras])
+    if (
+      pendingAction &&
+      (pendingAction.action !== action || pendingAction.fingerprint !== fingerprint)
+    ) {
+      throw new Error('上次状态操作尚未确认，请先重试该操作。')
+    }
+    return { actionExtras, fingerprint }
+  }
   return {
     post,
     busy,
@@ -277,18 +292,7 @@ export function createBlogPersistence(
         if (!post.value || pending) {
           throw new Error('请先完成草稿保存，再操作发布状态。')
         }
-        // 仅下架动作透传向量清理开关，并与动作名一起参与未决操作指纹比对。
-        const actionExtras: Pick<BlogRevisionInput, 'purgeVectorPayload'> = {}
-        if (action === 'unpublish' && options?.purgeVectorPayload === true) {
-          actionExtras.purgeVectorPayload = true
-        }
-        const fingerprint = JSON.stringify([action, actionExtras])
-        if (
-          pendingAction &&
-          (pendingAction.action !== action || pendingAction.fingerprint !== fingerprint)
-        ) {
-          throw new Error('上次状态操作尚未确认，请先重试该操作。')
-        }
+        const { actionExtras, fingerprint } = transitionPayload(action, options)
         // 复用未决 pendingAction 的原 requestId 幂等重试，避免重复触发状态流转。
         pendingAction ??= {
           action,

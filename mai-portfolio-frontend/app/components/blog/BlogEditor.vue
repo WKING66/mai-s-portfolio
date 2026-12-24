@@ -201,15 +201,21 @@ async function reload() {
   }
   await load()
 }
+function hasPendingEdits() {
+  return workbench.value?.isDirty() || workbench.value?.isSaving()
+}
 async function confirmPublication() {
   const action = publication.value
   const purgeVectorPayload = publicationPurgeVectors.value
   publicationOpen.value = false
-  if (!action || !session.value || workbench.value?.isDirty() || workbench.value?.isSaving()) {
+  if (!action || !session.value || hasPendingEdits()) {
     return
   }
   try {
-    await session.value.transition(action, action === 'unpublish' ? { purgeVectorPayload } : undefined)
+    await session.value.transition(
+      action,
+      action === 'unpublish' ? { purgeVectorPayload } : undefined,
+    )
     const messages = {
       publish: '草稿已发布。',
       restore: '已恢复最近正式正文，草稿未发布。',
@@ -221,7 +227,7 @@ async function confirmPublication() {
   }
 }
 async function downloadSaved() {
-  if (!savedPost.value || workbench.value?.isDirty() || workbench.value?.isSaving()) {
+  if (!savedPost.value || hasPendingEdits()) {
     return
   }
   try {

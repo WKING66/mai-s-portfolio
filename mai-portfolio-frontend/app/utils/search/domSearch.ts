@@ -20,6 +20,19 @@ export function findDOMText(root: HTMLElement, query: string): Range[] {
   const runs: TextRun[] = []
   let current: TextRun | undefined
   let block: Element | null = null
+  function appendText(text: Text) {
+    if (!text.data) {
+      return
+    }
+    const nextBlock = text.parentElement?.closest(BLOCK) ?? root
+    if (!current || nextBlock !== block) {
+      current = { text: '', parts: [] }
+      runs.push(current)
+      block = nextBlock
+    }
+    current.parts.push({ node: text, offset: current.text.length })
+    current.text += text.data
+  }
   function visit(node: Node) {
     if (node.nodeType === 1) {
       const element = node as Element
@@ -34,18 +47,7 @@ export function findDOMText(root: HTMLElement, query: string): Range[] {
       }
     }
     if (node.nodeType === 3) {
-      const text = node as Text
-      if (!text.data) {
-        return
-      }
-      const nextBlock = text.parentElement?.closest(BLOCK) ?? root
-      if (!current || nextBlock !== block) {
-        current = { text: '', parts: [] }
-        runs.push(current)
-        block = nextBlock
-      }
-      current.parts.push({ node: text, offset: current.text.length })
-      current.text += text.data
+      appendText(node as Text)
       return
     }
     node.childNodes.forEach(visit)
@@ -75,6 +77,13 @@ export function createTextHighlights(root: () => HTMLElement | null | undefined)
       highlightOwners.delete(document)
     }
   }
+  function claim(next: Document) {
+    if (document !== next) {
+      clear()
+    }
+    document = next
+    highlightOwners.set(document, owner)
+  }
   return {
     paint(ranges: Range[], active?: Range) {
       const next = root()?.ownerDocument
@@ -82,11 +91,7 @@ export function createTextHighlights(root: () => HTMLElement | null | undefined)
       if (!next || !view?.CSS.highlights || !view.Highlight) {
         return
       }
-      if (document !== next) {
-        clear()
-      }
-      document = next
-      highlightOwners.set(document, owner)
+      claim(next)
       const all = new view.Highlight()
       ranges.forEach((range) => all.add(range))
       const selected = new view.Highlight()
@@ -109,33 +114,20 @@ export function scrollTextRange(range: Range, scrollRoot?: HTMLElement | null) {
   }
 }
 
-export function scrollTextRect(
-  rect: { top: number; bottom: number; height: number; left?: number; right?: number },
-  element: HTMLElement,
-  scrollRoot?: HTMLElement | null,
-) {
-  if (!rect.height) {
-    return
-  }
-  const view = element.ownerDocument.defaultView!
-  const behavior = view.matchMedia('(prefers-reduced-motion: reduce)').matches
-    ? 'instant'
-    : 'smooth'
-  const pane = scrollRoot?.getBoundingClientRect()
-  const headerBottom =
-    element.ownerDocument.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0
-  let top = Math.max(headerBottom + 16, (pane?.top ?? 0) + 16)
-  let bottom = Math.min(pane?.bottom ?? view.innerHeight, view.innerHeight) - 16
+type TextRect = { top: number; bottom: number; height: number; left?: number; right?: number }
+function overlapsPanel(rect: TextRect, panel: DOMRect) {
+  return (
+    rect.left === undefined ||
+    rect.right === undefined ||
+    (rect.left < panel.right && rect.right > panel.left)
+  )
+}
+function visibleBounds(rect: TextRect, element: HTMLElement, top: number, bottom: number) {
   const panel = element.ownerDocument
     .querySelector('[data-document-search-panel]')
     ?.getBoundingClientRect()
   // 面板可拖动；只测量当前命中和面板，在较大的未遮挡区域定位。
-  if (
-    panel &&
-    (rect.left === undefined ||
-      rect.right === undefined ||
-      (rect.left < panel.right && rect.right > panel.left))
-  ) {
+  if (panel && overlapsPanel(rect, panel)) {
     const above = Math.max(0, Math.min(bottom, panel.top - 12) - top)
     const below = Math.max(0, bottom - Math.max(top, panel.bottom + 12))
     if (above > below) {
@@ -144,13 +136,42 @@ export function scrollTextRect(
       top = Math.max(top, panel.bottom + 12)
     }
   }
+  return { top, bottom }
+}
+function searchViewport(
+  rect: TextRect,
+  element: HTMLElement,
+  view: Window,
+  scrollRoot?: HTMLElement | null,
+) {
+  const pane = scrollRoot?.getBoundingClientRect() ?? { top: 0, bottom: view.innerHeight }
+  const headerBottom =
+    element.ownerDocument.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0
+  return visibleBounds(
+    rect,
+    element,
+    Math.max(headerBottom, pane.top) + 16,
+    Math.min(pane.bottom, view.innerHeight) - 16,
+  )
+}
+export function scrollTextRect(
+  rect: TextRect,
+  element: HTMLElement,
+  scrollRoot?: HTMLElement | null,
+) {
+  if (!rect.height) {
+    return
+  }
+  const view = element.ownerDocument.defaultView!
+
+  const { top, bottom } = searchViewport(rect, element, view, scrollRoot)
   if (bottom <= top || (rect.top >= top && rect.bottom <= bottom)) {
     return
   }
   const offset = rect.top - top - Math.min((bottom - top) / 3, 160)
-  if (scrollRoot) {
-    scrollRoot.scrollBy({ top: offset, behavior })
-  } else {
-    view.scrollBy({ top: offset, behavior })
-  }
+  const behavior = view.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ? 'instant'
+    : 'smooth'
+  const scroller = scrollRoot ?? view
+  scroller.scrollBy({ top: offset, behavior })
 }

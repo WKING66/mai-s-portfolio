@@ -40,12 +40,7 @@ export class CanvasMarkdownWriter extends MarkdownManager {
     if (node.type && LIST_TYPES.has(node.type)) {
       return (node.content ?? [])
         .map((item, itemIndex) => {
-          let prefix = '- '
-          if (node.type === 'orderedList') {
-            prefix = String(Number(node.attrs?.start ?? 1) + itemIndex) + '. '
-          } else if (node.type === 'taskList') {
-            prefix = '- [' + (item.attrs?.checked ? 'x' : ' ') + '] '
-          }
+          const prefix = this.listPrefix(node, item, itemIndex)
           const content = (item.content ?? [])
             .map((child, childIndex) =>
               this.renderNodeToMarkdown(child, item, childIndex, level + 1),
@@ -70,6 +65,15 @@ export class CanvasMarkdownWriter extends MarkdownManager {
     return super.renderNodeToMarkdown(node, parent, index, level, meta)
   }
 
+  private listPrefix(node: JSONContent, item: JSONContent, itemIndex: number) {
+    let prefix = '- '
+    if (node.type === 'orderedList') {
+      prefix = String(Number(node.attrs?.start ?? 1) + itemIndex) + '. '
+    } else if (node.type === 'taskList') {
+      prefix = '- [' + (item.attrs?.checked ? 'x' : ' ') + '] '
+    }
+    return prefix
+  }
   private renderCanvasInline(nodes: JSONContent[], parent: JSONContent): string {
     const pieces = nodes.flatMap((node) => {
       if (

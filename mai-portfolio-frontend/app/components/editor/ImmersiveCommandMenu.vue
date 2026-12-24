@@ -104,20 +104,7 @@ function execute(item: ImmersiveCommandItem) {
   }
   close()
 }
-function keydown(event: KeyboardEvent) {
-  if (!target.value || event.isComposing) {
-    return false
-  }
-  if (event.key === 'ArrowRight' && target.value.kind === 'slash') {
-    close()
-    // 退出菜单后仍允许正文执行原生向右移动。
-    return false
-  }
-  if (event.key === 'Escape') {
-    close()
-    event.preventDefault()
-    return true
-  }
+function selectCommand(event: KeyboardEvent) {
   if (['ArrowUp', 'ArrowDown'].includes(event.key)) {
     selected.value = nextImmersiveMenuIndex(
       entries.value.map((entry) => Boolean(entry.problem)),
@@ -135,6 +122,22 @@ function keydown(event: KeyboardEvent) {
   event.preventDefault()
   event.stopPropagation()
   return true
+}
+function keydown(event: KeyboardEvent) {
+  if (!target.value || event.isComposing) {
+    return false
+  }
+  if (event.key === 'ArrowRight' && target.value.kind === 'slash') {
+    close()
+    // 退出菜单后仍允许正文执行原生向右移动。
+    return false
+  }
+  if (event.key === 'Escape') {
+    close()
+    event.preventDefault()
+    return true
+  }
+  return selectCommand(event)
 }
 watch(entries, () => {
   selected.value = nextImmersiveMenuIndex(

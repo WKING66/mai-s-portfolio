@@ -110,9 +110,10 @@ const themeItems = computed(() =>
 )
 const portal = useTemplateRef<HTMLElement>('portal')
 const diagram = useTemplateRef<InstanceType<typeof ImmersiveDiagram>>('diagram')
-const language = computed(() => String(props.node.attrs.language || '').split(/\s/)[0] || '')
+const codeInfo = computed(() => String(props.node.attrs.language || ''))
+const language = computed(() => codeInfo.value.split(/\s/)[0] || '')
 const currentFormatter = computed(() => codeFormatter(resolveCodeLanguage(language.value)))
-const filename = computed(() => parseCodeInfo(String(props.node.attrs.language || '')).filename)
+const filename = computed(() => parseCodeInfo(codeInfo.value).filename)
 const label = computed(() => codeLabel(filename.value, language.value))
 const lineNumbers = computed(() =>
   Array.from({ length: props.node.textContent.split('\n').length }, (_, index) => index + 1).join(
@@ -173,6 +174,47 @@ watch(
 )
 const toast = useToast()
 
+function moveCaretBeforeFold(position: number) {
+  const { state } = props.editor
+  if (
+    canEdit.value &&
+    state.selection.to > position &&
+    state.selection.from < position + props.node.nodeSize
+  ) {
+    if (!state.selection.empty && !(state.selection instanceof NodeSelection)) {
+      toast.add({ title: '请先取消代码中的文字选区，再收起代码。', color: 'neutral' })
+      return false
+    }
+    // 优先把光标移到相邻正文，不为收起制造整块全选；孤立代码块才使用节点选区。
+    const visibleSelection =
+      Selection.findFrom(state.doc.resolve(position + props.node.nodeSize), 1, true) ||
+      Selection.findFrom(state.doc.resolve(position), -1, true) ||
+      NodeSelection.create(state.doc, position)
+    props.editor.view.dispatch(
+      state.tr.setSelection(visibleSelection).setMeta('addToHistory', false),
+    )
+    // 焦点留在可见的收起按钮；文档选区已移到相邻正文，不再进入长文后立即失焦。
+  }
+  return true
+}
+function resetFoldScroll(element: Node | null) {
+  // 编辑深处时浏览器可能滚动 pre；收起预览固定从首行开始，与行号保持一致。
+  if (element instanceof HTMLElement) {
+    const input = element.querySelector<HTMLElement>(
+      '[data-canvas-code-input] .cm-scroller, .immersive-code-input',
+    )
+    if (input) {
+      input.scrollTop = 0
+    }
+  }
+  const pane = element instanceof HTMLElement ? element.closest<HTMLElement>('.canvas-pane') : null
+  if (pane && element instanceof HTMLElement) {
+    const offset = element.getBoundingClientRect().top - pane.getBoundingClientRect().top - 24
+    if (offset < 0) {
+      pane.scrollTop += offset
+    }
+  }
+}
 async function toggleCode(event?: MouseEvent) {
   if (event && event.currentTarget instanceof HTMLElement) {
     event.currentTarget.focus({ preventScroll: true })
@@ -183,45 +225,12 @@ async function toggleCode(event?: MouseEvent) {
   }
   const element = props.editor.view.nodeDOM(position)
   if (expanded.value || caretInside.value) {
-    const { state } = props.editor
-    if (
-      canEdit.value &&
-      state.selection.to > position &&
-      state.selection.from < position + props.node.nodeSize
-    ) {
-      if (!state.selection.empty && !(state.selection instanceof NodeSelection)) {
-        toast.add({ title: '请先取消代码中的文字选区，再收起代码。', color: 'neutral' })
-        return
-      }
-      // 优先把光标移到相邻正文，不为收起制造整块全选；孤立代码块才使用节点选区。
-      const visibleSelection =
-        Selection.findFrom(state.doc.resolve(position + props.node.nodeSize), 1, true) ||
-        Selection.findFrom(state.doc.resolve(position), -1, true) ||
-        NodeSelection.create(state.doc, position)
-      props.editor.view.dispatch(
-        state.tr.setSelection(visibleSelection).setMeta('addToHistory', false),
-      )
-      // 焦点留在可见的收起按钮；文档选区已移到相邻正文，不再进入长文后立即失焦。
+    if (!moveCaretBeforeFold(position)) {
+      return
     }
     expanded.value = false
     await nextTick()
-    // 编辑深处时浏览器可能滚动 pre；收起预览固定从首行开始，与行号保持一致。
-    if (element instanceof HTMLElement) {
-      const input = element.querySelector<HTMLElement>(
-        '[data-canvas-code-input] .cm-scroller, .immersive-code-input',
-      )
-      if (input) {
-        input.scrollTop = 0
-      }
-    }
-    const pane =
-      element instanceof HTMLElement ? element.closest<HTMLElement>('.canvas-pane') : null
-    if (pane && element instanceof HTMLElement) {
-      const offset = element.getBoundingClientRect().top - pane.getBoundingClientRect().top - 24
-      if (offset < 0) {
-        pane.scrollTop += offset
-      }
-    }
+    resetFoldScroll(element)
   } else {
     expanded.value = true
   }
@@ -237,11 +246,24 @@ watch(
   },
 )
 let formatController: AbortController | undefined
+function showFormatFailure(
+  cause: unknown,
+  snapshot: { source: string; info: string },
+  formatterLabel: string,
+) {
+  if (props.node.textContent !== snapshot.source || codeInfo.value !== snapshot.info) {
+    formatError.value = '代码在格式化期间已变化，请重试；当前内容已保留。'
+  } else {
+    const failure = codeFormattingMessage(cause, snapshot.source, formatterLabel)
+    formatError.value = failure.message
+    formatErrorDetail.value = failure.detail
+  }
+}
 async function formatCode() {
   if (formatting.value || !canEdit.value) {
     return
   }
-  const snapshot = { source: props.node.textContent, info: String(props.node.attrs.language || '') }
+  const snapshot = { source: props.node.textContent, info: codeInfo.value }
   const controller = new AbortController()
   formatController = controller
   formatting.value = true
@@ -261,16 +283,7 @@ async function formatCode() {
     })
   } catch (cause) {
     if (!controller.signal.aborted) {
-      if (
-        props.node.textContent !== snapshot.source ||
-        String(props.node.attrs.language || '') !== snapshot.info
-      ) {
-        formatError.value = '代码在格式化期间已变化，请重试；当前内容已保留。'
-      } else {
-        const failure = codeFormattingMessage(cause, snapshot.source, formatterLabel)
-        formatError.value = failure.message
-        formatErrorDetail.value = failure.detail
-      }
+      showFormatFailure(cause, snapshot, formatterLabel)
     }
   } finally {
     formatting.value = false
