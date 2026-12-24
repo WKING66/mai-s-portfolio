@@ -149,12 +149,12 @@ public class AgentSettingsController {
             return failure(503, "AI_SETTINGS_UNAVAILABLE", "数字人配置中心尚未连接。");
         }
         try {
-            var result = loadSettings.get();
+            Map<String, Object> result = loadSettings.get();
             if (result == null) {
                 return failure(503, "AI_SETTINGS_UNAVAILABLE", "数字人配置中心暂不可用。");
             }
             // 功能开关归网站。即使关闭，OWNER 仍可进入设置并完成供应商配置。
-            var settings = new LinkedHashMap<>(result);
+            Map<String, Object> settings = new LinkedHashMap<>(result);
             settings.put("featureEnabled", agentSiteSettingsService.read().agentEnabled());
             return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(R.success(settings));
         } catch (RestClientResponseException error) {

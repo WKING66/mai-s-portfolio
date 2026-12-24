@@ -2,6 +2,11 @@ import { useAuthState } from '../composables/useAuthState'
 import { AUTH_ACCESS } from '../constants/auth'
 import { LONG_API_TIMEOUT_MS } from './request'
 
+export const AGENT_SETTINGS_HTTP_STATUS = {
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+} as const
+
 const settingsEndpoint = '/api/v1/admin/agent/settings'
 const endpoint = `${settingsEndpoint}/catalog`
 const siteEndpoint = `${settingsEndpoint}/site`

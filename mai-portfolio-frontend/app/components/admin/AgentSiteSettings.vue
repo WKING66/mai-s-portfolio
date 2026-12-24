@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { useAgentSettingsApi, type AgentSitePolicy } from '../../api/agentSettings'
+import {
+  AGENT_SETTINGS_HTTP_STATUS,
+  useAgentSettingsApi,
+  type AgentSitePolicy,
+} from '../../api/agentSettings'
 import { ApiRequestError } from '../../api/request'
 import { useFeedback } from '../../composables/useFeedback'
 
@@ -85,7 +89,7 @@ async function save() {
     feedback.success('站点设置已保存。')
   } catch (failure) {
     let reason = '保存站点设置失败。'
-    if (failure instanceof ApiRequestError && failure.status === 409) {
+    if (failure instanceof ApiRequestError && failure.status === AGENT_SETTINGS_HTTP_STATUS.CONFLICT) {
       reason = '站点设置已被更新。请核对当前输入后重新读取最新设置。'
     } else if (failure instanceof Error) {
       reason = failure.message

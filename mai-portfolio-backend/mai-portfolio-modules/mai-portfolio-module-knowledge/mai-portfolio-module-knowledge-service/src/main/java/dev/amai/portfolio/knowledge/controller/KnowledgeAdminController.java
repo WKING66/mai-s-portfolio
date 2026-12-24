@@ -70,7 +70,10 @@ public class KnowledgeAdminController {
     @Schema(additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     public record ReconcileRequest(
             @Size(max = 100)
-            List<@NotNull @Positive Long> documentIds,
+            List<
+                    @NotNull
+                    @Positive
+                    Long> documentIds,
 
             @Schema(defaultValue = "false")
             Boolean dryRun) {
@@ -85,7 +88,10 @@ public class KnowledgeAdminController {
     @Schema(additionalProperties = Schema.AdditionalPropertiesValue.FALSE)
     public record BackfillRequest(
             @Size(max = 100)
-            List<@NotNull @Positive Long> documentIds,
+            List<
+                    @NotNull
+                    @Positive
+                    Long> documentIds,
 
             @Schema(defaultValue = "false")
             Boolean dryRun) {
