@@ -19,27 +19,46 @@ public record AgentPublicProgress(
     /** 校验 AI 快照或进度事件，仅允许固定公开文案。非法进度不影响原问答。 */
     @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
     public static AgentPublicProgress fromJson(JsonNode progress) {
+        if (!hasTextFields(progress)) {
+            return null;
+        }
+        return create(progress.path("kind").stringValue(), progress.path("label").stringValue());
+    }
+
+    private static boolean hasTextFields(JsonNode progress) {
         if (progress == null || !progress.isObject()) {
+            return false;
+        }
+        return progress.path("kind").isString() && progress.path("label").isString();
+    }
+
+    private static AgentPublicProgress create(String kind, String label) {
+        String expected = expectedLabel(kind);
+        if (expected == null) {
             return null;
         }
-        JsonNode kindNode = progress.path("kind");
-        JsonNode labelNode = progress.path("label");
-        if (!kindNode.isString() || !labelNode.isString()) {
+        String sanitized = sanitize(label);
+        if (!isAllowed(sanitized, expected)) {
             return null;
         }
-        String kind = kindNode.stringValue();
-        String label = labelNode.stringValue();
-        String expected = switch (kind) {
+        return new AgentPublicProgress(kind, sanitized);
+    }
+
+    private static String expectedLabel(String kind) {
+        return switch (kind) {
             case "queued" -> "正在排队等待";
             case "thinking" -> "正在思考问题";
             case "tool" -> "正在检索站内文章";
             default -> null;
         };
-        String sanitized = CONTROLS.matcher(label).replaceAll("").strip();
+    }
+
+    private static String sanitize(String label) {
+        return CONTROLS.matcher(label).replaceAll("").strip();
+    }
+
+    private static boolean isAllowed(String sanitized, String expected) {
         int length = sanitized.codePointCount(0, sanitized.length());
-        if (length < 2 || length > 24 || !sanitized.equals(expected)) {
-            return null;
-        }
-        return new AgentPublicProgress(kind, sanitized);
+        return length >= 2 && length <= 24 && sanitized.equals(expected);
     }
 }

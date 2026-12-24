@@ -6,6 +6,11 @@ import { invalidateBlogPublicCache } from '../utils/blog/publicCache'
 
 export const KNOWLEDGE_ADMIN_PATH = '/api/v1/admin/knowledge'
 
+export const KNOWLEDGE_ADMIN_HTTP_STATUS = {
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+} as const
+
 /** 文档在站内的发布状态，与后端 DocumentPublishStatus 枚举一致。 */
 export type KnowledgeDocumentStatus = 'UNPUBLISHED' | 'PUBLISHED' | 'OFFLINE'
 

@@ -13,7 +13,11 @@ import java.util.List;
 public record BlogMetaQuery(
         @Schema(description = "公开文章标识。省略时读取最近 100 篇，传入时按标识查询。")
         @Size(max = 50, message = "单次最多查询 50 个文章标识")
-        List<@NotNull @Size(max = MAX_SLUG_LENGTH) @Pattern(regexp = SLUG_PATTERN) String> slugs) {
+        List<
+                @NotNull
+                @Size(max = MAX_SLUG_LENGTH)
+                @Pattern(regexp = SLUG_PATTERN)
+                String> slugs) {
 
     public BlogMetaQuery {
         if (slugs != null) {

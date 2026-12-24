@@ -82,7 +82,10 @@ public final class AgentStreamTiming {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - requestStart.nanoTime());
     }
 
-    public record RequestStart(long nanoTime, long epochMs) {
+    public record RequestStart(
+            long nanoTime,
+
+            long epochMs) {
         public static RequestStart now() {
             return new RequestStart(System.nanoTime(), System.currentTimeMillis());
         }

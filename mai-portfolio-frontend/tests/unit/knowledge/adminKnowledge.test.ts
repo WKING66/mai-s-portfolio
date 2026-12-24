@@ -40,7 +40,10 @@ const feedback = vi.hoisted(() => ({
   error: vi.fn(),
 }))
 
-vi.mock('../../../app/api/knowledgeAdmin', () => ({ useKnowledgeAdminApi: () => api }))
+vi.mock('../../../app/api/knowledgeAdmin', () => ({
+  KNOWLEDGE_ADMIN_HTTP_STATUS: { NOT_FOUND: 404, CONFLICT: 409 },
+  useKnowledgeAdminApi: () => api,
+}))
 vi.mock('../../../app/api/blogs', () => ({ useBlogApi: () => blogApi }))
 vi.mock('../../../app/composables/useFeedback', () => ({ useFeedback: () => feedback }))
 
