@@ -3,6 +3,7 @@ map $server_port $mai_live_file {
     default ${GATEWAY}/live;
     8443 ${GATEWAY}/maintenance.html;
 }
+include mai-media/admin-ingress.conf;
 # 只记录规范化路径及响应元数据。错误日志可能包含原始请求行。
 log_format mai_public '$remote_addr [$time_local] $request_method $uri $status $body_bytes_sent '
                      '$request_time cache=$upstream_cache_status';
@@ -21,6 +22,7 @@ server {
     error_log /dev/null;
     server_name ${SITE_HOST} ${SITE_ALIAS};
     location ^~ /.well-known/acme-challenge/ { root /var/www/certbot; }
+    if ($mai_admin_denied) { return 404; }
     location / { return 308 https://${SITE_HOST}$request_uri; }
 }
 server {
@@ -34,6 +36,7 @@ server {
     access_log /var/log/nginx/mai-portfolio.access.log mai_public;
     error_log /dev/null;
     include mai-media/headers.conf;
+    if ($mai_admin_denied) { return 404; }
     return 308 https://${SITE_HOST}$request_uri;
 }
 server {
@@ -68,12 +71,18 @@ server {
     proxy_set_header X-Forwarded-Host "";
     proxy_set_header Forwarded "";
 
+    if ($mai_admin_denied) { return 404; }
+
     location ^~ /internal { return 404; }
     location = /health { return 404; }
     location ^~ /health/ { return 404; }
     location ^~ /v3/api-docs { return 404; }
     location ^~ /swagger-ui { return 404; }
     location = /doc.html { return 404; }
+    location = /_mai-release-switch {
+        if ($mai_ingress != tunnel) { return 404; }
+        return 204;
+    }
 
     # 只有切流标记存在且内网探针返回 2xx 才输出固定成功体。
     location = /healthz {

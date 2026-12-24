@@ -21,6 +21,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install tree-sitter==0.25.2 tree-sitter-java==0.23.5
       - id: diff
         shell: bash
         env:

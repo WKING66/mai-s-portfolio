@@ -36,6 +36,8 @@ class Upstream(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.serve()
 
+    do_POST = do_PATCH = do_PUT = do_GET
+
     def serve(self):
         self.server.requests.append((self.command, self.path, self.headers))
         status, body, headers = 200, b"original image", {"Cache-Control": PUBLIC_CC}
@@ -132,7 +134,7 @@ class GatewayTest(unittest.TestCase):
         process.terminate()
         process.wait(timeout=5)
 
-    def request(self, path, method="GET", headers=None, *, port=None, source_address=None):
+    def request(self, path, method="GET", headers=None, *, port=None, source_address=None, body=None):
         if port == self.http:
             connection = http.client.HTTPConnection("localhost", port, timeout=5)
         else:
@@ -140,7 +142,7 @@ class GatewayTest(unittest.TestCase):
                 "localhost", port or self.port, context=self.tls, timeout=5, source_address=source_address,
             )
         try:
-            connection.request(method, path, headers=headers or {})
+            connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
             return response.status, dict((k.lower(), v) for k, v in response.getheaders()), response.read()
         finally:
@@ -182,20 +184,86 @@ class GatewayTest(unittest.TestCase):
                         {"Cookie": "portfolio-theme=dark; portfolio_session=s1"}, {"Authorization": "Bearer t"}):
             self.assert_bypass("/", headers)
         for path in ("/blog?", "/blog?page=2", "/blog/", "/blog/Upper", "/blog/a--b", "/blog/%61",
-                     "/admin", "/blog/" + "a" * 161):
+                     "/blog/" + "a" * 161):
             self.assert_bypass(path, {})
+        self.assert_bypass("/admin/profile", {}, port=self.stage)
         (self.gateway / "page-cache-bypass").touch()
         self.assert_bypass("/", {"Cookie": "portfolio-theme=dark"})
 
-    def assert_bypass(self, path, headers):
+    def assert_bypass(self, path, headers, *, port=None):
         before = len(self.web.requests)
         for _ in range(2):
-            self.assertEqual(self.request(path, headers=headers | {"X-Mai-Page-Bypass": "0"})[0], 200)
+            self.assertEqual(self.request(path, headers=headers | {"X-Mai-Page-Bypass": "0"}, port=port)[0], 200)
             upstream = self.web.requests[-1][2]
             self.assertEqual(upstream["X-Mai-Page-Bypass"], "1", path)
             for key, value in headers.items():
                 self.assertEqual(upstream[key], value)
         self.assertEqual(len(self.web.requests), before + 2)
+
+    def test_management_requires_tunnel_listener(self):
+        self.serve_page()
+        headers = {"X-Forwarded-Port": str(self.stage), "Forwarded": "host=localhost:8443"}
+        blocked = (
+            ("GET", "/admin"), ("GET", "/admin/profile"),
+            ("GET", "/api/v1/admin/agent/settings/protection"), ("GET", "/api/v1/admin/knowledge"),
+            ("GET", "/api/v1/tags"), ("GET", "/api/v1/admin"), ("PATCH", "/api/v1/profile"),
+            ("GET", "/api/v1/projects/42"), ("GET", "/api/v1/blogs/42"), ("POST", "/api/v1/projects"),
+            ("GET", "/api/v1/projects?view=MANAGE"), ("GET", "/api/v1/blogs?view=MANAGE"),
+            ("GET", "/api/v1/blogs/imports"), ("PATCH", "/api/v1/account/42/access"),
+            ("GET", "/api/v1/blogs/42/export?view=MANAGE"),
+        )
+        for method, path in blocked:
+            with self.subTest(method=method, path=path):
+                before = len(self.spring.requests) + len(self.web.requests)
+                self.assertEqual(self.request(path, method, headers)[0], 404)
+                self.assertEqual(len(self.spring.requests) + len(self.web.requests), before)
+                self.assertEqual(self.request(path, method, port=self.stage)[0], 200)
+
+    def test_public_actions(self):
+        self.serve_page()
+        for method, path in (
+            ("GET", "/login"), ("GET", "/register"), ("GET", "/account"),
+            ("POST", "/api/v1/auth/register"), ("POST", "/api/v1/auth/login"), ("PUT", "/api/v1/account/avatar"),
+            ("GET", "/api/v1/profile"), ("GET", "/api/v1/projects?page=1&view=PUBLIC"),
+            ("GET", "/api/v1/blogs?view=PUBLIC&keyword=hello%20world"),
+            ("GET", "/api/v1/blogs/meta?slugs=first&slugs=second"),
+            ("GET", "/api/v1/blogs/42/export?view=PUBLIC&includeResources=true"),
+            ("POST", "/api/v1/blogs/by-slug/example/views"),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.request(path, method)[0], 200)
+
+    def test_public_management_view_is_blocked_for_all_shared_content_reads(self):
+        self.serve_page()
+        for path in ("/api/v1/profile", "/api/v1/projects", "/api/v1/blogs", "/api/v1/blogs/meta",
+                     "/api/v1/blogs/by-slug/example", "/api/v1/blogs/42/export"):
+            for method in ("GET", "HEAD"):
+                with self.subTest(path=path, method=method):
+                    before = len(self.spring.requests)
+                    self.assertEqual(self.request(path + "?view=MANAGE", method)[0], 404)
+                    self.assertEqual(len(self.spring.requests), before)
+                    self.assertEqual(self.request(path + "?view=MANAGE", method, port=self.stage)[0], 200)
+                    self.assertEqual(self.request(path + "?view=PUBLIC", method)[0], 200)
+
+    def test_public_json_reads_require_an_empty_request_and_public_query(self):
+        self.serve_page()
+        path = "/api/v1/blogs"
+        media_types = ("application/json", "application/json; charset=UTF-8")
+        for method in ("GET", "HEAD"):
+            for content_type in media_types:
+                headers = {"Content-Type": content_type, "Content-Length": "0"}
+                with self.subTest(method=method, content_type=content_type):
+                    self.assertEqual(self.request(path + "?view=PUBLIC", method, headers)[0], 200)
+                    self.assertEqual(self.request(path, method, {"Content-Type": content_type})[0], 200)
+                    before = len(self.spring.requests)
+                    self.assertEqual(self.request(path, method, {"Content-Type": content_type}, body=b"{}")[0], 404)
+                    self.assertEqual(self.request(path + "?view=MANAGE", method, headers)[0], 404)
+                    self.assertEqual(len(self.spring.requests), before)
+            for content_type in ("application/x-www-form-urlencoded", "multipart/form-data"):
+                before = len(self.spring.requests)
+                self.assertEqual(self.request(path + "?view=PUBLIC", method,
+                                              {"Content-Type": content_type})[0], 404)
+                self.assertEqual(len(self.spring.requests), before)
 
     def test_page_grant_and_static_isolation(self):
         for value in ({"Set-Cookie": "id=1"}, {"X-Accel-Expires": "0"}, {"X-Accel-Expires": "1"}):
@@ -215,6 +283,19 @@ class GatewayTest(unittest.TestCase):
         (self.gateway / "live").unlink()
         self.assertEqual(self.request("/")[0::2], (503, b"maintenance"))
         self.assertEqual(self.request("/_nuxt/main.js")[0], 503)
+
+    def test_release_switch_bypasses_existing_page_cache_on_both_listeners(self):
+        self.serve_page()
+        self.assertEqual(self.request("/")[0::2], (200, b"page"))
+        self.assertEqual(len(self.web.requests), 1)
+        (self.gateway / "release-switch").touch()
+        self.web.page = (200, b"new page", {"X-Accel-Expires": "480"})
+        for port in (self.port, self.stage):
+            self.assertEqual(self.request("/", port=port)[0::2], (200, b"new page"))
+            self.assertEqual(self.request("/", port=port)[0::2], (200, b"new page"))
+        self.assertEqual(len(self.web.requests), 5)
+        self.assertEqual(self.request("/_mai-release-switch", port=self.port)[0], 404)
+        self.assertEqual(self.request("/_mai-release-switch", port=self.stage)[0], 204)
 
     def test_page_expiry(self):
         self.serve_page(**{"X-Accel-Expires": "1"})
