@@ -239,26 +239,11 @@ export function createKnowledgeAdminApi(
       ),
 
     /** 分页检索文档索引列表，自动清理空白关键词并省略未选筛选项。 */
-    documents: ({
-      page = 1,
-      size = 10,
-      keyword = '',
-      publishStatus,
-      visibilityLevel,
-      indexStatus,
-    }: KnowledgeDocumentQuery = {}) => {
-      const trimmedKeyword = keyword.trim()
+    documents: (query: KnowledgeDocumentQuery = {}) => {
       return requireData<KnowledgeDocumentPage>(
         `${KNOWLEDGE_ADMIN_PATH}/documents`,
         {
-          query: {
-            page,
-            size,
-            ...(trimmedKeyword ? { keyword: trimmedKeyword } : {}),
-            ...(publishStatus ? { publishStatus } : {}),
-            ...(visibilityLevel ? { visibilityLevel } : {}),
-            ...(indexStatus ? { indexStatus } : {}),
-          },
+          query: documentFilters(query),
         },
         '读取文档索引列表失败，请重试。',
       )
@@ -330,4 +315,23 @@ export function useKnowledgeAdminApi(): KnowledgeAdminApi {
       onVisibilityUpdated: () => invalidateBlogPublicCache(nuxtApp),
     },
   )
+}
+
+function documentFilters({
+  page = 1,
+  size = 10,
+  keyword = '',
+  publishStatus,
+  visibilityLevel,
+  indexStatus,
+}: KnowledgeDocumentQuery) {
+  const trimmedKeyword = keyword.trim()
+  return {
+    page,
+    size,
+    ...(trimmedKeyword ? { keyword: trimmedKeyword } : {}),
+    ...(publishStatus ? { publishStatus } : {}),
+    ...(visibilityLevel ? { visibilityLevel } : {}),
+    ...(indexStatus ? { indexStatus } : {}),
+  }
 }

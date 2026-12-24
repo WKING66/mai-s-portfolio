@@ -59,11 +59,7 @@ function observeBodyVisibility() {
     return
   }
   // 正文到达阅读位置才显示入口，首屏底部仅露出正文时仍保持隐藏。
-  const rootHeight = props.scrollRoot?.clientHeight ?? window.innerHeight
-  const headerHeight = props.scrollRoot
-    ? 0
-    : (document.querySelector('.site-header')?.getBoundingClientRect().height ?? 0)
-  const bottomInset = Math.max(0, rootHeight - headerHeight - 48)
+  const bottomInset = bodyBottomInset()
   visibilityObserver = new IntersectionObserver(
     ([entry]) => {
       bodyVisible.value = entry?.isIntersecting ?? false
@@ -72,6 +68,15 @@ function observeBodyVisibility() {
   )
   visibilityObserver.observe(bodyRoot.value)
 }
+
+function bodyBottomInset() {
+  const rootHeight = props.scrollRoot?.clientHeight ?? window.innerHeight
+  const headerHeight = props.scrollRoot
+    ? 0
+    : (document.querySelector('.site-header')?.getBoundingClientRect().height ?? 0)
+  return Math.max(0, rootHeight - headerHeight - 48)
+}
+
 onMounted(() => {
   observeBodyVisibility()
   window.addEventListener('resize', observeBodyVisibility, { passive: true })

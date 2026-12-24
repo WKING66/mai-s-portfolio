@@ -671,53 +671,63 @@ export function sanitizeAnswerHref(rawHref: string): { href: string; external: b
     return { href: cleaned, external: false }
   }
   if (cleaned.startsWith('/') || cleaned.startsWith('\\')) {
-    // 统一拦截 `//`、`/\`、`\/`、`\\` 等跨站或反斜杠协议相对形式，再由 WHATWG URL 复核同源性。
-    if (/^[/\\]{2}/.test(cleaned) || cleaned.includes('\\')) {
-      return null
-    }
-    try {
-      const parsed = new URL(cleaned, INTERNAL_LINK_ORIGIN)
-      if (parsed.origin !== INTERNAL_LINK_ORIGIN) {
-        return null
-      }
-      const finalHref = `${parsed.pathname}${parsed.search}${parsed.hash}`
-      // 点路径段折叠（如 `/.//evil.example`、`/a/..//evil.example`）后 pathname 仍可能以 `//` 开头；
-      // 对最终写入 DOM 的站内 href 做二次反斜杠/双斜杠与 WHATWG 同源校验，彻底阻断跨站协议相对链接。
-      if (/^[/\\]{2}/.test(finalHref) || finalHref.includes('\\')) {
-        return null
-      }
-      const reparsed = new URL(finalHref, INTERNAL_LINK_ORIGIN)
-      if (reparsed.origin !== INTERNAL_LINK_ORIGIN || /^[/\\]{2}/.test(reparsed.pathname)) {
-        return null
-      }
-      return {
-        href: finalHref,
-        external: false,
-      }
-    } catch {
-      return null
-    }
+    return internalLink(cleaned)
   }
   if (SAFE_MAILTO_PROTOCOL.test(cleaned)) {
-    try {
-      const parsed = new URL(cleaned)
-      if (parsed.protocol === 'mailto:' && parsed.pathname.trim()) {
-        return { href: parsed.href, external: false }
-      }
-    } catch {
-      return null
-    }
-    return null
+    return absoluteLink(cleaned, 'mailto')
   }
   if (SAFE_EXTERNAL_URL_PREFIX.test(cleaned)) {
-    try {
-      const parsed = new URL(cleaned)
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        return { href: parsed.href, external: true }
-      }
-    } catch {
+    return absoluteLink(cleaned, 'web')
+  }
+  return null
+}
+
+function unsafeInternalPath(path: string) {
+  return /^[/\\]{2}/.test(path) || path.includes('\\')
+}
+
+function internalLink(cleaned: string) {
+  // 统一拦截 `//`、`/\`、`\/`、`\\` 等跨站或反斜杠协议相对形式，再由 WHATWG URL 复核同源性。
+  if (unsafeInternalPath(cleaned)) {
+    return null
+  }
+  try {
+    const parsed = new URL(cleaned, INTERNAL_LINK_ORIGIN)
+    if (parsed.origin !== INTERNAL_LINK_ORIGIN) {
       return null
     }
+    const finalHref = `${parsed.pathname}${parsed.search}${parsed.hash}`
+    // 点路径段折叠（如 `/.//evil.example`、`/a/..//evil.example`）后 pathname 仍可能以 `//` 开头；
+    // 对最终写入 DOM 的站内 href 做二次反斜杠/双斜杠与 WHATWG 同源校验，彻底阻断跨站协议相对链接。
+    if (unsafeInternalPath(finalHref)) {
+      return null
+    }
+    const reparsed = new URL(finalHref, INTERNAL_LINK_ORIGIN)
+    if (reparsed.origin !== INTERNAL_LINK_ORIGIN || /^[/\\]{2}/.test(reparsed.pathname)) {
+      return null
+    }
+    return {
+      href: finalHref,
+      external: false,
+    }
+  } catch {
+    return null
+  }
+}
+
+function absoluteLink(cleaned: string, kind: 'mailto' | 'web') {
+  try {
+    const parsed = new URL(cleaned)
+    if (kind === 'mailto') {
+      return parsed.protocol === 'mailto:' && parsed.pathname.trim()
+        ? { href: parsed.href, external: false }
+        : null
+    }
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return { href: parsed.href, external: true }
+    }
+  } catch {
+    return null
   }
   return null
 }
@@ -892,8 +902,11 @@ function resolveInlinePlaceholderMatch(
       ? { kind: 'citation', index, label: `[${index}]` }
       : { kind: 'text', text: match[0] }
   }
-  const mathEntry = match[2] !== undefined ? placeholders.mathBlocks.get(Number(match[2])) : undefined
-  return mathEntry ? buildMathNode(mathEntry, placeholders.mathQuota) : { kind: 'text', text: match[0] }
+  const mathEntry =
+    match[2] !== undefined ? placeholders.mathBlocks.get(Number(match[2])) : undefined
+  return mathEntry
+    ? buildMathNode(mathEntry, placeholders.mathQuota)
+    : { kind: 'text', text: match[0] }
 }
 
 /** 仅将本次签发的占位符还原为角标或数学公式节点，代码容器内仍按普通文本显示。 */
@@ -936,28 +949,11 @@ function sanitizeElementAttrs(
   if (!allowedAttrs) {
     return { unwrap: false }
   }
-  const sanitized: Record<string, string> = {}
-  const entries = rawAttrs ? Object.entries(rawAttrs) : []
-
   if (tag === 'a') {
-    const rawHref = rawAttrs?.href
-    const safeLink =
-      typeof rawHref === 'string'
-        ? sanitizeAnswerHref(restorePlaceholdersToText(rawHref, placeholderRegex))
-        : null
-    if (!safeLink) {
-      return { unwrap: true }
-    }
-    sanitized.href = safeLink.href
-    if (safeLink.external) {
-      sanitized.target = '_blank'
-      sanitized.rel = 'noopener noreferrer'
-    }
-    if (typeof rawAttrs?.title === 'string' && rawAttrs.title.trim()) {
-      sanitized.title = restorePlaceholdersToText(rawAttrs.title.trim(), placeholderRegex)
-    }
-    return { attrs: sanitized, unwrap: false }
+    return sanitizeAnchor(rawAttrs, placeholderRegex)
   }
+  const sanitized: Record<string, string> = {}
+  const entries = Object.entries(rawAttrs ?? {})
 
   for (const [key, rawValue] of entries) {
     const lowerKey = key.toLowerCase()
@@ -968,23 +964,52 @@ function sanitizeElementAttrs(
     if (!value) {
       continue
     }
-    if (lowerKey === 'start' || lowerKey === 'colspan' || lowerKey === 'rowspan') {
-      if (/^[1-9][0-9]*$/.test(value)) {
-        sanitized[lowerKey] = value
-      }
-      continue
-    }
-    if (lowerKey === 'align') {
-      const normalized = value.toLowerCase()
-      if (ALLOWED_CELL_ALIGN.has(normalized)) {
-        sanitized.align = normalized
-      }
-    }
+    applyTableOrListAttribute(sanitized, lowerKey, value)
   }
 
   return {
     attrs: Object.keys(sanitized).length ? sanitized : undefined,
     unwrap: false,
+  }
+}
+
+function sanitizeAnchor(rawAttrs: Record<string, string> | undefined, placeholderRegex: RegExp) {
+  const sanitized: Record<string, string> = {}
+  const rawHref = rawAttrs?.href
+  const safeLink =
+    typeof rawHref === 'string'
+      ? sanitizeAnswerHref(restorePlaceholdersToText(rawHref, placeholderRegex))
+      : null
+  if (!safeLink) {
+    return { unwrap: true }
+  }
+  sanitized.href = safeLink.href
+  if (safeLink.external) {
+    sanitized.target = '_blank'
+    sanitized.rel = 'noopener noreferrer'
+  }
+  if (typeof rawAttrs?.title === 'string' && rawAttrs.title.trim()) {
+    sanitized.title = restorePlaceholdersToText(rawAttrs.title.trim(), placeholderRegex)
+  }
+  return { attrs: sanitized, unwrap: false }
+}
+
+function applyTableOrListAttribute(
+  sanitized: Record<string, string>,
+  lowerKey: string,
+  value: string,
+) {
+  if (lowerKey === 'start' || lowerKey === 'colspan' || lowerKey === 'rowspan') {
+    if (/^[1-9][0-9]*$/.test(value)) {
+      sanitized[lowerKey] = value
+    }
+    return
+  }
+  if (lowerKey === 'align') {
+    const normalized = value.toLowerCase()
+    if (ALLOWED_CELL_ALIGN.has(normalized)) {
+      sanitized.align = normalized
+    }
   }
 }
 
@@ -1024,10 +1049,7 @@ interface ConvertDomContext {
   stripBlankText: boolean
 }
 
-function nextElementContext(
-  tag: AnswerMarkdownTag,
-  context: ConvertDomContext,
-): ConvertDomContext {
+function nextElementContext(tag: AnswerMarkdownTag, context: ConvertDomContext): ConvertDomContext {
   return {
     inCode: context.inCode || CODE_CONTAINER_TAGS.has(tag),
     inLink: context.inLink || tag === 'a',

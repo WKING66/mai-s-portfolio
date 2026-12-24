@@ -131,11 +131,7 @@ async function load() {
     if (disposed) {
       return
     }
-    if (
-      typeof post.documentId === 'number' &&
-      Number.isSafeInteger(post.documentId) &&
-      post.documentId > 0
-    ) {
+    if (validDocumentId(post.documentId)) {
       await fetchKnowledge(post.documentId)
       if (disposed) {
         return
@@ -153,6 +149,10 @@ async function load() {
       loading.value = false
     }
   }
+}
+
+function validDocumentId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0
 }
 
 async function reload() {

@@ -89,12 +89,9 @@ export function formatAssistantQuoteSource(source?: AssistantQuoteSource): strin
   }
   const title = sliceUtf16Safe(normalizeInlineText(source.title), ASSISTANT_SOURCE_FIELD_LIMIT)
 
-  if (source.type === 'blog') {
-    return title ? `博客文章《${title}》` : '博客文章'
-  }
-
-  if (source.type === 'project') {
-    return title ? `项目《${title}》` : '项目'
+  if (source.type === 'blog' || source.type === 'project') {
+    const label = { blog: '博客文章', project: '项目' }[source.type]
+    return title ? `${label}《${title}》` : label
   }
 
   if (source.type === 'page') {
@@ -144,11 +141,7 @@ export function formatAssistantQuestion(
   if (!quoteText || !trimmed) {
     return trimmed
   }
-  const resolvedSource = source ?? (typeof quote === 'string' ? undefined : quote.source)
-  const sourceLabel =
-    formatAssistantQuoteSource(resolvedSource) ||
-    (typeof quote === 'string' ? '' : cleanDisplaySourceLabel(quote.sourceLabel ?? ''))
-  const header = sourceLabel ? `参考以下摘录（${sourceLabel}）：` : '参考以下摘录：'
+  const header = quoteHeader(quote, source)
   return `${header}\n${formatQuoteBlock(quoteText)}\n\n${trimmed}`
 }
 
@@ -164,17 +157,41 @@ export function parseAssistantQuestion(rawText: string): ParsedAssistantQuestion
   if (firstNewline === -1) {
     return { question: normalized }
   }
-  const firstLine = normalized.slice(0, firstNewline)
-  let rawSourceLabel = ''
-  if (firstLine !== '参考以下摘录：') {
-    const headerMatch = QUOTE_HEADER_WITH_SOURCE_PATTERN.exec(firstLine)
-    if (!headerMatch?.[1]) {
-      return { question: normalized }
-    }
-    rawSourceLabel = headerMatch[1]
+  const sourceLabel = parseQuoteHeader(normalized.slice(0, firstNewline))
+  if (sourceLabel === undefined) {
+    return { question: normalized }
   }
-  const sourceLabel = rawSourceLabel ? cleanDisplaySourceLabel(rawSourceLabel) : ''
   const rest = normalized.slice(firstNewline + 1)
+  const block = parseQuoteBlock(rest, sourceLabel)
+  if (block) {
+    return block
+  }
+
+  const separatorIndex = rest.indexOf('\n\n')
+  if (separatorIndex === -1) {
+    return { question: normalized }
+  }
+  const quote = rest.slice(0, separatorIndex)
+  const question = rest.slice(separatorIndex + 2)
+  if (!quote.trim() || !question.trim()) {
+    return { question: normalized }
+  }
+  return {
+    question,
+    quote,
+    ...(sourceLabel ? { sourceLabel } : {}),
+  }
+}
+
+function parseQuoteHeader(firstLine: string) {
+  if (firstLine === '参考以下摘录：') {
+    return ''
+  }
+  const label = QUOTE_HEADER_WITH_SOURCE_PATTERN.exec(firstLine)?.[1]
+  return label ? cleanDisplaySourceLabel(label) : undefined
+}
+
+function parseQuoteBlock(rest: string, sourceLabel: string) {
   const lines = rest.split('\n')
   const isBlockquoteLine = (line: string) => line === '>' || line.startsWith('> ')
   const blankLineIndex = lines.indexOf('')
@@ -193,21 +210,14 @@ export function parseAssistantQuestion(rawText: string): ParsedAssistantQuestion
       }
     }
   }
+}
 
-  const separatorIndex = rest.indexOf('\n\n')
-  if (separatorIndex === -1) {
-    return { question: normalized }
-  }
-  const quote = rest.slice(0, separatorIndex)
-  const question = rest.slice(separatorIndex + 2)
-  if (!quote.trim() || !question.trim()) {
-    return { question: normalized }
-  }
-  return {
-    question,
-    quote,
-    ...(sourceLabel ? { sourceLabel } : {}),
-  }
+function quoteHeader(quote: string | AssistantPreparedQuote, source?: AssistantQuoteSource) {
+  const resolvedSource = source ?? (typeof quote === 'string' ? undefined : quote.source)
+  const sourceLabel =
+    formatAssistantQuoteSource(resolvedSource) ||
+    (typeof quote === 'string' ? '' : cleanDisplaySourceLabel(quote.sourceLabel ?? ''))
+  return sourceLabel ? `参考以下摘录（${sourceLabel}）：` : '参考以下摘录：'
 }
 
 /** 判断摘录是否超过默认展示阈值（超过 3 行或超过 80 字），用于控制气泡内摘录默认折叠。 */

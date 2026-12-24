@@ -50,6 +50,10 @@ const summaryText = computed(() => {
     const brief = list.map((stage) => BRIEF_STEP_LABELS[stage.kind]).join(' · ')
     return `${prefix} · ${brief}`
   }
+  return completedSummary(list)
+})
+
+function completedSummary(list: ChatPublicProgress[]) {
   const kinds = new Set(list.map((stage) => stage.kind))
   if (kinds.has('thinking') && kinds.has('tool')) {
     return '已思考并检索站内文章'
@@ -61,7 +65,7 @@ const summaryText = computed(() => {
     return '已完成思考'
   }
   return '已完成排队'
-})
+}
 
 const summaryIcon = computed(() => {
   if (props.status === 'interrupted') {

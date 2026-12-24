@@ -34,7 +34,7 @@ async function test() {
     }
     result.value = response
     if (!response.ok) {
-      error.value = reasons[response.code ?? ''] ?? '模型测试失败，请检查接入配置后重试。'
+      error.value = testFailure(response.code)
     }
   } catch (failure) {
     if (revision === `${props.model.revision}:${props.providerRevision}`) {
@@ -44,6 +44,11 @@ async function test() {
     pending.value = false
   }
 }
+
+function testFailure(code?: string | null) {
+  return reasons[code ?? ''] ?? '模型测试失败，请检查接入配置后重试。'
+}
+
 watch(
   () => `${props.model.revision}:${props.providerRevision}`,
   () => {

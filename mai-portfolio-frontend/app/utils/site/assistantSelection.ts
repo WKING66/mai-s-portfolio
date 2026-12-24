@@ -139,6 +139,10 @@ function isHiddenExcludedElement(node: unknown): boolean {
   if (candidate.hidden || candidate.closest?.('[hidden]')) {
     return true
   }
+  return hiddenByStyle(node)
+}
+
+function hiddenByStyle(node: unknown) {
   if (
     typeof window !== 'undefined' &&
     typeof window.getComputedStyle === 'function' &&
@@ -175,16 +179,20 @@ export function isEligibleSelectionRange<TNode>(
   if (!isEligibleSelectionElement(commonElement)) {
     return false
   }
-  const startElement =
-    range.startContainer !== undefined ? toClosestCapableElement(range.startContainer) : null
-  if (range.startContainer !== undefined && !isEligibleSelectionElement(startElement)) {
+  if (!eligibleBoundary(range.startContainer) || !eligibleBoundary(range.endContainer)) {
     return false
   }
-  const endElement =
-    range.endContainer !== undefined ? toClosestCapableElement(range.endContainer) : null
-  if (range.endContainer !== undefined && !isEligibleSelectionElement(endElement)) {
-    return false
-  }
+  return avoidsExcludedNodes(range, commonElement)
+}
+
+function eligibleBoundary(node: unknown) {
+  return node === undefined || isEligibleSelectionElement(toClosestCapableElement(node))
+}
+
+function avoidsExcludedNodes<TNode>(
+  range: SelectionRangeLike<TNode>,
+  commonElement: ClosestCapableElement<TNode> | null,
+) {
   if (commonElement?.querySelectorAll && typeof range.intersectsNode === 'function') {
     for (const excluded of commonElement.querySelectorAll(ASSISTANT_SELECTION_EXCLUDED)) {
       if (!isHiddenExcludedElement(excluded) && range.intersectsNode(excluded)) {
@@ -257,6 +265,14 @@ export function resolveSelectionSource<TNode>(
     return undefined
   }
 
+  return (
+    taggedSource(anchorElement) ??
+    conversationSource(anchorElement) ??
+    pageSource(anchorElement, fallback)
+  )
+}
+
+function taggedSource(anchorElement: ClosestCapableElement): AssistantQuoteSource | undefined {
   const taggedElement = anchorElement.closest(ASSISTANT_SOURCE_SELECTOR)
   const rawType = readElementAttribute(taggedElement, 'data-assistant-source-type')
   if (isValidSourceType(rawType)) {
@@ -268,7 +284,11 @@ export function resolveSelectionSource<TNode>(
       ...(slug ? { slug } : {}),
     }
   }
+}
 
+function conversationSource(
+  anchorElement: ClosestCapableElement,
+): AssistantQuoteSource | undefined {
   if (anchorElement.closest('.assistant-log')) {
     if (anchorElement.closest('.stream-content')) {
       return { type: 'assistant', title: 'AI对话回复' }
@@ -284,7 +304,12 @@ export function resolveSelectionSource<TNode>(
     }
     return { type: 'assistant', title: '对话记录' }
   }
+}
 
+function pageSource(
+  anchorElement: ClosestCapableElement,
+  fallback: SelectionSourceFallbackContext,
+): AssistantQuoteSource | undefined {
   const rawPath = fallback.pathname?.trim() ?? ''
   const normalizedPath = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
   const pageTitle = cleanDocumentTitle(fallback.documentTitle)
@@ -293,6 +318,10 @@ export function resolveSelectionSource<TNode>(
     return { type: 'page', title: '首页' }
   }
 
+  return blogSource(normalizedPath, pageTitle) ?? pageLabel(normalizedPath, pageTitle)
+}
+
+function blogSource(normalizedPath: string, pageTitle: string): AssistantQuoteSource | undefined {
   const blogDetailMatch = /^\/blog\/([^/?#]+)$/.exec(normalizedPath)
   if (blogDetailMatch?.[1]) {
     const slug = safeDecodeSlug(blogDetailMatch[1])
@@ -302,7 +331,9 @@ export function resolveSelectionSource<TNode>(
       ...(slug ? { slug } : {}),
     }
   }
+}
 
+function pageLabel(normalizedPath: string, pageTitle: string): AssistantQuoteSource | undefined {
   if (normalizedPath === '/blog') {
     return { type: 'page', title: '博客笔记' }
   }
@@ -334,8 +365,8 @@ export function resolveSelectionViewport(
     return {
       width: visual.width,
       height: visual.height,
-      offsetLeft: Number.isFinite(visual.offsetLeft) ? visual.offsetLeft : 0,
-      offsetTop: Number.isFinite(visual.offsetTop) ? visual.offsetTop : 0,
+      offsetLeft: finiteOffset(visual.offsetLeft),
+      offsetTop: finiteOffset(visual.offsetTop),
     }
   }
   const width = fallbackSize && fallbackSize.width > 0 ? fallbackSize.width : win.innerWidth
@@ -366,27 +397,15 @@ export function computeSelectionToolsPosition(
   toolbarSize: Pick<ViewportSize, 'width' | 'height'> = DEFAULT_SELECTION_TOOLS_SIZE,
   options: SelectionToolsPositionOptions = {},
 ): SelectionToolsPosition | null {
-  if (viewport.width <= 0 || viewport.height <= 0) {
-    return null
-  }
   if (rect.width <= 0 && rect.height <= 0) {
     return null
   }
-  const offsetLeft = Number.isFinite(viewport.offsetLeft) ? (viewport.offsetLeft ?? 0) : 0
-  const offsetTop = Number.isFinite(viewport.offsetTop) ? (viewport.offsetTop ?? 0) : 0
-  const viewportRight = offsetLeft + viewport.width
-  const viewportBottom = offsetTop + viewport.height
-
-  if (
-    rect.bottom <= offsetTop ||
-    rect.top >= viewportBottom ||
-    rect.right <= offsetLeft ||
-    rect.left >= viewportRight
-  ) {
+  const bounds = visibleSelectionBounds(rect, viewport)
+  if (!bounds) {
     return null
   }
 
-  const gap = options.gap ?? SELECTION_TOOLS_GAP
+  const { offsetLeft, offsetTop, viewportRight, viewportBottom } = bounds
   const padding = options.padding ?? SELECTION_TOOLS_VIEWPORT_PADDING
   const maxWidth = Math.max(0, Math.floor(viewport.width - padding * 2))
   const maxHeight = Math.max(0, Math.floor(viewport.height - padding * 2))
@@ -396,31 +415,17 @@ export function computeSelectionToolsPosition(
   const minX = offsetLeft + padding
   const minY = offsetTop + padding
   const maxRightEdge = viewportRight - padding
-  const maxBottomEdge = viewportBottom - padding
-
-  const belowY = rect.bottom + gap
-  const aboveY = rect.top - height - gap
-  const fitsBelow = belowY + height <= maxBottomEdge
-  const fitsAbove = aboveY >= minY
-
-  let placement: 'bottom' | 'top'
-  let rawY: number
-  if (fitsBelow) {
-    placement = 'bottom'
-    rawY = belowY
-  } else if (fitsAbove) {
-    placement = 'top'
-    rawY = aboveY
-  } else if (viewportBottom - rect.bottom >= rect.top - offsetTop) {
-    placement = 'bottom'
-    rawY = belowY
-  } else {
-    placement = 'top'
-    rawY = aboveY
-  }
+  const { placement, rawY } = verticalPlacement(
+    rect,
+    height,
+    options,
+    offsetTop,
+    viewportBottom,
+    padding,
+  )
 
   const maxX = Math.max(minX, maxRightEdge - width)
-  const maxY = Math.max(minY, maxBottomEdge - height)
+  const maxY = Math.max(minY, viewportBottom - padding - height)
   const preferredLeft = rect.left
   const rawX = preferredLeft + width <= maxRightEdge ? preferredLeft : rect.right - width
 
@@ -430,4 +435,47 @@ export function computeSelectionToolsPosition(
     maxWidth,
     placement,
   }
+}
+
+function verticalPlacement(
+  rect: SelectionRectLike,
+  height: number,
+  options: SelectionToolsPositionOptions,
+  offsetTop: number,
+  viewportBottom: number,
+  padding: number,
+) {
+  const gap = options.gap ?? SELECTION_TOOLS_GAP
+
+  const belowY = rect.bottom + gap
+  const aboveY = rect.top - height - gap
+  const fitsBelow = belowY + height <= viewportBottom - padding
+  const fitsAbove = aboveY >= offsetTop + padding
+  const below = fitsBelow || (!fitsAbove && viewportBottom - rect.bottom >= rect.top - offsetTop)
+  return below
+    ? { placement: 'bottom' as const, rawY: belowY }
+    : { placement: 'top' as const, rawY: aboveY }
+}
+
+function finiteOffset(value?: number) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+function visibleSelectionBounds(rect: SelectionRectLike, viewport: ViewportSize) {
+  if (viewport.width <= 0 || viewport.height <= 0) {
+    return null
+  }
+  const offsetLeft = finiteOffset(viewport.offsetLeft)
+  const offsetTop = finiteOffset(viewport.offsetTop)
+  const viewportRight = offsetLeft + viewport.width
+  const viewportBottom = offsetTop + viewport.height
+  if (
+    rect.bottom <= offsetTop ||
+    rect.top >= viewportBottom ||
+    rect.right <= offsetLeft ||
+    rect.left >= viewportRight
+  ) {
+    return null
+  }
+  return { offsetLeft, offsetTop, viewportRight, viewportBottom }
 }

@@ -19,6 +19,8 @@ const active = computed(() =>
   versions.value.find((version) => version.id === current.value?.activeVersionId),
 )
 const dirty = computed(() => content.value !== (active.value?.content ?? ''))
+const busy = computed(() => pending.value || reading.value)
+
 defineExpose({ dirty, pending })
 const promptOptions = computed(() =>
   prompts.value.map((prompt) => ({
@@ -33,7 +35,7 @@ const versionOptions = computed(() =>
   })),
 )
 function confirmSwitch(action: () => void | Promise<void>) {
-  if (pending.value || reading.value) {
+  if (busy.value) {
     return
   }
   if (dirty.value) {
@@ -75,9 +77,7 @@ async function readVersions() {
     if (!response) {
       throw new Error('未能读取历史版本，请重试。')
     }
-    versions.value = response.versions
-    versionId.value = current.value?.activeVersionId ?? response.versions[0]?.id
-    content.value = active.value?.content ?? ''
+    applyVersions(response.versions)
   } catch (failure) {
     if (sequence === loadVersion) {
       error.value = failure instanceof Error ? failure.message : '读取版本失败。'
@@ -88,8 +88,15 @@ async function readVersions() {
     }
   }
 }
+
+function applyVersions(items: AgentPromptVersion[]) {
+  versions.value = items
+  versionId.value = current.value?.activeVersionId ?? items[0]?.id
+  content.value = active.value?.content ?? ''
+}
+
 async function read() {
-  if (reading.value || pending.value) {
+  if (busy.value) {
     return
   }
   reading.value = true
@@ -112,7 +119,7 @@ async function read() {
 }
 async function change(publish: boolean) {
   const prompt = current.value
-  if (!prompt || pending.value || reading.value || (!publish && !preview.value)) {
+  if (!prompt || busy.value || (!publish && !preview.value)) {
     return
   }
   pending.value = true
@@ -120,25 +127,9 @@ async function change(publish: boolean) {
   notice.value = ''
   try {
     if (publish) {
-      const result = await api.publish(prompt.id, content.value, prompt.activeVersionId)
-      if (!result) {
-        throw new Error('发布结果未确认，当前输入已保留。')
-      }
-      versions.value.unshift(result)
-      prompt.activeVersionId = result.id
-      versionId.value = result.id
-      notice.value = `v${result.versionNo} 已发布并生效。`
+      await publishVersion(prompt)
     } else {
-      const result = await api.activate(prompt.id, preview.value!.id, prompt.activeVersionId)
-      if (!result) {
-        throw new Error('版本切换结果未确认，请重新读取。')
-      }
-      const edited = dirty.value
-      Object.assign(prompt, result)
-      if (!edited) {
-        content.value = active.value?.content ?? ''
-      }
-      notice.value = `已切换到 v${preview.value!.versionNo}。`
+      await activateVersion(prompt)
     }
   } catch (failure) {
     error.value = failure instanceof Error ? failure.message : '保存失败，当前输入已保留。'
@@ -146,6 +137,31 @@ async function change(publish: boolean) {
     pending.value = false
   }
 }
+
+async function publishVersion(prompt: AgentPrompt) {
+  const result = await api.publish(prompt.id, content.value, prompt.activeVersionId)
+  if (!result) {
+    throw new Error('发布结果未确认，当前输入已保留。')
+  }
+  versions.value.unshift(result)
+  prompt.activeVersionId = result.id
+  versionId.value = result.id
+  notice.value = `v${result.versionNo} 已发布并生效。`
+}
+
+async function activateVersion(prompt: AgentPrompt) {
+  const result = await api.activate(prompt.id, preview.value!.id, prompt.activeVersionId)
+  if (!result) {
+    throw new Error('版本切换结果未确认，请重新读取。')
+  }
+  const edited = dirty.value
+  Object.assign(prompt, result)
+  if (!edited) {
+    content.value = active.value?.content ?? ''
+  }
+  notice.value = `已切换到 v${preview.value!.versionNo}。`
+}
+
 onMounted(read)
 onBeforeUnmount(() => {
   loadVersion++
@@ -174,7 +190,7 @@ onBeforeUnmount(() => {
       ><USelect
         :model-value="selectedId"
         :items="promptOptions"
-        :disabled="reading || pending"
+        :disabled="busy"
         class="w-full sm:w-80"
         @update:model-value="selectPrompt"
     /></UFormField>
@@ -221,9 +237,7 @@ onBeforeUnmount(() => {
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="space-y-0.5 text-xs text-muted">
             <p v-if="preview">{{ new Date(preview.createdAt).toLocaleString('zh-CN') }}</p>
-            <p>
-              当前生效：{{ active ? `v${active.versionNo}` : '暂无' }} · 切换后下一轮生效
-            </p>
+            <p>当前生效：{{ active ? `v${active.versionNo}` : '暂无' }} · 切换后下一轮生效</p>
           </div>
           <UButton
             variant="outline"

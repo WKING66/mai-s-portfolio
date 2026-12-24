@@ -68,10 +68,12 @@ async function read() {
   }
 }
 
+const canSave = computed(() => dirty.value && !reading.value && !pending.value)
+
 async function save() {
   const policy = draft.value
   const previous = saved.value
-  if (!policy || !previous || !dirty.value || reading.value || pending.value) {
+  if (!policy || !previous || !canSave.value) {
     return
   }
   if (fields.some(({ key }) => !Number.isSafeInteger(policy[key]) || policy[key] < 1)) {
@@ -88,16 +90,23 @@ async function save() {
     apply(result)
     feedback.success('站点设置已保存。')
   } catch (failure) {
-    let reason = '保存站点设置失败。'
-    if (failure instanceof ApiRequestError && failure.status === AGENT_SETTINGS_HTTP_STATUS.CONFLICT) {
-      reason = '站点设置已被更新。请核对当前输入后重新读取最新设置。'
-    } else if (failure instanceof Error) {
-      reason = failure.message
-    }
-    error.value = `${reason} 当前输入已保留。`
+    showSaveError(failure)
   } finally {
     pending.value = false
   }
+}
+
+function showSaveError(failure: unknown) {
+  let reason = '保存站点设置失败。'
+  if (
+    failure instanceof ApiRequestError &&
+    failure.status === AGENT_SETTINGS_HTTP_STATUS.CONFLICT
+  ) {
+    reason = '站点设置已被更新。请核对当前输入后重新读取最新设置。'
+  } else if (failure instanceof Error) {
+    reason = failure.message
+  }
+  error.value = `${reason} 当前输入已保留。`
 }
 
 function refresh() {

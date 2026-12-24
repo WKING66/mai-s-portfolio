@@ -30,13 +30,7 @@ export function visibleSection(
   if (isAtPageBottom) {
     return orderedSections[orderedSections.length - 1]!.id
   }
-  let selectedIndex = 0
-  for (let index = 0; index < orderedSections.length; index++) {
-    if (orderedSections[index]!.top > readingLine) {
-      break
-    }
-    selectedIndex = index
-  }
+  const selectedIndex = sectionAtLine(orderedSections, readingLine)
   const selected = orderedSections[selectedIndex]!
   const next = orderedSections[selectedIndex + 1]
   // 页尾两段不足一屏时，允许较近的短栏目提前接管；长栏目仍按越过阅读线判断，
@@ -49,4 +43,15 @@ export function visibleSection(
     return next.id
   }
   return selected.id
+}
+
+function sectionAtLine(orderedSections: SectionPosition[], readingLine: number) {
+  let selectedIndex = 0
+  for (let index = 0; index < orderedSections.length; index++) {
+    if (orderedSections[index]!.top > readingLine) {
+      break
+    }
+    selectedIndex = index
+  }
+  return selectedIndex
 }

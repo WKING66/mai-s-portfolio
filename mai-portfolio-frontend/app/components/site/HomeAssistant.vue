@@ -134,48 +134,42 @@ function onAnswerLayoutChange() {
 function collectCachedPublicBlogTitles(): Record<string, string> {
   const titles = createCitationTitleMap()
   const cacheSources = [nuxtApp.payload?.data, nuxtApp.static?.data]
+
+  function collectTitles(value: unknown) {
+    if (!value || typeof value !== 'object' || !('data' in value)) {
+      return
+    }
+    const data = value.data
+    if (!data || typeof data !== 'object') {
+      return
+    }
+    const items = (data as { items?: unknown }).items
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        collectTitle(item)
+      }
+    } else {
+      collectTitle(data)
+    }
+  }
+
+  function collectTitle(item: unknown) {
+    if (!item || typeof item !== 'object') {
+      return
+    }
+    const { slug, title } = item as { slug?: unknown; title?: unknown }
+    if (typeof slug === 'string' && typeof title === 'string' && slug.trim() && title.trim()) {
+      titles[slug.trim()] = title.trim()
+    }
+  }
+
   for (const bucket of cacheSources) {
     if (!bucket) {
       continue
     }
     for (const [cacheKey, value] of Object.entries(bucket)) {
-      if (!cacheKey.startsWith(BLOG_PUBLIC_CACHE_PREFIX) || !value || typeof value !== 'object') {
-        continue
-      }
-      const data = (value as { data?: unknown }).data
-      if (!data || typeof data !== 'object') {
-        continue
-      }
-      const items = (data as { items?: unknown }).items
-      if (Array.isArray(items)) {
-        for (const item of items) {
-          if (!item || typeof item !== 'object') {
-            continue
-          }
-          const slug =
-            typeof (item as { slug?: unknown }).slug === 'string'
-              ? (item as { slug: string }).slug.trim()
-              : ''
-          const title =
-            typeof (item as { title?: unknown }).title === 'string'
-              ? (item as { title: string }).title.trim()
-              : ''
-          if (slug && title) {
-            titles[slug] = title
-          }
-        }
-        continue
-      }
-      const slug =
-        typeof (data as { slug?: unknown }).slug === 'string'
-          ? (data as { slug: string }).slug.trim()
-          : ''
-      const title =
-        typeof (data as { title?: unknown }).title === 'string'
-          ? (data as { title: string }).title.trim()
-          : ''
-      if (slug && title) {
-        titles[slug] = title
+      if (cacheKey.startsWith(BLOG_PUBLIC_CACHE_PREFIX)) {
+        collectTitles(value)
       }
     }
   }
@@ -709,19 +703,26 @@ async function submit(question: string, source?: 'draft' | 'external') {
   const contextQuote = source === 'external' ? undefined : quote.value
   actionError.value = ''
   follow.value = true
-  // 发送瞬间立即清空输入框与当前引用；等待/生成期间保持输入框可继续预写下一句。
-  if (source === 'draft') {
-    draft.value = ''
-  }
-  if (contextQuote && quote.value === contextQuote) {
-    quote.value = undefined
-  }
+  clearSubmittedDraft(source, contextQuote)
   const outcome = await sendWhenReady(
     trimmedQuestion,
     contextQuote ? { quote: contextQuote.text, source: contextQuote.source } : undefined,
   )
   if (ownerAccount === accountKey.value) {
     restoreDraftAfterSend(outcome, question, contextQuote)
+  }
+}
+
+function clearSubmittedDraft(
+  source: 'draft' | 'external' | undefined,
+  contextQuote?: AssistantPreparedQuote,
+) {
+  // 发送瞬间立即清空输入框与当前引用；等待/生成期间保持输入框可继续预写下一句。
+  if (source === 'draft') {
+    draft.value = ''
+  }
+  if (contextQuote && quote.value === contextQuote) {
+    quote.value = undefined
   }
 }
 
