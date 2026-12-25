@@ -1,7 +1,13 @@
 import { createError, useFetch, useNuxtApp } from '#app'
 import { toValue, type MaybeRefOrGetter } from 'vue'
 import { useAuthState } from '../composables/useAuthState'
-import { ApiRequestError, LONG_API_TIMEOUT_MS, publicFetchTimeoutMs, requestApi } from './request'
+import {
+  ApiRequestError,
+  LONG_API_TIMEOUT_MS,
+  publicFetchTimeoutMs,
+  requestDownload,
+  requestApi,
+} from './request'
 import type { ApiResponse } from './types'
 import { AUTH_ACCESS } from '../constants/auth'
 import type { KnowledgeVisibilityCode } from './knowledgeAdmin'
@@ -50,11 +56,11 @@ export function publicBlogCacheKey(slug: string): string {
 export function getPublicBlogCachedData(
   cacheKey: string,
   nuxtApp: PublicBlogCacheContext,
-): ApiResponse<Blog> | undefined {
+): ApiResponse<PublicBlog> | undefined {
   if (!nuxtApp.isHydrating) {
     return undefined
   }
-  return nuxtApp.payload.data[cacheKey] as ApiResponse<Blog> | undefined
+  return nuxtApp.payload.data[cacheKey] as ApiResponse<PublicBlog> | undefined
 }
 
 /** 公开文章详情返回 404/403 时生成对应的致命路由错误配置。 */
@@ -85,11 +91,17 @@ export function toPublicBlogVisibilityError(error: { statusCode?: number } | nul
  * 保留首次 SSR 水合的数据复用；客户端再次访问时向公开接口重新校验可见性。
  */
 export function usePublicBlogArticle(articleSlug: MaybeRefOrGetter<string>) {
-  return useFetch<ApiResponse<Blog>>(() => publicArticlePath(toValue(articleSlug)), {
+  return useFetch<ApiResponse<PublicBlog>>(() => publicArticlePath(toValue(articleSlug)), {
     key: () => publicBlogCacheKey(toValue(articleSlug)),
     transform(response) {
       // 草稿或缺失正文在进入 SSR payload 前失败，避免错误投影落入公开渲染或缓存。
-      if (response.data?.status !== 'PUBLISHED' || response.data.stage !== 'PUBLISHED') {
+      if (
+        response.data?.status !== 'PUBLISHED' ||
+        response.data.stage !== 'PUBLISHED' ||
+        'resources' in response.data ||
+        typeof response.data.content !== 'string' ||
+        /(?:resource|asset):\/\//i.test(response.data.content)
+      ) {
         throw createError({ statusCode: BLOG_HTTP_STATUS.NOT_FOUND })
       }
       return response
@@ -113,8 +125,9 @@ export async function reportBlogView(slug: string): Promise<number | null> {
   )
   return response.data
 }
-/** resourceUrl 是同源访问入口，正文引用使用 key/assetId。 */
+/** resourceUrl 是同源访问入口，正文仅引用稳定 UUID。 */
 export interface DocumentResource {
+  bindingStatus: DocumentResource['status']
   key: string
   type: 'IMAGE' | 'ATTACHMENT'
   status: 'READY' | 'INVALID' | 'FETCH_FAILED'
@@ -176,6 +189,27 @@ export interface BlogPage {
   total: number
   items: BlogCard[]
 }
+export type PublicBlog = Pick<
+  Blog,
+  | 'status'
+  | 'stage'
+  | 'id'
+  | 'slug'
+  | 'contentId'
+  | 'title'
+  | 'summary'
+  | 'content'
+  | 'tags'
+  | 'viewCount'
+  | 'publishedAt'
+  | 'updatedAt'
+  | 'allowDownload'
+>
+
+export type ResourceBinding = { key: string; type: DocumentResource['type'] } & (
+  { kind: 'ASSET' | 'REMOTE'; uri: string } | { kind: 'UNRESOLVED'; hint?: string }
+)
+
 export interface BlogInput {
   revision?: number
   requestId: string
@@ -185,12 +219,14 @@ export interface BlogInput {
   summary: string
   content: string
   allowDownload: boolean
+  resourceBindings: ResourceBinding[]
   remoteRightsConfirmed: boolean
 }
 export interface BlogContentInput {
   revision: number
   requestId: string
   content: string
+  resourceBindings: ResourceBinding[]
   remoteRightsConfirmed: boolean
 }
 export interface BlogPropertiesInput {
@@ -310,19 +346,15 @@ export function useBlogApi() {
     })
   }
   async function download(id: number, includeResources: boolean, manage = false) {
-    // 1. PUBLIC 下载要求登录，MANAGE 还要求 OWNER；缓存会话只作界面快照，后端仍逐次鉴权。
-    await authState.ensureSession()
-    const requestResult = await authState.download(
-      BLOG_PATH + '/' + id + '/export',
-      {
-        query: {
-          includeResources,
-          view: manage ? BLOG_VIEW.MANAGE : BLOG_VIEW.PUBLIC,
-        },
-      },
-      manage ? AUTH_ACCESS.OWNER : AUTH_ACCESS.AUTHENTICATED,
-      '文章导出失败，请重试。',
-    )
+    // 公开下载无需会话，管理导出仍交给统一 OWNER 拦截器。
+    const path = BLOG_PATH + '/' + id + '/export'
+    const options = {
+      query: { includeResources, view: manage ? BLOG_VIEW.MANAGE : BLOG_VIEW.PUBLIC },
+    }
+    const message = '文章导出失败，请重试。'
+    const requestResult = manage
+      ? await authState.download(path, options, AUTH_ACCESS.OWNER, message)
+      : await requestDownload(path, options, message)
     // 2. 当前浏览器先接收完整 Blob 再触发保存；后端流式输出不等于前端边接收边落盘。
     const downloadUrl = URL.createObjectURL(requestResult.blob)
     const downloadLink = document.createElement('a')
@@ -354,7 +386,7 @@ export function useBlogApi() {
           ...(status ? { status } : {}),
         },
       }),
-    get: (id: number) => request<Blog>(BLOG_PATH + '/' + id),
+    get: (id: number) => request<Blog>(BLOG_PATH + '/' + id + '?view=MANAGE'),
     create,
     saveContent,
     saveProperties,

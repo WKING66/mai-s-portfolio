@@ -202,36 +202,16 @@ export function createCanvasMarkdownManager() {
 /** 一次性导入边界；本地测试资源转为清单中的稳定引用，不让文件系统地址进入编辑链接。 */
 export function importCanvasMarkdown(
   source: string,
-  resources: DocumentResource[] = [],
+  _resources: DocumentResource[] = [],
 ): JSONContent {
   const manager = createCanvasMarkdownManager()
   const parsed = manager.parse(source)
-  const visit = (node: JSONContent) => {
-    if (node.type === 'image') {
-      const uri = String(node.attrs?.src ?? '')
-      const resource = resources.find(
-        (item) => item.originalUri === uri || item.originalUri === safelyDecode(uri),
-      )
-      if (resource) {
-        node.attrs = { ...node.attrs, src: 'resource://' + resource.key }
-      }
-    }
-    node.content?.forEach(visit)
-  }
-  visit(parsed)
   const imported = canvasSchema.nodeFromJSON(parsed)
   // 空草稿没有 Markdown token，但编辑文档必须保留一个可落光标的段落。
   const document = imported.childCount ? imported : canvasSchema.topNodeType.createAndFill()!
   document.check()
   // 返回 Schema 规范化后的快照；同一组 Marks 不因 Markdown 嵌套顺序产生假差异。
   return document.toJSON()
-}
-function safelyDecode(value: string) {
-  try {
-    return decodeURI(value)
-  } catch {
-    return value
-  }
 }
 
 /** 全面语义往返只在导入/保存/导出边界执行。 */

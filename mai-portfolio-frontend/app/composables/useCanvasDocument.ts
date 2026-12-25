@@ -15,11 +15,6 @@ import type {
   CanvasPersistence,
 } from '../utils/editor/session/types'
 import { useCanvasSave } from './useCanvasSave'
-import {
-  CANVAS_RESOURCE_NORMALIZATION,
-  normalizeCanvasResources,
-} from '../utils/editor/session/canvasResources'
-
 /** 编辑期间只读写同一 PM 文档；Markdown 与 JSON 快照仅在显式转换边界创建。 */
 export function useCanvasDocument(
   initial: string | JSONContent,
@@ -46,6 +41,7 @@ export function useCanvasDocument(
   const adapter = persistence.adapter
   const localResources = persistence.resources
   let disposed = false
+  localResources.acknowledge(resources)
   const snapshot = (): CanvasSaveSnapshot => {
     if (!ready.value) {
       throw new Error('文档尚未完整加载，当前内容未保存。')
@@ -67,10 +63,7 @@ export function useCanvasDocument(
     if (result.kind !== 'canvas') {
       throw new Error('保存校验结果不匹配，当前正文未改变。')
     }
-    if (!disposed && editor.value && !editor.value.isDestroyed) {
-      normalizeCanvasResources(editor.value, prepared.replacements)
-    }
-    return { ...value, document: prepared.document, markdown: result.markdown }
+    return { ...value, resourceBindings: prepared.resourceBindings, document: prepared.document, markdown: result.markdown }
   }
   const saveState = useCanvasSave(snapshot, prepare, adapter)
   const saved = {
@@ -120,7 +113,6 @@ export function useCanvasDocument(
     const changed = ({ transaction }: { transaction: Transaction }) => {
       if (
         transaction.docChanged &&
-        !transaction.getMeta(CANVAS_RESOURCE_NORMALIZATION) &&
         !transaction.getMeta(CANVAS_INITIALIZATION)
       ) {
         saved.changed()

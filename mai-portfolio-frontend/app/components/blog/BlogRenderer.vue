@@ -10,20 +10,17 @@ import BlogMathML from './BlogMathML.vue'
 import { defineAsyncComponent, hydrateOnIdle, hydrateOnInteraction } from 'vue'
 import { BLOG_CHAPTER_STATE, buildBlogChapters, chapterAncestors } from '../../utils/blog/chapters'
 import { BLOG_PROSE_COMPONENTS } from '../../utils/blog/proseElements'
-import { BLOG_RESOURCES } from '../../utils/blog/resources'
 import {
   BlogCodeBlockFallback,
   BlogMermaidFallback,
   defineAsyncReadingComponent,
 } from '../../utils/blog/readingFallbacks'
-import type { DocumentResource } from '../../api/blogs'
 import type { TocLink } from 'comark/plugins/toc'
 import { reusePublicMarkdown } from '../../utils/markdown/publicParseCache'
 const props = withDefaults(
   defineProps<{
     markdown: string
     articleTitle?: string
-    resources?: DocumentResource[]
     debounce?: number
     tocSide?: 'left' | 'right'
     scrollRoot?: HTMLElement | null
@@ -37,7 +34,6 @@ const props = withDefaults(
     scrollRoot: undefined,
     debounce: 150,
     progressive: false,
-    resources: () => [],
     showToc: false,
     publicVersionKey: undefined,
   },
@@ -49,7 +45,6 @@ const isInitiallyHydrating = Boolean(useNuxtApp().isHydrating)
 // 异步页面内 Vue useId 的 SSR/客户端前缀可能不同；业务阅读使用稳定版本键。
 const readerKey = props.publicVersionKey ?? instanceId
 const initialMarkdown = props.markdown
-provide(BLOG_RESOURCES, toRef(props, 'resources'))
 const bodyRoot = useTemplateRef<HTMLElement>('bodyRoot')
 const bodyVisible = ref(false)
 let visibilityObserver: IntersectionObserver | undefined

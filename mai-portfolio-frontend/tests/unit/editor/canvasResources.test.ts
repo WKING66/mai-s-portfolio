@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
 import { Editor } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
-import { Plugin } from '@tiptap/pm/state'
 import { useTestCanvasDocument, createTestResources } from '../../support/canvasSession'
 import {
   CANVAS_EDITOR_EXTENSIONS,
@@ -10,7 +9,6 @@ import {
   exportCanvasMarkdown,
 } from '../../../app/utils/editor/markdown/canvasMarkdown'
 import {
-  CANVAS_RESOURCE_NORMALIZATION,
   createCanvasResources,
   insertCanvasFiles,
 } from '../../../app/utils/editor/session/canvasResources'
@@ -126,8 +124,10 @@ describe('Showcase 本地资源准备与保存', () => {
       expect(document).toEqual(before)
       expect(resources.preview(String(node.attrs?.src))).toMatch(/^blob:/)
       const prepared = await resources.prepare(document)
-      expect(exportCanvasMarkdown(prepared.document)).toContain('asset://73')
-      expect(prepared.replacements.get(String(node.attrs?.src))).toBe('asset://73')
+      expect(exportCanvasMarkdown(prepared.document)).toContain(String(node.attrs?.src))
+      expect(prepared.resourceBindings).toEqual([
+        { key: String(node.attrs?.src).slice(11), type: 'IMAGE', kind: 'ASSET', uri: 'asset://73' },
+      ])
       expect(upload).toHaveBeenCalledTimes(2)
       await resources.prepare(document)
       expect(upload).toHaveBeenCalledTimes(2)
@@ -136,28 +136,22 @@ describe('Showcase 本地资源准备与保存', () => {
       resources.dispose()
     }
   })
-  it('资源属性事务被插件拒绝时不能提示保存成功', async () => {
+  it('保存不产生替换事务且稳定引用可撤销', async () => {
     vi.useFakeTimers()
     const { canvas, editor, dispose } = setup()
     try {
       insertCanvasFiles(editor, canvas.localResources, [new File(['a'], '附件.txt')])
       const pending = references(editor)
-      editor.registerPlugin(
-        new Plugin({
-          filterTransaction: (transaction) => !transaction.getMeta(CANVAS_RESOURCE_NORMALIZATION),
-        }),
-      )
       const saving = canvas.saved.save()
       await vi.advanceTimersByTimeAsync(600)
-      expect(await saving).toBe(false)
-      expect(canvas.saved.dirty.value).toBe(true)
-      expect(canvas.saved.error.value).toContain('资源引用更新被编辑器拒绝')
+      expect(await saving).toBe(true)
+      expect(canvas.saved.dirty.value).toBe(false)
       expect(references(editor)).toEqual(pending)
     } finally {
       dispose()
     }
   })
-  it('资源失败保留文件与正文；重试成功才确认修订，并仅替换资源引用', async () => {
+  it('资源失败保留文件与正文；重试成功才确认修订，并保持资源键', async () => {
     vi.useFakeTimers()
     let failed = true
     const { canvas, editor, dispose } = setup(() => failed)
@@ -184,7 +178,7 @@ describe('Showcase 本地资源准备与保存', () => {
       await vi.advanceTimersByTimeAsync(600)
       expect(await retry).toBe(true)
       expect(references(editor)).toHaveLength(2)
-      expect(references(editor)).toEqual(['asset://100', 'asset://101'])
+      expect(references(editor)).toEqual(pending)
       expect(canvas.saved.revision.value).toBe(revision)
       expect(canvas.saved.dirty.value).toBe(false)
       expect(canvas.localResources.preview(references(editor)[0]!)).toBe(preview)
@@ -275,4 +269,47 @@ describe('Showcase 本地资源准备与保存', () => {
       dispose()
     }
   })
+})
+
+it('同主机签名图片乱序后按键确认，保存删除后撤销不重抓', async () => {
+  const session = createCanvasResources(vi.fn())
+  const document = session.registerPaste({
+    type: 'doc',
+    content: ['first', 'second'].map((token) => ({
+      type: 'image',
+      attrs: { src: 'https://example.org/a?token=' + token },
+    })),
+  })
+  document.content!.reverse()
+  const pending = await session.prepare(document)
+  expect(pending.document).toEqual(document)
+  const [second, first] = pending.resourceBindings
+  expect(second).toMatchObject({ kind: 'REMOTE', uri: 'https://example.org/a?token=second' })
+  expect(first!.key).not.toBe(second!.key)
+  session.acknowledge([
+    {
+      key: first!.key,
+      type: 'IMAGE',
+      bindingStatus: 'READY',
+      status: 'READY',
+      assetId: 42,
+      resourceUrl: null,
+      originalUri: 'example.org',
+    },
+    {
+      key: second!.key,
+      type: 'IMAGE',
+      bindingStatus: 'INVALID',
+      status: 'INVALID',
+      assetId: null,
+      resourceUrl: null,
+      originalUri: 'example.org',
+    },
+  ])
+  session.acknowledge([])
+  expect((await session.prepare(document)).resourceBindings).toEqual([
+    { key: second!.key, type: 'IMAGE', kind: 'UNRESOLVED' },
+    { key: first!.key, type: 'IMAGE', kind: 'ASSET', uri: 'asset://42' },
+  ])
+  session.dispose()
 })

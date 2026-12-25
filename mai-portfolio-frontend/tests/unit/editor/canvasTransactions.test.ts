@@ -132,13 +132,13 @@ describe('画布复杂节点事务与 Markdown 往返', () => {
 })
 
 it('资源占位在 DOM 上保留稳定身份，附件不直接导航内部协议', () => {
-  const editor = createEditor('![图片](resource://image-key)\n\n[附件](asset://42)')
+  const editor = createEditor('![图片](resource://image-key)\n\n[附件](resource://10000000-0000-4000-8000-000000000042)')
   const image = editor.schema.nodes.image!.create({ src: 'resource://image-key', alt: '图片' })
   const imageDom = image.type.spec.toDOM!(image) as [string, Record<string, string>]
   expect(imageDom[1]['data-editor-image-ref']).toBe('resource://image-key')
-  const link = editor.schema.marks.link!.create({ href: 'asset://42' })
+  const link = editor.schema.marks.link!.create({ href: 'resource://10000000-0000-4000-8000-000000000042' })
   const linkDom = link.type.spec.toDOM!(link, true) as [string, Record<string, string>, number]
-  expect(linkDom[1]['data-editor-resource-link']).toBe('asset://42')
+  expect(linkDom[1]['data-editor-resource-link']).toBe('resource://10000000-0000-4000-8000-000000000042')
   expect(linkDom[1].href).toBeUndefined()
   editor.destroy()
 })

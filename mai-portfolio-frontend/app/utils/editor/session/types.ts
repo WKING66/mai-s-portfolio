@@ -19,6 +19,7 @@ export interface CanvasMetadata {
 export interface CanvasSaveSnapshot {
   document: JSONContent
   metadata: CanvasMetadata
+  resourceBindings?: import('../../../api/blogs').ResourceBinding[]
   markdown?: string
 }
 

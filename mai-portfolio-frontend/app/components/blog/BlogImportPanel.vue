@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ApiRequestError } from '../../api/request'
 import { useBlogApi } from '../../api/blogs'
 import { useBlogImportSelection } from '../../composables/useBlogImportSelection'
 import { MARKDOWN_EXTENSION } from '../../constants/blogs'
@@ -96,7 +97,10 @@ function handleImportError(error: unknown) {
     return
   }
   // 网络中断或超时结果未知：保留 requestId 防重并引导先核对导入记录与草稿列表。
-  importWarning.value = BLOG_IMPORT_UNKNOWN_OUTCOME_WARNING
+  importWarning.value =
+    error instanceof ApiRequestError && error.taskId
+      ? '请先核对导入任务 #' + error.taskId + ' 的结果。'
+      : BLOG_IMPORT_UNKNOWN_OUTCOME_WARNING
   feedback.error(error, BLOG_IMPORT_UNKNOWN_OUTCOME_WARNING)
 }
 function notifyImportSuccess(unresolvedResourceCount: number) {

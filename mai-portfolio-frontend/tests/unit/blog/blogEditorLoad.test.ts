@@ -20,6 +20,7 @@ import {
   CANVAS_LOADING,
   type CanvasLoadingProgress,
 } from '../../../app/utils/editor/session/canvasLoading'
+import { ASSET_REFERENCE_PREFIX } from '../../../app/constants/assets'
 import { createCanvasResources } from '../../../app/utils/editor/session/canvasResources'
 import type { CanvasMetadata, CanvasPersistence } from '../../../app/utils/editor/session/types'
 import { directCanvasValidator } from '../../support/canvasValidationFixture'
@@ -52,6 +53,7 @@ function post(id: number, revision: number | null = 1) {
       {
         key: '文件' + id,
         type: 'ATTACHMENT',
+        bindingStatus: 'READY',
         status: 'READY',
         assetId: id,
         resourceUrl: null,
@@ -81,6 +83,7 @@ function mountEditor(initial: number | null) {
     vue: Vue,
     '../../api/blogs': { useBlogApi: () => api },
     '../../utils/blog/properties': { editableBlogProperties },
+    '../../constants/assets': { ASSET_REFERENCE_PREFIX },
     '../../api/assets': { useAssetApi: () => ({ upload }) },
     '../../utils/editor/markdown/validationClient': {
       createCanvasValidator: () => ({ check, dispose: vi.fn() }),
@@ -207,7 +210,7 @@ function mountEditor(initial: number | null) {
             return props.resources
           },
         }
-        expose({ acceptResources: vi.fn() })
+        expose({ locateResource: vi.fn() })
         Vue.onBeforeUnmount(() => {
           active = undefined
           canvas.dispose()
@@ -311,17 +314,13 @@ it('切文释放旧预览，迟到上传不能登记到新画布，新上传仍�
     resourceUrl: '/api/v1/media/private/9',
     contentType: file.type,
   })
-  const result = await next.prepare(next.add(file))
-  expect(result.document.attrs!.src).toBe('asset://9')
-  expect(page.active!.resources).toEqual([
-    ...post(2).resources,
-    expect.objectContaining({
-      key: 'pending-asset-9',
-      type: 'IMAGE',
-      filename: file.name,
-      resourceUrl: '/api/v1/media/private/9',
-    }),
+  const inserted = next.add(file)
+  const result = await next.prepare(inserted)
+  expect(result.document.attrs!.src).toBe(inserted.attrs!.src)
+  expect(result.resourceBindings).toEqual([
+    { key: inserted.attrs!.src.slice(11), type: 'IMAGE', kind: 'ASSET', uri: 'asset://9' },
   ])
+  expect(page.active!.resources).toEqual(post(2).resources)
 })
 
 it.each([null, 0, 1.5, Number.MAX_SAFE_INTEGER + 1])(

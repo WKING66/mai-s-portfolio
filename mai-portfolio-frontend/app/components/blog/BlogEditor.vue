@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { markRaw, shallowRef } from 'vue'
 import { useBlogApi, type Blog, type BlogTag, type DocumentResource } from '../../api/blogs'
+import { ASSET_REFERENCE_PREFIX } from '../../constants/assets'
 import { useAssetApi } from '../../api/assets'
 import { editableBlogProperties } from '../../utils/blog/properties'
 import { createCanvasValidator } from '../../utils/editor/markdown/validationClient'
@@ -27,7 +28,6 @@ const metadata = ref<CanvasMetadata>({
   remoteRightsConfirmed: false,
 })
 const resources = shallowRef<DocumentResource[]>([])
-const uploaded = shallowRef<DocumentResource[]>([])
 const tags = shallowRef<BlogTag[]>([])
 const initialContent = shallowRef<JSONContent>()
 const session = shallowRef<ReturnType<typeof createBlogPersistence>>()
@@ -40,7 +40,6 @@ const loading = ref(true)
 const loadError = ref('')
 const documentKey = ref(0)
 const savedPost = computed(() => session.value?.post.value)
-const previewResources = computed(() => [...resources.value, ...uploaded.value])
 const reloadOpen = ref(false)
 const publication = ref<'publish' | 'unpublish' | 'restore'>('publish')
 const publicationOpen = ref(false)
@@ -56,7 +55,7 @@ let disposed = false
 function received(post: Blog, scope: BlogSaveScope) {
   if (scope !== 'properties') {
     resources.value = post.resources
-    workbench.value?.acceptResources(post.resources)
+    persistence.value?.resources.acknowledge(post.resources)
   }
   if (scope === 'properties' || scope === 'create') {
     metadata.value = { ...metadata.value, ...editableBlogProperties(post) }
@@ -77,26 +76,12 @@ function createSessionResources(current: number) {
     if (disposed || current !== generation) {
       throw new Error('编辑会话已经关闭。')
     }
-    uploaded.value = [
-      ...uploaded.value,
-      {
-        key: 'pending-asset-' + asset.id,
-        type,
-        status: 'READY',
-        assetId: asset.id,
-        resourceUrl: asset.resourceUrl,
-        originalUri: null,
-        filename: file.name,
-        contentType: asset.contentType,
-      },
-    ]
-    return 'asset://' + asset.id
+    return ASSET_REFERENCE_PREFIX + asset.id
   })
 }
 
 function installSession(post: Blog | null, document: JSONContent, current: number) {
   resources.value = post?.resources ?? []
-  uploaded.value = []
   persistence.value?.resources.dispose()
   const local = createSessionResources(current)
   session.value = markRaw(createBlogPersistence(api, post, received))
@@ -221,6 +206,9 @@ async function confirmPublication() {
       restore: '已恢复最近正式正文，草稿未发布。',
       unpublish: '文章已下架。',
     }
+    if (action === 'publish') {
+      await load()
+    }
     feedback.success(messages[action])
   } catch (cause) {
     feedback.error(cause)
@@ -254,11 +242,16 @@ onBeforeUnmount(() => {
     </UCard>
     <div v-else class="flex min-h-0 flex-1 flex-col">
       <UAlert
-        v-if="savedPost && !savedPost.resourcesReady"
+        v-if="savedPost?.previewIssue"
+        color="warning"
+        title="资源预览暂不可用"
+        :description="savedPost.previewIssue"
+      />
+      <UAlert
+        v-if="savedPost?.resources.some((resource) => resource.status !== 'READY')"
         color="warning"
         title="正文已保存，部分资源尚未就绪"
         :description="
-          savedPost.previewIssue ||
           savedPost.resources
             .filter((resource) => resource.status !== 'READY')
             .map((resource) => resource.errorMessage || resource.filename || resource.key)
@@ -266,14 +259,8 @@ onBeforeUnmount(() => {
         "
       >
         <template #actions>
-          <UButton
-            color="warning"
-            variant="soft"
-            :disabled="
-              !workbench || session?.busy.value || session?.conflicted.value || workbench.isSaving()
-            "
-            @click="workbench?.retryResources()"
-            >重试资源处理</UButton
+          <UButton color="warning" variant="soft" @click="workbench?.locateResource()"
+            >定位下一处</UButton
           >
         </template>
       </UAlert>
@@ -290,7 +277,7 @@ onBeforeUnmount(() => {
           ref="workbench"
           v-model:metadata="metadata"
           :initial-content="initialContent"
-          :resources="previewResources"
+          :resources="resources"
           :published-at="savedPost?.publishedAt"
           :updated-at="savedPost?.updatedAt"
           :persistence="persistence"

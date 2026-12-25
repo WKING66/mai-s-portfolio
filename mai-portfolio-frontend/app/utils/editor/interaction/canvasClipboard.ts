@@ -13,6 +13,7 @@ export function isCanvasMarkdownClipboard(text: string) {
 
 interface PasteOptions {
   resources: () => DocumentResource[]
+  registerPaste?: (document: JSONContent) => JSONContent
   notice: (message: string) => void
   pendingChanged?: (pending: boolean) => void
   parse?: (text: string) => Promise<JSONContent>
@@ -37,7 +38,7 @@ export function canvasMarkdownClipboard(editor: Editor, options: PasteOptions) {
       if (result.kind !== 'canvas-import') {
         throw new Error('粘贴解析结果不匹配。')
       }
-      return result.document
+      return options.registerPaste?.(result.document) ?? result.document
     })
   return new Plugin({
     state: {

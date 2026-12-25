@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { resolveBlogResource, safeBlogUrl } from '../../../app/utils/blog/resources'
+import {
+  classifyTarget,
+  publicImage,
+  resolveBlogResource,
+  safeBlogUrl,
+} from '../../../app/utils/blog/resources'
 import type { DocumentResource } from '../../../app/api/blogs'
 const resource: DocumentResource = {
   key: 'image',
   type: 'IMAGE',
+  bindingStatus: 'READY',
   status: 'READY',
   assetId: 7,
   resourceUrl: '/api/v1/media/private/7',
@@ -31,7 +37,7 @@ describe('blog resource display projection', () => {
   })
   it('resolves only authorized resources for the current document version', () => {
     expect(resolveBlogResource('resource://image', [resource], true)).toBe(resource.resourceUrl)
-    expect(resolveBlogResource('asset://7', [resource], true)).toBe(resource.resourceUrl)
+    expect(resolveBlogResource('asset://7', [resource], true)).toBeUndefined()
     expect(resolveBlogResource('asset://8', [resource], true)).toBeUndefined()
     expect(resolveBlogResource('resource://missing', [resource], true)).toBeUndefined()
     expect(
@@ -54,4 +60,32 @@ describe('blog resource display projection', () => {
     expect(resolveBlogResource('resource://image', [updated], true)).toBe(updated.resourceUrl)
     expect(source).toBe('![a](resource://image)\n\n`asset://7`')
   })
+})
+
+it('公开图片仅允许同源代理，外链确认使用同一次解析的目标', () => {
+  const media = '/api/v1/media/public/7/' + 'a'.repeat(32)
+  expect(publicImage(media)).toBe(media)
+  expect(publicImage(resource.resourceUrl!)).toBeUndefined()
+  const origin = 'https://site.example'
+  for (const href of [
+    'asset://1',
+    'resource://key',
+    '//other.example',
+    'https://user@other.example',
+    '/admin',
+    '/api/v1/media/private/7',
+  ]) {
+    expect(classifyTarget(href, origin)).toBeUndefined()
+  }
+  const href = 'https://other.example/path?q=普通'
+  const target = classifyTarget(href, origin)
+  expect(target).toEqual({
+    kind: 'external',
+    href: new URL(href).href,
+    hostname: 'other.example',
+    origin: 'https://other.example',
+  })
+  expect(Object.isFrozen(target)).toBe(true)
+  expect(classifyTarget(href, '')).toBeUndefined()
+  expect(classifyTarget('/blog/post', origin)?.kind).toBe('internal')
 })

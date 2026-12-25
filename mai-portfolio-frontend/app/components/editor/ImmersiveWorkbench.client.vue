@@ -52,11 +52,10 @@ import {
 import { ImmersiveSelection } from '../../utils/editor/interaction/immersiveSelection'
 import { highlightImmersivePosition } from '../../utils/editor/interaction/immersivePositionHighlight'
 import { ImmersiveDecorations } from '../../utils/editor/interaction/immersiveDecorations'
-import { BLOG_RESOURCES } from '../../utils/blog/resources'
+import { PREVIEW_TARGET, resolveBlogResource } from '../../utils/blog/resources'
 import type { BlogTag, DocumentResource } from '../../api/blogs'
 import type { CanvasMetadata, CanvasPersistence } from '../../utils/editor/session/types'
 import {
-  normalizeCanvasResources,
   CANVAS_RESOURCE_PREVIEW,
   insertCanvasFiles,
 } from '../../utils/editor/session/canvasResources'
@@ -94,10 +93,7 @@ const props = defineProps<{
 const metadata = defineModel<CanvasMetadata>('metadata', { required: true })
 const editorLoading = inject(CANVAS_LOADING, undefined)
 const hasLoadingHost = editorLoading !== undefined
-provide(
-  BLOG_RESOURCES,
-  computed(() => props.resources ?? []),
-)
+provide(PREVIEW_TARGET, (uri, image) => resolveBlogResource(uri, props.resources ?? [], image))
 provide(IMMERSIVE_CODE_THEMES, reactive(new Map()))
 const mathPreviews = createMathPreviewQueue()
 provide(IMMERSIVE_MATH_PREVIEWS, mathPreviews)
@@ -328,13 +324,6 @@ async function saveDraft() {
   })
   return success
 }
-async function retryResources() {
-  if (!ready.value || waitForPaste()) {
-    return false
-  }
-  canvas.saved.changed(false)
-  return saveDraft()
-}
 function workbenchKeydown(event: KeyboardEvent) {
   if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || event.altKey) {
     return
@@ -560,6 +549,7 @@ const editorExtensions = [
       return [
         canvasMarkdownClipboard(this.editor, {
           resources: () => props.resources ?? [],
+          registerPaste: canvas.localResources.registerPaste,
           pendingChanged: (pending) => {
             pastePending.value = pending
           },
@@ -971,17 +961,45 @@ async function exportMarkdown() {
     })
   }
 }
-function acceptResources(resources: DocumentResource[]) {
-  if (editor.value) {
-    normalizeCanvasResources(
-      editor.value,
-      new Map(
-        resources
-          .filter((r) => r.assetId !== null)
-          .map((r) => ['asset://' + r.assetId, 'resource://' + r.key]),
-      ),
-    )
+// 仅在用户请求定位时遍历当前文档，避免旧响应定位到已删除的节点。
+let issueIndex = 0
+async function locateResource() {
+  const current = editor.value
+  if (!current) {
+    return
   }
+  const before = current.state.doc
+  const matches: { from: number; to: number; message: string; image: boolean }[] = []
+  current.state.doc.descendants((node, from) => {
+    const image = node.type.name === 'image'
+    const uri = image
+      ? node.attrs.src
+      : node.marks.find((mark) => mark.type.name === 'link')?.attrs.href
+    const message = canvas.localResources.issues.get(uri)
+    if (message) {
+      matches.push({ from, to: from + node.nodeSize, message, image })
+    }
+  })
+  const match = matches[issueIndex++ % matches.length]
+  if (!match) {
+    toast.add({ title: '当前正文没有已知失败引用，保存后可确认资源状态。' })
+    return
+  }
+  await navigatePosition(match.from)
+  if (current !== editor.value || current.isDestroyed || current.state.doc !== before) {
+    return
+  }
+  if (match.image) {
+    current.commands.setNodeSelection(match.from)
+  } else {
+    current.commands.setTextSelection({ from: match.from, to: match.to })
+  }
+  current.view.focus()
+  toast.add({
+    title: match.message,
+    description: '可上传本地文件替换选区或重新粘贴 Markdown 图片，远程抓取需在设置中确认授权。',
+    color: 'warning',
+  })
 }
 const documentSearch = createCanvasSearch({
   editor: () => editor.value,
@@ -993,12 +1011,11 @@ const documentSearch = createCanvasSearch({
 })
 defineExpose({
   requestLeave,
-  retryResources,
+  locateResource,
   getRevision: () => canvas.saved.revision.value,
   isDirty: () => dirty.value || propertiesDirty.value || pastePending.value,
   isSaving: () => saving.value || propertiesSaving.value || pastePending.value,
   save: saveDraft,
-  acceptResources,
 })
 </script>
 <template>
@@ -1125,7 +1142,6 @@ defineExpose({
             :published-at="publishedAt"
             :updated-at="updatedAt"
             :markdown="readingMarkdown"
-            :resources="resources"
             :scroll-root="canvasPane"
             :shareable="false"
           />
@@ -1305,7 +1321,7 @@ defineExpose({
           <div class="space-y-3 border-t border-default pt-4">
             <UCheckbox
               v-model="remoteRights"
-              label="已确认远程图片与附件的使用权"
+              label="已确认本次远程图片的使用权"
               description="用于正文保存时处理远程资源，不作为文章属性提交。"
             />
           </div>

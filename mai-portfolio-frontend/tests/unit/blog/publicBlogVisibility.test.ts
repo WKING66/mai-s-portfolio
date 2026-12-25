@@ -6,7 +6,7 @@ import {
   publicBlogCacheKey,
   toPublicBlogVisibilityError,
   usePublicBlogArticle,
-  type Blog,
+  type PublicBlog,
 } from '../../../app/api/blogs'
 
 const mocks = vi.hoisted(() => ({
@@ -25,31 +25,24 @@ vi.mock('#app', () => ({
   }),
 }))
 
-function sampleBlogResponse(resources: Blog['resources'] = []): ApiResponse<Blog> {
+function sampleBlogResponse(content = '正文内容'): ApiResponse<PublicBlog> {
   return {
     code: 'OK',
     message: '',
     details: [],
     data: {
       id: 11,
-      documentId: 101,
       slug: 'withdrawn-article',
       title: '即将下架的文章',
       summary: '摘要',
       status: 'PUBLISHED',
-      revision: 3,
       contentId: 201,
       stage: 'PUBLISHED',
-      hasDraft: false,
-      hasPublished: true,
       viewCount: 0,
       publishedAt: '2026-12-01T10:00:00Z',
       updatedAt: '2026-12-01T10:00:00Z',
-      resourcesReady: true,
       tags: [],
-      content: '正文内容',
-      previewIssue: null,
-      resources,
+      content,
       allowDownload: false,
     },
   }
@@ -74,16 +67,8 @@ describe('公开博客文章缓存与下架复核', () => {
   it('首次 SSR 水合复用携带稳定媒体地址的公开 payload', () => {
     const slug = 'withdrawn-article'
     const cacheKey = publicBlogCacheKey(slug)
-    const freshPayload = sampleBlogResponse([
-      {
-        key: 'img-1',
-        type: 'IMAGE',
-        status: 'READY',
-        assetId: 9,
-        resourceUrl: '/api/v1/media/public/9/' + 'a'.repeat(32),
-        originalUri: null,
-      },
-    ])
+    const freshPayload = sampleBlogResponse('![图](/api/v1/media/public/9/' + 'a'.repeat(32) + ')')
+    expect(freshPayload.data).not.toHaveProperty('resources')
     expect(
       getPublicBlogCachedData(cacheKey, {
         isHydrating: true,
@@ -95,7 +80,7 @@ describe('公开博客文章缓存与下架复核', () => {
   it('读文章回首页后文章下架，再点击历史来源链接时跳过旧缓存并按 404/403 报错', async () => {
     const slug = ref('withdrawn-article')
     const cacheKey = publicBlogCacheKey(slug.value)
-    const stalePayload = sampleBlogResponse([])
+    const stalePayload = sampleBlogResponse()
     const payloadStore: Record<string, unknown> = { [cacheKey]: stalePayload }
 
     mocks.useFetch.mockImplementation((urlFactory: () => string, options) => {

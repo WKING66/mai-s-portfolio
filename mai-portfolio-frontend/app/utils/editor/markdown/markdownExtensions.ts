@@ -12,7 +12,7 @@ import { matchMathSource } from '../../markdown/mathSyntax'
 
 /** 稳定身份可以进入 DOM 恢复标记，但不直接作为可导航 URL。 */
 function isStableReference(uri: string): boolean {
-  return /^(?:asset:\/\/[1-9]\d*|resource:\/\/[\w-]+)$/.test(uri)
+  return /^resource:\/\/[\w-]+$/.test(uri)
 }
 export function isEditorUrl(uri: string): boolean {
   return isStableReference(uri) || Boolean(safeBlogUrl(uri))

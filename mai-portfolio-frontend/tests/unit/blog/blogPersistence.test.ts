@@ -125,18 +125,16 @@ describe('正文与文章属性独立保存（受控 API，不冒充真实联调
       allowDownload: true,
       content: '',
       remoteRightsConfirmed: false,
+      resourceBindings: [],
       requestId: expect.any(String),
     })
   })
-  it('资源未就绪时，同一正文仍可明确重试，不被无改动短路吞掉', async () => {
+  it('资源未就绪时只勾选授权不会重抓旧来源', async () => {
     const { api, session } = setup({ ...post(), resourcesReady: false })
     const value = snapshot('正文')
     value.metadata.remoteRightsConfirmed = true
-    await session.adapter.save(value)
-    expect(api.saveContent).toHaveBeenCalledWith(
-      7,
-      expect.objectContaining({ content: '正文', remoteRightsConfirmed: true }),
-    )
+    expect(await session.adapter.save(value)).toBe('unchanged')
+    expect(api.saveContent).not.toHaveBeenCalled()
   })
   it('属性地址清空规则与后端一致，空白输入转换为空标识', async () => {
     const { api, session } = setup()
@@ -162,6 +160,7 @@ describe('正文与文章属性独立保存（受控 API，不冒充真实联调
       'content',
       'remoteRightsConfirmed',
       'requestId',
+      'resourceBindings',
       'revision',
     ])
     expect(api.saveProperties).not.toHaveBeenCalled()

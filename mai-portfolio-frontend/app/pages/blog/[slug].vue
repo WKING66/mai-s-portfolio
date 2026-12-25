@@ -293,7 +293,6 @@ async function downloadBlogPost() {
         :updated-at="blogPost.updatedAt"
         :public-version-key="'public:' + blogPost.contentId"
         :markdown="blogPost.content"
-        :resources="blogPost.resources"
         @share="copyArticleLink"
       >
         <div
@@ -301,16 +300,16 @@ async function downloadBlogPost() {
           class="mt-8 flex flex-wrap items-center gap-4 border-t border-line pt-6"
         >
           <UCheckbox
-            v-if="blogPost.resources.length"
+            v-if="blogPost.content.includes('/api/v1/media/public/')"
             :id="'blog-export-resources-' + blogPost.id"
             v-model="includeResources"
             label="包含图片、附件（ZIP）"
           />
           <UButton :loading="isDownloading" icon="i-lucide-download" @click="downloadBlogPost">{{
-            includeResources && blogPost.resources.length ? '下载正文与资源' : '下载 Markdown 正文'
+            includeResources && blogPost.content.includes('/api/v1/media/public/') ? '下载正文与资源' : '下载 Markdown 正文'
           }}</UButton>
           <span class="text-xs text-muted"
-            >需要登录。单独下载正文时，资源链接仍由网站校验访问权限。</span
+            >单独下载正文时，资源链接仍由网站校验访问权限。</span
           >
         </div>
       </BlogArticle>

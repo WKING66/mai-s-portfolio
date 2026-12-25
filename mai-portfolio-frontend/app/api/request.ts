@@ -1,5 +1,12 @@
 import type { ApiResponse } from './types'
 
+export const BLOG_WRITE_PROTOCOL = {
+  conflict: 409,
+  slugConflict: 'BLOG_SLUG_CONFLICT',
+  clientErrorStart: 400,
+  serverErrorStart: 500,
+} as const
+
 const SUCCESS_CODE = 'OK'
 
 /** 普通 JSON 接口的默认有界超时，避免后端挂起时请求长期占满连接；流式请求不经由此入口。 */
@@ -21,6 +28,7 @@ export class ApiRequestError extends Error {
     message: string,
     public readonly status: number | null,
     public readonly code: string | null,
+    public readonly taskId?: number,
   ) {
     super(message)
     this.name = 'ApiRequestError'
@@ -52,6 +60,14 @@ function responseMessage(value: unknown, fallbackMessage: string): string {
     return value.message
   }
   return fallbackMessage
+}
+
+function importTaskId(payload: unknown) {
+  if (!hasResponseCode(payload) || !('taskId' in payload)) {
+    return
+  }
+  const id = payload.taskId
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : undefined
 }
 
 function fetchErrorStatus(error: unknown): number | null {
@@ -86,6 +102,7 @@ export async function requestApi<T>(
       responseMessage(errorPayload, fallbackMessage),
       status,
       responseCode(errorPayload),
+      importTaskId(errorPayload),
     )
   }
   // 3. HTTP 成功仍须核对业务码，再交给调用方使用响应数据。
@@ -173,6 +190,7 @@ export async function requestDownload(
       responseMessage(errorPayload, fallbackMessage),
       response.status,
       responseCode(errorPayload),
+      importTaskId(errorPayload),
     )
   }
   // 3. 校验实际文件数据并读取下载文件名，不把错误 Blob 当正文保存。

@@ -7,7 +7,7 @@ import type {
   BlogRevisionInput,
   useBlogApi,
 } from '../../../api/blogs'
-import { ApiRequestError } from '../../../api/request'
+import { BLOG_WRITE_PROTOCOL, ApiRequestError } from '../../../api/request'
 import { editableBlogProperties, sameBlogProperties } from '../../blog/properties'
 import { blogSlugIssue } from '../../blog/slug'
 import { BLOG_INPUT_LIMITS } from '../../../constants/blogs'
@@ -71,8 +71,8 @@ export function createBlogPersistence(
   async function failed(cause: unknown): Promise<never> {
     if (
       cause instanceof ApiRequestError &&
-      cause.status === 409 &&
-      cause.code !== 'BLOG_SLUG_CONFLICT'
+      cause.status === BLOG_WRITE_PROTOCOL.conflict &&
+      cause.code !== BLOG_WRITE_PROTOCOL.slugConflict
     ) {
       conflicted.value = true
       if (post.value) {
@@ -87,8 +87,8 @@ export function createBlogPersistence(
     if (
       cause instanceof ApiRequestError &&
       cause.status &&
-      cause.status >= 400 &&
-      cause.status < 500
+      cause.status >= BLOG_WRITE_PROTOCOL.clientErrorStart &&
+      cause.status < BLOG_WRITE_PROTOCOL.serverErrorStart
     ) {
       pending = undefined
       pendingAction = undefined
@@ -177,6 +177,7 @@ export function createBlogPersistence(
             throw new Error('正文尚未通过 Markdown 校验。')
           }
           const content = {
+            resourceBindings: snapshot.resourceBindings ?? [],
             content: body.content,
             remoteRightsConfirmed: body.remoteRightsConfirmed,
           }
@@ -186,9 +187,14 @@ export function createBlogPersistence(
             if (await confirmPending(fingerprint)) {
               return
             }
+            // 未决请求确认后再排除仍在当前版本的键。会话回执保留已删除键供 Undo。
+            const bound = new Set(post.value?.resources.map((resource) => resource.key))
+            content.resourceBindings = content.resourceBindings.filter(
+              (binding) => !bound.has(binding.key),
+            )
             // 已有文章且正文未变化、资源也已就绪时直接短路，不产生无效修订。
             if (post.value) {
-              if (post.value.content === content.content && post.value.resourcesReady) {
+              if (post.value.content === content.content && !content.resourceBindings.length) {
                 return 'unchanged'
               }
               pending = {
@@ -275,6 +281,7 @@ export function createBlogPersistence(
               body: {
                 ...properties,
                 content: '',
+                resourceBindings: [],
                 remoteRightsConfirmed: false,
                 requestId: crypto.randomUUID(),
               },

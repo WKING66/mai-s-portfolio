@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import type { DocumentResource } from '../../api/blogs'
 import BlogArticleIntro from './BlogArticleIntro.vue'
 import BlogRenderer from './BlogRenderer.vue'
 withDefaults(
@@ -12,13 +11,11 @@ withDefaults(
     viewCount?: number | null
     updatedAt?: string | null
     markdown: string
-    resources?: DocumentResource[]
     publicVersionKey?: string
     scrollRoot?: HTMLElement | null
     shareable?: boolean
   }>(),
   {
-    resources: () => [],
     summary: undefined,
     authorName: undefined,
     publishedAt: undefined,
@@ -49,7 +46,6 @@ defineEmits<{ share: [] }>()
       :article-title="title"
       :public-version-key="publicVersionKey"
       :markdown="markdown"
-      :resources="resources"
       :scroll-root="scrollRoot"
       show-toc
       toc-side="right"

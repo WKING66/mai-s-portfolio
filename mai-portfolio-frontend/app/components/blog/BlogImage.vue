@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { BLOG_RESOURCES, resolveBlogResource } from '../../utils/blog/resources'
+import { PREVIEW_TARGET, publicImage } from '../../utils/blog/resources'
 defineOptions({ inheritAttrs: false })
 const props = defineProps<{ src?: string; alt?: string; title?: string }>()
-const resources = inject(BLOG_RESOURCES, ref([]))
-const source = computed(() => resolveBlogResource(props.src, resources.value, true))
+const preview = inject(PREVIEW_TARGET, null)
+const source = computed(() => preview ? preview(props.src ?? '', true) : publicImage(props.src))
 const isLoaded = ref(false)
 const imageFrame = useTemplateRef<HTMLElement>('frame')
 watch(

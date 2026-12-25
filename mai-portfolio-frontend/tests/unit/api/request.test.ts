@@ -51,9 +51,9 @@ describe('requestApi', () => {
           },
         ),
       )
-      await expect(requestApi('/api/v1/auth/session', { method: 'GET' }, '请求失败')).rejects.toThrow(
-        message,
-      )
+      await expect(
+        requestApi('/api/v1/auth/session', { method: 'GET' }, '请求失败'),
+      ).rejects.toThrow(message)
       await expect(
         requestApi('/api/v1/auth/session', { method: 'GET' }, '请求失败'),
       ).rejects.toMatchObject({ status, code: 'REJECTED' })
@@ -88,9 +88,9 @@ describe('requestApi', () => {
         ),
     )
     vi.stubGlobal('$fetch', ofetch.create({}, { fetch }))
-    await expect(requestApi('/api/v1/auth/session', { method: 'POST' }, '请求失败')).rejects.toThrow(
-      '服务暂时不可用',
-    )
+    await expect(
+      requestApi('/api/v1/auth/session', { method: 'POST' }, '请求失败'),
+    ).rejects.toThrow('服务暂时不可用')
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 
@@ -190,7 +190,15 @@ describe('requestApi', () => {
       slug: 'remote-images-post',
       title: '含外链图片的文章',
       summary: '摘要',
-      content: '![图](https://example.com/a.png)',
+      content: '![图](resource://10000000-0000-4000-8000-000000000000)',
+      resourceBindings: [
+        {
+          key: '10000000-0000-4000-8000-000000000000',
+          type: 'IMAGE' as const,
+          kind: 'REMOTE' as const,
+          uri: 'https://example.com/a.png',
+        },
+      ],
       allowDownload: true,
       remoteRightsConfirmed: true,
     }
@@ -209,7 +217,15 @@ describe('requestApi', () => {
     const saveBody = {
       revision: 2,
       requestId: 'req-save-1',
-      content: '![图](https://example.com/b.png)',
+      content: '![图](resource://10000000-0000-4000-8000-000000000001)',
+      resourceBindings: [
+        {
+          key: '10000000-0000-4000-8000-000000000001',
+          type: 'IMAGE' as const,
+          kind: 'REMOTE' as const,
+          uri: 'https://example.com/b.png',
+        },
+      ],
       remoteRightsConfirmed: true,
     }
     await blogApi.saveContent(42, saveBody)

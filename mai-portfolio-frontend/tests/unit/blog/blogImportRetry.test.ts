@@ -63,6 +63,7 @@ function mountImportPanelBehavior(importDocumentMock: ReturnType<typeof vi.fn>) 
       MARKDOWN_EXTENSION: '.md',
       ADMIN_PATHS: { blogs: '/admin/blogs' },
       BLOG_IMPORT_UNKNOWN_OUTCOME_WARNING,
+      ApiRequestError,
       classifyBlogImportFailure,
       navigateTo,
       crypto: {

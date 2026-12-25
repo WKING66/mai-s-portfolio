@@ -60,11 +60,12 @@ describe('单画布长文首次初始化', () => {
   })
 
   it('后台导入沿用同一解析与资源转换，返回完整且可校验的文档', () => {
-    const markdown = '## 章节\n\n公式 $x^2$\n\n![图片](local.png)'
+    const markdown = '## 章节\n\n公式 $x^2$\n\n![图片](resource://image)'
     const resources = [
       {
         key: 'image',
         type: 'IMAGE' as const,
+        bindingStatus: 'READY' as const,
         status: 'READY' as const,
         assetId: 1,
         originalUri: 'local.png',
