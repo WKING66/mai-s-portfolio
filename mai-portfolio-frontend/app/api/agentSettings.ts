@@ -62,6 +62,10 @@ export interface AgentModelCatalog {
   models: AgentModel[]
   routes: AgentModelRoute[]
 }
+export interface AgentCatalogDeleteResult {
+  id: number
+  deleted: true
+}
 
 export interface AgentSitePolicy {
   agentEnabled: boolean
@@ -228,14 +232,13 @@ export function useAgentSettingsApi() {
         AUTH_ACCESS.OWNER,
         '保存供应商失败',
       ),
-    deleteProvider: async (id: number) => {
-      await request<null>(
+    deleteProvider: (id: number) =>
+      request<AgentCatalogDeleteResult>(
         `${endpoint}/providers/${id}`,
         { method: 'DELETE' },
         AUTH_ACCESS.OWNER,
         '删除供应商失败',
-      )
-    },
+      ),
     saveModel: (body: AgentModelWrite, id?: number) =>
       request<AgentModel>(
         id === undefined ? `${endpoint}/models` : `${endpoint}/models/${id}`,
@@ -243,14 +246,13 @@ export function useAgentSettingsApi() {
         AUTH_ACCESS.OWNER,
         '保存模型失败',
       ),
-    deleteModel: async (id: number) => {
-      await request<null>(
+    deleteModel: (id: number) =>
+      request<AgentCatalogDeleteResult>(
         `${endpoint}/models/${id}`,
         { method: 'DELETE' },
         AUTH_ACCESS.OWNER,
         '删除模型失败',
-      )
-    },
+      ),
     saveRoute: (type: AgentModelType, modelIds: number[], expectedModelIds: number[]) =>
       request<AgentModelRoute>(
         `${endpoint}/routes/${type}`,

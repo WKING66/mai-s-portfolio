@@ -84,6 +84,7 @@ export function useAgentConfigCenter() {
   const deletePending = ref(false)
   const deleteError = ref('')
   const deleteErrorKind = ref<AgentSettingsErrorKind | null>(null)
+  let deleteModalSession = 0
 
   // 内部 Tab 未保存切换守卫状态
   const pendingTab = ref<AgentConfigTab | null>(null)
@@ -314,6 +315,7 @@ export function useAgentConfigCenter() {
     if (!catalog.value || deletePending.value) {
       return
     }
+    deleteModalSession += 1
     deleteError.value = ''
     deleteErrorKind.value = null
     const guard = checkProviderDeletionGuard(catalog.value, provider.id)
@@ -334,6 +336,7 @@ export function useAgentConfigCenter() {
     if (!catalog.value || deletePending.value) {
       return
     }
+    deleteModalSession += 1
     deleteError.value = ''
     deleteErrorKind.value = null
     const guard = checkModelDeletionGuard(catalog.value, model.id)
@@ -353,13 +356,18 @@ export function useAgentConfigCenter() {
     }
   }
 
+  function clearDeleteModal() {
+    deleteModalSession += 1
+    deleteModal.value = null
+    deleteError.value = ''
+    deleteErrorKind.value = null
+  }
+
   function closeDeleteModal() {
     if (deletePending.value) {
       return
     }
-    deleteModal.value = null
-    deleteError.value = ''
-    deleteErrorKind.value = null
+    clearDeleteModal()
   }
 
   /** 跳转到执行链对应场景并高亮待移出模型，辅助解除受保护删除拦截。 */
@@ -368,6 +376,9 @@ export function useAgentConfigCenter() {
     targetType: AgentModelType,
     handler: TabDirtyHandler,
   ) {
+    if (deletePending.value) {
+      return
+    }
     closeDeleteModal()
     const focus = () => {
       routeFocus.value = { type: targetType, modelId: model.id }
@@ -375,17 +386,45 @@ export function useAgentConfigCenter() {
     requestTabSwitch('routes', handler, focus)
   }
 
+  function isMatchingDeleteModal(
+    state: Extract<DeleteModalState, { kind: 'confirm-provider' | 'confirm-model' }>,
+    session: number,
+  ): boolean {
+    if (disposed || session !== deleteModalSession) {
+      return false
+    }
+    const current = deleteModal.value
+    if (!current) {
+      return false
+    }
+    if (state.kind === 'confirm-provider') {
+      return current.kind === 'confirm-provider' && current.provider.id === state.provider.id
+    }
+    return current.kind === 'confirm-model' && current.model.id === state.model.id
+  }
+
   async function executeConfirmedDelete(
     state: Extract<DeleteModalState, { kind: 'confirm-provider' | 'confirm-model' }>,
+    session: number,
   ) {
     if (state.kind === 'confirm-provider') {
-      await api.deleteProvider(state.provider.id)
-      deleteModal.value = null
+      const result = await api.deleteProvider(state.provider.id)
+      if (!result?.deleted) {
+        throw new Error('删除供应商结果未确认，请刷新目录后重试。')
+      }
+      if (isMatchingDeleteModal(state, session)) {
+        clearDeleteModal()
+      }
       feedback.success(`已删除供应商「${state.provider.title}」。`)
       return
     }
-    await api.deleteModel(state.model.id)
-    deleteModal.value = null
+    const result = await api.deleteModel(state.model.id)
+    if (!result?.deleted) {
+      throw new Error('删除模型结果未确认，请刷新目录后重试。')
+    }
+    if (isMatchingDeleteModal(state, session)) {
+      clearDeleteModal()
+    }
     feedback.success(`已删除模型「${state.model.modelNickname}」。`)
   }
 
@@ -393,18 +432,13 @@ export function useAgentConfigCenter() {
     return kind === 'model_in_route' || kind === 'provider_has_models' || kind === 'conflict'
   }
 
-  function clearDeleteModal() {
-    deleteModal.value = null
-    deleteError.value = ''
-    deleteErrorKind.value = null
-  }
-
   function reconcileDeleteModalAfterConflict(
     state: Extract<DeleteModalState, { kind: 'confirm-provider' | 'confirm-model' }>,
     message: string,
+    session: number,
   ) {
     const latest = catalog.value
-    if (!latest) {
+    if (!latest || !isMatchingDeleteModal(state, session)) {
       return
     }
     if (state.kind === 'confirm-model') {
@@ -443,21 +477,27 @@ export function useAgentConfigCenter() {
   async function handleDeleteFailure(
     failure: unknown,
     state: Extract<DeleteModalState, { kind: 'confirm-provider' | 'confirm-model' }>,
+    session: number,
   ): Promise<DeleteMutationOutcome> {
     const errorKind = classifyAgentSettingsError(failure)
     const fallback = state.kind === 'confirm-provider' ? '删除供应商失败。' : '删除模型失败。'
     const message = resolveAgentSettingsErrorMessage(failure, fallback)
-    deleteError.value = message
-    deleteErrorKind.value = errorKind
+    if (isMatchingDeleteModal(state, session)) {
+      deleteError.value = message
+      deleteErrorKind.value = errorKind
+    }
     feedback.error(message)
 
     const needSync = shouldRefreshCatalogOnError(failure)
     const refreshed = needSync ? await readCatalog() : false
+    if (!isMatchingDeleteModal(state, session)) {
+      return { ok: false, message, errorKind, refreshed }
+    }
     // 404 表示对象已被删除，同步目录后可直接关闭旧确认弹窗，避免用户对着已消失记录重试。
     if (errorKind === 'not_found') {
       clearDeleteModal()
     } else if (refreshed && isConflictBlockedError(errorKind)) {
-      reconcileDeleteModalAfterConflict(state, message)
+      reconcileDeleteModalAfterConflict(state, message, session)
     }
     return { ok: false, message, errorKind, refreshed }
   }
@@ -472,15 +512,17 @@ export function useAgentConfigCenter() {
     ) {
       return { ok: false }
     }
+    const session = deleteModalSession
     deletePending.value = true
     deleteError.value = ''
     deleteErrorKind.value = null
     try {
-      await executeConfirmedDelete(state)
+      await executeConfirmedDelete(state, session)
       const refreshed = await readCatalog()
       return { ok: true, refreshed }
     } catch (failure) {
-      return handleDeleteFailure(failure, state)
+      const outcome = await handleDeleteFailure(failure, state, session)
+      return outcome
     } finally {
       deletePending.value = false
     }
