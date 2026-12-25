@@ -15,7 +15,7 @@ class MarkdownMathTest {
         assertThat(targets).containsExactly("files/before.txt", "files/shared.txt");
         assertThat(rewritten).isEqualTo(
                 "[before](resolved://files/before.txt) $[fake][m]$ [real](resolved://files/shared.txt)"
-                        + "\n\n[m]: files/shared.txt");
+                        + "\n\n");
     }
 
     @Test

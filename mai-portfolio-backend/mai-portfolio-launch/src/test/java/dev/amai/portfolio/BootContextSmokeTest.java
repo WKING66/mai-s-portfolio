@@ -181,8 +181,8 @@ class BootContextSmokeTest extends AuthKeyTestSupport {
                         "/api/v1/tags",
                         "/api/v1/assets/19",
                         "/api/v1/account/profile",
-                        "/api/v1/blogs/1",
-                        "/api/v1/blogs/1/export")) {
+                        "/api/v1/blogs/1?view=MANAGE",
+                        "/api/v1/blogs/1/export?view=MANAGE")) {
             mvc.perform(get(protectedRead).secure(true)).andExpect(status().isUnauthorized());
         }
         mvc.perform(

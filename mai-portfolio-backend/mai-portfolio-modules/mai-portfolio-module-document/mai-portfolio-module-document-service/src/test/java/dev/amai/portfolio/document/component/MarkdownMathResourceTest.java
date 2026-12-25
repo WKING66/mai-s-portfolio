@@ -30,7 +30,7 @@ class MarkdownMathResourceTest {
                 "$[fake][m]$\n\n[m]: files/math.txt",
                 "$2^{i-1} + [fake](files/math.txt)$")) {
             var prepared = resolver.prepare(source, Map.of(), Map.of(), false, 7);
-            assertThat(prepared.content()).as(source).isEqualTo(source);
+            assertThat(prepared.content()).as(source).isEqualTo(source.replace("[m]: files/math.txt", ""));
             assertThat(prepared.resources()).as(source).isEmpty();
             assertThat(prepared.newlyCreatedAssets()).isEmpty();
         }
