@@ -35,7 +35,7 @@ flowchart TD
 ```
 
 - `AuthenticationInterceptor` 对 `/api/v1/**` 与 `/api/agent/v1/**` 生效。它把 GET、HEAD、OPTIONS 视为安全方法。普通公开读取直接通过这层，进入认证边界的请求才按配置强制 HTTPS。生产配置要求 HTTPS，开发配置允许本机 HTTP。
-- `@OwnerView` 表示同一个读取接口有公开和管理两种视图。拦截器检查所有 `view` 参数，任一个等于 `MANAGE` 就要求 `OWNER`。博客和项目列表的公开视图允许匿名读取。博客导出另外标有 `@SaCheckLogin`，即使导出公开内容也要登录。
+- `@OwnerView` 表示同一个读取接口有公开和管理两种视图。拦截器检查所有 `view` 参数，任一个等于 `MANAGE` 就要求 `OWNER`。博客和项目列表的公开视图允许匿名读取。访客可下载已上架且允许下载的公开文章。管理导出仍要求 OWNER。
 - `@AnonymousConversation` 只用于数字人的指定会话和执行接口。匿名写入要求浏览器发送 `Sec-Fetch-Site: same-origin`。登录用户调用同一接口时执行会话检查和写入 CSRF 校验。读、发送、续订、停止还会检查账号或访客是否拥有目标记录，找不到与不属于当前身份都返回 404。
 - `@SaCheckLogin` 和 `@SaCheckRole(OWNER)` 由后续 Sa-Token 拦截器执行，可标在方法或整个 Controller。资产上传还按用途授权，资产读取还检查上传者。注销用当前登录 ID 和 CSRF 校验，执行后销毁会话。
 - 登录和注册的精确路由允许无现有会话和 CSRF 调用，但各自检查来源、请求内容和频率。登录建立会话，注册创建普通账号。
@@ -56,10 +56,10 @@ flowchart TD
 | 匿名或已登录 | `GET /api/agent/v1/executions/{id}`、`GET /api/agent/v1/executions/{id}/events`、`POST /api/agent/v1/executions/{id}/stop` | 执行归属 |
 | 登录 | `DELETE /api/v1/auth/session`、`GET/PUT /api/v1/account/profile`、`PUT /api/v1/account/avatar`、`PUT /api/v1/account/password` | 管理自己的账号和会话 |
 | 登录 | `GET /api/agent/v1/conversations`、`POST /api/agent/v1/conversations/import` | 列出账号历史或导入本地问答 |
-| 登录 | `GET /api/v1/blogs/{id}/export` | 公开视图只导出允许公开的内容，管理视图要求 `OWNER` |
+| 匿名可直接访问 | `GET /api/v1/blogs/{id}`、`GET /api/v1/blogs/{id}/export` | 公开视图只导出允许公开的内容，管理视图要求 `OWNER` |
 | 登录 | `GET /api/v1/assets/{id}`、`POST /api/v1/assets?usage=AVATAR` | 读取仅上传者或 `OWNER`，上传头像限本人用途 |
 | `OWNER` | `GET /api/v1/blogs?view=MANAGE`、`GET /api/v1/projects?view=MANAGE`、`GET /api/v1/blogs/{id}/export?view=MANAGE` | 按请求的管理视图授权 |
-| `OWNER` | `GET /api/v1/blogs/{id}`、`GET /api/v1/blogs/imports`、`GET /api/v1/blogs/imports/{taskId}` | 博客管理详情和导入任务 |
+| `OWNER` | `GET /api/v1/blogs/{id}?view=MANAGE`、`GET /api/v1/blogs/imports`、`GET /api/v1/blogs/imports/{taskId}` | 博客管理详情和导入任务 |
 | `OWNER` | `POST /api/v1/blogs`、`POST /api/v1/blogs/imports`、`PATCH /api/v1/blogs/{id}`、`PATCH /api/v1/blogs/{id}/properties` | 博客和导入管理 |
 | `OWNER` | `POST /api/v1/blogs/{id}/publish`、`POST /api/v1/blogs/{id}/unpublish`、`POST /api/v1/blogs/{id}/restore`、`DELETE /api/v1/blogs/{id}/draft`、`DELETE /api/v1/blogs/{id}` | 发布、下架、恢复和删除 |
 | `OWNER` | `GET /api/v1/projects/{id}`、`POST /api/v1/projects`、`PATCH /api/v1/projects/{id}`、`POST /api/v1/projects/{id}/publish`、`POST /api/v1/projects/{id}/unpublish` | 项目管理 |

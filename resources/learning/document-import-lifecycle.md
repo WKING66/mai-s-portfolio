@@ -261,7 +261,7 @@ flowchart TD
 | `![图](https://example.test/a.png)` | 网络图片；明确确认使用权后尝试抓取 |
 | `[网站](https://example.test/a.pdf)` | 普通网络超链接，保留原样，**不会下载成附件** |
 | `[邮箱](mailto:someone@example.test)`、`[章节](#intro)` | 普通链接/锚点，保留原样 |
-| `![图](asset://48)`、`[附件](asset://49)` | 引用已上传资产，核对用途和上传者 |
+| ASSET 绑定输入 asset://48 | 编辑正文只引用 UUID，绑定时核对用途和上传者 |
 | `![图](resource://旧key)` | 只从当前文档旧资源清单中尝试复用 |
 | 代码块或行内代码中的图片示例 | 不当作真实图片处理 |
 
@@ -344,9 +344,7 @@ flowchart TD
     B -- "是" --> C["context.resolvedReference()<br/>返回同一个 resource key，不再上传或抓取"]
     B -- "否" --> D["先检查去重后资源数量上限"]
     D --> E{"resource://key 且在 previous 中<br/>类型也相同？"}
-    E -- "是" --> F{"旧状态非 READY、来源 REMOTE<br/>且本次确认使用权？"}
-    F -- "否" --> G["复用旧 DocumentResource，保留原 key"]
-    F -- "是" --> H["DocumentResourceLoader.load()<br/>用旧 originalUri 重试，仍保留原 key"]
+    E -- "是" --> G["直接复用当前槽位回执，不重抓历史来源"]
     E -- "否" --> I["创建新的 UUID key<br/>DocumentResourceLoader.load()"]
     I --> J{"asset://id？"}
     J -- "是" --> K["existingAsset()<br/>检查 READY、用途、上传者；不上传新对象"]
@@ -368,11 +366,10 @@ if (resource != null) {
 
 ### 10.1 复用旧文档资源：`resource://key`
 
-后续 `BlogServiceImpl.saveContent()` 会先读取当前文档旧资源，按 key 建立 `previous`，再调用同一个 `prepare()`。
+后续 `BlogServiceImpl.saveContent()` 会先读取当前文档旧资源，按 key 建立 `previous`，再调用 `prepareEditor()` 校验新增绑定。
 
 - 找到旧 key 且类型一致，默认直接沿用，避免保存一次就重新上传全部图片。
-- 只有旧资源非 READY、来源为 REMOTE、这次明确确认网络使用权，才通过 `previousResource()` 发起重试。
-- 重试成功或失败都沿用旧 key，避免正文引用编号跟着变化。
+- 失败远程资源只保留主机提示。重新提供 URL 并明确授权，或改用文件上传，生成新键。撤销恢复失败项时提交 UNRESOLVED。
 - 失败本地资源不会凭空补到文件；需要上传缺失文件后替换引用，或重新导入完整原目录。
 - 失败内嵌资源的来源只保留 MIME 描述，不能靠它还原已经丢弃的 Base64；应修正原稿重新导入。
 
@@ -470,7 +467,7 @@ sequenceDiagram
 ### 12.3 当前容易看错的两个限制
 
 1. **远程响应入口仍只接受 PNG/JPEG MIME。** 当前 Asset 校验器支持 WebP，所以本地/内嵌 WebP 能通过；但远程 WebP 仍会先在响应处理器被拒绝。本文描述的是现状，没有把未接通的格式写成已经支持。
-2. `sourceReference()` 会隐藏 URL 用户信息及常见鉴权查询参数后再存来源。旧失败网络资源重试使用的是已保存的 `originalUri`；如果它原本依赖临时签名或令牌，被脱敏或过期后不保证还能重试成功，需要用户提供有效原始地址。
+2. `sourceReference()` 仅返回远程主机提示。即使同路径不同签名的提示相同，编辑器仍按各自 UUID 绑定。
 
 当前 `IOException` 的管理提示仍归纳为网络图片读取失败，不能仅凭这个文案精确判定是 DNS、目标限制还是网络中断。不要把资源诊断理解成已经有了完整的网络错误分类系统。
 
@@ -794,7 +791,7 @@ ZIP writer 调用 `AssetFileServiceImpl.openReady()` → `AliyunOssObjectStorage
 | [MarkdownDocumentParser.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/MarkdownDocumentParser.java) | `parse()` | 导入格式、容量、错误提示和 Document 输入；委托 framework 处理文本 |
 | [DocumentResourceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentResourceResolver.java) | `prepare()` | 资源准备入口与整次准备失败回收 |
 | [DocumentPreparationContext.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentPreparationContext.java) | `resolvedReference()、recordCreatedAsset()` | 只属于单次准备的去重、输入及补偿状态 |
-| [DocumentReferenceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentReferenceResolver.java) | `resolve()、previousResource()、shouldArchive()` | 哪些引用处理，去重、复用与远程重试 |
+| [DocumentReferenceResolver.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentReferenceResolver.java) | `resolve()、previousResource()、shouldArchive()` | 哪些引用处理，去重与当前槽位复用 |
 | [DocumentResourceLoader.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentResourceLoader.java) | `load()、input()、existingAsset()、referencePath()、localPath()` | 资源读取、路径查找、资产归属与状态诊断 |
 | [DocumentDataUri.java](../../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/main/java/dev/amai/portfolio/document/component/DocumentDataUri.java) | `matches()、decode()、sourceReference()` | 内嵌图片解码与不保存 Base64 来源 |
 | [MarkdownProcessor.java](../../mai-portfolio-backend/mai-portfolio-framework/mai-portfolio-spring-boot-starter-markdown/src/main/java/dev/amai/portfolio/markdown/MarkdownProcessor.java) | `normalizeUtf8()、firstHeading()、rewriteDestinations()` | 严格解码、标题提取与地址改写；选择非重叠区间、逆序替换 |
