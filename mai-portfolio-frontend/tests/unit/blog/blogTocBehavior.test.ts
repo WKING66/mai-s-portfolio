@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { parse } from 'vue/compiler-sfc'
 import { describe, expect, it, vi } from 'vitest'
 import { countTocDescendants, visibleToc } from '../../../app/utils/blog/chapters'
+import { computeReadingProgress } from '../../../app/utils/blog/readingProgress'
 
 const tocDescriptor = parse(
   readFileSync(new URL('../../../app/components/blog/BlogToc.vue', import.meta.url), 'utf8'),
@@ -74,9 +75,21 @@ function mountBlogToc({
   let mountedCb: (() => void) | undefined
   let unmountCb: (() => void) | undefined
 
+  const emitMock = vi.fn()
+  const propsState = reactive({
+    items: [
+      { id: 'sec-1', depth: 2, text: '第一章' },
+      { id: 'sec-2', depth: 2, text: '第二章' },
+    ],
+    root: null,
+    scrollRoot,
+    contentReady: true,
+    searchOpen: false,
+  })
+
   const vm = runInNewContext(
     tocScript +
-      '\n;({ activeHeadingId, selected, descendantCounts, toggleToc, navigate, update, invalidatePositions })',
+      '\n;({ activeHeadingId, selected, readingProgress, mobileOpen, onMobileOpenChange, descendantCounts, toggleToc, navigate, update, invalidatePositions })',
     {
       ref,
       computed,
@@ -84,15 +97,9 @@ function mountBlogToc({
       nextTick,
       countTocDescendants,
       visibleToc,
-      defineProps: () => ({
-        items: [
-          { id: 'sec-1', depth: 2, text: '第一章' },
-          { id: 'sec-2', depth: 2, text: '第二章' },
-        ],
-        root: null,
-        scrollRoot,
-        contentReady: true,
-      }),
+      computeReadingProgress,
+      defineProps: () => propsState,
+      defineEmits: () => emitMock,
       useMediaQuery: () => ref(false),
       useTemplateRef: () => ({ value: null }),
       useRouter: () => ({ currentRoute: ref({ hash: '' }), push: vi.fn() }),
@@ -150,6 +157,9 @@ function mountBlogToc({
     },
   ) as {
     activeHeadingId: { value: string }
+    readingProgress: { value: number }
+    mobileOpen: { value: boolean }
+    onMobileOpenChange: (open: boolean) => void
     navigate: (id: string) => Promise<void>
     update: () => void
     invalidatePositions: () => void
@@ -170,6 +180,8 @@ function mountBlogToc({
   return {
     vm,
     state,
+    propsState,
+    emitMock,
     flush,
     emitWindow,
     triggerResize: () => resizeCallback?.(),

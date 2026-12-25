@@ -7,10 +7,13 @@ const props = withDefaults(
     adapter: DocumentSearchAdapter
     replaceable?: boolean
     disabled?: boolean
+    mobileTop?: string
   }>(),
-  { replaceable: false, disabled: false },
+  { replaceable: false, disabled: false, mobileTop: undefined },
 )
+const emit = defineEmits<{ 'update:open': [open: boolean] }>()
 const opened = ref(false)
+watch(opened, (value) => emit('update:open', value))
 const replacing = ref(false)
 const query = ref('')
 const replacement = ref('')
@@ -348,6 +351,26 @@ function inputKey(event: KeyboardEvent) {
     void move(event.shiftKey ? -1 : 1)
   }
 }
+function toggle(replace = false) {
+  if (opened.value) {
+    close()
+    return
+  }
+  void open(replace)
+}
+const panelStyle = computed(() => {
+  const style: Record<string, string> = {}
+  if (props.mobileTop) {
+    style['--document-search-mobile-top'] = props.mobileTop
+  }
+  if (panelPosition.value) {
+    style.left = panelPosition.value.x + 'px'
+    style.top = panelPosition.value.y + 'px'
+    style.right = 'auto'
+  }
+  return Object.keys(style).length ? style : undefined
+})
+defineExpose({ open, close, toggle, opened })
 onMounted(() => {
   window.addEventListener('keydown', keydown)
   window.addEventListener('resize', fitPanel)
@@ -380,11 +403,7 @@ onBeforeUnmount(() => {
       role="dialog"
       :aria-label="replaceable ? '正文查找与替换' : '正文查找'"
       class="document-search-panel"
-      :style="
-        panelPosition
-          ? { left: panelPosition.x + 'px', top: panelPosition.y + 'px', right: 'auto' }
-          : undefined
-      "
+      :style="panelStyle"
       data-document-search-panel
     >
       <div
@@ -606,7 +625,7 @@ onBeforeUnmount(() => {
     left: 0;
     right: 0;
     width: 100%;
-    top: calc(var(--site-header-height, 5rem) + 6rem);
+    top: var(--document-search-mobile-top, calc(var(--site-header-height, 5rem) + 6rem));
     max-height: calc(100dvh - var(--site-header-height, 5rem) - 7rem);
     padding-inline: max(1rem, env(safe-area-inset-left));
     border-radius: 0 0 0.875rem 0.875rem;

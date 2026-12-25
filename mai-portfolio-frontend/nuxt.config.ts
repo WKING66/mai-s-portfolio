@@ -38,8 +38,8 @@ export default defineNuxtConfig({
   runtimeConfig: {
     // 仅服务端使用，供 sitemap/llms 与就绪探针匿名访问后端；不暴露到客户端。
     backendUrl: process.env.NUXT_BACKEND_URL || 'http://127.0.0.1:9333',
-    // 仅暴露客户端需要的公钥与站点地址，不包含后端凭据。
-    public: { authRsaPublicKey: '', siteUrl: '' },
+    // 仅暴露客户端需要的公钥、站点地址与目录桌宠静态资源地址，不包含后端凭据。
+    public: { authRsaPublicKey: '', siteUrl: '', tocPetUrl: '/images/toc-pet.svg' },
   },
   routeRules: {
     '/api/agent/v1/**': {

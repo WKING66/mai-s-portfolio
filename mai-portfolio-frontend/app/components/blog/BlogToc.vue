@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import type { TocLink } from 'comark/plugins/toc'
 import { countTocDescendants, visibleToc } from '../../utils/blog/chapters'
+import { computeReadingProgress } from '../../utils/blog/readingProgress'
 import { useMediaQuery } from '@vueuse/core'
+import BlogTocMobile from './BlogTocMobile.vue'
 import BlogTocTree from './BlogTocTree.vue'
 const props = defineProps<{
   items: TocLink[]
@@ -10,6 +12,13 @@ const props = defineProps<{
   reveal?: (id: string) => Promise<void>
   contentCollapsedIds?: Set<string>
   contentReady?: boolean
+  searchOpen?: boolean
+  searchDisabled?: boolean
+  petSrc?: string
+}>()
+const emit = defineEmits<{
+  toggleSearch: []
+  closeSearch: []
 }>()
 function flatten(items: TocLink[]): TocLink[] {
   return items.flatMap((item) => [item, ...flatten(item.children || [])])
@@ -70,18 +79,25 @@ function toggleToc(id: string) {
 }
 const minimumDepth = computed(() => Math.min(...links.value.map((item) => item.depth)))
 const activeHeadingId = ref('')
-const mobileTrigger = useTemplateRef<{ $el: HTMLElement }>('mobileTrigger')
-let mobileNavigationTarget: HTMLElement | undefined
-function restoreFocus(event: Event) {
-  event.preventDefault()
-  const target = mobileNavigationTarget ?? mobileTrigger.value?.$el
-  if (target) {
-    if (mobileNavigationTarget) {
-      target.tabIndex = -1
-    }
-    target.focus({ preventScroll: true })
+const readingProgress = ref(0)
+function onMobileOpenChange(open: boolean) {
+  mobileOpen.value = open
+  if (open) {
+    emit('closeSearch')
   }
-  mobileNavigationTarget = undefined
+}
+watch(
+  () => props.searchOpen,
+  (isSearchOpen) => {
+    if (isSearchOpen && mobileOpen.value) {
+      mobileOpen.value = false
+    }
+  },
+)
+function scrollToTop() {
+  mobileOpen.value = false
+  const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+  ;(props.scrollRoot ?? window).scrollTo({ top: 0, behavior })
 }
 const router = useRouter()
 let layoutObserver: ResizeObserver | undefined,
@@ -202,14 +218,18 @@ async function navigate(id: string) {
   if (!element) {
     return
   }
-  if (mobileOpen.value) {
-    mobileNavigationTarget = element
+  const wasMobileOpen = mobileOpen.value
+  if (wasMobileOpen) {
     mobileOpen.value = false
   }
   // instant 显式覆盖全局或主题的 scroll-behavior，目录不播放长距离滚动。
   // 原生定位按 scroll-margin 留出 Header 空间，仅执行一次。
   scrollToHeading(element)
   highlight(element)
+  if (wasMobileOpen) {
+    element.tabIndex = -1
+    element.focus({ preventScroll: true })
+  }
 }
 function request(event: Event) {
   const detail = (event as CustomEvent<{ id: string; handled: boolean }>).detail
@@ -272,12 +292,35 @@ function stabilizePinnedHeading() {
     applyPinnedScroll(element, scrollRoot)
   }
 }
+function syncReadingProgress() {
+  const scrollContainer = props.scrollRoot ?? document.scrollingElement
+  if (!scrollContainer) {
+    readingProgress.value = 0
+    return
+  }
+  readingProgress.value = computeReadingProgress(
+    scrollOffset(),
+    scrollContainer.scrollHeight,
+    scrollContainer.clientHeight,
+  )
+}
+function measureStickyHeaderOffset() {
+  if (props.scrollRoot) {
+    return 0
+  }
+  const siteHeaderHeight =
+    document.querySelector('.site-header')?.getBoundingClientRect().height || 72
+  const mobileBarHeight =
+    document.querySelector('.blog-toc-mobile .mtoc-bar-row')?.getBoundingClientRect().height || 0
+  return siteHeaderHeight + mobileBarHeight
+}
 // 3. 每帧至多更新一次高亮；几何缓存失效时只测量二分查找所需标题。
 function update() {
   updateFrameId = 0
   if (props.contentReady === false) {
     return
   }
+  syncReadingProgress()
   if (isNavigationPinned) {
     // 跳过的正文首次参与布局可能改变文档高度。只在尺寸失效且平滑定位结束后稳定明确点击的锚点，
     // 不在每次 scroll 上调整位置；任何手动阅读操作立即解除锁定。
@@ -287,9 +330,7 @@ function update() {
   if (arePositionsDirty) {
     // 尺寸变化只使缓存过期；跳过内容/图片会在滚动中多次改变正文高度，
     // 不能因此每次重新测量所有标题。二分定位仅测量本次需要的节点。
-    headerHeight = props.scrollRoot
-      ? 0
-      : document.querySelector('.site-header')?.getBoundingClientRect().height || 72
+    headerHeight = measureStickyHeaderOffset()
     geometryRevision++
     arePositionsDirty = false
   }
@@ -380,6 +421,7 @@ watch(
   () => {
     tocCollapsedIds.value = new Set()
     activeHeadingId.value = ''
+    readingProgress.value = 0
     clearFlash()
   },
 )
@@ -431,42 +473,20 @@ onBeforeUnmount(() => {
         @toggle="toggleToc"
       />
     </nav>
-    <USlideover
-      v-model:open="mobileOpen"
-      side="left"
-      title="本篇目录"
-      description="选择章节直接定位正文"
-      :content="{ onCloseAutoFocus: restoreFocus }"
-      :ui="{
-        overlay: 'top-[var(--site-overlay-top)] bg-black/10 backdrop-blur-none',
-        content: 'blog-toc-panel',
-        body: 'flex flex-col p-4 min-h-0 overflow-hidden',
-      }"
-    >
-      <UButton
-        ref="mobileTrigger"
-        class="blog-toc-mobile-toggle"
-        color="neutral"
-        variant="outline"
-        icon="i-lucide-list-tree"
-        aria-label="打开文章目录"
-      />
-      <template #body>
-        <nav aria-label="文章目录" class="blog-toc-panel-tree">
-          <BlogTocTree
-            :links="links"
-            :visible-ids="visibleIds"
-            :descendant-counts="descendantCounts"
-            :selected="selected"
-            :minimum-depth="minimumDepth"
-            :content-collapsed-ids="contentCollapsedIds"
-            :toc-collapsed-ids="tocCollapsedIds"
-            :touch-directory="true"
-            @navigate="click"
-            @toggle="toggleToc"
-          />
-        </nav>
-      </template>
-    </USlideover>
+    <BlogTocMobile
+      :items="items"
+      :selected="selected"
+      :minimum-depth="minimumDepth"
+      :content-collapsed-ids="contentCollapsedIds"
+      :reading-progress="readingProgress"
+      :open="mobileOpen"
+      :search-open="searchOpen"
+      :search-disabled="searchDisabled"
+      :pet-src="petSrc"
+      @update:open="onMobileOpenChange"
+      @navigate="click"
+      @toggle-search="emit('toggleSearch')"
+      @scroll-top="scrollToTop"
+    />
   </div>
 </template>

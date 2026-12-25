@@ -424,6 +424,21 @@ async function retry() {
     : initialDocument.value
   error.value = initialError.value ? '正文暂时无法解析，请重新读取。' : ''
 }
+const documentSearchRef = useTemplateRef<{
+  open: (replace?: boolean) => Promise<void>
+  close: (focus?: boolean) => void
+  toggle: (replace?: boolean) => void
+}>('documentSearchRef')
+const searchOpen = ref(false)
+function onSearchOpenChange(open: boolean) {
+  searchOpen.value = open
+}
+function toggleDocumentSearch() {
+  documentSearchRef.value?.toggle(false)
+}
+function closeDocumentSearch() {
+  documentSearchRef.value?.close(false)
+}
 const documentSearch = createReadingSearch({
   root: () => bodyRoot.value,
   scrollRoot: () => props.scrollRoot,
@@ -479,7 +494,17 @@ onBeforeUnmount(() => {
         :class="{ invisible: !bodyVisible }"
         data-document-search-ignore
       >
-        <DocumentSearch :adapter="documentSearch" :disabled="!readingReady" />
+        <DocumentSearch
+          ref="documentSearchRef"
+          :adapter="documentSearch"
+          :disabled="!readingReady"
+          :mobile-top="
+            toc.length
+              ? 'calc(var(--site-header-height, 4.5rem) + var(--blog-mobile-toc-height, 2.75rem))'
+              : undefined
+          "
+          @update:open="onSearchOpenChange"
+        />
       </div>
       <p v-if="!readingReady" data-document-search-ignore role="status" class="text-sm text-muted">
         正在准备长文内容…
@@ -498,6 +523,10 @@ onBeforeUnmount(() => {
         :reveal="reveal"
         :content-collapsed-ids="contentCollapsedIds"
         :content-ready="readingReady"
+        :search-open="searchOpen"
+        :search-disabled="!readingReady"
+        @toggle-search="toggleDocumentSearch"
+        @close-search="closeDocumentSearch"
       />
     </aside>
   </div>
