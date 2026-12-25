@@ -7,7 +7,11 @@ useSeoMeta({ title: '数字人配置中心', robots: 'noindex,nofollow' })
 </script>
 
 <template>
-  <AdminShell title="数字人配置中心" description="管理模型接入、执行顺序与数字人的回答风格。">
+  <AdminShell
+    contained
+    title="数字人配置中心"
+    description="管理模型供应商、执行链、提示词版本与站点保护策略。"
+  >
     <AgentSettingsEditor />
   </AdminShell>
 </template>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useAgentSettingsApi } from '../../api/agentSettings'
 import type { AgentModel, AgentModelProbe } from '../../api/agentSettings'
+
 const props = defineProps<{ model: AgentModel; providerRevision: number }>()
 const api = useAgentSettingsApi()
 const pending = ref(false)
@@ -16,6 +17,7 @@ const reasons: Record<string, string> = {
   MODEL_FREE_QUOTA_EXHAUSTED: '该模型免费额度已用尽。',
   MODEL_REQUEST_REJECTED: '供应商拒绝了测试请求，请检查模型 ID、密钥或可用额度。',
 }
+
 async function test() {
   if (pending.value) {
     return
@@ -57,6 +59,7 @@ watch(
   },
 )
 </script>
+
 <template>
   <div class="flex flex-wrap items-center gap-2">
     <UButton
@@ -67,11 +70,14 @@ watch(
       :loading="pending"
       :aria-label="`测试模型 ${model.modelNickname}`"
       @click="test"
-      >测试连接</UButton
     >
-    <span v-if="result?.ok" role="status" class="text-xs text-success"
-      >连接成功{{ result.dimensions ? ` · ${result.dimensions} 维` : '' }}</span
-    >
-    <span v-if="error" role="alert" class="text-xs text-error">{{ error }}</span>
+      测试连接
+    </UButton>
+    <UBadge v-if="result?.ok" role="status" color="success" variant="subtle" size="sm">
+      连接成功{{ result.dimensions ? ` · ${result.dimensions} 维` : '' }}
+    </UBadge>
+    <span v-if="error" role="alert" class="max-w-56 text-xs leading-5 text-error">
+      {{ error }}
+    </span>
   </div>
 </template>

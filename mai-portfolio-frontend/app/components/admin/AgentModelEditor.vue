@@ -42,6 +42,7 @@ const types = [
   { label: 'Chat · 对话', value: 1 },
   { label: 'Embedding · 向量', value: 2 },
 ]
+
 async function save() {
   if (pending.value || (props.model && !dirty.value)) {
     return
@@ -79,41 +80,64 @@ function payload(): Parameters<typeof api.saveModel>[0] {
   }
 }
 </script>
+
 <template>
   <form class="space-y-5" @submit.prevent="save">
-    <p class="text-sm text-muted">{{ provider.title }}</p>
+    <div
+      class="flex items-center gap-2 rounded-lg border border-default bg-muted/30 px-3.5 py-2 text-xs text-muted"
+    >
+      <span>所属供应商</span>
+      <strong class="text-highlighted">{{ provider.title }}</strong>
+    </div>
     <UAlert v-if="error" color="error" variant="subtle" :description="error" />
     <fieldset :disabled="pending" class="space-y-4">
-      <UFormField label="显示名称" required
-        ><UInput v-model="nickname" required :maxlength="100" class="w-full"
-      /></UFormField>
-      <UFormField label="模型 ID" required description="填写供应商接口使用的模型标识。"
-        ><UInput v-model="modelKey" required :maxlength="200" class="w-full"
-      /></UFormField>
-      <UFormField label="模型能力"
-        ><USelect v-model="type" :items="types" class="w-full"
-      /></UFormField>
-      <UFormField v-if="type === 1" label="最大输出 Token"
-        ><UInput
-          v-model="maxOutputTokens"
-          type="number"
-          :min="1"
-          :max="32767"
-          required
-          class="w-full"
-      /></UFormField>
-      <UFormField v-else label="输出维度" description="加入执行链前需明确有效输出维度。"
-        ><UInput v-model="dimensions" type="number" :min="1" class="w-full"
-      /></UFormField>
-      <UFormField v-if="type === 1" label="思考模式" description="仅在供应商和模型支持时生效。">
-        <USelect v-model="thinkingMode" :items="thinkingOptions" class="w-full" />
+      <div class="grid gap-4 sm:grid-cols-2">
+        <UFormField label="显示名称" required>
+          <UInput v-model="nickname" required :maxlength="100" class="w-full" />
+        </UFormField>
+        <UFormField label="模型能力">
+          <USelect v-model="type" :items="types" class="w-full" />
+        </UFormField>
+      </div>
+
+      <UFormField label="模型 ID" required description="填写供应商接口使用的上游模型标识。">
+        <UInput v-model="modelKey" required :maxlength="200" class="w-full font-mono" />
       </UFormField>
-      <USwitch v-model="isActive" label="启用此模型" description="加入执行链后才会参与站点请求。" />
+
+      <div v-if="type === 1" class="grid gap-4 sm:grid-cols-2">
+        <UFormField label="最大输出 Token">
+          <UInput
+            v-model="maxOutputTokens"
+            type="number"
+            :min="1"
+            :max="32767"
+            required
+            class="w-full"
+          />
+        </UFormField>
+        <UFormField label="思考模式" description="仅在供应商和模型支持时生效。">
+          <USelect v-model="thinkingMode" :items="thinkingOptions" class="w-full" />
+        </UFormField>
+      </div>
+
+      <UFormField v-else label="输出维度" description="加入执行链前需明确有效输出维度。">
+        <UInput v-model="dimensions" type="number" :min="1" class="w-full" />
+      </UFormField>
+
+      <div class="rounded-lg border border-default bg-muted/20 px-4 py-3">
+        <USwitch
+          v-model="isActive"
+          label="启用此模型"
+          description="加入执行链后才会实际参与站点请求。"
+        />
+      </div>
     </fieldset>
-    <div class="flex justify-end gap-2">
-      <UButton variant="ghost" color="neutral" :disabled="pending" @click="emit('cancel')"
-        >取消</UButton
-      ><UButton type="submit" :loading="pending" :disabled="!!model && !dirty">保存模型</UButton>
+
+    <div class="flex justify-end gap-2 border-t border-default pt-4">
+      <UButton variant="ghost" color="neutral" :disabled="pending" @click="emit('cancel')">
+        取消
+      </UButton>
+      <UButton type="submit" :loading="pending" :disabled="!!model && !dirty">保存模型</UButton>
     </div>
   </form>
 </template>

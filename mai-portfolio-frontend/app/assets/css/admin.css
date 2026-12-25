@@ -51,3 +51,42 @@
     justify-content: center;
   }
 }
+
+/* 数字人配置中心固定视口滚动区：提供滚动边缘提示与长列表渲染隔离，不增加多余 DOM。 */
+.agent-virtual-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
+}
+@supports not (content-visibility: auto) {
+  .agent-virtual-row {
+    contain: layout style paint;
+  }
+}
+
+.agent-scroll-pane {
+  scroll-padding-top: 3rem;
+  overscroll-behavior: contain;
+}
+@supports (container-type: scroll-state) {
+  .agent-scroll-pane {
+    container-type: scroll-state;
+  }
+  .agent-scroll-pane::after {
+    content: '';
+    display: block;
+    position: sticky;
+    inset-block-end: 0;
+    block-size: 0.75rem;
+    margin-block-start: -0.75rem;
+    z-index: 2;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.2s ease;
+    background: radial-gradient(farthest-side at 50% 100%, rgb(0 0 0 / 10%), transparent);
+  }
+  @container scroll-state(scrollable: block-end) {
+    .agent-scroll-pane::after {
+      opacity: 1;
+    }
+  }
+}

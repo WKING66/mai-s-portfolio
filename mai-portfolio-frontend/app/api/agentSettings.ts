@@ -1,11 +1,22 @@
 import { useAuthState } from '../composables/useAuthState'
 import { AUTH_ACCESS } from '../constants/auth'
-import { LONG_API_TIMEOUT_MS } from './request'
+import { ApiRequestError, LONG_API_TIMEOUT_MS } from './request'
 
 export const AGENT_SETTINGS_HTTP_STATUS = {
   NOT_FOUND: 404,
   CONFLICT: 409,
 } as const
+
+/** 数字人模型目录与配置协议错误码，集中收口在 API 层供状态协调与弹窗统一判别。 */
+export const AGENT_SETTINGS_ERROR_CODE = {
+  MODEL_IN_ROUTE: 'AI_SETTINGS_MODEL_IN_ROUTE',
+  PROVIDER_HAS_MODELS: 'AI_SETTINGS_PROVIDER_HAS_MODELS',
+  CONFLICT: 'AI_SETTINGS_CONFLICT',
+  NOT_FOUND: 'AI_SETTINGS_NOT_FOUND',
+} as const
+
+export type AgentSettingsErrorKind =
+  'model_in_route' | 'provider_has_models' | 'conflict' | 'not_found' | 'unknown'
 
 const settingsEndpoint = '/api/v1/admin/agent/settings'
 const endpoint = `${settingsEndpoint}/catalog`
@@ -60,7 +71,7 @@ export interface AgentSitePolicy {
   accountDailyTurnLimit: number
 }
 
-interface AgentSiteSettings extends AgentSitePolicy {
+export interface AgentSiteSettings extends AgentSitePolicy {
   updatedAt: string
 }
 
@@ -91,6 +102,68 @@ export interface AgentWallet {
   status: 'available' | 'stale' | 'unavailable' | 'unsupported'
   balances: { currency: string; totalBalance: string }[]
   queriedAt: string | null
+}
+
+/** 统一归类模型目录写/删请求的协议错误，避免组件散落硬编码 HTTP 状态码或业务码。 */
+export function classifyAgentSettingsError(failure: unknown): AgentSettingsErrorKind {
+  if (!(failure instanceof ApiRequestError)) {
+    return 'unknown'
+  }
+  if (failure.code === AGENT_SETTINGS_ERROR_CODE.MODEL_IN_ROUTE) {
+    return 'model_in_route'
+  }
+  if (failure.code === AGENT_SETTINGS_ERROR_CODE.PROVIDER_HAS_MODELS) {
+    return 'provider_has_models'
+  }
+  if (
+    failure.status === AGENT_SETTINGS_HTTP_STATUS.NOT_FOUND ||
+    failure.code === AGENT_SETTINGS_ERROR_CODE.NOT_FOUND
+  ) {
+    return 'not_found'
+  }
+  if (
+    failure.status === AGENT_SETTINGS_HTTP_STATUS.CONFLICT ||
+    failure.code === AGENT_SETTINGS_ERROR_CODE.CONFLICT
+  ) {
+    return 'conflict'
+  }
+  return 'unknown'
+}
+
+/** 409 冲突类与 404 不存在均说明前端快照已落后服务端，需要回源刷新目录以保持一致。 */
+export function shouldRefreshCatalogOnError(failure: unknown): boolean {
+  const kind = classifyAgentSettingsError(failure)
+  return (
+    kind === 'model_in_route' ||
+    kind === 'provider_has_models' ||
+    kind === 'conflict' ||
+    kind === 'not_found'
+  )
+}
+
+const ERROR_KIND_FALLBACKS: Readonly<Record<Exclude<AgentSettingsErrorKind, 'unknown'>, string>> = {
+  model_in_route: '该模型正在执行链中引用，请先从执行链移出并保存后再删除。',
+  provider_has_models: '该供应商下仍有模型，请先删除其下全部模型后再删除供应商。',
+  conflict: '配置已发生变化，请核对最新目录后重试。',
+  not_found: '目标配置不存在或已被删除，已为您同步最新目录。',
+}
+
+/** 优先透传后端精准中文提示，缺失时按协议错误归类提供可读兜底文案。 */
+export function resolveAgentSettingsErrorMessage(failure: unknown, fallback: string): string {
+  const kind = classifyAgentSettingsError(failure)
+  if (failure instanceof ApiRequestError) {
+    if (failure.message.trim()) {
+      return failure.message.trim()
+    }
+    if (kind !== 'unknown') {
+      return ERROR_KIND_FALLBACKS[kind]
+    }
+    return fallback
+  }
+  if (failure instanceof Error && failure.message.trim()) {
+    return failure.message.trim()
+  }
+  return fallback
 }
 
 export function useAgentSettingsApi() {
@@ -155,6 +228,14 @@ export function useAgentSettingsApi() {
         AUTH_ACCESS.OWNER,
         '保存供应商失败',
       ),
+    deleteProvider: async (id: number) => {
+      await request<null>(
+        `${endpoint}/providers/${id}`,
+        { method: 'DELETE' },
+        AUTH_ACCESS.OWNER,
+        '删除供应商失败',
+      )
+    },
     saveModel: (body: AgentModelWrite, id?: number) =>
       request<AgentModel>(
         id === undefined ? `${endpoint}/models` : `${endpoint}/models/${id}`,
@@ -162,6 +243,14 @@ export function useAgentSettingsApi() {
         AUTH_ACCESS.OWNER,
         '保存模型失败',
       ),
+    deleteModel: async (id: number) => {
+      await request<null>(
+        `${endpoint}/models/${id}`,
+        { method: 'DELETE' },
+        AUTH_ACCESS.OWNER,
+        '删除模型失败',
+      )
+    },
     saveRoute: (type: AgentModelType, modelIds: number[], expectedModelIds: number[]) =>
       request<AgentModelRoute>(
         `${endpoint}/routes/${type}`,

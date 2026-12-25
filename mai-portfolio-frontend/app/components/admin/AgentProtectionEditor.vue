@@ -397,21 +397,22 @@ onBeforeUnmount(() => {
         <!-- 拦截词列表 -->
         <div
           v-if="admin.activeSection.value === 'blocks'"
-          class="overflow-x-auto"
+          class="max-h-[28rem] overflow-auto"
           role="region"
           tabindex="0"
           aria-label="拦截词列表"
         >
           <UTable
+            sticky="header"
             class="w-full"
             :data="admin.filteredBlocks.value"
             :columns="blockColumns"
             :get-row-id="(row) => String(row.id)"
             :ui="{
               root: 'min-w-full overflow-visible',
-              thead: 'bg-elevated/50',
-              th: 'px-4 py-2.5 text-xs font-medium text-muted',
-              td: 'px-4 py-2.5 align-middle',
+              thead: 'bg-elevated/90 backdrop-blur-sm',
+              th: 'px-4 py-3 text-xs font-medium text-muted',
+              td: 'px-4 py-3 align-middle',
               tr: 'border-b border-default last:border-b-0',
             }"
           >
@@ -498,17 +499,24 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- FAQ 列表 -->
-        <div v-else class="overflow-x-auto" role="region" tabindex="0" aria-label="FAQ 列表">
+        <div
+          v-else
+          class="max-h-[28rem] overflow-auto"
+          role="region"
+          tabindex="0"
+          aria-label="FAQ 列表"
+        >
           <UTable
+            sticky="header"
             class="w-full"
             :data="admin.filteredFaqs.value"
             :columns="faqColumns"
             :get-row-id="(row) => String(row.id)"
             :ui="{
               root: 'min-w-full overflow-visible',
-              thead: 'bg-elevated/50',
-              th: 'px-4 py-2.5 text-xs font-medium text-muted',
-              td: 'px-4 py-2.5 align-middle',
+              thead: 'bg-elevated/90 backdrop-blur-sm',
+              th: 'px-4 py-3 text-xs font-medium text-muted',
+              td: 'px-4 py-3 align-middle',
               tr: 'border-b border-default last:border-b-0',
             }"
           >

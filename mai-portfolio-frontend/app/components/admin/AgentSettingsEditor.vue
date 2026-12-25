@@ -1,63 +1,47 @@
 <script setup lang="ts">
-import { useAgentSettingsApi } from '../../api/agentSettings'
-import type { AgentModel, AgentModelCatalog, AgentProvider } from '../../api/agentSettings'
-import AgentProviderEditor from './AgentProviderEditor.vue'
-import AgentModelEditor from './AgentModelEditor.vue'
-import AgentExecutionChain from './AgentExecutionChain.vue'
-import AgentModelTest from './AgentModelTest.vue'
-import AgentPromptEditor from './AgentPromptEditor.vue'
-import AgentWallets from './AgentWallets.vue'
-import AgentSiteSettings from './AgentSiteSettings.vue'
-import AgentProtectionEditor from './AgentProtectionEditor.vue'
+import type { AgentModel, AgentModelType, AgentProvider } from '../../api/agentSettings'
 import { useAdminFormLeave } from '../../composables/useAdminFormLeave'
+import {
+  useAgentConfigCenter,
+  type TabDirtyHandler,
+  type TabSwitchDecision,
+} from '../../composables/useAgentConfigCenter'
+import { AGENT_CONFIG_TABS, type AgentConfigTab } from '../../utils/agent/configCenter'
+import AgentCatalogDeleteModal from './AgentCatalogDeleteModal.vue'
+import AgentExecutionChain from './AgentExecutionChain.vue'
+import AgentModelEditor from './AgentModelEditor.vue'
+import AgentPromptEditor from './AgentPromptEditor.vue'
+import AgentProviderEditor from './AgentProviderEditor.vue'
+import AgentProvidersWorkspace from './AgentProvidersWorkspace.vue'
+import AgentSiteProtectionPanel from './AgentSiteProtectionPanel.vue'
+import AgentUnsavedSwitchModal from './AgentUnsavedSwitchModal.vue'
+import AgentWallets from './AgentWallets.vue'
+
+const center = useAgentConfigCenter()
+
 const providerForm = useTemplateRef('providerForm')
 const modelForm = useTemplateRef('modelForm')
-const chatChain = useTemplateRef('chatChain')
-const embeddingChain = useTemplateRef('embeddingChain')
+const executionChain = useTemplateRef('executionChain')
 const promptEditor = useTemplateRef('promptEditor')
-const siteSettings = useTemplateRef('siteSettings')
-const protectionEditor = useTemplateRef('protectionEditor')
+const siteProtectionPanel = useTemplateRef('siteProtectionPanel')
+
 const forms = computed(() => [
   providerForm.value,
   modelForm.value,
-  chatChain.value,
-  embeddingChain.value,
+  executionChain.value,
   promptEditor.value,
-  siteSettings.value,
-  protectionEditor.value,
+  siteProtectionPanel.value,
 ])
 const dirty = computed(() => forms.value.some((form) => form?.dirty))
-const saving = computed(() => forms.value.some((form) => form?.pending))
+const saving = computed(() =>
+  Boolean(
+    center.deletePending.value ||
+    center.tabSwitchSaving.value ||
+    forms.value.some((form) => form?.pending),
+  ),
+)
 const { leaveOpen, decideLeave } = useAdminFormLeave(dirty, saving)
-const api = useAgentSettingsApi()
-const catalog = shallowRef<AgentModelCatalog | null>(null)
-const pending = ref(false)
-const error = ref('')
-let reloadRequested = false
-let disposed = false
-const tab = ref('providers')
-const walletOpened = ref(false)
-const siteOpened = ref(false)
-const protectionOpened = ref(false)
-watch(tab, (value) => {
-  if (value === 'site') {
-    siteOpened.value = true
-  }
-  if (value === 'wallets') {
-    walletOpened.value = true
-  }
-  if (value === 'protection') {
-    protectionOpened.value = true
-  }
-})
-const tabs = [
-  { label: '供应商与模型', value: 'providers', icon: 'i-lucide-boxes' },
-  { label: '执行链', value: 'routes', icon: 'i-lucide-workflow' },
-  { label: 'Prompt', value: 'prompts', icon: 'i-lucide-text-cursor-input' },
-  { label: '钱包', value: 'wallets', icon: 'i-lucide-wallet' },
-  { label: '站点与限额', value: 'site', icon: 'i-lucide-sliders-horizontal' },
-  { label: '保护规则', value: 'protection', icon: 'i-lucide-shield-check' },
-]
+
 const providerOpen = ref(false)
 const providerToEdit = shallowRef<AgentProvider>()
 const modelToEdit = shallowRef<{ provider: AgentProvider; model?: AgentModel }>()
@@ -69,240 +53,341 @@ const modelOpen = computed({
     }
   },
 })
-const modelsFor = (id: number) =>
-  catalog.value?.models.filter((model) => model.modelProviderId === id) ?? []
-async function read() {
-  if (pending.value) {
-    reloadRequested = true
+
+const showCatalogStatus = computed(
+  () => center.activeTab.value === 'providers' || center.activeTab.value === 'routes',
+)
+
+const tabButtonRefs = ref<HTMLButtonElement[]>([])
+
+function tabDirtyState(tab: AgentConfigTab): boolean {
+  if (tab === 'routes') {
+    return Boolean(executionChain.value?.dirty)
+  }
+  if (tab === 'prompts') {
+    return Boolean(promptEditor.value?.dirty)
+  }
+  if (tab === 'site-protection') {
+    return Boolean(siteProtectionPanel.value?.dirty)
+  }
+  return false
+}
+
+function activeTabHandler(): TabDirtyHandler {
+  const current = center.activeTab.value
+  if (current === 'routes') {
+    return {
+      isDirty: () => Boolean(executionChain.value?.dirty),
+      isPending: () => Boolean(executionChain.value?.pending),
+      discard: () => executionChain.value?.discardChanges(),
+      save: () => executionChain.value?.saveChanges() ?? Promise.resolve(true),
+    }
+  }
+  if (current === 'prompts') {
+    return {
+      isDirty: () => Boolean(promptEditor.value?.dirty),
+      isPending: () => Boolean(promptEditor.value?.pending),
+      discard: () => promptEditor.value?.discardChanges(),
+      save: () => promptEditor.value?.saveChanges() ?? Promise.resolve(true),
+    }
+  }
+  if (current === 'site-protection') {
+    return {
+      isDirty: () => Boolean(siteProtectionPanel.value?.dirty),
+      isPending: () => Boolean(siteProtectionPanel.value?.pending),
+      discard: () => siteProtectionPanel.value?.discardChanges(),
+      save: siteProtectionPanel.value?.canSave
+        ? () => siteProtectionPanel.value?.saveChanges() ?? Promise.resolve(true)
+        : undefined,
+    }
+  }
+  return {
+    isDirty: () => false,
+    isPending: () => false,
+  }
+}
+
+const pendingTabLabel = computed(
+  () => AGENT_CONFIG_TABS.find((item) => item.value === center.pendingTab.value)?.label ?? '',
+)
+
+const canSaveOnTabSwitch = computed(() => Boolean(activeTabHandler().save))
+
+function selectTab(target: AgentConfigTab) {
+  center.requestTabSwitch(target, activeTabHandler())
+}
+
+function handleTabKeydown(event: KeyboardEvent, index: number) {
+  const total = AGENT_CONFIG_TABS.length
+  let nextIndex = -1
+  if (event.key === 'ArrowRight') {
+    nextIndex = (index + 1) % total
+  } else if (event.key === 'ArrowLeft') {
+    nextIndex = (index - 1 + total) % total
+  } else if (event.key === 'Home') {
+    nextIndex = 0
+  } else if (event.key === 'End') {
+    nextIndex = total - 1
+  }
+  if (nextIndex < 0) {
     return
   }
-  pending.value = true
-  error.value = ''
-  try {
-    const result = await api.read()
-    if (!result) {
-      throw new Error('未能读取模型目录，请重试。')
-    }
-    if (canApplyCatalog()) {
-      catalog.value = result
-    }
-  } catch (failure) {
-    if (canApplyCatalog()) {
-      error.value = failure instanceof Error ? failure.message : '配置中心暂不可用。'
-    }
-  } finally {
-    pending.value = false
-    flushReload()
-  }
+  event.preventDefault()
+  const targetTab = AGENT_CONFIG_TABS[nextIndex]!
+  tabButtonRefs.value[nextIndex]?.focus()
+  selectTab(targetTab.value)
 }
 
-function canApplyCatalog() {
-  return !reloadRequested && !disposed
-}
-
-function flushReload() {
-  if (reloadRequested && !disposed) {
-    reloadRequested = false
-    void read()
-  }
+async function handleTabSwitchDecision(decision: TabSwitchDecision) {
+  await center.decideTabSwitch(decision, activeTabHandler())
 }
 
 function editProvider(provider?: AgentProvider) {
   providerToEdit.value = provider
   providerOpen.value = true
 }
-async function providerSaved() {
-  providerOpen.value = false
-  await read()
+
+function openCreateModel(provider: AgentProvider) {
+  modelToEdit.value = { provider }
 }
+
+function openEditModel(payload: { provider: AgentProvider; model: AgentModel }) {
+  modelToEdit.value = payload
+}
+
+async function providerSaved(saved: AgentProvider) {
+  providerOpen.value = false
+  await center.readCatalog()
+  center.selectProvider(saved.id)
+}
+
 async function modelSaved() {
   modelToEdit.value = undefined
-  await read()
+  await center.readCatalog()
 }
-onMounted(read)
+
+function handleJumpToRoute(payload: { model: AgentModel; type: AgentModelType }) {
+  center.jumpToRouteForModel(payload.model, payload.type, activeTabHandler())
+}
+
+onMounted(() => {
+  void center.readCatalog()
+})
+
 onBeforeUnmount(() => {
-  disposed = true
+  center.dispose()
 })
 </script>
+
 <template>
-  <div class="space-y-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="max-w-full min-w-0 overflow-x-auto">
-        <UTabs v-model="tab" :items="tabs" :content="false" class="w-max" />
+  <div
+    class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-default bg-default shadow-sm"
+  >
+    <!-- 顶部 5 Tab 导航与全局目录刷新栏 -->
+    <header
+      class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-default bg-default px-4 sm:px-6"
+    >
+      <div
+        class="-mb-px flex max-w-full min-w-0 items-center gap-1 overflow-x-auto"
+        role="tablist"
+        aria-label="数字人配置中心标签页"
+      >
+        <button
+          v-for="(item, index) in AGENT_CONFIG_TABS"
+          :id="`agent-tab-${item.value}`"
+          :key="item.value"
+          ref="tabButtonRefs"
+          type="button"
+          role="tab"
+          :aria-selected="center.activeTab.value === item.value"
+          :tabindex="center.activeTab.value === item.value ? 0 : -1"
+          class="relative inline-flex shrink-0 items-center gap-2 border-b-2 px-3.5 py-3.5 text-sm font-medium whitespace-nowrap transition-colors"
+          :class="
+            center.activeTab.value === item.value
+              ? 'border-primary text-highlighted'
+              : 'border-transparent text-muted hover:text-highlighted'
+          "
+          @click="selectTab(item.value)"
+          @keydown="handleTabKeydown($event, index)"
+        >
+          <UIcon
+            :name="item.icon"
+            class="size-4 shrink-0"
+            :class="center.activeTab.value === item.value ? 'text-primary' : 'text-muted'"
+          />
+          <span>{{ item.label }}</span>
+          <span
+            v-if="item.value === 'providers' && center.catalog.value"
+            class="rounded-md bg-muted/60 px-1.5 py-0.5 font-mono text-xs text-muted tabular-nums"
+          >
+            {{ center.catalog.value.models.length }}
+          </span>
+          <span
+            v-if="tabDirtyState(item.value)"
+            class="size-2 rounded-full bg-warning"
+            aria-label="存在未保存修改"
+          />
+        </button>
       </div>
-      <div class="flex gap-2">
+
+      <div v-if="showCatalogStatus" class="flex shrink-0 items-center gap-2 py-2">
         <UButton
-          v-if="tab === 'providers' || tab === 'routes'"
           color="neutral"
           variant="outline"
+          size="sm"
           icon="i-lucide-refresh-cw"
-          :loading="pending"
-          @click="read"
-          >刷新目录</UButton
-        ><UButton v-if="tab === 'providers'" icon="i-lucide-plus" @click="editProvider()"
-          >添加供应商</UButton
+          :loading="center.loading.value"
+          @click="void center.readCatalog()"
         >
+          刷新目录
+        </UButton>
       </div>
-    </div>
-    <UAlert
-      v-if="error && tab !== 'site' && tab !== 'protection'"
-      color="error"
-      variant="subtle"
-      title="读取配置失败"
-      :description="error"
-      :actions="[{ label: '重试', onClick: read }]"
-    />
-    <div
-      v-if="!catalog && pending && tab !== 'site' && tab !== 'protection'"
-      class="grid gap-5 xl:grid-cols-2"
-      role="status"
-      aria-label="正在读取模型目录"
-    >
-      <USkeleton v-for="index in 2" :key="index" class="h-64 rounded-xl" />
-    </div>
-    <template v-if="catalog">
-      <section v-show="tab === 'providers'" class="space-y-5">
-        <div
-          v-if="!catalog.providers.length"
-          class="rounded-xl border border-dashed border-default bg-default p-12 text-center"
-        >
-          <UIcon name="i-lucide-boxes" class="size-9 text-primary" />
-          <h2 class="mt-3 font-semibold">连接你的第一个供应商</h2>
-          <p class="mt-2 text-sm text-muted">添加接入信息，在卡片下配置模型，再加入执行链。</p>
-          <UButton class="mt-5" icon="i-lucide-plus" @click="editProvider()">添加供应商</UButton>
-        </div>
-        <div class="grid items-start gap-5 xl:grid-cols-2">
-          <article
-            v-for="provider in catalog.providers"
-            :key="provider.id"
-            class="overflow-hidden rounded-xl border border-default bg-default shadow-sm"
-          >
-            <header class="flex items-start gap-3 border-b border-default p-5">
-              <span class="rounded-lg bg-primary/10 p-2.5 text-primary"
-                ><UIcon name="i-lucide-plug-zap" class="size-5"
-              /></span>
-              <div class="min-w-0 flex-1">
-                <h2 class="truncate font-semibold">{{ provider.title }}</h2>
-                <p class="mt-1 truncate text-xs text-muted">
-                  {{ provider.providerCode }} · OpenAI 兼容
-                </p>
-              </div>
-              <UButton
-                icon="i-lucide-settings-2"
-                variant="ghost"
-                color="neutral"
-                :aria-label="`编辑 ${provider.title} 接入信息`"
-                @click="editProvider(provider)"
-              />
-            </header>
-            <div class="space-y-3 border-b border-default bg-muted/30 px-5 py-4">
-              <p class="truncate font-mono text-xs text-muted" :title="provider.baseUrl">
-                {{ provider.baseUrl }}
-              </p>
-              <div class="flex flex-wrap gap-2">
-                <UBadge
-                  :color="provider.keyConfigured ? 'success' : 'warning'"
-                  variant="subtle"
-                  size="sm"
-                  >{{ provider.keyConfigured ? '密钥已配置' : '待配置密钥' }}</UBadge
-                ><UBadge v-if="provider.walletKey" color="neutral" variant="outline" size="sm">{{
-                  provider.walletKey
-                }}</UBadge
-                ><span class="ml-auto text-xs text-muted"
-                  >{{ modelsFor(provider.id).length }} 个模型</span
-                >
-              </div>
-            </div>
-            <ul class="divide-y divide-default px-5">
-              <li
-                v-for="model in modelsFor(provider.id)"
-                :key="model.id"
-                class="flex items-center gap-3 py-4"
-              >
-                <span
-                  class="size-2 shrink-0 rounded-full"
-                  :class="model.isActive ? 'bg-success' : 'bg-muted'"
-                />
-                <div class="min-w-0 flex-1">
-                  <p class="truncate text-sm font-medium">{{ model.modelNickname }}</p>
-                  <p class="mt-1 truncate font-mono text-xs text-muted">{{ model.modelKey }}</p>
-                  <AgentModelTest
-                    :model="model"
-                    :provider-revision="provider.revision"
-                    class="mt-2"
-                  />
-                </div>
-                <UBadge color="neutral" variant="subtle" size="sm">{{
-                  model.modelType === 1 ? 'Chat' : 'Embedding'
-                }}</UBadge
-                ><UButton
-                  icon="i-lucide-pencil"
-                  color="neutral"
-                  variant="ghost"
-                  :aria-label="`编辑模型 ${model.modelNickname}`"
-                  @click="modelToEdit = { provider, model }"
-                />
-              </li>
-            </ul>
-            <p v-if="!modelsFor(provider.id).length" class="px-5 py-6 text-sm text-muted">
-              添加该供应商支持的对话或向量模型。
-            </p>
-            <footer class="border-t border-default px-5 py-3">
-              <UButton
-                icon="i-lucide-plus"
-                variant="ghost"
-                size="sm"
-                @click="modelToEdit = { provider }"
-                >添加模型</UButton
-              >
-            </footer>
-          </article>
-        </div>
-      </section>
-      <section v-show="tab === 'routes'" class="space-y-5">
+    </header>
+
+    <!-- 工作台主视口体 -->
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div
+        v-if="center.loadError.value && center.activeTab.value !== 'site-protection'"
+        class="shrink-0 p-5 sm:px-6"
+      >
+        <UAlert
+          color="error"
+          variant="subtle"
+          title="读取配置失败"
+          :description="center.loadError.value"
+          :actions="[{ label: '重试', onClick: () => void center.readCatalog() }]"
+        />
+      </div>
+
+      <div
+        v-if="
+          !center.catalog.value &&
+          center.loading.value &&
+          center.activeTab.value !== 'site-protection' &&
+          center.activeTab.value !== 'prompts'
+        "
+        class="grid flex-1 gap-5 p-6 lg:grid-cols-[310px_minmax(0,1fr)]"
+        role="status"
+        aria-label="正在读取模型目录"
+      >
+        <USkeleton class="h-full min-h-64 rounded-xl" />
+        <USkeleton class="h-full min-h-64 rounded-xl" />
+      </div>
+
+      <template v-if="center.catalog.value">
+        <AgentProvidersWorkspace
+          v-show="center.activeTab.value === 'providers'"
+          :providers="center.catalog.value.providers"
+          :filtered-providers="center.filteredProviders.value"
+          :selected-provider="center.selectedProvider.value"
+          :selected-provider-models="center.selectedProviderModels.value"
+          :selected-provider-total-models="center.selectedProviderAllModels.value.length"
+          :routes="center.catalog.value.routes"
+          :provider-query="center.providerQuery.value"
+          :model-query="center.modelQuery.value"
+          :model-type-filter="center.modelTypeFilter.value"
+          :models-count-for="center.modelsCountFor"
+          @update:provider-query="center.providerQuery.value = $event"
+          @update:model-query="center.modelQuery.value = $event"
+          @update:model-type-filter="center.modelTypeFilter.value = $event"
+          @select-provider="center.selectProvider"
+          @create-provider="editProvider()"
+          @edit-provider="editProvider"
+          @delete-provider="center.requestDeleteProvider"
+          @create-model="openCreateModel"
+          @edit-model="openEditModel"
+          @delete-model="center.requestDeleteModel"
+          @jump-to-route="handleJumpToRoute"
+        />
+
         <AgentExecutionChain
-          ref="chatChain"
-          :type="1"
-          :catalog="catalog"
-          @saved="read"
-        /><AgentExecutionChain ref="embeddingChain" :type="2" :catalog="catalog" @saved="read" />
-      </section>
-      <AgentPromptEditor v-show="tab === 'prompts'" ref="promptEditor" />
-      <AgentWallets v-if="walletOpened" v-show="tab === 'wallets'" :providers="catalog.providers" />
-    </template>
-    <AgentSiteSettings v-if="siteOpened" v-show="tab === 'site'" ref="siteSettings" />
-    <AgentProtectionEditor
-      v-if="protectionOpened"
-      v-show="tab === 'protection'"
-      ref="protectionEditor"
-    />
+          v-show="center.activeTab.value === 'routes'"
+          ref="executionChain"
+          :catalog="center.catalog.value"
+          :focus="center.routeFocus.value"
+          @saved="void center.readCatalog()"
+        />
+
+        <AgentWallets
+          v-if="center.visitedTabs.value.wallets"
+          v-show="center.activeTab.value === 'wallets'"
+          :providers="center.catalog.value.providers"
+        />
+      </template>
+
+      <AgentPromptEditor
+        v-if="center.visitedTabs.value.prompts"
+        v-show="center.activeTab.value === 'prompts'"
+        ref="promptEditor"
+      />
+
+      <AgentSiteProtectionPanel
+        v-if="center.visitedTabs.value['site-protection']"
+        v-show="center.activeTab.value === 'site-protection'"
+        ref="siteProtectionPanel"
+      />
+    </div>
+
+    <!-- 供应商新增/编辑弹窗 -->
     <UModal
       v-model:open="providerOpen"
-      :title="providerToEdit ? '编辑供应商' : '添加供应商'"
+      :title="providerToEdit ? '编辑供应商' : '新增供应商'"
       :dismissible="false"
       :close="false"
-      ><template #body
-        ><AgentProviderEditor
+      :ui="{ content: 'sm:max-w-xl' }"
+    >
+      <template #body>
+        <AgentProviderEditor
           v-if="providerOpen"
           ref="providerForm"
           :provider="providerToEdit"
           @saved="providerSaved"
-          @cancel="providerOpen = false" /></template
-    ></UModal>
+          @cancel="providerOpen = false"
+        />
+      </template>
+    </UModal>
+
+    <!-- 模型新增/编辑弹窗 -->
     <UModal
       v-model:open="modelOpen"
-      :title="modelToEdit?.model ? '编辑模型' : '添加模型'"
+      :title="modelToEdit?.model ? '编辑模型' : '新增模型'"
       :dismissible="false"
       :close="false"
-      ><template #body
-        ><AgentModelEditor
+      :ui="{ content: 'sm:max-w-xl' }"
+    >
+      <template #body>
+        <AgentModelEditor
           v-if="modelToEdit"
           ref="modelForm"
           :model="modelToEdit.model"
           :provider="modelToEdit.provider"
           @saved="modelSaved"
-          @cancel="modelToEdit = undefined" /></template
-    ></UModal>
+          @cancel="modelToEdit = undefined"
+        />
+      </template>
+    </UModal>
+
+    <!-- 受保护 DELETE 拦截与二次确认弹窗 -->
+    <AgentCatalogDeleteModal
+      :state="center.deleteModal.value"
+      :pending="center.deletePending.value"
+      :error="center.deleteError.value"
+      :error-kind="center.deleteErrorKind.value"
+      @close="center.closeDeleteModal"
+      @confirm="void center.confirmDelete()"
+      @jump-to-route="handleJumpToRoute"
+    />
+
+    <!-- 内部 Tab 未保存修改切换拦截弹窗 -->
+    <AgentUnsavedSwitchModal
+      :open="Boolean(center.pendingTab.value)"
+      :saving="center.tabSwitchSaving.value"
+      :can-save="canSaveOnTabSwitch"
+      :target-label="pendingTabLabel"
+      @decision="void handleTabSwitchDecision($event)"
+    />
+
+    <!-- 路由离开未保存提醒弹窗 -->
     <AdminDiscardChanges :open="leaveOpen" @decision="decideLeave" />
   </div>
 </template>
