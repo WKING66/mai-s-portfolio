@@ -9,6 +9,7 @@ import dev.amai.portfolio.common.R;
 import dev.amai.portfolio.system.api.AuthConstants;
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.validation.Valid;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +17,7 @@ import java.util.function.Supplier;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -25,6 +27,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
+import tools.jackson.databind.JsonNode;
 
 @RestController
 @RequestMapping("/api/v1/admin/agent/settings")
@@ -83,6 +86,13 @@ public class AgentSettingsController {
         return relay(() -> agentAiClient.writeCatalog(HttpMethod.PUT, "/providers/{id}", request, id));
     }
 
+    @Operation(summary = "删除模型供应商",
+            description = "仅允许删除不含模型配置的供应商，仍有模型返回 409，目标不存在返回 404。")
+    @DeleteMapping("/catalog/providers/{id}")
+    public ResponseEntity<R<?>> deleteProvider(@PathVariable long id) {
+        return relay(() -> agentAiClient.deleteCatalog("/providers/{id}", id), true);
+    }
+
     @Operation(summary = "新增模型目录项",
             description = "在指定供应商下新增可用模型配置，参数非法返回 422、重名冲突返回 409。")
     @PostMapping("/catalog/models")
@@ -96,6 +106,13 @@ public class AgentSettingsController {
     public ResponseEntity<R<?>> updateModel(@PathVariable long id,
             @RequestBody Map<String, Object> request) {
         return relay(() -> agentAiClient.writeCatalog(HttpMethod.PUT, "/models/{id}", request, id));
+    }
+
+    @Operation(summary = "删除模型目录项",
+            description = "仅允许删除未被执行链引用的模型，仍被引用返回 409 并列出执行链，目标不存在返回 404。")
+    @DeleteMapping("/catalog/models/{id}")
+    public ResponseEntity<R<?>> deleteModel(@PathVariable long id) {
+        return relay(() -> agentAiClient.deleteCatalog("/models/{id}", id), true);
     }
 
     @Operation(summary = "测试单个模型连通性",
@@ -144,6 +161,10 @@ public class AgentSettingsController {
     }
 
     private ResponseEntity<R<?>> relay(Supplier<Map<String, Object>> loadSettings) {
+        return relay(loadSettings, false);
+    }
+
+    private ResponseEntity<R<?>> relay(Supplier<Map<String, Object>> loadSettings, boolean catalogDeletion) {
         // 浏览器只接收脱敏结果。上游异常正文可能包含内部配置，不直接透传。
         if (!agentAiClient.isConfigured()) {
             return failure(503, "AI_SETTINGS_UNAVAILABLE", "数字人配置中心尚未连接。");
@@ -160,13 +181,74 @@ public class AgentSettingsController {
         } catch (RestClientResponseException error) {
             return switch (error.getStatusCode().value()) {
                 case 404 -> failure(404, "AI_SETTINGS_NOT_FOUND", "配置已不存在，请刷新后再试。");
-                case 409 -> failure(409, "AI_SETTINGS_CONFLICT", "配置冲突，请重新读取并核对后再试。");
+                case 409 -> conflict(error, catalogDeletion);
                 case 422 -> failure(422, "AI_SETTINGS_INVALID", "无法保存，请检查模型、链顺序及供应商接入参数。");
                 default -> failure(503, "AI_SETTINGS_UNAVAILABLE", "数字人配置中心暂不可用。");
             };
         } catch (RestClientException error) {
             return failure(503, "AI_SETTINGS_UNAVAILABLE", "数字人配置中心暂不可用。");
         }
+    }
+
+    private ResponseEntity<R<?>> conflict(RestClientResponseException error, boolean catalogDeletion) {
+        // 仅目录删除使用引用元数据生成提示，其他写入继续沿用通用冲突契约。
+        if (catalogDeletion) {
+            JsonNode body = conflictBody(error);
+            if (body != null) {
+                switch (body.path("code").asText()) {
+                    case "MODEL_IN_ROUTE" -> {
+                        return modelInRoute(body.path("routeTypes"));
+                    }
+                    case "PROVIDER_HAS_MODELS" -> {
+                        return providerHasModels(body.path("modelCount"));
+                    }
+                    default -> { }
+                }
+            }
+        }
+        return failure(409, "AI_SETTINGS_CONFLICT", "配置冲突，请重新读取并核对后再试。");
+    }
+
+    private JsonNode conflictBody(RestClientResponseException error) {
+        try {
+            return error.getResponseBodyAs(JsonNode.class);
+        } catch (RestClientException | IllegalStateException invalidResponse) {
+            return null;
+        }
+    }
+
+    private ResponseEntity<R<?>> modelInRoute(JsonNode routeTypes) {
+        List<String> names = new ArrayList<>();
+        List<String> details = new ArrayList<>();
+        if (routeTypes.isArray()) {
+            for (JsonNode type : routeTypes) {
+                if (type.isIntegralNumber() && type.canConvertToInt()) {
+                    switch (type.intValue()) {
+                        case 1 -> addRoute(names, details, "对话回答", "CHAT_REPLY");
+                        case 2 -> addRoute(names, details, "向量检索", "EMBEDDING");
+                        default -> { }
+                    }
+                }
+            }
+        }
+        String chains = names.isEmpty() ? "" : "（" + String.join("、", names) + "）";
+        return ResponseEntity.status(409).cacheControl(CacheControl.noStore())
+                .body(R.failure("AI_SETTINGS_MODEL_IN_ROUTE",
+                        "该模型正在被执行链引用" + chains + "，请先从执行链移出后再删除。", details));
+    }
+
+    private void addRoute(List<String> names, List<String> details, String name, String code) {
+        if (!details.contains(code)) {
+            names.add(name);
+            details.add(code);
+        }
+    }
+
+    private ResponseEntity<R<?>> providerHasModels(JsonNode count) {
+        String models = count.isIntegralNumber() && count.canConvertToLong() && count.longValue() > 0
+                ? " " + count.longValue() + " 个模型配置" : "模型配置";
+        return failure(409, "AI_SETTINGS_PROVIDER_HAS_MODELS",
+                "该供应商下仍有" + models + "，请先删除其下全部模型后再删除供应商。");
     }
 
     private ResponseEntity<R<?>> failure(int status, String code, String message) {

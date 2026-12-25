@@ -56,6 +56,7 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.util.DefaultUriBuilderFactory;
 import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -173,6 +174,18 @@ public class AgentAiClient implements AutoCloseable {
         // 首包后模型还可能在推理，等待 Python 返回正文验证结果。
         return modelProbeClient.post().uri(CATALOG_PATH + "/models/{id}/test", modelId)
                 .retrieve().body(SETTINGS_TYPE);
+    }
+
+    public Map<String, Object> deleteCatalog(String operation, long id) {
+        // DELETE 只发送路径参数。校验删除回执后只转交协议字段。
+        JsonNode result = settingsClient.delete().uri(CATALOG_PATH + operation, id)
+                .retrieve().body(JsonNode.class);
+        if (result == null || !result.path("id").isIntegralNumber() || !result.path("id").canConvertToLong()
+                || result.path("id").longValue() != id || !result.path("deleted").isBoolean()
+                || !result.path("deleted").booleanValue()) {
+            throw new RestClientException("AI catalog deletion has invalid response fields");
+        }
+        return Map.of("id", id, "deleted", true);
     }
 
     /**

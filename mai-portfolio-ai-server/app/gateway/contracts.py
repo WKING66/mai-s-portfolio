@@ -54,6 +54,7 @@ class GatewayErrorReason(StrEnum):
     ROUTE_REVISION_CONFLICT = "route_revision_conflict"
     CATALOG_CONFLICT = "catalog_conflict"
     PROVIDER_NOT_FOUND = "provider_not_found"
+    PROVIDER_HAS_MODELS = "provider_has_models"
     PROVIDER_DOMAIN_KEY_REQUIRED = "provider_domain_key_required"
     ROUTE_PROVIDER_KEY_REQUIRED = "route_provider_key_required"
     MODEL_NOT_FOUND = "model_not_found"
@@ -65,9 +66,14 @@ class GatewayErrorReason(StrEnum):
 
 
 class GatewayError(Exception):
-    def __init__(self, reason: GatewayErrorReason) -> None:
+    def __init__(
+        self, reason: GatewayErrorReason, *,
+        route_types: tuple[RouteType, ...] = (), model_count: int | None = None,
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.route_types = route_types
+        self.model_count = model_count
 
 
 @dataclass(frozen=True, slots=True)

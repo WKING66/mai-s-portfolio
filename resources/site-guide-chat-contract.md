@@ -61,11 +61,15 @@ Java 的 `prod` profile 默认允许 12 个新提交 SSE，并为已有轮次续
 | `GET /catalog` | 返回 `providers`、`models` 和 `routes`。供应商密钥只返回 `keyConfigured`。 |
 | `POST /catalog/providers`、`PUT /catalog/providers/{id}` | 保存接入卡片。修改带 `expectedRevision`。省略 `apiKey` 时保留旧密钥，更换 API 域名须提交新密钥。 |
 | `POST /catalog/models`、`PUT /catalog/models/{id}` | 保存目录模型。修改带 `expectedRevision`。Chat 的 `config` 支持 `maxOutputTokens` 和可选布尔值 `enableThink`，Embedding 的 `config` 支持 `dimensions`。 |
+| `DELETE /catalog/providers/{id}` | 删除空供应商。若仍有模型配置，返回 409 `AI_SETTINGS_PROVIDER_HAS_MODELS`，提示先删除全部模型，`details` 为空。 |
+| `DELETE /catalog/models/{id}` | 删除未被执行链引用的模型。仍被引用时返回 409 `AI_SETTINGS_MODEL_IN_ROUTE`，提示列出引用链，`details` 包含 `CHAT_REPLY` 和/或 `EMBEDDING`。 |
 | `PUT /catalog/routes/{type}` | 发送旧顺序 `expectedModelIds` 和新顺序 `modelIds`。批量启用所选模型与替换顺序一起提交。Chat 回复为 1，Embedding 为 2。 |
 | `POST /catalog/models/{id}/test` | 单独探测该模型，返回 `ok`、`code` 和 `dimensions`，不改生效链。 |
 | `GET /catalog/prompts`、`GET /catalog/prompts/{id}/versions` | 分别返回 `prompts` 和 `versions` 数组。 |
 | `POST /catalog/prompts/{id}/versions`、`PUT /catalog/prompts/{id}/active-version` | 发布用 `content`，回退用 `versionId`，两者均带 `expectedActiveVersionId`。 |
 | `GET /catalog/wallets` | 返回 `wallets`。DeepSeek 官方接入读取余额与原币种，其他暂未接入余额 API 的钱包返回 `unsupported`。按钱包去重，每批并发查询最多 3 个钱包组。总时限 4 秒，到期返回已完成的余额及未完成钱包的降级状态。 |
+
+两个 DELETE 均无需请求体，成功返回 HTTP 200，`data` 包含 `id`、`deleted: true` 和 `featureEnabled`。目标不存在时返回 404 `AI_SETTINGS_NOT_FOUND`。响应使用 `Cache-Control: no-store`。
 
 ## AI 服务接口
 
@@ -78,7 +82,10 @@ Java 的 `prod` profile 默认允许 12 个新提交 SSE，并为已有轮次续
 | POST /executions/{executionId}/stop | 停止执行并返回快照。 |
 | GET /settings/catalog | 返回脱敏的供应商、模型及执行链。供应商密钥只报告是否已配置。 |
 | /settings/catalog 下的配置写入 | 使用供应商或模型修订号、原执行链或生效 Prompt 版本检查并发修改，具体字段见配置中心接口。 |
+| DELETE /settings/catalog/providers/{id}、DELETE /settings/catalog/models/{id} | 返回 `{"id": <int>, "deleted": true}`。409 `PROVIDER_HAS_MODELS` 附 `modelCount`，409 `MODEL_IN_ROUTE` 附 `routeTypes`（1 对话回答，2 向量检索）。缺失分别返回 404 `PROVIDER_NOT_FOUND`、`MODEL_NOT_FOUND`。 |
 | GET /health/live、GET /health/ready | 检查进程存活和依赖就绪，检查期间不会调用模型。 |
+
+目录删除、配置保存和执行链替换共用 PostgreSQL 事务锁。模型删除时清理已移出的路由成员记录，仍生效的成员会阻止删除。
 
 网站后端使用同一份站间 Bearer 凭证调用执行和配置接口，浏览器的会话与 OWNER 权限由网站校验。用相同标识和输入重试时，即使超过受理截止时间也返回原执行。超过截止时间的首次提交会被拒绝。上游结果不明时按同一请求标识核对。受理截止后若查不到执行，即可确定原请求无法再受理。
 

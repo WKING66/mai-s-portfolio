@@ -1,7 +1,8 @@
 import asyncio
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Path
+from pydantic import BaseModel
 
 from app.api.dependencies import BootstrapSettings, DatabaseSessions
 from app.api.routes import prompts
@@ -18,6 +19,8 @@ from app.gateway.public import (
     RouteWrite,
     WalletReader,
     WalletsView,
+    delete_model,
+    delete_provider,
     load_probe_target,
     load_wallet_providers,
     probe_provider,
@@ -32,6 +35,11 @@ router = APIRouter(prefix="/catalog")
 wallet_reader = WalletReader()
 
 CatalogId = Annotated[int, Path(gt=0)]
+
+
+class CatalogDeletion(BaseModel):
+    id: int
+    deleted: Literal[True] = True
 
 
 @router.get("")
@@ -69,6 +77,14 @@ async def update_provider(
         return await save_provider(session, settings.config_encryption_key, body, provider_id)
 
 
+@router.delete("/providers/{provider_id}")
+async def remove_provider(provider_id: CatalogId, sessions: DatabaseSessions) -> CatalogDeletion:
+    """删除空供应商；仍有模型配置返回 409，不存在返回 404。"""
+    async with short_transaction(sessions, "delete_provider") as session:
+        await delete_provider(session, provider_id)
+    return CatalogDeletion(id=provider_id)
+
+
 @router.post("/models", status_code=201)
 async def add_model(body: ModelWrite, sessions: DatabaseSessions) -> ModelView:
     """在指定供应商下新增模型目录项；供应商不存在返回 404，重名冲突返回 409。"""
@@ -81,6 +97,14 @@ async def update_model(model_id: CatalogId, body: ModelWrite, sessions: Database
     """更新指定模型配置；目标不存在返回 404，参数非法返回 422。"""
     async with short_transaction(sessions, "update_model") as session:
         return await save_model(session, body, model_id)
+
+
+@router.delete("/models/{model_id}")
+async def remove_model(model_id: CatalogId, sessions: DatabaseSessions) -> CatalogDeletion:
+    """删除未被执行链引用的模型；仍被引用返回 409，不存在返回 404。"""
+    async with short_transaction(sessions, "delete_model") as session:
+        await delete_model(session, model_id)
+    return CatalogDeletion(id=model_id)
 
 
 @router.post("/models/{model_id}/test")
