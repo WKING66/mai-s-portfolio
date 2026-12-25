@@ -30,12 +30,44 @@ class WalletReader:
     def __init__(self) -> None:
         self.last_success: dict[tuple[int, int], WalletView] = {}
 
+        self._provider_tokens: dict[int, object] = {}
+        self._snapshot_generation = 0
+        self._latest_snapshot = 0
+
+    def begin_snapshot(self) -> int:
+        self._snapshot_generation += 1
+        return self._snapshot_generation
+
+    def invalidate_provider(self, provider_id: int) -> None:
+        self._provider_tokens.pop(provider_id, None)
+        self.last_success = {key: view for key, view in self.last_success.items() if key[0] != provider_id}
+        # 删除提交前已发起的目录读取也可能包含旧供应商，禁止它更新缓存。
+        self._latest_snapshot = self.begin_snapshot()
+
+    def _snapshot_tokens(
+        self, providers: Sequence[WalletProvider], generation: int | None,
+    ) -> dict[int, object]:
+        generation = generation if generation is not None else self.begin_snapshot()
+        # 较早发起的目录读取可能晚返回，不能覆盖已采用的快照。
+        if generation < self._latest_snapshot:
+            return {}
+        self._latest_snapshot = generation
+        provider_ids = {provider.id for provider in providers}
+        self.last_success = {key: view for key, view in self.last_success.items() if key[0] in provider_ids}
+        # 同一供应商保留令牌，移出目录后，旧查询即使晚返回也无法回写。
+        self._provider_tokens = {
+            provider_id: self._provider_tokens.get(provider_id, object()) for provider_id in provider_ids
+        }
+        return self._provider_tokens.copy()
+
     async def read_providers(
         self, providers: Sequence[WalletProvider], encryption_key: SecretStr, *, deadline: float,
+        snapshot_generation: int | None = None,
     ) -> WalletsView:
+        tokens = self._snapshot_tokens(providers, snapshot_generation)
         wallets, queries = self._plan_queries(providers)
         if queries and asyncio.get_running_loop().time() < deadline:
-            await self._refresh_wallets(queries, encryption_key, deadline)
+            await self._refresh_wallets(queries, encryption_key, deadline, tokens)
         return WalletsView(wallets=wallets)
 
     def _plan_queries(
@@ -76,6 +108,7 @@ class WalletReader:
 
     async def _refresh_wallets(
         self, queries: list[tuple[WalletProvider, WalletView]], encryption_key: SecretStr, deadline: float,
+        tokens: dict[int, object],
     ) -> None:
         try:
             # 和站点读取配置共用同一截止点，排队等待和后续批次只使用剩余时间。
@@ -83,7 +116,8 @@ class WalletReader:
                 for start in range(0, len(queries), WALLET_BATCH_SIZE):
                     batch = queries[start : start + WALLET_BATCH_SIZE]
                     await asyncio.gather(
-                        *(self._refresh(http, encryption_key, candidate, view) for candidate, view in batch)
+                        *(self._refresh(http, encryption_key, candidate, view, tokens.get(candidate.id))
+                          for candidate, view in batch)
                     )
         except TimeoutError:
             # 总时限取消当批未完成的请求，已经取得的余额继续返回。
@@ -91,6 +125,7 @@ class WalletReader:
 
     async def _refresh(
         self, http: AsyncClient, encryption_key: SecretStr, candidate: WalletProvider, view: WalletView,
+        token: object | None,
     ) -> None:
         assert candidate.api_key is not None
         try:
@@ -112,6 +147,8 @@ class WalletReader:
             for balance in payload.balance_infos
         ]
         view.queried_at = datetime.now(UTC)
+        if token is None or self._provider_tokens.get(candidate.id) is not token:
+            return
         cache_key = (candidate.id, candidate.revision)
         # 慢请求返回时，保留并行刷新已经写入的更新配置。
         if any(provider_id == candidate.id and revision > candidate.revision

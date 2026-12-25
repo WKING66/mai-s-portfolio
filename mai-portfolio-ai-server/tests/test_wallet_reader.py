@@ -139,6 +139,67 @@ def test_late_old_revision_cannot_replace_new_wallet_cache(monkeypatch: pytest.M
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("explicit_delete", [False, True])
+def test_removed_provider_cannot_repopulate_cache(
+    monkeypatch: pytest.MonkeyPatch, explicit_delete: bool,
+) -> None:
+    async def check() -> None:
+        refresh_started = asyncio.Event()
+        release_refresh = asyncio.Event()
+        block = False
+
+        async def respond(request: Request) -> Response:
+            if block and request.headers["Authorization"] == "Bearer 1":
+                refresh_started.set()
+                await release_refresh.wait()
+            return available_balance()
+
+        mock_provider_http(monkeypatch, respond)
+        reader = WalletReader()
+        providers = [provider(1), provider(2)]
+        deadline = asyncio.get_running_loop().time() + 3
+        await reader.read_providers(providers, KEY, deadline=deadline)
+        block = True
+        pending = asyncio.create_task(reader.read_providers(providers, KEY, deadline=deadline))
+        try:
+            await asyncio.wait_for(refresh_started.wait(), 1)
+            if explicit_delete:
+                reader.invalidate_provider(1)
+            else:
+                await reader.read_providers(providers[1:], KEY, deadline=deadline)
+            assert set(reader.last_success) == {(2, 0)}
+        finally:
+            release_refresh.set()
+            await pending
+
+        assert set(reader.last_success) == {(2, 0)}
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("explicit_delete", [False, True])
+def test_older_snapshot_cannot_restore_removed_provider(
+    monkeypatch: pytest.MonkeyPatch, explicit_delete: bool,
+) -> None:
+    async def check() -> None:
+        async def respond(_: Request) -> Response:
+            return available_balance()
+
+        mock_provider_http(monkeypatch, respond)
+        reader = WalletReader()
+        deadline = asyncio.get_running_loop().time() + 3
+        generation = reader.begin_snapshot()
+        if explicit_delete:
+            reader.invalidate_provider(1)
+        else:
+            await reader.read_providers([], KEY, deadline=deadline)
+
+        await reader.read_providers([provider(1)], KEY, deadline=deadline, snapshot_generation=generation)
+        assert not reader.last_success
+
+    asyncio.run(check())
+
+
 def test_second_batch_uses_the_first_batch_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     async def check() -> None:
         loop = asyncio.get_running_loop()

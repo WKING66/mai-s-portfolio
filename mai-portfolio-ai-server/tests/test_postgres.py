@@ -168,10 +168,12 @@ def test_wallet_database_time_counts_against_network_deadline(monkeypatch: pytes
 
         original_read = reader.read_providers
 
-        async def verify_deadline(providers, key, *, deadline):
+        async def verify_deadline(providers, key, *, deadline, snapshot_generation):
             assert 0 < deadline - loop.time() <= budget - delay
             assert deadline <= read_started + budget
-            return await original_read(providers, key, deadline=deadline)
+            return await original_read(
+                providers, key, deadline=deadline, snapshot_generation=snapshot_generation,
+            )
 
         async def respond(request: httpx.Request) -> httpx.Response:
             assert engine.sync_engine.pool.checkedout() == 0
