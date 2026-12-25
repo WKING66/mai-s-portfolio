@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useAgentSettingsApi } from '../../api/agentSettings'
 import type { AgentProvider, AgentWallet } from '../../api/agentSettings'
+import { getAgentWalletKey } from '../../utils/agent/configCenter'
 
 const props = defineProps<{ providers: AgentProvider[] }>()
 const api = useAgentSettingsApi()
@@ -112,7 +113,7 @@ onMounted(read)
         <div v-else-if="wallets.length" class="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
           <article
             v-for="(wallet, index) in wallets"
-            :key="`${wallet.providerCode}-${wallet.walletKey ?? index}`"
+            :key="getAgentWalletKey(wallet, index)"
             class="flex flex-col gap-4 rounded-xl border border-default bg-default p-5 shadow-xs"
           >
             <div class="flex items-start justify-between gap-3">

@@ -4,6 +4,7 @@ import type {
   AgentModelRoute,
   AgentModelType,
   AgentProvider,
+  AgentWallet,
 } from '../../api/agentSettings'
 
 /** 配置中心 5 个一级 Tab 静态元数据；界面层不展示任何内部架构分区术语。 */
@@ -213,6 +214,20 @@ export function promoteRoutePrimary(ids: readonly number[], index: number): numb
     next.unshift(picked)
   }
   return next
+}
+
+/** 生成无碰撞的钱包卡片稳定键，明确区分具名 walletKey 与匿名（null）钱包。 */
+export function getAgentWalletKey(
+  wallet: Pick<AgentWallet, 'providerCode' | 'walletKey' | 'providerIds'>,
+  index: number,
+): string {
+  if (wallet.walletKey !== null) {
+    return JSON.stringify([wallet.providerCode, 'key', wallet.walletKey])
+  }
+  const identity = wallet.providerIds.length
+    ? [...wallet.providerIds].sort((a, b) => a - b).join(',')
+    : `idx-${index}`
+  return JSON.stringify([wallet.providerCode, 'anon', identity])
 }
 
 /** 格式化模型摘要参数，供舒展列表行直观展示关键能力配置。 */

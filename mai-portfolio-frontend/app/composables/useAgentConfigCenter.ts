@@ -90,7 +90,11 @@ export function useAgentConfigCenter() {
   const tabSwitchSaving = ref(false)
   let pendingTabAction: (() => void) | undefined
 
-  let reloadRequested = false
+  let activeRead: Promise<boolean> | null = null
+  let pendingReload: {
+    promise: Promise<boolean>
+    resolve: (value: boolean) => void
+  } | null = null
   let disposed = false
 
   const filteredProviders = computed(() =>
@@ -137,30 +141,32 @@ export function useAgentConfigCenter() {
     )
   }
 
-  function canApplyCatalog(): boolean {
-    return !reloadRequested && !disposed
+  function scheduleReload(): Promise<boolean> {
+    if (!pendingReload) {
+      let resolve!: (value: boolean) => void
+      const promise = new Promise<boolean>((done) => {
+        resolve = done
+      })
+      pendingReload = { promise, resolve }
+    }
+    return pendingReload.promise
   }
 
-  function flushReload() {
-    if (reloadRequested && !disposed) {
-      reloadRequested = false
-      void readCatalog()
+  function resolveWaiters(resolvers: Array<(value: boolean) => void>, value: boolean) {
+    for (const resolve of resolvers) {
+      resolve(value)
     }
+    resolvers.length = 0
   }
 
-  async function readCatalog(): Promise<boolean> {
-    if (loading.value) {
-      reloadRequested = true
-      return false
-    }
-    loading.value = true
+  async function executeReadOnce(): Promise<boolean> {
     loadError.value = ''
     try {
       const result = await api.read()
       if (!result) {
         throw new Error('未能读取模型目录，请重试。')
       }
-      if (canApplyCatalog()) {
+      if (!pendingReload && !disposed) {
         catalog.value = result
         selectedProviderId.value = resolveSelectedProviderId(
           result.providers,
@@ -169,14 +175,46 @@ export function useAgentConfigCenter() {
       }
       return true
     } catch (failure) {
-      if (canApplyCatalog()) {
+      if (!pendingReload && !disposed) {
         loadError.value = resolveAgentSettingsErrorMessage(failure, '配置中心暂不可用。')
       }
       return false
-    } finally {
-      loading.value = false
-      flushReload()
     }
+  }
+
+  function readCatalog(): Promise<boolean> {
+    if (disposed) {
+      return Promise.resolve(false)
+    }
+    if (activeRead) {
+      return scheduleReload()
+    }
+    loading.value = true
+    const settlingResolvers: Array<(value: boolean) => void> = []
+    const run = (async () => {
+      try {
+        let lastOk = await executeReadOnce()
+        while (pendingReload && !disposed) {
+          const nextReload = pendingReload
+          pendingReload = null
+          settlingResolvers.push(nextReload.resolve)
+          lastOk = await executeReadOnce()
+        }
+        const finalOk = disposed ? false : lastOk
+        resolveWaiters(settlingResolvers, finalOk)
+        return finalOk
+      } finally {
+        if (pendingReload) {
+          settlingResolvers.push(pendingReload.resolve)
+          pendingReload = null
+        }
+        resolveWaiters(settlingResolvers, false)
+        loading.value = false
+        activeRead = null
+      }
+    })()
+    activeRead = run
+    return run
   }
 
   function selectProvider(providerId: number) {
@@ -351,28 +389,77 @@ export function useAgentConfigCenter() {
     feedback.success(`已删除模型「${state.model.modelNickname}」。`)
   }
 
+  function isConflictBlockedError(kind: AgentSettingsErrorKind | null): boolean {
+    return kind === 'model_in_route' || kind === 'provider_has_models' || kind === 'conflict'
+  }
+
+  function clearDeleteModal() {
+    deleteModal.value = null
+    deleteError.value = ''
+    deleteErrorKind.value = null
+  }
+
+  function reconcileDeleteModalAfterConflict(
+    state: Extract<DeleteModalState, { kind: 'confirm-provider' | 'confirm-model' }>,
+    message: string,
+  ) {
+    const latest = catalog.value
+    if (!latest) {
+      return
+    }
+    if (state.kind === 'confirm-model') {
+      const freshModel = latest.models.find((model) => model.id === state.model.id)
+      if (!freshModel) {
+        clearDeleteModal()
+        return
+      }
+      const guard = checkModelDeletionGuard(latest, freshModel.id)
+      if (guard.blocked) {
+        deleteModal.value = {
+          kind: 'blocked-model',
+          model: freshModel,
+          references: guard.references,
+          reason: message,
+        }
+      }
+      return
+    }
+    const freshProvider = latest.providers.find((provider) => provider.id === state.provider.id)
+    if (!freshProvider) {
+      clearDeleteModal()
+      return
+    }
+    const guard = checkProviderDeletionGuard(latest, freshProvider.id)
+    if (guard.blocked) {
+      deleteModal.value = {
+        kind: 'blocked-provider',
+        provider: freshProvider,
+        modelCount: guard.modelCount,
+        reason: message,
+      }
+    }
+  }
+
   async function handleDeleteFailure(
     failure: unknown,
-    isProvider: boolean,
+    state: Extract<DeleteModalState, { kind: 'confirm-provider' | 'confirm-model' }>,
   ): Promise<DeleteMutationOutcome> {
     const errorKind = classifyAgentSettingsError(failure)
-    const fallback = isProvider ? '删除供应商失败。' : '删除模型失败。'
+    const fallback = state.kind === 'confirm-provider' ? '删除供应商失败。' : '删除模型失败。'
     const message = resolveAgentSettingsErrorMessage(failure, fallback)
     deleteError.value = message
     deleteErrorKind.value = errorKind
     feedback.error(message)
 
     const needSync = shouldRefreshCatalogOnError(failure)
-    if (needSync) {
-      await readCatalog()
-    }
+    const refreshed = needSync ? await readCatalog() : false
     // 404 表示对象已被删除，同步目录后可直接关闭旧确认弹窗，避免用户对着已消失记录重试。
     if (errorKind === 'not_found') {
-      deleteModal.value = null
-      deleteError.value = ''
-      deleteErrorKind.value = null
+      clearDeleteModal()
+    } else if (refreshed && isConflictBlockedError(errorKind)) {
+      reconcileDeleteModalAfterConflict(state, message)
     }
-    return { ok: false, message, errorKind, refreshed: needSync }
+    return { ok: false, message, errorKind, refreshed }
   }
 
   async function confirmDelete(): Promise<DeleteMutationOutcome> {
@@ -380,7 +467,8 @@ export function useAgentConfigCenter() {
     if (
       deletePending.value ||
       !state ||
-      (state.kind !== 'confirm-provider' && state.kind !== 'confirm-model')
+      (state.kind !== 'confirm-provider' && state.kind !== 'confirm-model') ||
+      isConflictBlockedError(deleteErrorKind.value)
     ) {
       return { ok: false }
     }
@@ -389,10 +477,10 @@ export function useAgentConfigCenter() {
     deleteErrorKind.value = null
     try {
       await executeConfirmedDelete(state)
-      await readCatalog()
-      return { ok: true, refreshed: true }
+      const refreshed = await readCatalog()
+      return { ok: true, refreshed }
     } catch (failure) {
-      return handleDeleteFailure(failure, state.kind === 'confirm-provider')
+      return handleDeleteFailure(failure, state)
     } finally {
       deletePending.value = false
     }
@@ -400,7 +488,11 @@ export function useAgentConfigCenter() {
 
   function dispose() {
     disposed = true
-    reloadRequested = false
+    if (pendingReload) {
+      const dangling = pendingReload
+      pendingReload = null
+      dangling.resolve(false)
+    }
   }
 
   return {

@@ -65,11 +65,18 @@ function selectVersion(id: number) {
 }
 
 function copyPreviewToEditor() {
-  if (!preview.value) {
+  const snapshot = preview.value
+  if (!snapshot || busy.value) {
     return
   }
-  content.value = preview.value.content
-  viewMode.value = 'edit'
+  if (content.value === snapshot.content) {
+    viewMode.value = 'edit'
+    return
+  }
+  confirmSwitch(() => {
+    content.value = snapshot.content
+    viewMode.value = 'edit'
+  })
 }
 
 function discardChanges() {
@@ -148,14 +155,18 @@ async function change(publish: boolean): Promise<boolean> {
   if (!prompt || !canSubmitChange(publish)) {
     return publish && !dirty.value
   }
+  const targetVersion = publish ? undefined : preview.value
+  if (!publish && !targetVersion) {
+    return false
+  }
   pending.value = true
   error.value = ''
   notice.value = ''
   try {
     if (publish) {
       await publishVersion(prompt)
-    } else {
-      await activateVersion(prompt)
+    } else if (targetVersion) {
+      await activateVersion(prompt, targetVersion)
     }
     return true
   } catch (failure) {
@@ -167,28 +178,35 @@ async function change(publish: boolean): Promise<boolean> {
 }
 
 async function publishVersion(prompt: AgentPrompt) {
-  const result = await api.publish(prompt.id, content.value, prompt.activeVersionId)
+  const draftContent = content.value
+  const initialVersionId = versionId.value
+  const result = await api.publish(prompt.id, draftContent, prompt.activeVersionId)
   if (!result) {
     throw new Error('发布结果未确认，当前输入已保留。')
   }
   versions.value.unshift(result)
   prompt.activeVersionId = result.id
-  versionId.value = result.id
+  if (
+    versionId.value === undefined ||
+    (viewMode.value === 'edit' && versionId.value === initialVersionId)
+  ) {
+    versionId.value = result.id
+  }
   notice.value = `v${result.versionNo} 已发布并生效。`
   feedback.success(notice.value)
 }
 
-async function activateVersion(prompt: AgentPrompt) {
-  const result = await api.activate(prompt.id, preview.value!.id, prompt.activeVersionId)
+async function activateVersion(prompt: AgentPrompt, targetVersion: AgentPromptVersion) {
+  const result = await api.activate(prompt.id, targetVersion.id, prompt.activeVersionId)
   if (!result) {
     throw new Error('版本切换结果未确认，请重新读取。')
   }
   const edited = dirty.value
   Object.assign(prompt, result)
   if (!edited) {
-    content.value = active.value?.content ?? ''
+    content.value = active.value?.content ?? targetVersion.content
   }
-  notice.value = `已切换到 v${preview.value!.versionNo}。`
+  notice.value = `已切换到 v${targetVersion.versionNo}。`
   feedback.success(notice.value)
 }
 
@@ -332,7 +350,7 @@ onBeforeUnmount(() => {
 
           <div
             v-if="current"
-            class="inline-flex items-center gap-1 rounded-xl border border-default bg-muted/30 p-1"
+            class="inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-default bg-muted/30 p-1"
             role="group"
             aria-label="Prompt 视图切换"
           >
@@ -441,7 +459,7 @@ onBeforeUnmount(() => {
                     color="neutral"
                     size="sm"
                     icon="i-lucide-copy"
-                    :disabled="pending || !preview"
+                    :disabled="busy || !preview"
                     @click="copyPreviewToEditor"
                   >
                     载入编辑器

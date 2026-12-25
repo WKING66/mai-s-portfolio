@@ -81,7 +81,7 @@ function resetModelFilters() {
     >
       <!-- 左侧：固定宽度供应商主列表 -->
       <aside
-        class="flex min-h-0 flex-col border-b border-default bg-muted/20 lg:border-r lg:border-b-0"
+        class="flex min-h-0 min-w-0 flex-col border-b border-default bg-muted/20 lg:border-r lg:border-b-0"
         aria-label="供应商列表"
       >
         <div
@@ -111,7 +111,7 @@ function resetModelFilters() {
             <li v-for="provider in filteredProviders" :key="provider.id">
               <button
                 type="button"
-                class="group flex w-full flex-col gap-2 rounded-xl border px-3.5 py-3 text-left transition-colors"
+                class="group flex w-full min-w-0 flex-col gap-2 rounded-xl border px-3.5 py-3 text-left transition-colors"
                 :class="
                   selectedProvider?.id === provider.id
                     ? 'border-primary/45 bg-default shadow-xs'
@@ -120,7 +120,7 @@ function resetModelFilters() {
                 :aria-current="selectedProvider?.id === provider.id ? 'true' : undefined"
                 @click="emit('selectProvider', provider.id)"
               >
-                <div class="flex items-center justify-between gap-2">
+                <div class="flex w-full min-w-0 items-center justify-between gap-2">
                   <span class="flex min-w-0 items-center gap-2">
                     <span
                       class="size-2 shrink-0 rounded-full"
@@ -130,12 +130,21 @@ function resetModelFilters() {
                       {{ provider.title }}
                     </span>
                   </span>
-                  <UBadge color="neutral" variant="subtle" size="sm" class="font-mono tabular-nums">
+                  <UBadge
+                    color="neutral"
+                    variant="subtle"
+                    size="sm"
+                    class="shrink-0 font-mono tabular-nums"
+                  >
                     {{ modelsCountFor(provider.id) }}
                   </UBadge>
                 </div>
-                <div class="flex items-center justify-between gap-2 pl-4 text-xs text-muted">
-                  <span class="truncate font-mono">{{ provider.providerCode }}</span>
+                <div
+                  class="flex w-full min-w-0 items-center justify-between gap-2 pl-4 text-xs text-muted"
+                >
+                  <span class="min-w-0 flex-1 truncate font-mono" :title="provider.providerCode">
+                    {{ provider.providerCode }}
+                  </span>
                   <span class="shrink-0">
                     {{ provider.keyConfigured ? '密钥已配置' : '待配置密钥' }}
                   </span>
@@ -148,13 +157,18 @@ function resetModelFilters() {
       </aside>
 
       <!-- 右侧：所选供应商摘要 + 独立滚动模型工作表 -->
-      <section v-if="selectedProvider" class="flex min-h-0 flex-col bg-default lg:overflow-hidden">
+      <section
+        v-if="selectedProvider"
+        class="@container/models flex min-h-0 min-w-0 flex-col bg-default lg:overflow-hidden"
+      >
         <!-- 供应商摘要头 -->
         <header class="shrink-0 space-y-3.5 border-b border-default px-5 py-5 sm:px-6">
           <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="min-w-0 space-y-1.5">
+            <div class="min-w-0 max-w-full flex-1 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2.5">
-                <h2 class="truncate text-base font-semibold text-highlighted sm:text-lg">
+                <h2
+                  class="min-w-0 max-w-full truncate text-base font-semibold text-highlighted sm:text-lg"
+                >
                   {{ selectedProvider.title }}
                 </h2>
                 <UBadge
@@ -169,12 +183,13 @@ function resetModelFilters() {
                   color="neutral"
                   variant="outline"
                   size="sm"
+                  class="max-w-full break-all"
                 >
                   钱包：{{ selectedProvider.walletKey }}
                 </UBadge>
               </div>
-              <p class="text-xs text-muted">
-                {{ selectedProvider.providerCode }} · OpenAI 兼容协议
+              <p class="min-w-0 break-all text-xs text-muted">
+                <code class="font-mono">{{ selectedProvider.providerCode }}</code> · OpenAI 兼容协议
               </p>
             </div>
 
@@ -207,7 +222,7 @@ function resetModelFilters() {
           >
             <span class="shrink-0 font-medium text-toned">接口地址</span>
             <code
-              class="min-w-0 flex-1 truncate font-mono text-highlighted"
+              class="min-w-0 max-w-full flex-1 truncate font-mono text-highlighted"
               :title="selectedProvider.baseUrl"
             >
               {{ selectedProvider.baseUrl }}
@@ -249,14 +264,14 @@ function resetModelFilters() {
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-2.5">
+          <div class="flex w-full flex-wrap items-center gap-2.5 sm:w-auto">
             <UInput
               :model-value="modelQuery"
               icon="i-lucide-search"
               size="sm"
               placeholder="搜索模型名称或 ID…"
               aria-label="搜索模型"
-              class="w-48 sm:w-56"
+              class="min-w-0 flex-1 sm:w-56 sm:flex-none"
               @update:model-value="emit('update:modelQuery', String($event ?? ''))"
             />
             <UButton icon="i-lucide-plus" size="sm" @click="emit('createModel', selectedProvider)">
@@ -265,11 +280,11 @@ function resetModelFilters() {
           </div>
         </div>
 
-        <!-- 独立滚动模型区（吸顶表头 + 高性能列表项） -->
+        <!-- 独立滚动模型区（吸顶表头 + 高性能列表项，按右栏容器宽度自适应） -->
         <div class="agent-scroll-pane min-h-0 flex-1 overflow-y-auto">
           <div
             v-if="selectedProviderModels.length"
-            class="sticky top-0 z-10 hidden grid-cols-[minmax(220px,1.8fr)_minmax(140px,1fr)_minmax(130px,0.9fr)_auto] items-center gap-4 border-b border-default bg-default/95 px-6 py-2.5 text-xs font-medium text-muted backdrop-blur-sm md:grid"
+            class="sticky top-0 z-10 hidden grid-cols-[minmax(180px,1.6fr)_minmax(128px,1fr)_minmax(116px,0.9fr)_minmax(212px,1.15fr)] items-center gap-4 border-b border-default bg-default/95 px-6 py-2.5 text-xs font-medium text-muted backdrop-blur-sm @3xl/models:grid"
           >
             <span>模型名称 / ID</span>
             <span>能力与参数</span>
@@ -286,7 +301,7 @@ function resetModelFilters() {
             <li
               v-for="model in selectedProviderModels"
               :key="model.id"
-              class="agent-virtual-row grid grid-cols-1 items-start gap-4 px-5 py-4 transition-colors hover:bg-muted/25 sm:px-6 md:grid-cols-[minmax(220px,1.8fr)_minmax(140px,1fr)_minmax(130px,0.9fr)_auto] md:items-center"
+              class="agent-virtual-row grid grid-cols-1 items-start gap-4 px-5 py-4 transition-colors hover:bg-muted/25 sm:px-6 @3xl/models:grid-cols-[minmax(180px,1.6fr)_minmax(128px,1fr)_minmax(116px,0.9fr)_minmax(212px,1.15fr)] @3xl/models:items-center"
             >
               <!-- 模型标识与探活结果 -->
               <div class="min-w-0 space-y-1.5">
@@ -314,7 +329,9 @@ function resetModelFilters() {
               </div>
 
               <!-- 类型与参数摘要 -->
-              <div class="flex flex-wrap items-center gap-2 md:flex-col md:items-start md:gap-1.5">
+              <div
+                class="flex min-w-0 flex-wrap items-center gap-2 @3xl/models:flex-col @3xl/models:items-start @3xl/models:gap-1.5"
+              >
                 <UBadge
                   :color="model.modelType === 1 ? 'primary' : 'info'"
                   variant="subtle"
@@ -326,7 +343,7 @@ function resetModelFilters() {
               </div>
 
               <!-- 执行链引用徽章（点击可快捷跳转执行链） -->
-              <div class="flex flex-wrap items-center gap-1.5">
+              <div class="flex min-w-0 flex-wrap items-center gap-1.5">
                 <template v-if="routeRefsOf(model.id).length">
                   <button
                     v-for="refItem in routeRefsOf(model.id)"
@@ -344,7 +361,9 @@ function resetModelFilters() {
               </div>
 
               <!-- 探活 + 编辑 + 删除 -->
-              <div class="flex flex-wrap items-center justify-end gap-2">
+              <div
+                class="flex min-w-0 flex-wrap items-center justify-start gap-2 @3xl/models:justify-end"
+              >
                 <AgentModelTest :model="model" :provider-revision="selectedProvider.revision" />
                 <UButton
                   icon="i-lucide-pencil"

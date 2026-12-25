@@ -45,6 +45,13 @@ const canJumpFromServerError = computed(
   () => props.state?.kind === 'confirm-model' && props.errorKind === 'model_in_route',
 )
 
+const isConflictLocked = computed(
+  () =>
+    props.errorKind === 'model_in_route' ||
+    props.errorKind === 'provider_has_models' ||
+    props.errorKind === 'conflict',
+)
+
 function jumpFromBlocked() {
   if (props.state?.kind !== 'blocked-model') {
     return
@@ -114,6 +121,9 @@ function jumpFromServerError() {
         <!-- 删除空供应商二次确认 -->
         <template v-else-if="state.kind === 'confirm-provider'">
           <UAlert v-if="error" color="error" variant="subtle" :description="error" />
+          <p v-if="isConflictLocked" class="text-xs text-muted">
+            当前配置已发生并发变更，请关闭弹窗核对最新目录后再决定是否删除。
+          </p>
           <p>
             确定要删除供应商
             <strong class="text-highlighted">{{ state.provider.title }}</strong>
@@ -128,6 +138,9 @@ function jumpFromServerError() {
         <!-- 删除未占用模型二次确认 -->
         <template v-else>
           <UAlert v-if="error" color="error" variant="subtle" :description="error" />
+          <p v-if="isConflictLocked" class="text-xs text-muted">
+            当前配置已发生并发变更，请关闭弹窗核对最新目录后再决定是否删除。
+          </p>
           <p>
             确定要删除供应商「{{ state.providerTitle }}」下的模型
             <strong class="text-highlighted">{{ state.model.modelNickname }}</strong>
@@ -152,7 +165,7 @@ function jumpFromServerError() {
 
         <template v-else>
           <UButton color="neutral" variant="outline" :disabled="pending" @click="emit('close')">
-            取消
+            {{ isConflictLocked ? '关闭并核对' : '取消' }}
           </UButton>
           <UButton
             v-if="canJumpFromServerError"
@@ -163,7 +176,14 @@ function jumpFromServerError() {
           >
             前往执行链
           </UButton>
-          <UButton color="error" :loading="pending" @click="emit('confirm')">确认删除</UButton>
+          <UButton
+            v-if="!isConflictLocked"
+            color="error"
+            :loading="pending"
+            @click="emit('confirm')"
+          >
+            确认删除
+          </UButton>
         </template>
       </div>
     </template>

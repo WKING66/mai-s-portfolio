@@ -164,9 +164,11 @@ function promoteNode(index: number) {
 }
 
 function resetScene(type: AgentModelType) {
-  const stored = readStoredIds(type)
-  originalRoutes.value[type] = [...stored]
-  draftRoutes.value[type] = [...stored]
+  if (isSceneDirty(type)) {
+    const stored = readStoredIds(type)
+    originalRoutes.value[type] = [...stored]
+    draftRoutes.value[type] = [...stored]
+  }
   errors.value[type] = ''
 }
 
@@ -176,9 +178,9 @@ function discardChanges() {
   highlightedModelId.value = null
 }
 
-async function saveScene(type: AgentModelType): Promise<boolean> {
+async function saveScene(type: AgentModelType): Promise<{ ok: boolean; shouldRefresh: boolean }> {
   if (!isSceneDirty(type)) {
-    return true
+    return { ok: true, shouldRefresh: false }
   }
   errors.value[type] = ''
   try {
@@ -192,33 +194,40 @@ async function saveScene(type: AgentModelType): Promise<boolean> {
     }
     originalRoutes.value[type] = [...route.modelIds]
     draftRoutes.value[type] = [...route.modelIds]
-    if (highlightedModelId.value !== null && !route.modelIds.includes(highlightedModelId.value)) {
+    if (
+      highlightedModelId.value !== null &&
+      !draftRoutes.value[1].includes(highlightedModelId.value) &&
+      !draftRoutes.value[2].includes(highlightedModelId.value)
+    ) {
       highlightedModelId.value = null
     }
-    return true
+    return { ok: true, shouldRefresh: true }
   } catch (failure) {
     errors.value[type] = resolveAgentSettingsErrorMessage(failure, '执行链未保存，当前顺位已保留。')
-    if (shouldRefreshCatalogOnError(failure)) {
-      emit('saved')
-    }
-    return false
+    return { ok: false, shouldRefresh: shouldRefreshCatalogOnError(failure) }
   }
 }
 
 async function saveActive(): Promise<boolean> {
-  if (pending.value || !activeDirty.value) {
-    return !activeDirty.value
+  const targetType = activeType.value
+  if (pending.value || !isSceneDirty(targetType)) {
+    return !isSceneDirty(targetType)
   }
+  const targetMeta = getRouteSceneMeta(targetType)
   pending.value = true
+  let shouldRefresh = false
   try {
-    const ok = await saveScene(activeType.value)
-    if (ok) {
-      feedback.success(`${activeSceneMeta.value.sceneName}执行链已保存。`)
-      emit('saved')
+    const result = await saveScene(targetType)
+    shouldRefresh = result.shouldRefresh
+    if (result.ok) {
+      feedback.success(`${targetMeta.sceneName}执行链已保存。`)
     }
-    return ok
+    return result.ok
   } finally {
     pending.value = false
+    if (shouldRefresh) {
+      emit('saved')
+    }
   }
 }
 
@@ -232,13 +241,17 @@ async function saveChanges(): Promise<boolean> {
   }
   pending.value = true
   let savedAny = false
+  let shouldRefresh = false
   try {
     for (const type of [1, 2] as const) {
       if (!isSceneDirty(type)) {
         continue
       }
-      const ok = await saveScene(type)
-      if (!ok) {
+      const result = await saveScene(type)
+      if (result.shouldRefresh) {
+        shouldRefresh = true
+      }
+      if (!result.ok) {
         activeType.value = type
         return false
       }
@@ -246,11 +259,13 @@ async function saveChanges(): Promise<boolean> {
     }
     if (savedAny) {
       feedback.success('执行链变更已保存并同步生效。')
-      emit('saved')
     }
     return true
   } finally {
     pending.value = false
+    if (shouldRefresh) {
+      emit('saved')
+    }
   }
 }
 
@@ -263,15 +278,15 @@ defineExpose({ dirty, pending, discardChanges, saveChanges })
     <header
       class="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-default bg-default px-5 py-4 sm:px-6"
     >
-      <div class="flex flex-wrap items-center gap-3">
+      <div class="flex min-w-0 max-w-full flex-wrap items-center gap-3">
         <div
-          class="inline-flex items-center gap-1 rounded-xl border border-default bg-muted/30 p-1"
+          class="flex w-full max-w-full flex-wrap items-center gap-1 rounded-xl border border-default bg-muted/30 p-1 sm:inline-flex sm:w-auto"
           role="group"
           aria-label="执行链场景切换"
         >
           <button
             type="button"
-            class="inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors sm:text-sm"
+            class="inline-flex min-w-0 max-w-full items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors sm:px-3.5 sm:text-sm"
             :class="
               activeType === 1
                 ? 'bg-default text-highlighted shadow-xs'
@@ -280,21 +295,21 @@ defineExpose({ dirty, pending, discardChanges, saveChanges })
             :aria-pressed="activeType === 1"
             @click="activeType = 1"
           >
-            <UIcon name="i-lucide-messages-square" class="size-4 text-primary" />
-            <span>对话回答（CHAT）</span>
-            <span class="font-mono text-xs text-muted tabular-nums">
+            <UIcon name="i-lucide-messages-square" class="size-4 shrink-0 text-primary" />
+            <span class="truncate">对话回答（CHAT）</span>
+            <span class="shrink-0 font-mono text-xs text-muted tabular-nums">
               {{ draftRoutes[1].length }}
             </span>
             <span
               v-if="chatDirty"
-              class="size-2 rounded-full bg-warning"
+              class="size-2 shrink-0 rounded-full bg-warning"
               title="对话回答执行链有未保存修改"
             />
           </button>
 
           <button
             type="button"
-            class="inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors sm:text-sm"
+            class="inline-flex min-w-0 max-w-full items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors sm:px-3.5 sm:text-sm"
             :class="
               activeType === 2
                 ? 'bg-default text-highlighted shadow-xs'
@@ -303,14 +318,14 @@ defineExpose({ dirty, pending, discardChanges, saveChanges })
             :aria-pressed="activeType === 2"
             @click="activeType = 2"
           >
-            <UIcon name="i-lucide-workflow" class="size-4 text-primary" />
-            <span>向量检索（EMBEDDING）</span>
-            <span class="font-mono text-xs text-muted tabular-nums">
+            <UIcon name="i-lucide-workflow" class="size-4 shrink-0 text-primary" />
+            <span class="truncate">向量检索（EMBEDDING）</span>
+            <span class="shrink-0 font-mono text-xs text-muted tabular-nums">
               {{ draftRoutes[2].length }}
             </span>
             <span
               v-if="embeddingDirty"
-              class="size-2 rounded-full bg-warning"
+              class="size-2 shrink-0 rounded-full bg-warning"
               title="向量检索执行链有未保存修改"
             />
           </button>

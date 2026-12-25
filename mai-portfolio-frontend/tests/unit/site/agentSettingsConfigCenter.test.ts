@@ -25,6 +25,7 @@ import {
   filterProviderModels,
   filterProviders,
   formatModelConfigSummary,
+  getAgentWalletKey,
   getModelRouteReferences,
   promoteRoutePrimary,
   reorderRouteIds,
@@ -273,6 +274,68 @@ describe('Master-Detail 筛选、执行链辅助与受保护删除纯规则', ()
     expect(promoteRoutePrimary([101, 103, 104], 2)).toEqual([104, 101, 103])
     expect(countRouteChanges([101, 103], [103, 101])).toBe(1)
     expect(countRouteChanges([101], [101, 103])).toBe(1)
+
+    // 钱包稳定 key 区分具名 walletKey 与匿名（null）钱包，避免 walletKey='0' 与 null+index=0 碰撞
+    const nullWalletKey = getAgentWalletKey(
+      { providerCode: 'bailian', walletKey: null, providerIds: [] },
+      0,
+    )
+    const zeroWalletKey = getAgentWalletKey(
+      { providerCode: 'bailian', walletKey: '0', providerIds: [1] },
+      1,
+    )
+    const namedAnonLikeKey = getAgentWalletKey(
+      { providerCode: 'bailian', walletKey: 'anon:1', providerIds: [2] },
+      2,
+    )
+    const anonWithProviderIds = getAgentWalletKey(
+      { providerCode: 'bailian', walletKey: null, providerIds: [3, 1] },
+      0,
+    )
+    const anonSameProvidersReordered = getAgentWalletKey(
+      { providerCode: 'bailian', walletKey: null, providerIds: [1, 3] },
+      4,
+    )
+    expect(nullWalletKey).not.toBe(zeroWalletKey)
+    expect(namedAnonLikeKey).not.toBe(anonWithProviderIds)
+    expect(anonWithProviderIds).toBe(anonSameProvidersReordered)
+  })
+
+  it('审查修复契约：执行链部分保存刷目录、Prompt 载入确认与防漂移、窄栏容器查询与 320px 换行保护', () => {
+    const routeSource = readFrontendSource('app/components/admin/AgentExecutionChain.vue')
+    // High #1: saveChanges 在 finally 中按 shouldRefresh 统一触发 saved，确保部分成功也刷新目录
+    expect(routeSource).toContain("if (shouldRefresh) {\n      emit('saved')\n    }")
+    // Medium #2: saveActive 在 await 前快照 targetMeta，避免切场景后误报场景名
+    expect(routeSource).toContain('const targetMeta = getRouteSceneMeta(targetType)')
+    expect(routeSource).toContain('feedback.success(`${targetMeta.sceneName}执行链已保存。`)')
+    // Medium #3: 场景切换按钮组在 320px 下可换行且不裁切
+    expect(routeSource).toContain('flex w-full max-w-full flex-wrap items-center gap-1')
+
+    const promptSource = readFrontendSource('app/components/admin/AgentPromptEditor.vue')
+    // High #2: 历史快照「载入编辑器」复用 confirmSwitch 走未保存改动确认守卫
+    expect(promptSource).toMatch(/function copyPreviewToEditor\(\)[\s\S]*?confirmSwitch\(/)
+    // Medium #2: 激活历史版本绑定发起时的 targetVersion；发布新版本不覆盖用户在途切换的历史预览
+    expect(promptSource).toContain('`已切换到 v${targetVersion.versionNo}。`')
+    expect(promptSource).toContain(
+      "viewMode.value === 'edit' && versionId.value === initialVersionId",
+    )
+
+    const workspaceSource = readFrontendSource('app/components/admin/AgentProvidersWorkspace.vue')
+    // Medium #3: 模型列表改按右栏容器查询 @container/models + @3xl/models: 自适应，长 providerCode 允许截断/换行
+    expect(workspaceSource).toContain('@container/models')
+    expect(workspaceSource).toContain('@3xl/models:grid')
+    expect(workspaceSource).not.toContain('md:grid-cols-[minmax(220px')
+    expect(workspaceSource).toContain('min-w-0 flex-1 truncate font-mono')
+    expect(workspaceSource).toContain('min-w-0 break-all text-xs text-muted')
+
+    const deleteModalSource = readFrontendSource('app/components/admin/AgentCatalogDeleteModal.vue')
+    // Medium #1: 409 冲突锁定态禁止重复点击确认删除
+    expect(deleteModalSource).toContain('isConflictLocked')
+    expect(deleteModalSource).toContain('v-if="!isConflictLocked"')
+
+    const walletSource = readFrontendSource('app/components/admin/AgentWallets.vue')
+    // Low: 钱包列表使用无碰撞稳定 key 辅助函数
+    expect(walletSource).toContain(':key="getAgentWalletKey(wallet, index)"')
   })
 })
 
@@ -364,7 +427,7 @@ describe('配置中心状态协调：Master-Detail 切换、受保护删除与�
     expect(center.selectedProvider.value?.id).toBe(1)
     expect(feedback.success).toHaveBeenCalledWith('已删除供应商「DeepSeek 官方」。')
 
-    // 服务端返回 409 AI_SETTINGS_MODEL_IN_ROUTE（并发竞态）：展示服务端提示并自动回源刷新
+    // 服务端返回 409 AI_SETTINGS_MODEL_IN_ROUTE（并发竞态）：自动回源刷新并将弹窗升级为 blocked-model，禁止盲目重提
     const freeCatalog = sampleCatalog({ routes: [] })
     const syncedCatalog = sampleCatalog({ routes: [{ type: 1, modelIds: [101] }] })
     authRequest
@@ -389,6 +452,82 @@ describe('配置中心状态协调：Master-Detail 切换、受保护删除与�
     })
     expect(center.deleteErrorKind.value).toBe('model_in_route')
     expect(center.catalog.value?.routes[0]?.modelIds).toEqual([101])
+    expect(center.deleteModal.value).toEqual(
+      expect.objectContaining({
+        kind: 'blocked-model',
+        reason: '该模型刚刚被加入对话回答执行链，请先移出后再删除。',
+      }),
+    )
+    // 冲突后再次调用 confirmDelete 不得重复发起 DELETE 请求
+    const callsAfterInRoute = authRequest.mock.calls.length
+    expect(await center.confirmDelete()).toEqual({ ok: false })
+    expect(authRequest).toHaveBeenCalledTimes(callsAfterInRoute)
+    center.closeDeleteModal()
+
+    // 服务端返回 409 AI_SETTINGS_PROVIDER_HAS_MODELS：刷新后升级为 blocked-provider 并禁止重提
+    const providerNowHasModelCatalog = sampleCatalog({
+      models: [
+        ...syncedCatalog.models,
+        sampleModel({
+          id: 201,
+          modelProviderId: 2,
+          modelKey: 'deepseek-chat',
+          modelNickname: 'DS',
+        }),
+      ],
+    })
+    authRequest
+      .mockRejectedValueOnce(
+        new ApiRequestError(
+          '该供应商下已有新增模型，请先清理后再删除。',
+          AGENT_SETTINGS_HTTP_STATUS.CONFLICT,
+          AGENT_SETTINGS_ERROR_CODE.PROVIDER_HAS_MODELS,
+        ),
+      )
+      .mockResolvedValueOnce(providerNowHasModelCatalog)
+
+    center.requestDeleteProvider(syncedCatalog.providers[1]!)
+    expect(center.deleteModal.value?.kind).toBe('confirm-provider')
+    const providerConflictOutcome = await center.confirmDelete()
+    expect(providerConflictOutcome).toEqual({
+      ok: false,
+      message: '该供应商下已有新增模型，请先清理后再删除。',
+      errorKind: 'provider_has_models',
+      refreshed: true,
+    })
+    expect(center.deleteModal.value).toEqual(
+      expect.objectContaining({ kind: 'blocked-provider', modelCount: 1 }),
+    )
+    const callsAfterProviderConflict = authRequest.mock.calls.length
+    expect(await center.confirmDelete()).toEqual({ ok: false })
+    expect(authRequest).toHaveBeenCalledTimes(callsAfterProviderConflict)
+    center.closeDeleteModal()
+
+    // 服务端返回通用 409 conflict 且目录未显示本地拦截：保留冲突锁定态并拒绝盲目重提，关闭重开后可恢复正常确认
+    authRequest
+      .mockRejectedValueOnce(
+        new ApiRequestError(
+          '目录发生并发更新，请核对后再操作。',
+          AGENT_SETTINGS_HTTP_STATUS.CONFLICT,
+          AGENT_SETTINGS_ERROR_CODE.CONFLICT,
+        ),
+      )
+      .mockResolvedValueOnce(syncedCatalog)
+
+    center.requestDeleteModel(syncedCatalog.models[2]!)
+    const genericConflictOutcome = await center.confirmDelete()
+    expect(genericConflictOutcome).toEqual({
+      ok: false,
+      message: '目录发生并发更新，请核对后再操作。',
+      errorKind: 'conflict',
+      refreshed: true,
+    })
+    expect(center.deleteModal.value?.kind).toBe('confirm-model')
+    expect(center.deleteErrorKind.value).toBe('conflict')
+    const callsAfterGenericConflict = authRequest.mock.calls.length
+    expect(await center.confirmDelete()).toEqual({ ok: false })
+    expect(authRequest).toHaveBeenCalledTimes(callsAfterGenericConflict)
+    center.closeDeleteModal()
 
     // 服务端返回 404 AI_SETTINGS_NOT_FOUND：自动刷新目录并关闭失效确认弹窗
     authRequest
@@ -401,11 +540,93 @@ describe('配置中心状态协调：Master-Detail 切换、受保护删除与�
       )
       .mockResolvedValueOnce(afterDeleteModel)
 
+    center.requestDeleteModel(syncedCatalog.models[2]!)
     const notFoundOutcome = await center.confirmDelete()
     expect(notFoundOutcome.ok).toBe(false)
     expect(notFoundOutcome.errorKind).toBe('not_found')
     expect(notFoundOutcome.refreshed).toBe(true)
     expect(center.deleteModal.value).toBeNull()
+  })
+
+  it('readCatalog 并发重入时等待真实跟进刷新完成、丢弃陈旧快照，并如实回传 refreshed 结果', async () => {
+    const staleCatalog = sampleCatalog({
+      routes: [{ type: 1, modelIds: [101] }],
+    })
+    const freshCatalog = sampleCatalog({
+      models: sampleCatalog().models.filter((m) => m.id !== 103),
+      routes: [{ type: 1, modelIds: [101] }],
+    })
+
+    let resolveFirstRead!: (value: AgentModelCatalog) => void
+    let resolveSecondRead!: (value: AgentModelCatalog) => void
+
+    authRequest
+      .mockImplementationOnce(
+        () =>
+          new Promise<AgentModelCatalog>((resolve) => {
+            resolveFirstRead = resolve
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<AgentModelCatalog>((resolve) => {
+            resolveSecondRead = resolve
+          }),
+      )
+
+    const center = useAgentConfigCenter()
+    const firstReadPromise = center.readCatalog()
+    expect(center.loading.value).toBe(true)
+
+    // 首次读取在途时再次调用 readCatalog，不得立刻返回 false，须等待跟进刷新落定
+    let secondSettled = false
+    const secondReadPromise = center.readCatalog().then((ok) => {
+      secondSettled = true
+      return ok
+    })
+
+    // 首次陈旧快照返回后，不应覆盖目录，且 secondReadPromise 仍在等待第二轮刷新
+    resolveFirstRead(staleCatalog)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(secondSettled).toBe(false)
+    expect(center.catalog.value).toBeNull()
+    expect(authRequest).toHaveBeenCalledTimes(2)
+
+    // 第二轮最新快照返回后，双方均拿到 true 且目录为最新快照
+    resolveSecondRead(freshCatalog)
+    await expect(secondReadPromise).resolves.toBe(true)
+    await expect(firstReadPromise).resolves.toBe(true)
+    expect(center.catalog.value?.models.map((m) => m.id)).toEqual([101, 102])
+    expect(center.loading.value).toBe(false)
+
+    // 删除成功后若跟进刷新失败（含并发在途场景），confirmDelete 必须如实返回 refreshed: false
+    const freeModel = sampleModel({ id: 105, modelProviderId: 1, modelNickname: 'Temp Model' })
+    const catalogWithTemp = sampleCatalog({ models: [...freshCatalog.models, freeModel] })
+    authRequest.mockResolvedValueOnce(catalogWithTemp)
+    await center.readCatalog()
+
+    let resolveInFlightRead!: (value: AgentModelCatalog) => void
+    authRequest
+      .mockImplementationOnce(
+        () =>
+          new Promise<AgentModelCatalog>((resolve) => {
+            resolveInFlightRead = resolve
+          }),
+      )
+      .mockResolvedValueOnce(null) // DELETE model 105
+      .mockRejectedValueOnce(new Error('刷新目录超时')) // 跟进 readCatalog 失败
+
+    const backgroundRead = center.readCatalog()
+    center.requestDeleteModel(freeModel)
+    const deletePromise = center.confirmDelete()
+    await Promise.resolve()
+    await Promise.resolve()
+    resolveInFlightRead(catalogWithTemp)
+
+    await expect(deletePromise).resolves.toEqual({ ok: true, refreshed: false })
+    await expect(backgroundRead).resolves.toBe(false)
+    expect(center.loadError.value).toBe('刷新目录超时')
   })
 
   it('未保存修改切换内部 Tab 时弹出确认守卫，支持留在当前页、放弃更改与保存并继续（含站点与保护 Tab）', async () => {
