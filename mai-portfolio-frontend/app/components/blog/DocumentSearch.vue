@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import type { DocumentSearchAdapter } from '../../utils/search/textSearch'
 import { nextTextMatch } from '../../utils/search/textSearch'
-import { SITE_ASSISTANT_DRAWER_EVENT } from '../../utils/site/assistantHistory'
+import {
+  ASSISTANT_MOBILE_BREAKPOINT,
+  SITE_ASSISTANT_DRAWER_EVENT,
+} from '../../utils/site/assistantHistory'
 
 const props = withDefaults(
   defineProps<{
@@ -35,9 +38,12 @@ const message = ref('')
 const historyAction = ref<'undo' | 'redo' | null>(null)
 const searchInput = useTemplateRef<HTMLInputElement>('searchInput')
 const MOBILE_SEARCH_BREAKPOINT = 1199
+const MOBILE_SEARCH_VIEWPORT_GAP = 8
+const MOBILE_SEARCH_MIN_VISIBLE_HEIGHT = 160
 const panel = useTemplateRef<HTMLElement>('panel')
 const panelPosition = ref<{ x: number; y: number } | null>(null)
 const mobileAnchorTop = ref<number | null>(null)
+const mobileViewportHeight = ref<number | null>(null)
 let assistantDrawerOpen = false
 let drag: { id: number; x: number; y: number; left: number; top: number } | null = null
 
@@ -45,7 +51,43 @@ function isMobileViewport(): boolean {
   return typeof window !== 'undefined' && window.innerWidth <= MOBILE_SEARCH_BREAKPOINT
 }
 
-function measureMobileAnchorBottom(): number | null {
+function isAssistantOverlayViewport(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth < ASSISTANT_MOBILE_BREAKPOINT
+}
+
+function isBlockedByAssistantOverlay(): boolean {
+  return props.closeOnAssistantOpen && assistantDrawerOpen && isAssistantOverlayViewport()
+}
+
+function measureVisibleViewportHeight(): number {
+  if (typeof window === 'undefined') {
+    return 0
+  }
+  const vv = window.visualViewport
+  if (vv && typeof vv.height === 'number' && vv.height > 0) {
+    const offsetTop = typeof vv.offsetTop === 'number' ? vv.offsetTop : 0
+    return Math.min(window.innerHeight, offsetTop + vv.height)
+  }
+  return window.innerHeight
+}
+
+function measureSiteHeaderTop(): number {
+  const headerBottom =
+    document.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0
+  const preferredTop = Math.ceil(Math.max(0, headerBottom)) + MOBILE_SEARCH_VIEWPORT_GAP
+  const viewportHeight = measureVisibleViewportHeight()
+  if (viewportHeight <= 0) {
+    return preferredTop
+  }
+  // 极端矮视口（如横屏弹出软键盘）下仍保留至少 88px 可见区域，避免面板被顶栏挤出视口外。
+  const maxVisibleTop = Math.max(
+    MOBILE_SEARCH_VIEWPORT_GAP,
+    viewportHeight - 88 - MOBILE_SEARCH_VIEWPORT_GAP,
+  )
+  return Math.min(preferredTop, maxVisibleTop)
+}
+
+function measureDockableMobileAnchorBottom(): number | null {
   if (!isMobileViewport()) {
     return null
   }
@@ -54,15 +96,38 @@ function measureMobileAnchorBottom(): number | null {
     return null
   }
   const rect = anchor.getBoundingClientRect()
-  return rect.width > 0 && rect.height > 0 ? Math.ceil(rect.bottom) : null
+  if (rect.width <= 0 || rect.height <= 0) {
+    return null
+  }
+  const viewportHeight = measureVisibleViewportHeight()
+  const anchorBottom = Math.ceil(rect.bottom)
+  // 首屏长导语或短视口把目录条挤到视口外/底边附近时，不再将固定面板贴到视口外或极窄缝隙。
+  if (rect.top >= viewportHeight || anchorBottom <= 0 || anchorBottom >= viewportHeight) {
+    return null
+  }
+  const safeHeaderTop = measureSiteHeaderTop()
+  const minVisibleHeight = Math.min(
+    MOBILE_SEARCH_MIN_VISIBLE_HEIGHT,
+    Math.max(88, viewportHeight - safeHeaderTop - MOBILE_SEARCH_VIEWPORT_GAP),
+  )
+  const availableBelow = viewportHeight - anchorBottom - MOBILE_SEARCH_VIEWPORT_GAP
+  return availableBelow >= minVisibleHeight ? anchorBottom : null
+}
+
+function resolveMobilePanelTop(): number | null {
+  if (!isMobileViewport() || !props.mobileAnchor) {
+    return null
+  }
+  const anchorBottom = measureDockableMobileAnchorBottom()
+  const safeHeaderTop = measureSiteHeaderTop()
+  return anchorBottom === null ? safeHeaderTop : Math.max(safeHeaderTop, anchorBottom)
 }
 
 function computeMinimumTop(): number {
-  const headerBottom =
-    (document.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0) + 8
-  const anchorBottom = measureMobileAnchorBottom()
-  // 移动端博客查找面板不得越过吸顶目录条底边遮挡目录或查找按钮；桌面与编辑器仍只看顶栏。
-  return anchorBottom === null ? headerBottom : Math.max(headerBottom, anchorBottom)
+  const safeHeaderTop = measureSiteHeaderTop()
+  const anchorBottom = measureDockableMobileAnchorBottom()
+  // 移动端博客查找面板不得越过当前可见目录条底边遮挡目录或查找按钮；目录条不可贴靠或桌面/编辑器时仅看顶栏。
+  return anchorBottom === null ? safeHeaderTop : Math.max(safeHeaderTop, anchorBottom)
 }
 
 function placePanel(x: number, y: number) {
@@ -72,7 +137,8 @@ function placePanel(x: number, y: number) {
   }
   const rect = element.getBoundingClientRect()
   const minimumTop = computeMinimumTop()
-  const maxTop = Math.max(minimumTop, window.innerHeight - rect.height - 8)
+  const viewportHeight = measureVisibleViewportHeight()
+  const maxTop = Math.max(minimumTop, viewportHeight - rect.height - MOBILE_SEARCH_VIEWPORT_GAP)
   panelPosition.value = {
     x: isMobileViewport() ? 0 : Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)),
     y: Math.max(minimumTop, Math.min(y, maxTop)),
@@ -88,22 +154,28 @@ function fitPanel() {
 function syncMobileAnchorTop() {
   if (!opened.value) {
     mobileAnchorTop.value = null
+    mobileViewportHeight.value = null
     return
   }
-  if (props.closeOnAssistantOpen && assistantDrawerOpen && isMobileViewport()) {
+  if (isBlockedByAssistantOverlay()) {
     close(false)
     return
   }
-  const anchorBottom = measureMobileAnchorBottom()
-  mobileAnchorTop.value = anchorBottom
+  mobileAnchorTop.value = resolveMobilePanelTop()
+  mobileViewportHeight.value =
+    mobileAnchorTop.value !== null ? measureVisibleViewportHeight() : null
   fitPanel()
 }
 
 function onAssistantDrawerState(event: Event) {
-  const isOpen = Boolean((event as CustomEvent<{ open?: boolean }>).detail?.open)
+  const detail = (event as CustomEvent<{ open?: boolean; mobile?: boolean }>).detail
+  const isOpen = Boolean(detail?.open)
   assistantDrawerOpen = isOpen
-  // 移动端 AI 抽屉（z-index: 40）开启时主动关闭移动查找（z-index: 60）且不抢焦点；桌面 >= 1200px 保持互不干扰。
-  if (isOpen && isMobileViewport()) {
+  const isOverlay =
+    typeof detail?.mobile === 'boolean' ? detail.mobile : isAssistantOverlayViewport()
+  // 仅在移动端覆盖抽屉（< 900px，z-index: 40）开启时主动关闭查找（z-index: 60）且不抢焦点；
+  // 900–1199px 与 >= 1200px 均为并排 AI 侧栏，阅读区查找保持可用。
+  if (isOpen && isOverlay) {
     close(false)
   }
 }
@@ -159,10 +231,17 @@ watch(replacing, async () => {
   fitPanel()
 })
 let timer: ReturnType<typeof setTimeout> | undefined
-let disconnect = () => {}
+let disconnect: (() => void) | undefined
 let previousFocus: HTMLElement | undefined
 let version = 0
+let isDisposed = false
 let historyFields: { query: string; replacement: string } | undefined
+
+function stopObserving() {
+  const cleanup = disconnect
+  disconnect = undefined
+  cleanup?.()
+}
 const counter = computed(() =>
   query.value ? `${index.value < 0 ? 0 : index.value + 1} / ${total.value}` : '',
 )
@@ -266,7 +345,7 @@ function restoreFocusOnClose() {
 }
 
 async function open(replace = false) {
-  if (props.disabled) {
+  if (props.disabled || isDisposed || isBlockedByAssistantOverlay()) {
     return
   }
   replacing.value = replace && props.replaceable
@@ -276,6 +355,11 @@ async function open(replace = false) {
     opened.value = true
     historyAction.value = null
     syncMobileAnchorTop()
+    if (!opened.value || isDisposed) {
+      stopObserving()
+      return
+    }
+    stopObserving()
     disconnect = props.adapter.observe(() => {
       historyAction.value = null
       message.value = ''
@@ -284,11 +368,21 @@ async function open(replace = false) {
     schedule(true, 0)
   }
   await nextTick()
+  if (!opened.value || isDisposed) {
+    stopObserving()
+    return
+  }
   syncMobileAnchorTop()
+  if (!opened.value || isDisposed) {
+    stopObserving()
+    return
+  }
   focusSearch()
   searchInput.value?.select()
 }
 function close(focus = true) {
+  clearTimeout(timer)
+  stopObserving()
   if (!opened.value) {
     return
   }
@@ -296,10 +390,8 @@ function close(focus = true) {
   dragEnd()
   panelPosition.value = null
   mobileAnchorTop.value = null
+  mobileViewportHeight.value = null
   version++
-  clearTimeout(timer)
-  disconnect()
-  disconnect = () => {}
   if (focus) {
     restoreFocusOnClose()
   }
@@ -404,6 +496,9 @@ function openShortcut(event: KeyboardEvent) {
   if (target?.closest('[role="dialog"]') && !panel.value?.contains(target)) {
     return
   }
+  if (isBlockedByAssistantOverlay()) {
+    return
+  }
   event.preventDefault()
   void open(event.shiftKey)
 }
@@ -469,6 +564,18 @@ function toggle(replace = false) {
   }
   void open(replace)
 }
+function formatMobileMaxHeight(top: number): string {
+  const cssFallback = `calc(100dvh - ${top + MOBILE_SEARCH_VIEWPORT_GAP}px)`
+  if (mobileViewportHeight.value === null || mobileViewportHeight.value <= 0) {
+    return cssFallback
+  }
+  const available = Math.max(
+    0,
+    Math.floor(mobileViewportHeight.value - top - MOBILE_SEARCH_VIEWPORT_GAP),
+  )
+  return `min(${cssFallback}, ${available}px)`
+}
+
 const panelStyle = computed(() => {
   const style: Record<string, string> = {}
   if (props.mobileTop) {
@@ -479,11 +586,11 @@ const panelStyle = computed(() => {
     style.top = panelPosition.value.y + 'px'
     style.right = 'auto'
     if (mobileAnchorTop.value !== null) {
-      style.maxHeight = `calc(100dvh - ${panelPosition.value.y + 8}px)`
+      style.maxHeight = formatMobileMaxHeight(panelPosition.value.y)
     }
   } else if (mobileAnchorTop.value !== null) {
     style.top = `${mobileAnchorTop.value}px`
-    style.maxHeight = `calc(100dvh - ${mobileAnchorTop.value + 8}px)`
+    style.maxHeight = formatMobileMaxHeight(mobileAnchorTop.value)
   }
   return Object.keys(style).length ? style : undefined
 })
@@ -498,6 +605,7 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
+  isDisposed = true
   window.removeEventListener('keydown', keydown)
   window.removeEventListener('resize', syncMobileAnchorTop)
   window.removeEventListener('scroll', onViewportScroll)
@@ -666,8 +774,8 @@ onBeforeUnmount(() => {
   position: fixed;
   z-index: 60;
   top: calc(var(--site-header-height, 5rem) + 4rem);
-  right: max(1rem, env(safe-area-inset-right));
-  width: min(23rem, calc(100vw - 2rem));
+  right: calc(var(--site-assistant-offset, 0px) + max(1rem, env(safe-area-inset-right)));
+  width: min(23rem, calc(100vw - var(--site-assistant-offset, 0px) - 2rem));
   max-height: calc(100dvh - var(--site-header-height, 5rem) - 5rem);
   overflow: auto;
   padding: 0.875rem;
@@ -746,8 +854,8 @@ onBeforeUnmount(() => {
 @media (max-width: 1199px) {
   .document-search-panel {
     left: 0;
-    right: 0;
-    width: 100%;
+    right: var(--site-assistant-offset, 0px);
+    width: calc(100% - var(--site-assistant-offset, 0px));
     top: var(--document-search-mobile-top, calc(var(--site-header-height, 5rem) + 6rem));
     max-height: calc(100dvh - var(--site-header-height, 5rem) - 7rem);
     padding-inline: max(1rem, env(safe-area-inset-left));

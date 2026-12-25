@@ -586,11 +586,17 @@ function notifyDrawerState(open: boolean) {
   ) {
     return
   }
-  window.dispatchEvent(new CustomEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open } }))
+  window.dispatchEvent(
+    new CustomEvent(SITE_ASSISTANT_DRAWER_EVENT, {
+      detail: { open, mobile: isMobileViewport.value },
+    }),
+  )
 }
 
-watch(drawerOpen, (isOpen) => {
-  notifyDrawerState(isOpen)
+watch([drawerOpen, isMobileViewport], ([isOpen, mobile], [prevOpen, prevMobile]) => {
+  if (isOpen !== prevOpen || (isOpen && mobile !== prevMobile)) {
+    notifyDrawerState(isOpen)
+  }
 })
 
 watch([drawerOpen, drawerWidth, isMobileViewport], () => {

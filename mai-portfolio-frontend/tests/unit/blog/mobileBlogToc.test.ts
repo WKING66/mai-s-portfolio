@@ -28,7 +28,10 @@ import {
 import { countTocDescendants, visibleToc } from '../../../app/utils/blog/chapters'
 import { computeReadingProgress } from '../../../app/utils/blog/readingProgress'
 import { nextTextMatch } from '../../../app/utils/search/textSearch'
-import { SITE_ASSISTANT_DRAWER_EVENT } from '../../../app/utils/site/assistantHistory'
+import {
+  ASSISTANT_MOBILE_BREAKPOINT,
+  SITE_ASSISTANT_DRAWER_EVENT,
+} from '../../../app/utils/site/assistantHistory'
 
 function transpileSfcScript(relativePath: string): { source: string; script: string } {
   const source = readFileSync(new URL(relativePath, import.meta.url), 'utf8')
@@ -48,7 +51,7 @@ const { source: mobileTocSource, script: mobileTocScript } = transpileSfcScript(
 const { source: blogTocSource, script: blogTocScript } = transpileSfcScript(
   '../../../app/components/blog/BlogToc.vue',
 )
-const { script: documentSearchScript } = transpileSfcScript(
+const { source: documentSearchSource, script: documentSearchScript } = transpileSfcScript(
   '../../../app/components/blog/DocumentSearch.vue',
 )
 
@@ -380,6 +383,7 @@ class MockHtmlElement {
 function mountDocumentSearchScript({
   innerWidth = 390,
   innerHeight = 844,
+  visualViewportHeight,
   headerBottom = 72,
   mobileAnchor,
   fallbackFocus,
@@ -388,24 +392,42 @@ function mountDocumentSearchScript({
 }: {
   innerWidth?: number
   innerHeight?: number
+  visualViewportHeight?: number
   headerBottom?: number
   mobileAnchor?: () => MockHtmlElement | null
   fallbackFocus?: () => MockHtmlElement | null
   adapterFocus?: (index: number) => void
   closeOnAssistantOpen?: boolean
 } = {}) {
-  const env = { innerWidth, innerHeight, headerBottom }
+  const env = {
+    innerWidth,
+    innerHeight,
+    visualViewportHeight: visualViewportHeight ?? null,
+    headerBottom,
+  }
   const body = new MockHtmlElement()
   const activeState: { current: MockHtmlElement } = { current: body }
   const panelEl = new MockHtmlElement({ rect: { left: 0, top: 172, width: 390, height: 140 } })
   const searchInputEl = new MockHtmlElement()
   const windowListeners = new Map<string, Set<(event: unknown) => void>>()
   const emit = vi.fn()
+  const activeObservers = new Set<number>()
+  let nextObserverId = 0
+  let observeCalls = 0
+  let disconnectCalls = 0
   const propsState = reactive({
     adapter: {
       find: () => 0,
       activate: async () => {},
-      observe: () => () => {},
+      observe: () => {
+        const id = ++nextObserverId
+        observeCalls++
+        activeObservers.add(id)
+        return () => {
+          disconnectCalls++
+          activeObservers.delete(id)
+        }
+      },
       clear: () => {},
       ...(adapterFocus ? { focus: adapterFocus } : {}),
     },
@@ -421,13 +443,14 @@ function mountDocumentSearchScript({
 
   const vm = runInNewContext(
     documentSearchScript +
-      '\n;({ opened, panelPosition, panelStyle, open, close, placePanel, movePanel, syncMobileAnchorTop })',
+      '\n;({ opened, panelPosition, panelStyle, open, close, toggle, placePanel, movePanel, syncMobileAnchorTop })',
     {
       ref,
       computed,
       watch,
       nextTick,
       nextTextMatch,
+      ASSISTANT_MOBILE_BREAKPOINT,
       SITE_ASSISTANT_DRAWER_EVENT,
       defineProps: () => propsState,
       withDefaults: (props: unknown) => props,
@@ -462,6 +485,10 @@ function mountDocumentSearchScript({
           return env.innerHeight
         },
         visualViewport: {
+          get height() {
+            return env.visualViewportHeight ?? env.innerHeight
+          },
+          offsetTop: 0,
           addEventListener: () => {},
           removeEventListener: () => {},
         },
@@ -492,6 +519,7 @@ function mountDocumentSearchScript({
     panelStyle: { value: Record<string, string> | undefined }
     open: (replace?: boolean) => Promise<void>
     close: (focus?: boolean) => void
+    toggle: (replace?: boolean) => void
     placePanel: (x: number, y: number) => void
     movePanel: (event: {
       key: string
@@ -509,7 +537,13 @@ function mountDocumentSearchScript({
     env,
     emit,
     panelEl,
+    searchInputEl,
     body,
+    getObserverStats: () => ({
+      observeCalls,
+      disconnectCalls,
+      activeCount: activeObservers.size,
+    }),
     setActiveElement: (el: MockHtmlElement) => {
       activeState.current = el
     },
@@ -962,39 +996,187 @@ describe('DocumentSearch 移动锚点定位、拖拽下限保护与目录→查�
     search.unmount()
   })
 
-  it('开启 closeOnAssistantOpen 后：移动端打开 AI 抽屉主动关闭查找且不抢焦点，桌面 >= 1200px 与编辑器保持打开', async () => {
+  it('短视口首屏长导语将目录条挤出视口下方或底边窄缝时，Ctrl/⌘+F 打开的查找面板仍留在可见视口内；滚入吸顶后恢复贴靠目录条底边', async () => {
+    // 场景 1：320px 短横屏首屏未滚动，文章导语将目录条挤到视口外（top=380, bottom=424）
+    const tocBar = new MockHtmlElement({ rect: { top: 380, bottom: 424, width: 568, height: 44 } })
+    const search = mountDocumentSearchScript({
+      innerWidth: 568,
+      innerHeight: 320,
+      headerBottom: 72,
+      mobileAnchor: () => tocBar,
+    })
+
+    const preventDefault = vi.fn()
+    search.dispatchWindowEvent('keydown', {
+      key: 'f',
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      defaultPrevented: false,
+      target: search.body,
+      preventDefault,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(search.vm.opened.value).toBe(true)
+    // 不得贴到视口外的 424px，而是回落到顶栏下方可见区（72 + 8 = 80px），并保留可用高度
+    expect(search.vm.panelStyle.value?.top).toBe('80px')
+    expect(search.vm.panelStyle.value?.maxHeight).toContain('232px')
+    expect(search.searchInputEl.focus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(search.searchInputEl.select).toHaveBeenCalledOnce()
+
+    // 拖拽保护下限同样为当前可见顶部安全区（80px），不会把面板钳制到视口外
+    search.vm.placePanel(0, 40)
+    expect(search.vm.panelPosition.value?.y).toBe(80)
+    search.vm.close(false)
+
+    // 场景 2：目录条紧贴视口底边（bottom=284，下方仅剩 28px 窄缝）同样回落到可见顶部安全区
+    tocBar.setRect({ top: 240, bottom: 284 })
+    await search.vm.open(false)
+    expect(search.vm.panelStyle.value?.top).toBe('80px')
+
+    // 场景 3：向下滚动后目录条吸顶（top=72, bottom=116，下方剩 196px >= 160px），面板实时贴靠目录条底边不遮挡
+    tocBar.setRect({ top: 72, bottom: 116 })
+    search.dispatchWindowEvent('scroll', {})
+    expect(search.vm.panelStyle.value?.top).toBe('116px')
+    expect(search.vm.panelStyle.value?.maxHeight).toContain('196px')
+
+    // 场景 4：极端矮 visualViewport（如软键盘弹出仅剩 140px）仍确保面板顶边与最大高度留在可见区内
+    search.env.visualViewportHeight = 140
+    search.dispatchWindowEvent('resize', {})
+    expect(search.vm.panelStyle.value?.top).toBe('44px')
+    expect(search.vm.panelStyle.value?.maxHeight).toContain('88px')
+
+    search.unmount()
+    expect(search.getObserverStats().activeCount).toBe(0)
+  })
+
+  it('开启 closeOnAssistantOpen 后：<900px 覆盖 AI 抽屉互斥关闭且绝不泄漏观察器，900–1199px 并排 AI 侧栏查找保持可用', async () => {
     const visibleFindBtn = new MockHtmlElement({ display: 'grid' })
-    const mobileSearch = mountDocumentSearchScript({
+    const search = mountDocumentSearchScript({
       innerWidth: 390,
       innerHeight: 844,
       fallbackFocus: () => visibleFindBtn,
       closeOnAssistantOpen: true,
     })
 
-    // 移动端：打开查找后收到 HomeAssistant 抽屉打开事件 -> 立即关闭且不回抢焦点
-    await mobileSearch.vm.open(false)
-    expect(mobileSearch.vm.opened.value).toBe(true)
-    mobileSearch.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true } })
-    expect(mobileSearch.vm.opened.value).toBe(false)
+    // 1. <900px 移动端覆盖抽屉：打开 AI 主动关闭查找、不抢焦点且清理观察器
+    await search.vm.open(false)
+    expect(search.vm.opened.value).toBe(true)
+    expect(search.getObserverStats().activeCount).toBe(1)
+    search.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true, mobile: true } })
+    expect(search.vm.opened.value).toBe(false)
     expect(visibleFindBtn.focus).not.toHaveBeenCalled()
+    expect(search.getObserverStats().activeCount).toBe(0)
 
-    // 桌面 >= 1200px：打开 AI 并排侧栏不影响桌面端查找面板
-    mobileSearch.env.innerWidth = 1280
-    await mobileSearch.vm.open(false)
-    expect(mobileSearch.vm.opened.value).toBe(true)
-    mobileSearch.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true } })
-    expect(mobileSearch.vm.opened.value).toBe(true)
-    mobileSearch.unmount()
+    // <900px AI 覆盖抽屉打开期间反复点击查找或按 Ctrl+F：保持关闭、不注册新观察器、不抢焦点
+    const beforeBlockedCalls = search.getObserverStats().observeCalls
+    search.searchInputEl.focus.mockClear()
+    await search.vm.open(false)
+    await search.vm.open(false)
+    const blockedPrevent = vi.fn()
+    search.dispatchWindowEvent('keydown', {
+      key: 'f',
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      defaultPrevented: false,
+      target: search.body,
+      preventDefault: blockedPrevent,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(search.vm.opened.value).toBe(false)
+    expect(blockedPrevent).not.toHaveBeenCalled()
+    expect(search.searchInputEl.focus).not.toHaveBeenCalled()
+    expect(search.getObserverStats().observeCalls).toBe(beforeBlockedCalls)
+    expect(search.getObserverStats().activeCount).toBe(0)
 
-    // 管理端编辑器（closeOnAssistantOpen=false）：不受站点 AI 事件影响
+    // 边界检查：未携带 mobile 字段时按 ASSISTANT_MOBILE_BREAKPOINT(900) 精确区分 899px 与 900px
+    search.env.innerWidth = 899
+    search.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true } })
+    await search.vm.open(false)
+    expect(search.vm.opened.value).toBe(false)
+    expect(search.getObserverStats().activeCount).toBe(0)
+
+    search.env.innerWidth = 900
+    search.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true } })
+    await search.vm.open(false)
+    expect(search.vm.opened.value).toBe(true)
+    expect(search.getObserverStats().activeCount).toBe(1)
+    search.vm.close(false)
+    expect(search.getObserverStats().activeCount).toBe(0)
+
+    // 关闭 AI 后恢复正常打开与卸载清理
+    search.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: false, mobile: true } })
+    await search.vm.open(false)
+    expect(search.vm.opened.value).toBe(true)
+    expect(search.getObserverStats().activeCount).toBe(1)
+    search.vm.close(false)
+    expect(search.getObserverStats().activeCount).toBe(0)
+
+    // 2. 900–1199px 平板/窄屏并排 AI 侧栏：打开 AI 后查找按钮仍可正常打开、不重复注册观察器、关闭彻底清理
+    search.env.innerWidth = 1024
+    search.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, {
+      detail: { open: true, mobile: false },
+    })
+    search.searchInputEl.focus.mockClear()
+    await search.vm.open(false)
+    expect(search.vm.opened.value).toBe(true)
+    expect(search.searchInputEl.focus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(search.getObserverStats().activeCount).toBe(1)
+
+    // 已打开状态下再次 open() 不重复创建观察器
+    const observeBeforeReopen = search.getObserverStats().observeCalls
+    await search.vm.open(false)
+    expect(search.getObserverStats().observeCalls).toBe(observeBeforeReopen)
+    expect(search.getObserverStats().activeCount).toBe(1)
+
+    // 900–1199px 与并排 AI 同屏打开查找时，若窗口缩窄至 <900px 切换为覆盖抽屉，立即关闭查找并释放观察器
+    search.env.innerWidth = 860
+    search.dispatchWindowEvent('resize', {})
+    expect(search.vm.opened.value).toBe(false)
+    expect(search.getObserverStats().activeCount).toBe(0)
+
+    // 3. 竞态防护：open() 进入 await nextTick() 前 AI 覆盖抽屉打开 -> 不残留观察器也不回抢输入框焦点
+    search.env.innerWidth = 390
+    search.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: false, mobile: true } })
+    search.searchInputEl.focus.mockClear()
+    const pendingOpen = search.vm.open(false)
+    search.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true, mobile: true } })
+    await pendingOpen
+    expect(search.vm.opened.value).toBe(false)
+    expect(search.searchInputEl.focus).not.toHaveBeenCalled()
+    expect(search.getObserverStats().activeCount).toBe(0)
+
+    // 4. 桌面 >= 1200px：打开 AI 并排侧栏不影响桌面端查找面板
+    search.env.innerWidth = 1280
+    search.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, {
+      detail: { open: true, mobile: false },
+    })
+    await search.vm.open(false)
+    expect(search.vm.opened.value).toBe(true)
+    expect(search.getObserverStats().activeCount).toBe(1)
+    search.unmount()
+    expect(search.getObserverStats().activeCount).toBe(0)
+
+    // 5. 管理端编辑器（closeOnAssistantOpen=false）：不受站点 AI 事件影响
     const editorSearch = mountDocumentSearchScript({
       innerWidth: 390,
       closeOnAssistantOpen: false,
     })
     await editorSearch.vm.open(false)
-    editorSearch.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true } })
+    expect(editorSearch.getObserverStats().activeCount).toBe(1)
+    editorSearch.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, {
+      detail: { open: true, mobile: true },
+    })
     expect(editorSearch.vm.opened.value).toBe(true)
+    expect(editorSearch.getObserverStats().activeCount).toBe(1)
     editorSearch.unmount()
+    expect(editorSearch.getObserverStats().activeCount).toBe(0)
   })
 })
 
@@ -1162,8 +1344,11 @@ describe('BlogToc 视口隔离、AI 抽屉互斥与阅读进度回归', () => {
     expect(blogTocSource).toContain('class="blog-toc-compact-toggle"')
     expect(blogTocSource).toContain('<nav aria-label="文章目录" class="blog-toc-desktop">')
 
-    // 3. HomeAssistant 与 DocumentSearch/BlogRenderer 通过受控事件在移动端打开 AI 抽屉时主动关闭查找
+    // 3. HomeAssistant 与 DocumentSearch/BlogRenderer 通过受控事件在移动端覆盖抽屉开启时主动关闭查找，
+    //    且 DocumentSearch 在 900–1199px / 桌面端遵守 --site-assistant-offset 避让并排 AI 侧栏
     expect(assistantSource).toContain('SITE_ASSISTANT_DRAWER_EVENT')
+    expect(documentSearchSource).toContain('ASSISTANT_MOBILE_BREAKPOINT')
+    expect(documentSearchSource).toContain('var(--site-assistant-offset, 0px)')
     expect(rendererSource).toContain('close-on-assistant-open')
     expect(rendererSource).toContain(':mobile-anchor=')
     expect(rendererSource).toContain(':fallback-focus=')
