@@ -76,12 +76,12 @@ public final class MarkdownProcessor {
      * 地址及签名查询参数视为不透明文本；回调异常向外传播，由业务调用方负责补偿。
      */
     public static String rewriteDestinations(String content, BiFunction<String, Boolean, String> destination) {
-        return rewriteDestinations(content, destination, value -> false);
+        return rewriteDestinations(content, destination, (target, value) -> false);
     }
 
     /** 展开引用使用处，移除包括未使用在内的全部定义。 */
     public static String rewriteDestinations(String content, BiFunction<String, Boolean, String> destination,
-            java.util.function.Predicate<String> sensitive) {
+            java.util.function.BiPredicate<String, String> sensitive) {
         // 1. 公式先作为不可拆分源码消费，内部伪图片/附件没有资源回调，也不会被上传或导出打包。
         // 其余内容沿用 CommonMark；Visitor 只改真实节点并保留原始源码区间。
         Node markdownAst = parse(content);

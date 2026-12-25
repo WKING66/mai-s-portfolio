@@ -34,15 +34,22 @@ function link(href: string) {
   return { state, props, showModal }
 }
 
-it.each([0, 1])('confirms external navigation before leaving on button %i', (button) => {
+it.each([0, 1])('confirms external navigation before leaving on button %i', async (button) => {
   const href = 'https://outside.example/a?q=1'
   const { state, props, showModal } = link(href)
   const preventDefault = vi.fn()
-  state.activate({ button, ctrlKey: true, preventDefault })
+  const focus = vi.fn()
+  expect(state.selected.value).toBeUndefined()
+  await state.activate({ button, ctrlKey: true, preventDefault, currentTarget: { focus } })
   expect(preventDefault).toHaveBeenCalledOnce()
   expect(showModal).toHaveBeenCalledOnce()
   props.href = 'https://changed.example/'
   expect(state.selected.value).toMatchObject({ href, hostname: 'outside.example' })
+  await state.copy()
+  expect(state.copyFeedback.value).toContain('复制失败')
+  state.closed()
+  expect(focus).toHaveBeenCalledOnce()
+  expect(state.selected.value).toBeUndefined()
 })
 
 it('keeps site links direct and private media unavailable', () => {

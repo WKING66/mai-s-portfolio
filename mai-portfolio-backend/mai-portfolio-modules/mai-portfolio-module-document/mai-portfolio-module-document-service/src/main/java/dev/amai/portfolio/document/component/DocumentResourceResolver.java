@@ -72,7 +72,8 @@ public class DocumentResourceResolver implements DocumentResourcePreparationServ
             var referenceResolver = new DocumentReferenceResolver(
                     context, documentResourceLoader, documentProperties);
             String normalized = MarkdownProcessor.rewriteDestinations(content, referenceResolver::resolve,
-                    PublicDocument::sensitiveLabel);
+                    (target, value) -> target.startsWith(DocumentResource.REFERENCE_PREFIX)
+                            && PublicDocument.sensitiveLabel(value));
             validateNormalizedContent(normalized);
             // 3. 返回稳定引用与新增资产快照，已知的单项失败继续留在资源状态中。
             return new PreparedDocument(normalized, context.resources(), context.newlyCreatedAssets());

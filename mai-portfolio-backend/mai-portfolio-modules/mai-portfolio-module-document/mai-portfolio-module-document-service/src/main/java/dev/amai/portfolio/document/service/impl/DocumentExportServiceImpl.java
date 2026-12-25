@@ -124,7 +124,7 @@ public class DocumentExportServiceImpl implements DocumentExportService {
         return Map.ofEntries(Map.entry("image/jpeg", "jpg"), Map.entry("image/png", "png"),
                 Map.entry("image/webp", "webp"), Map.entry("image/avif", "avif"), Map.entry("image/gif", "gif"),
                 Map.entry("application/pdf", "pdf"), Map.entry("application/zip", "zip"),
-                Map.entry("text/plain", "txt"), Map.entry("text/markdown", "md")).getOrDefault(mime, "bin");
+                Map.entry("text/plain", "txt"), Map.entry("text/markdown", "md")).getOrDefault(mime == null ? "" : mime.trim().toLowerCase(Locale.ROOT), "bin");
     }
 
     private void writeArchive(Document document, String baseFilename, Map<String, Long> archivePaths,

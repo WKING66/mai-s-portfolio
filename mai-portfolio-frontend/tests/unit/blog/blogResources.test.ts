@@ -33,6 +33,14 @@ describe('blog resource display projection', () => {
     expect(safeBlogUrl(externalUrl, true)).toBe(externalUrl)
     expect(safeBlogUrl('/images/example.svg', true)).toBe('/images/example.svg')
     expect(safeBlogUrl('mailto:a@example.com')).toBe('mailto:a@example.com')
+    expect(safeBlogUrl('mailto:a@example.com?subject=hi')).toBeUndefined()
+    expect(classifyTarget('mailto:a@example.com', 'https://site.example')?.kind).toBe('direct')
+    for (const href of ['#总结', '/blog/post#总结', '#%E6%80%BB%E7%BB%93']) {
+      expect(classifyTarget(href, 'https://site.example')?.kind).toBe('internal')
+    }
+    expect(classifyTarget('http://site.example/admin', 'https://site.example')).toBeUndefined()
+    expect(safeBlogUrl('#%250A')).toBeUndefined()
+    expect(safeBlogUrl('/blog/post#%00')).toBeUndefined()
     expect(safeBlogUrl('mailto:a@example.com', true)).toBeUndefined()
   })
   it('resolves only authorized resources for the current document version', () => {

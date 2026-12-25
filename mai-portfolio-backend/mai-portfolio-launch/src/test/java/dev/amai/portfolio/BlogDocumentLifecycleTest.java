@@ -1424,7 +1424,9 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     void markdownDialectSurvivesDatabaseSavePublishAndPublicProjection() throws Exception {
         String markdown = "# 原文\r\n\r\n| 左 | 右 |\r\n| :--- | ---: |\r\n| ~~旧~~ | 新 |\r\n\r\n"
                 + "- [x] 完成\r\n- [ ] 待办\r\n\r\n```java [Example.java]\r\n"
-                + "// /usr/local/bin/example\r\n```\r\n\r\n普通路径 /tmp/example\r\n"
+                + "<script>alert(1)</script> List<String> Promise<void> Ref<Blog>\r\n"
+                + "const token = 1; String password = x; boolean auth = true; if (a<b && c>d) {}\r\n"
+                + "// /usr/local/bin/example\r\n```\r\n\r\n普通路径 /tmp/example `asset://999` `<template>`\r\n"
                 + "$a^2+b^2=c^2$ 与 $x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$\r\n\r\n"
                 + "$$\r\n\\int_0^1 x^2\\,dx=\\frac{1}{3}\r\n$$\r\n\r\n"
                 + "$$\r\n\\sum_{k=1}^{n}k=\\frac{n(n+1)}{2}\r\n$$\r\n\r\n"
@@ -1577,6 +1579,8 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
             assertThat(archive.getNextEntry().getName()).startsWith("assets/0002.");
             assertThat(archive.getNextEntry()).isNull();
         }
+        mvc.perform(get("/api/v1/blogs/{id}", published.id()).param("view", "PUBLIC"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.resources").doesNotExist());
         mvc.perform(get("/api/v1/blogs/{id}", published.id())).andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.resources").doesNotExist())
                 .andExpect(jsonPath("$.data.content").value(blogs.publicArticle("resource-snapshot").content()));

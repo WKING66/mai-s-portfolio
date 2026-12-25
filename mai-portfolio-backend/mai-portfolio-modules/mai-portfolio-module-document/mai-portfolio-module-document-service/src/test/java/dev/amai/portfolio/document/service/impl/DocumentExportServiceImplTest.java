@@ -128,6 +128,21 @@ class DocumentExportServiceImplTest {
         verifyNoInteractions(assetFileService);
     }
 
+    @Test
+    void publicArchiveUsesFallbackAndCaseInsensitiveMimeExtensions() throws Exception {
+        var first = resource(41, "a", ResourceType.ATTACHMENT, "a.txt", "a");
+        var second = resource(42, "b", ResourceType.ATTACHMENT, "b.txt", "b");
+        for (long id : List.of(41L, 42L)) {
+            metadata.put(id, new AssetResourceData(id, AssetType.FILE, AssetUsage.ATTACHMENT,
+                    7L, "file", id == 41 ? null : "TEXT/PLAIN", 1,
+                    "/api/v1/media/public/" + id + "/" + "a".repeat(32)));
+        }
+        var doc = new Document(3, 9, 1, ContentStage.PUBLISHED, false, true, "文章", "",
+                "[一](resource://a) [二](resource://b)", List.of(first, second), List.of());
+        assertThat(archive(exporter.prepare(doc, true, false)).keySet())
+                .contains("assets/0001.bin", "assets/0002.txt");
+    }
+
     private DocumentResource resource(long id, String key, ResourceType type, String filename, String content) {
         AssetType assetType = type == ResourceType.IMAGE ? AssetType.IMAGE : AssetType.FILE;
         byte[] bytes = content.getBytes(StandardCharsets.UTF_8);

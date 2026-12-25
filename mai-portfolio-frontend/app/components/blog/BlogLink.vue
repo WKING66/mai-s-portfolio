@@ -16,23 +16,38 @@ const target = computed(() => {
 const dialog = ref<HTMLDialogElement>()
 const selected =
   shallowRef<Extract<NonNullable<ReturnType<typeof classifyTarget>>, { kind: 'external' }>>()
-const copied = ref(false)
+const copyFeedback = ref('')
+let trigger: HTMLAnchorElement | null = null
 
-function activate(event: MouseEvent) {
+async function activate(event: MouseEvent) {
   if (target.value?.kind !== 'external' || event.button > 1) {
     return
   }
   event.preventDefault()
+  trigger = event.currentTarget as HTMLAnchorElement
   selected.value = target.value
-  copied.value = false
+  copyFeedback.value = ''
+  // 分章 SSR 不生成弹窗，激活后等待 Teleport 挂载再调用原生焦点管理。
+  await nextTick()
   dialog.value?.showModal()
 }
+
+function closed() {
+  selected.value = undefined
+  trigger?.focus()
+  trigger = null
+}
+
 async function copy() {
   if (!selected.value) {
     return
   }
-  await navigator.clipboard.writeText(selected.value.href)
-  copied.value = true
+  try {
+    await navigator.clipboard.writeText(selected.value.href)
+    copyFeedback.value = '已复制'
+  } catch {
+    copyFeedback.value = '复制失败，请手动复制地址'
+  }
 }
 </script>
 <template>
@@ -46,18 +61,20 @@ async function copy() {
     ><slot
   /></a>
   <span v-else class="text-muted"><slot />（链接或资源不可用）</span>
-  <Teleport v-if="target?.kind === 'external'" to="body">
+  <Teleport v-if="selected" to="body">
     <dialog
       ref="dialog"
       class="m-auto max-w-sm rounded-xl bg-default p-6 text-default shadow-xl backdrop:bg-black/40"
       aria-label="确认离开本站"
+      @close="closed"
     >
       <form method="dialog" class="space-y-4">
         <strong>即将访问 {{ selected?.hostname }}</strong>
         <p class="break-all text-sm">{{ selected?.href }}</p>
+        <p role="status">{{ copyFeedback }}</p>
         <div class="flex justify-end gap-4">
           <button autofocus>取消</button>
-          <button type="button" @click="copy">{{ copied ? '已复制' : '复制地址' }}</button>
+          <button type="button" @click="copy">复制地址</button>
           <a
             :href="selected?.href"
             target="_blank"

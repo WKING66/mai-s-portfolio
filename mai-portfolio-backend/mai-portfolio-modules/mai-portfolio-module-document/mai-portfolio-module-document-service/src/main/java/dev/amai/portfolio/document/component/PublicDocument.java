@@ -40,17 +40,46 @@ public record PublicDocument(
 
     private static final Pattern SECRET = Pattern.compile(
             "(?i)(?:token|signature|credential|password|secret|api[-_]?key|auth|ossaccesskeyid|x-(?:amz|oss|goog)-[^=&]*|sig)\\s*=");
-    private static final Pattern INTERNAL = Pattern.compile("(?i)(?:asset|resource|file):|[a-z]:[/\\\\](?!/)|\\\\\\\\[a-z0-9]");
+    private static final Pattern INTERNAL = Pattern.compile(
+            "(?i)(?<![a-z0-9_])(?:(?:asset|resource|file)://|[a-z]:[/\\\\](?!/)|\\\\\\\\[a-z0-9])");
+    private static final Pattern URL = Pattern.compile("(?i)https?://[^\\s<>]+");
+    private static final Pattern LOCAL_PATH = Pattern.compile("(?:^|[\\s=(])(?:\\.\\.?/\\S|/[^/\\s]+/\\S|^/\\S)");
+    private static final Pattern MAIL = Pattern.compile("(?i)mailto:[a-z0-9._+-]+@[a-z0-9.-]+\\.[a-z]{2,}");
     private static final Pattern ROUTE = Pattern.compile(
-            "/(?:(?:blog|blogs|projects|about|links|archive|tags)(?:/[a-zA-Z0-9_-]+)*/?)?(?:#[\\w-]+)?");
+            "/(?:(?:blog|blogs|projects|about|links|archive|tags)(?:/[a-zA-Z0-9_-]+)*/?)?");
 
     static boolean navigationCandidate(String uri) {
-        return ROUTE.matcher(uri).matches() || uri.startsWith("#") || uri.matches("(?i)https?://.*");
+        return localRoute(uri) || MAIL.matcher(uri).matches() || uri.matches("(?i)https?://.*");
+    }
+
+    /** 仅解码一次片段，保留原始拼写；二次编码的百分号、控制符不能成为标题锚点。 */
+    private static boolean localRoute(String raw) {
+        int hash = raw.indexOf('#');
+        if (hash < 0) {
+            return ROUTE.matcher(raw).matches();
+        }
+        try {
+            return (hash == 0 || ROUTE.matcher(raw.substring(0, hash)).matches())
+                    && URI.create(raw).getFragment().matches("[\\p{L}\\p{N}_-]+");
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
     }
 
     static boolean sensitiveLabel(String value) {
         return INTERNAL.matcher(value).find() || SECRET.matcher(value).find()
-                || value.matches("(?is).*(?:^|[\\s=(])(?:/|\\.\\.?/|https?://).*");
+                || LOCAL_PATH.matcher(value).find() || credentialUrl(value);
+    }
+
+    private static boolean credentialUrl(String value) {
+        var urls = URL.matcher(value);
+        while (urls.find()) {
+            String url = urls.group();
+            if (url.matches("(?i)https?://[^/\\s?#]*@.*") || SECRET.matcher(url).find()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static PublicDocument project(Document source, Map<String, String> destinations, URI origin,
@@ -75,7 +104,7 @@ public record PublicDocument(
         }
         try {
             checkText(value, rejection);
-            if (sensitiveLabel(value)) {
+            if (SECRET.matcher(value).find() || value.matches("(?is).*<[/!]?[a-z][a-z0-9-]*(?:\\s[^>]*)?>.*")) {
                 throw rejected(rejection);
             }
         } catch (ApiException failure) {
@@ -112,11 +141,17 @@ public record PublicDocument(
             }
             used.add(key);
             return destinations.get(key);
-        }, PublicDocument::sensitiveLabel);
+        }, (target, value) -> {
+            // 发布时不能静默改写导航文字或遗留敏感属性。
+            if (sensitiveLabel(value)) {
+                throw rejected(rejection);
+            }
+            return false;
+        });
         if (!types.keySet().equals(used)) {
             throw rejected(rejection);
         }
-        checkText(markdown, rejection);
+        // 只检查 AST 可见文字，代码、数学中的字面示例不具备导航能力。
         try {
             checkText(MarkdownProcessor.visibleText(markdown), rejection);
         } catch (IllegalArgumentException invalid) {
@@ -138,26 +173,21 @@ public record PublicDocument(
     }
 
     private static void checkText(String value, ApiErrorCode rejection) {
-        if (value != null && (INTERNAL.matcher(value).find() || SECRET.matcher(value).find()
-                || value.matches("(?is).*https?://[^/\\s?#]*@.*")
-                || value.matches("(?is).*<[/!]?[a-z][a-z0-9-]*(?:\\s[^>]*)?>.*"))) {
+        if (INTERNAL.matcher(value).find() || credentialUrl(value)) {
             throw rejected(rejection);
         }
     }
 
     static String navigation(String raw, URI origin, boolean absolute, ApiErrorCode rejection) {
-        if (raw.matches("#[\\w-]*")) {
-            return raw;
-        }
-        if (ROUTE.matcher(raw).matches()) {
-            return absolute ? origin.resolve(raw).toString() : raw;
+        if (MAIL.matcher(raw).matches() || localRoute(raw)) {
+            return absolute && raw.startsWith("/") ? origin.resolve(raw).toString() : raw;
         }
         try {
             URI uri = URI.create(raw);
             if (!web(uri)) {
                 throw rejected(rejection);
             }
-            if (sameOrigin(origin, uri)) {
+            if (origin.getHost().equalsIgnoreCase(uri.getHost())) {
                 return localTarget(uri, origin, absolute, rejection);
             }
             return externalTarget(raw, uri, rejection);
@@ -171,7 +201,7 @@ public record PublicDocument(
         if (uri.getRawFragment() != null) {
             path += "#" + uri.getRawFragment();
         }
-        if (uri.getRawQuery() != null || !ROUTE.matcher(path).matches()) {
+        if (!sameOrigin(origin, uri) || uri.getRawQuery() != null || !localRoute(path)) {
             throw rejected(rejection);
         }
         return absolute ? origin.resolve(path).toString() : path;
@@ -196,10 +226,11 @@ public record PublicDocument(
     private static boolean dangerous(String raw, URI uri) {
         String host = uri.getHost().toLowerCase(Locale.ROOT);
         return !host.matches("[a-z0-9.-]+\\.[a-z]{2,}")
-                || host.matches(".*\\.(local|internal|localhost|lan|home)")
+                || host.matches(".*\\.(local|internal|localhost|lan|home|localdomain|home\\.arpa)")
                 || raw.matches("(?i).*%(?:25|5c|0.|1.|7f).*")
                 || uri.getRawPath().matches("(?i).*%2f.*")
-                || SECRET.matcher(Objects.toString(uri.getQuery(), "")).find();
+                || SECRET.matcher(Objects.toString(uri.getQuery(), "")).find()
+                || SECRET.matcher(Objects.toString(uri.getFragment(), "")).find();
     }
 
     static URI origin(String configured) {

@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.commonmark.node.LinkReferenceDefinition;
 import org.commonmark.node.Text;
-import java.util.function.Predicate;
+import java.util.function.BiPredicate;
 import java.util.function.BiFunction;
 import org.commonmark.node.AbstractVisitor;
 import org.commonmark.node.Image;
@@ -15,7 +15,7 @@ import org.commonmark.node.Node;
 final class MarkdownDestinationVisitor extends AbstractVisitor {
     private final BiFunction<String, Boolean, String> destination;
     private final String source;
-    private final Predicate<String> sensitive;
+    private final BiPredicate<String, String> sensitive;
     private final List<Edit> edits = new ArrayList<>();
 
     /** 节点保留 AST 引用，延后渲染时才能包含所有嵌套子节点的修改。 */
@@ -26,7 +26,7 @@ final class MarkdownDestinationVisitor extends AbstractVisitor {
 
             Node node) {}
 
-    MarkdownDestinationVisitor(String source, BiFunction<String, Boolean, String> destination, Predicate<String> sensitive) {
+    MarkdownDestinationVisitor(String source, BiFunction<String, Boolean, String> destination, BiPredicate<String, String> sensitive) {
         this.source = source;
         this.sensitive = sensitive;
         this.destination = destination;
@@ -48,7 +48,7 @@ final class MarkdownDestinationVisitor extends AbstractVisitor {
         setDestination.accept(after);
         int childStart = edits.size();
         visitChildren(node);
-        boolean sanitized = sanitize(node, title, setTitle);
+        boolean sanitized = sanitize(node, after, title, setTitle);
         // 引用式用法以 ] 结束，即使目标未变也必须展开。其余未变节点保留源码。
         var last = node.getSourceSpans().getLast();
         if (sanitized || !before.equals(after) || edits.size() != childStart
@@ -57,36 +57,42 @@ final class MarkdownDestinationVisitor extends AbstractVisitor {
         }
     }
 
-    private boolean sanitize(Node node, String title, java.util.function.Consumer<String> setTitle) {
-        if (unsafeLabel(node)) {
-            // 保留外链包裹的图片，避免丢失已经归档的子引用。
-            Node child = node.getFirstChild();
-            while (child != null) {
-                Node next = child.getNext();
-                if (!(child instanceof Image)) {
-                    child.unlink();
-                }
-                child = next;
-            }
+    private boolean sanitize(Node node, String target, String title, java.util.function.Consumer<String> setTitle) {
+        if (unsafeLabel(node, target)) {
+            // 只剥离敏感文字，强调等任意层级中的图片也必须保留其资源身份。
+            clearLabel(node);
             node.appendChild(new Text(node instanceof Image ? "图片" : "链接"));
             setTitle.accept(null);
             return true;
         }
-        if (title != null && sensitive.test(title)) {
+        if (title != null && sensitive.test(target, title)) {
             setTitle.accept(null);
             return true;
         }
         return false;
     }
 
+    private void clearLabel(Node node) {
+        for (Node child = node.getFirstChild(); child != null; ) {
+            Node next = child.getNext();
+            if (!(child instanceof Image)) {
+                clearLabel(child);
+                if (child.getFirstChild() == null) {
+                    child.unlink();
+                }
+            }
+            child = next;
+        }
+    }
+
     List<Edit> edits() {
         return List.copyOf(edits);
     }
 
-    private boolean unsafeLabel(Node node) {
+    private boolean unsafeLabel(Node node, String target) {
         var label = new StringBuilder();
         appendLabel(node, label);
-        return sensitive.test(label.toString());
+        return sensitive.test(target, label.toString());
     }
 
     private void appendLabel(Node node, StringBuilder label) {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { Editor } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import { useTestCanvasDocument, createTestResources } from '../../support/canvasSession'
@@ -108,6 +108,30 @@ describe('Showcase 本地资源准备与保存', () => {
     } finally {
       dispose()
     }
+  })
+  it('缺少代理地址保留预览，有效回执触发节点重新计算', () => {
+    const session = createCanvasResources(vi.fn())
+    const node = session.add(new File(['x'], 'a.png', { type: 'image/png' }))
+    const uri = String(node.attrs?.src)
+    const preview = computed(() => session.preview(uri))
+    const blob = preview.value
+    expect(blob).toMatch(/^blob:/)
+    const receipt = { key: uri.slice(11), type: 'IMAGE', status: 'READY', bindingStatus: 'READY', assetId: 9, originalUri: null } as const
+    session.acknowledge([{ ...receipt, resourceUrl: null }])
+    expect(preview.value).toBe(blob)
+    session.acknowledge([{ ...receipt, resourceUrl: '/api/v1/media/private/9' }])
+    expect(preview.value).toBeUndefined()
+    session.dispose()
+  })
+
+  it('粘贴无参数邮件和中文锚点不生成附件绑定', () => {
+    const session = createCanvasResources(vi.fn())
+    for (const href of ['mailto:a@example.com', '#总结', '/blog/post#总结']) {
+      const node = { type: 'text', marks: [{ type: 'link', attrs: { href } }] }
+      session.registerPaste(node)
+      expect(node.marks[0]?.attrs.href).toBe(href)
+    }
+    session.dispose()
   })
   it('正式上传端口失败保留文件，成功后重试正文保存不重复上传，不输出签名地址', async () => {
     const upload = vi

@@ -130,7 +130,7 @@ function apply(remove = false) {
   }
   const url = href.value.trim()
   if (!remove && !validUrl(url)) {
-    error.value = '请输入有效的 HTTP(S)、站内路径或锚点。'
+    error.value = '请输入有效的 HTTP(S)、无参数 mailto、站内路径或锚点。'
     return
   }
   if (!remove && url === selected.href) {

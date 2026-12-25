@@ -71,6 +71,48 @@ class DocumentPipelineTest {
         }
     }
 
+    @Test
+    void technicalLabelsAndAnchorsSurviveImportSaveAndPublication() {
+        var renderer = new DocumentRenderer(assets, "https://example.org");
+        String body = "profile: prod Dockerfile: Makefile: media_asset: static-resource:\n\n"
+                + "[HTTP / HTTPS 对比](https://developer.mozilla.org) [https://github.com/vuejs/core](https://github.com/vuejs/core) "
+                + "[Spring Boot Profile: 详解](https://spring.io) [章节](#总结) [全文](/blog/post#总结) "
+                + "[编码](#%E6%80%BB%E7%BB%93) [联系](mailto:a@example.org)";
+        var imported = resolver.prepare(body, Map.of(), Map.of(), false, 7);
+        assertThat(imported.resources()).isEmpty();
+        assertThat(imported.content()).isEqualTo(body);
+        assertThat(resolver.prepareEditor(body, Map.of(), List.of(), false, 7).content()).isEqualTo(body);
+        var doc = new Document(1, 2, 1, ContentStage.PUBLISHED, false, true, "Vue / Nuxt 实战",
+                "Spring Boot Profile: 配置", body, List.of(), List.of());
+        assertThat(renderer.publicMarkdown(doc)).isEqualTo(body);
+    }
+
+    @Test
+    void onlyVisibleTextAndRealNodesCanViolatePublicPolicy() {
+        var renderer = new DocumentRenderer(assets, "https://example.org");
+        for (String source : List.of("<div>unsafe</div>", "正文 <script>x</script>", "asset://1",
+                "resource&#58;//private", "https://example.net/?token=x", "[x](https://example.net \"token=x\")")) {
+            assertThatThrownBy(() -> renderer.publicMarkdown(article(source))).as(source).isInstanceOf(ApiException.class);
+        }
+        for (String target : List.of("http://EXAMPLE.org/admin", "https://example.org:8443/api/v1/media/private/2",
+                "https://a.localdomain", "https://a.home.arpa", "https://other.org/#%74oken=x",
+                "#%250a", "/blog/post#%0a", "mailto:a@example.org?subject=x")) {
+            assertThatThrownBy(() -> renderer.publicMarkdown(article("[x](" + target + ")")))
+                    .as(target).isInstanceOf(ApiException.class);
+        }
+    }
+
+    @Test
+    void nestedImagesSurviveSensitiveAttachmentLabelCleanup() {
+        var result = resolver.prepare("[**![架构图 (前端 / 后端)](a.png)** /home/me/private](doc.pdf)",
+                Map.of(), Map.of(), false, 7);
+        assertThat(result.resources()).hasSize(2);
+        assertThat(result.content()).contains("![架构图 (前端 / 后端)](").doesNotContain("/home/me");
+        result.resources().forEach(item -> assertThat(result.content()).contains(item.reference()));
+        var navigation = resolver.prepare("[**![图](a.png)** /说明](https://example.org)", Map.of(), Map.of(), false, 7);
+        assertThat(navigation.content()).contains("![图](" + navigation.resources().getFirst().reference(), "/说明");
+    }
+
     private Document article(String body) {
         return new Document(1, 2, 1, ContentStage.PUBLISHED, false, true, "标题", "", body, List.of(), List.of());
     }

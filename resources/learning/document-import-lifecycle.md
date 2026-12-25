@@ -260,7 +260,7 @@ flowchart TD
 | `![图](data:image/webp;base64,...)` | 内嵌图片，解码后走统一 Asset |
 | `![图](https://example.test/a.png)` | 网络图片；明确确认使用权后尝试抓取 |
 | `[网站](https://example.test/a.pdf)` | 普通网络超链接，保留原样，**不会下载成附件** |
-| `[邮箱](mailto:someone@example.test)`、`[章节](#intro)` | 普通链接/锚点，保留原样 |
+| `[邮箱](mailto:someone@example.test)`、`[章节](#intro)` | 仅无参数单收件人 mailto 和站内锚点，保留原样。锚点支持中文、字母、数字、连字符、下划线及其单次百分号编码 |
 | ASSET 绑定输入 asset://48 | 编辑正文只引用 UUID，绑定时核对用途和上传者 |
 | `![图](resource://旧key)` | 只从当前文档旧资源清单中尝试复用 |
 | 代码块或行内代码中的图片示例 | 不当作真实图片处理 |

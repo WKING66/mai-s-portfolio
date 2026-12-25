@@ -4,6 +4,27 @@ import type { DocumentResource } from '../../api/blogs'
 export const PREVIEW_TARGET: InjectionKey<(uri: string, image: boolean) => string | undefined> =
   Symbol('preview-target')
 
+/** 邮件链接只允许单一收件人，不能通过参数预填正文或额外收件人。 */
+export function isMailLink(uri: string) {
+  return /^mailto:[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(uri)
+}
+
+function validLocalAnchor(raw: string, decoded: string) {
+  if (!/^(?:#|\/[^#]*#)/.test(raw)) {
+    return true
+  }
+  return /^[\p{L}\p{N}_-]+$/u.test(decoded.slice(decoded.indexOf('#') + 1))
+}
+
+function decodeTarget(raw: string) {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    // 格式错误的编码不能作为标题片段，其他目标保留原始拼写供 URL 解析。
+    return raw
+  }
+}
+
 /** API 投影同样是不可信输入；只允许 Web 地址及站内地址，拒绝脚本、data 与协议相对地址。 */
 export function safeBlogUrl(rawUrl: string | null | undefined, image = false): string | undefined {
   if (
@@ -12,14 +33,12 @@ export function safeBlogUrl(rawUrl: string | null | undefined, image = false): s
   ) {
     return
   }
-  let decodedUrl = rawUrl
-  try {
-    decodedUrl = decodeURIComponent(rawUrl)
-  } catch {
-    /* 保留原 URL 字面值，由浏览器处理可用地址。 */
+  let decodedUrl = decodeTarget(rawUrl)
+  if (!validLocalAnchor(rawUrl, decodedUrl)) {
+    return
   }
   decodedUrl = decodedUrl.trim()
-  if (/^(?:https?:\/\/|\/(?!\/)|#)/i.test(decodedUrl) || (!image && /^mailto:/i.test(decodedUrl))) {
+  if (/^(?:https?:\/\/|\/(?!\/)|#)/i.test(decodedUrl) || (!image && isMailLink(rawUrl))) {
     return rawUrl
   }
 }
@@ -50,18 +69,15 @@ export function classifyTarget(raw: string | undefined, origin: string) {
   if (!raw || !origin) {
     return
   }
-  if (PUBLIC_MEDIA.test(raw)) {
+  if (PUBLIC_MEDIA.test(raw) || isMailLink(raw)) {
     return { kind: 'direct' as const, href: raw }
   }
   const url = parseNavigation(raw, origin)
   if (!url) {
     return
   }
-  if (url.origin === origin) {
-    if (/^\/(?:api|admin)(?:\/|$)/i.test(url.pathname)) {
-      return
-    }
-    return { kind: 'internal' as const, href: raw }
+  if (url.hostname === new URL(origin).hostname) {
+    return siteTarget(raw, url, origin)
   }
   return Object.freeze({
     kind: 'external' as const,
@@ -69,6 +85,12 @@ export function classifyTarget(raw: string | undefined, origin: string) {
     hostname: url.hostname,
     origin: url.origin,
   })
+}
+
+function siteTarget(raw: string, url: URL, origin: string) {
+  if (url.origin === origin && !/^\/(?:api|admin)(?:\/|$)/i.test(url.pathname)) {
+    return { kind: 'internal' as const, href: raw }
+  }
 }
 
 function parseNavigation(raw: string, origin: string) {

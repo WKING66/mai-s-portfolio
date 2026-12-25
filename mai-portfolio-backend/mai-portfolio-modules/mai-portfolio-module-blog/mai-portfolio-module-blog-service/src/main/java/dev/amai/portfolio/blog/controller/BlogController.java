@@ -82,7 +82,7 @@ public class BlogController {
                 .body(R.success(blogService.publicMeta(query.selectedSlugs())));
     }
 
-    @GetMapping(value = "/{id}", params = "!view")
+    @GetMapping(value = "/{id}", params = "view!=MANAGE")
     @Operation(summary = "按 ID 读取公开正文", description = "仅返回已发布且通过公开投影的文章")
     public R<PublicBlogVo> publicById(@PathVariable long id) {
         return R.success(blogService.publicById(id));

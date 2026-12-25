@@ -1,6 +1,7 @@
 import { DOCUMENT_RESOURCE_REFERENCE_PREFIX as PREFIX } from '../../../constants/blogs'
 import { ASSET_REFERENCE_PREFIX } from '../../../constants/assets'
-import type { InjectionKey } from 'vue'
+import { shallowReactive, type InjectionKey } from 'vue'
+import { isMailLink } from '../../blog/resources'
 import type { Editor, JSONContent } from '@tiptap/core'
 import type { DocumentResource, ResourceBinding } from '../../../api/blogs'
 
@@ -35,9 +36,14 @@ function visitReferences(document: JSONContent, replace: (uri: string, image: bo
   document.content?.forEach((child) => visitReferences(child, replace))
 }
 
+function canReleasePreview(item: DocumentResource) {
+  return item.type !== 'IMAGE' || (item.status === 'READY' && item.resourceUrl?.startsWith('/api/v1/media/private/'))
+}
+
 /** 首次插入分配 UUID，上传只产生绑定输入，不能改写节点和历史。 */
 export function createCanvasResources(upload: (file: File, image: boolean) => Promise<string>) {
-  const resources = new Map<string, LocalResource>()
+  // 节点身份保存前后不变。让 NodeView 跟踪 Map 删除，切换预览时无需改写正文。
+  const resources = shallowReactive(new Map<string, LocalResource>())
   // 回执随编辑会话存活，删除保存后 Undo 仍可按原键重建绑定。
   const issues = new Map<string, string>()
   const receipts = new Map<string, ResourceBinding>()
@@ -56,13 +62,16 @@ export function createCanvasResources(upload: (file: File, image: boolean) => Pr
       } else {
         issues.set(reference, item.errorMessage || '来源不可用，请重新提供文件或地址')
       }
-      release([reference])
+      // 代理地址暂不可用时保留本地预览，下一次有效回执或会话销毁再释放。
+      if (canReleasePreview(item)) {
+        release([reference])
+      }
     }
   }
 
   function registerPaste(document: JSONContent) {
     visitReferences(document, (uri, image) => {
-      if (uri.startsWith(PREFIX) || (!image && /^(?:https?:\/\/|#|\/)/i.test(uri))) {
+      if (uri.startsWith(PREFIX) || (!image && (isMailLink(uri) || /^(?:https?:\/\/|#|\/)/i.test(uri)))) {
         return uri
       }
       const key = crypto.randomUUID()
