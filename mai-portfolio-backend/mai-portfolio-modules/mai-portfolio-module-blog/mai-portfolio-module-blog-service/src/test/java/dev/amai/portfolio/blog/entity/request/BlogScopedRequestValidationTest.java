@@ -21,7 +21,7 @@ class BlogScopedRequestValidationTest {
 
     @Test
     void bodyCanBeSavedWithoutAnyArticleProperties() {
-        assertThat(FACTORY.getValidator().validate(new BlogContentRequest(5L, REQUEST_ID, "", false))).isEmpty();
+        assertThat(FACTORY.getValidator().validate(new BlogContentRequest(5L, REQUEST_ID, "", false, java.util.List.of()))).isEmpty();
     }
 
     @Test

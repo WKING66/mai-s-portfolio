@@ -97,7 +97,7 @@ class DocumentInputCompatibilityTest {
         var failed = prepared.resources().getFirst();
         assertThat(failed.errorMessage()).contains("未找到", "相对路径", "文档文件夹");
         var document = new Document(1L, 2L, 1L, ContentStage.DRAFT, true, false, "title", "", prepared.content(), prepared.resources(), List.of());
-        var renderer = new DocumentRenderer(assetQueryService);
+        var renderer = new DocumentRenderer(assetQueryService, "https://example.test");
         assertThat(renderer.resources(document, true).getFirst().errorMessage()).isEqualTo(failed.errorMessage());
         assertThat(renderer.resources(document, false).getFirst().errorMessage()).isNull();
         verifyNoInteractions(assetFileService, remoteResourceFetcher);

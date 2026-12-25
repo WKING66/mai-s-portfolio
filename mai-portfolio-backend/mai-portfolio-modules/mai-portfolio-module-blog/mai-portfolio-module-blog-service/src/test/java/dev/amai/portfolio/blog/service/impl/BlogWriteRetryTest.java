@@ -29,10 +29,10 @@ class BlogWriteRetryTest {
         var service = new BlogServiceImpl(blogPostMapper, documentService, null, resolver,
                 null, renderer, files, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class), null, null);
         var request = new BlogRequest(null, "9872cfc3-65e1-4bfb-968d-09a3f0663900",
-                "my-article", "中文标题", "摘要", "纯正文", List.of(1L, 2L), true, false);
-        // 前一实现生成并保存的摘要；内联后不能使同一输入被误判为内容改变。
+                "my-article", "中文标题", "摘要", "纯正文", List.of(1L, 2L), true, false, java.util.List.of());
+        // 固定向量包含空绑定集合长度，重放时不能重复建稿。
         var creation = new DocumentService.Creation(9L,
-                "a53acf81081f08732fa9d6ab6357514f09864b1a517748c324dc1fad983376f8");
+                "eb39c45f3eda2d243b1393a219932da991eff1f66e3727580fc78d60573ed122");
         var blog = new BlogPostDO();
         blog.setId(11L);
         blog.setDocumentId(9L);

@@ -48,6 +48,7 @@ public interface DocumentConvert {
     DocumentResourceDO to(DocumentResource resource, long contentId, int sortOrder);
 
     @Mapping(target = "type", source = "resource.type")
+    @Mapping(target = "bindingStatus", source = "resource.status")
     @Mapping(target = "status", source = "status")
     @Mapping(target = "originalUri", source = "originalUri")
     @Mapping(target = "filename", source = "asset.originalFilename")

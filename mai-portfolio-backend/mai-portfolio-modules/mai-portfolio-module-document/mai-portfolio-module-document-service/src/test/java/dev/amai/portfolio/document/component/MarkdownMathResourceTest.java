@@ -43,7 +43,7 @@ class MarkdownMathResourceTest {
         String source = "$![fake](resource://fake)$\n\n[real](resource://real)";
         var document = new Document(1, 2, 1, ContentStage.DRAFT, true, false,
                 "article", "", source, List.of(), List.of());
-        String exported = new DocumentRenderer(assets).markdown(
+        String exported = new DocumentRenderer(assets, "https://example.test").markdown(
                 document, Map.of("fake", "resources/fake.png", "real", "resources/real.pdf"));
         assertThat(exported).isEqualTo(
                 "$![fake](resource://fake)$\n\n[real](resources/real.pdf)");

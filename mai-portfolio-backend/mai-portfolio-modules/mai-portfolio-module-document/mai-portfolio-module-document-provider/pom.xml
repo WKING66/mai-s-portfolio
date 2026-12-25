@@ -13,6 +13,10 @@
     <description>统一文档域的跨模块契约。</description>
     <dependencies>
         <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-annotations</artifactId>
+        </dependency>
+        <dependency>
             <groupId>dev.amai</groupId>
             <artifactId>mai-portfolio-common</artifactId>
         </dependency>

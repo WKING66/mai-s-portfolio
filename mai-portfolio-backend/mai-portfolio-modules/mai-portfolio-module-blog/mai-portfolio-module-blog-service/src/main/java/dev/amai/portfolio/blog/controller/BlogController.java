@@ -82,9 +82,15 @@ public class BlogController {
                 .body(R.success(blogService.publicMeta(query.selectedSlugs())));
     }
 
+    @GetMapping(value = "/{id}", params = "!view")
+    @Operation(summary = "按 ID 读取公开正文", description = "仅返回已发布且通过公开投影的文章")
+    public R<PublicBlogVo> publicById(@PathVariable long id) {
+        return R.success(blogService.publicById(id));
+    }
+
     @GetMapping("/by-slug/{slug}")
     @Operation(summary = "读取公开文章", description = "下架文章返回 404；普通图片直接返回 同源媒体路径。")
-    public ResponseEntity<R<BlogVo>> article(@PathVariable String slug) {
+    public ResponseEntity<R<PublicBlogVo>> article(@PathVariable String slug) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(R.success(blogService.publicArticle(slug)));
@@ -106,7 +112,7 @@ public class BlogController {
 
     @SaCheckRole(AuthConstants.OWNER_ROLE)
     @SecurityRequirement(name = AuthConstants.OPENAPI_SESSION_SCHEME)
-    @GetMapping("/{id}")
+    @GetMapping(value = "/{id}", params = "view=MANAGE")
     @Operation(summary = "读取当前编辑内容")
     public R<BlogVo> get(@PathVariable long id) {
         return R.success(blogService.get(id));
@@ -117,6 +123,7 @@ public class BlogController {
     @PostMapping
     @Operation(
             summary = "新建博客草稿",
+            description = "正文使用 resource://UUID，resourceBindings 必填，无资源传空数组。",
             parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> create(@Valid @RequestBody BlogRequest input) {
         return R.success(blogService.create(input));
@@ -127,7 +134,7 @@ public class BlogController {
     @PatchMapping("/{id}")
     @Operation(
             summary = "保存草稿正文",
-            description = "仅接收 revision/requestId/content/remoteRightsConfirmed；只更新正文及资源，属性与公开正文不变。旧混合请求已收窄，客户端需同步更新。",
+            description = "resourceBindings 只提交当前版本缺少的键。失败资源需重新插入，远程抓取必须显式授权。",
             parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> save(
             @PathVariable long id,
@@ -238,14 +245,12 @@ public class BlogController {
         return R.success(documentImportTaskService.get(taskId));
     }
 
-    @SaCheckLogin
-    @SecurityRequirement(name = AuthConstants.OPENAPI_SESSION_SCHEME)
     @OwnerView
     @GetMapping("/{id}/export")
     @Operation(
             summary = "导出 Markdown 或资源 ZIP",
             description =
-                    "登录必需；PUBLIC 还需已发布且允许下载。MANAGE 需 OWNER。includeResources=true 且有资源时 ZIP，其余返回"
+                    "访客可用；PUBLIC 还需已发布且允许下载。MANAGE 需 OWNER。includeResources=true 且有资源时 ZIP，其余返回"
                             + " .md。")
     public ResponseEntity<StreamingResponseBody> export(
             @PathVariable long id,
@@ -253,9 +258,8 @@ public class BlogController {
             @RequestParam(defaultValue = "false") boolean includeResources) {
         // 权限和资源就绪检查在提交响应前完成；writer 只在异步线程向容器输出流写数据。
         // Sa-Token 请求上下文由 Security starter 为 REQUEST/ASYNC 绑定，不跨线程复制上下文。
-        var exportPlan =
-                documentExportService.prepare(
-                        blogService.exportDocument(id, view), includeResources, "MANAGE".equals(view));
+        var selection = blogService.exportDocument(id, view);
+        var exportPlan = documentExportService.prepare(selection.document(), includeResources, selection.manage());
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .contentType(MediaType.parseMediaType(exportPlan.contentType()))

@@ -25,13 +25,6 @@ public record DocumentResource(
     private static final Pattern RESOURCE_KEY =
             Pattern.compile("[A-Za-z0-9_-]{1," + MAX_RESOURCE_KEY_LENGTH + "}");
 
-    /** 历史版本未记录诊断原因时保持原有构造契约。 */
-    public DocumentResource(
-            String key, ResourceType type, ResourceSource source, String originalUri,
-            Long assetId, ResourceStatus status) {
-        this(key, type, source, originalUri, assetId, status, null);
-    }
-
     public DocumentResource {
         if (!validReference(key, type, source, status, originalUri)
                 || !validAsset(status, assetId)
@@ -53,11 +46,6 @@ public record DocumentResource(
             return assetId != null && assetId > 0;
         }
         return assetId == null;
-    }
-
-    /** 正文即使没改，作者重新确认网络抓取授权时仍可重试失败引用；稳定 key 必须沿用。 */
-    public boolean canRetryRemote(boolean remoteRightsConfirmed) {
-        return remoteRightsConfirmed && source == ResourceSource.REMOTE && status != ResourceStatus.READY;
     }
 
     public String reference() {

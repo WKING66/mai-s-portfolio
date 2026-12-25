@@ -123,7 +123,7 @@ class DocumentServiceLifecycleTest {
         when(documentMapper.selectById(7L)).thenReturn(identity());
         when(documentContentMapper.selectList(any())).thenReturn(List.of());
 
-        assertThat(documentService.references(7)).isEmpty();
+        assertThatThrownBy(() -> documentService.read(7, true)).isInstanceOf(ApiException.class);
 
         verifyNoInteractions(documentResourceMapper);
     }
@@ -133,11 +133,11 @@ class DocumentServiceLifecycleTest {
         when(documentMapper.selectById(7L)).thenReturn(identity());
         when(documentContentMapper.selectList(any()))
                 .thenReturn(List.of(content(10, "PUBLISHED"), content(11, "DRAFT")));
-        var formal = relation(10, 100);
-        var draft = relation(11, 101);
-        when(documentResourceMapper.selectList(any())).thenReturn(List.of(draft, formal));
+        when(documentResourceMapper.selectList(any())).thenReturn(List.of(relation(11, 101)));
 
-        assertThat(documentService.references(7).get("same-key").assetId()).isEqualTo(101);
+        var current = documentService.read(7, true);
+        assertThat(current.contentId()).isEqualTo(11);
+        assertThat(current.resources().getFirst().assetId()).isEqualTo(101);
         verify(documentResourceMapper).selectList(any());
     }
 

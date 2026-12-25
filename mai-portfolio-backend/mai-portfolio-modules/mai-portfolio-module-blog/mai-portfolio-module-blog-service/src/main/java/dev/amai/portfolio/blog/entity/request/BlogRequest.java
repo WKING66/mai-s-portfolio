@@ -5,6 +5,8 @@ import static dev.amai.portfolio.document.constant.DocumentPolicy.REQUEST_ID_PAT
 import static dev.amai.portfolio.blog.constant.BlogPolicy.*;
 
 import dev.amai.portfolio.validation.ValidationGroups;
+import dev.amai.portfolio.document.entity.domain.ResourceBinding;
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.util.List;
 
@@ -33,8 +35,18 @@ public record BlogRequest(
 
         @NotNull
         @Size(max = MAX_TAGS)
-        List<@NotNull @Positive Long> tagIds,
+        List<
+                @NotNull
+                @Positive
+                Long> tagIds,
 
         boolean allowDownload,
 
-        boolean remoteRightsConfirmed) {}
+        boolean remoteRightsConfirmed,
+
+        // 仅本次正文新增或恢复的引用
+        @NotNull
+        List<
+                @NotNull
+                @Valid
+                ResourceBinding> resourceBindings) {}

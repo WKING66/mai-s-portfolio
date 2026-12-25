@@ -63,7 +63,8 @@ class DocumentImportTaskServiceImplTest {
         var previous = task();
         when(documentImportTaskMapper.selectOne(any())).thenReturn(previous);
         assertThatThrownBy(() -> service.begin(7, "existing", "article.md", 10))
-                .isInstanceOf(ApiException.class).hasMessageContaining("taskId=8");
+                .isInstanceOfSatisfying(DocumentImportTaskServiceImpl.ImportConflict.class,
+                        failure -> assertThat(failure.taskId).isEqualTo(8));
         verify(documentImportTaskMapper, never()).insert(any(DocumentImportTaskDO.class));
     }
 

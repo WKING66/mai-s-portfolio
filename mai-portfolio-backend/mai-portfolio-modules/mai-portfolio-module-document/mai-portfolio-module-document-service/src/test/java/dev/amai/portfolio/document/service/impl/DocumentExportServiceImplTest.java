@@ -44,7 +44,7 @@ class DocumentExportServiceImplTest {
     private final AssetQueryService assetQueryService = mock(AssetQueryService.class);
     private final Map<Long, AssetResourceData> metadata = new HashMap<>();
     private final DocumentExportServiceImpl exporter =
-            new DocumentExportServiceImpl(assetFileService, new DocumentRenderer(assetQueryService), "https://example.test");
+            new DocumentExportServiceImpl(assetFileService, new DocumentRenderer(assetQueryService, "https://example.test"));
 
     @BeforeEach
     void readyAssets() {
@@ -137,7 +137,7 @@ class DocumentExportServiceImplTest {
                 "/api/v1/media/private/" + id));
         when(assetFileService.openReady(id)).thenAnswer(invocation ->
                 new AssetFileContent(new ByteArrayInputStream(bytes), bytes.length, filename, "application/octet-stream", assetType));
-        return new DocumentResource(key, type, ResourceSource.LOCAL, filename, id, ResourceStatus.READY);
+        return new DocumentResource(key, type, ResourceSource.LOCAL, filename, id, ResourceStatus.READY, null);
     }
 
     private Document document(String title, String content, List<DocumentResource> resources) {

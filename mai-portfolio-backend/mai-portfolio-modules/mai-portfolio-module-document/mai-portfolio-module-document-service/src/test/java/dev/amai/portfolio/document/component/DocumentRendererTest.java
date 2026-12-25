@@ -24,12 +24,12 @@ import org.junit.jupiter.api.Test;
 
 class DocumentRendererTest {
     private final AssetQueryService assetQueryService = mock(AssetQueryService.class);
-    private final DocumentRenderer renderer = new DocumentRenderer(assetQueryService);
+    private final DocumentRenderer renderer = new DocumentRenderer(assetQueryService, "https://example.test");
 
     @Test
     void missingAttachmentKeepsItsDraftIssueAlongsideReadyResources() {
         var ready = new DocumentResource("ready", ResourceType.ATTACHMENT, ResourceSource.LOCAL,
-                "report.pdf", 9L, ResourceStatus.READY);
+                "report.pdf", 9L, ResourceStatus.READY, null);
         var missing = new DocumentResource("missing", ResourceType.ATTACHMENT, ResourceSource.LOCAL,
                 "missing/report.pdf", null, ResourceStatus.INVALID, "未提供本地文件：missing/report.pdf");
         var asset = new AssetResourceData(9L, AssetType.FILE, AssetUsage.ATTACHMENT, 7L,

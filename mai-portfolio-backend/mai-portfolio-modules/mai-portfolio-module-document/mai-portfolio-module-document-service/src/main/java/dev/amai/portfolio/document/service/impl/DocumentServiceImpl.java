@@ -132,6 +132,41 @@ public class DocumentServiceImpl implements DocumentService {
                 resources(content.getId()), tags(content.getId()));
     }
 
+    @Override
+    public List<Document> publishedCandidates(Set<Long> ids) {
+        if (ids.isEmpty()) {
+            return List.of();
+        }
+        List<DocumentContentDO> contents = documentContentMapper.selectList(Wrappers.<DocumentContentDO>lambdaQuery()
+                .eq(DocumentContentDO::getStage, ContentStage.PUBLISHED.code())
+                .in(DocumentContentDO::getDocumentId, ids));
+        if (contents.isEmpty()) {
+            return List.of();
+        }
+        // 先确定正式槽位，再分批读取两种一对多关系，避免正文按笛卡尔积重复传输。
+        List<Long> slots = contents.stream()
+                .map(DocumentContentDO::getId)
+                .toList();
+        Map<Long, List<DocumentResourceDO>> resources = documentResourceMapper.selectList(
+                Wrappers.<DocumentResourceDO>lambdaQuery().in(DocumentResourceDO::getContentId, slots)).stream()
+                .collect(Collectors.groupingBy(DocumentResourceDO::getContentId));
+        Map<Long, List<TagData>> tags = documentContentTagMapper.selectList(
+                Wrappers.<DocumentContentTagDO>lambdaQuery().in(DocumentContentTagDO::getContentId, slots)).stream()
+                .collect(Collectors.groupingBy(DocumentContentTagDO::getContentId,
+                        Collectors.mapping(DocumentServiceImpl::tagData, Collectors.toList())));
+        return contents.stream()
+                .map(row -> new Document(row.getDocumentId(), row.getId(), 0, ContentStage.PUBLISHED, false, true,
+                        row.getTitle(), row.getSummary(), row.getContent(),
+                        DocumentConvert.MAPPER.to(resources.getOrDefault(row.getId(), List.of())),
+                        tags.getOrDefault(row.getId(), List.of())))
+                .toList();
+    }
+
+    private static TagData tagData(DocumentContentTagDO tag) {
+        return new TagData(tag.getTagId(), tag.getName(), tag.getSlug(), TagKind.fromCode(tag.getKind()).name(),
+                null, null);
+    }
+
     private List<DocumentResource> resources(long contentId) {
         var resources = documentResourceMapper.selectList(Wrappers.<DocumentResourceDO>lambdaQuery()
                 .eq(DocumentResourceDO::getContentId, contentId)
@@ -144,47 +179,8 @@ public class DocumentServiceImpl implements DocumentService {
                         .eq(DocumentContentTagDO::getContentId, contentId)
                         .orderByAsc(DocumentContentTagDO::getId))
                 .stream()
-                .map(tag -> new TagData(tag.getTagId(), tag.getName(), tag.getSlug(),
-                        TagKind.fromCode(tag.getKind()).name(), null, null))
+                .map(DocumentServiceImpl::tagData)
                 .toList();
-    }
-
-    /**
-     * 为再次保存准备可复用资源。先前已归档的图片和附件不应因为再次编辑而重新上传；
-     * 同一 key 同时存在于正文和草稿时采用草稿记录，正文独有的引用仍保留供复用。
-     */
-    @Override
-    @Transactional(readOnly = true, isolation = REPEATABLE_READ)
-    public Map<String, DocumentResource> references(long id) {
-        required(id);
-        Map<String, DocumentResource> result = new HashMap<>();
-        // 同一引用同时出现在正文和草稿时优先使用草稿；草稿移除但正文仍使用的文件也可以继续复用。
-        var contents = slots(id);
-        // 1. 找出当前草稿的内容身份，使草稿中的资源修改优先于正式正文。
-        Set<Long> draftContentIds = contents.stream()
-                .filter(value -> value.getStage() == ContentStage.DRAFT.code())
-                .map(DocumentContentDO::getId)
-                .collect(Collectors.toSet());
-
-        List<Long> contentIds = contents.stream()
-                .map(DocumentContentDO::getId)
-                .toList();
-
-        if (contentIds.isEmpty()) {
-            return result;
-        }
-        var relations = documentResourceMapper.selectList(Wrappers.<DocumentResourceDO>lambdaQuery()
-                .in(DocumentResourceDO::getContentId, contentIds));
-
-        for (var relation : relations) {
-            var resource = DocumentConvert.MAPPER.to(relation);
-            // 2. 草稿行永远覆盖；正式正文行只在 key 尚未出现时填充。
-            if (draftContentIds.contains(relation.getContentId())
-                    || !result.containsKey(resource.key())) {
-                result.put(resource.key(), resource);
-            }
-        }
-        return result;
     }
 
     /** 新建请求响应丢失后，按发起账号和原请求标识找回文章，避免重试创建第二篇。 */

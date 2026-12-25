@@ -24,8 +24,14 @@ class BlogPublicReadTest {
     void metadataUsesOnlyTheFormalProjectionAndDoesNotFallbackForAnEmptyFilter() {
         BlogPostMapper blogPostMapper = mock(BlogPostMapper.class);
         DocumentService documentService = mock(DocumentService.class);
+        var renderer = mock(DocumentResourceViewService.class);
+        var row = new BlogPostDO();
+        row.setId(1L);
+        row.setDocumentId(9L);
+        when(blogPostMapper.selectByIds(List.of(1L))).thenReturn(List.of(row));
+        when(renderer.publicIds(anyList())).thenReturn(java.util.Set.of(9L));
         BlogServiceImpl blogService = new BlogServiceImpl(blogPostMapper, documentService, null, null, null,
-                null, null, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class), null, null);
+                renderer, null, null, null, null, mock(PlatformTransactionManager.class), mock(Validator.class), null, null);
         List<String> slugs = List.of("public-post", "unavailable");
         BlogMetaVo published = new BlogMetaVo(1, "public-post", "正式标题", LocalDateTime.now());
         when(blogPostMapper.selectPublicMeta(null, ContentStage.PUBLISHED.code())).thenReturn(List.of(published));
@@ -36,8 +42,9 @@ class BlogPublicReadTest {
         assertThat(blogService.publicMeta(List.of())).isEmpty();
         verify(blogPostMapper).selectPublicMeta(null, ContentStage.PUBLISHED.code());
         verify(blogPostMapper).selectPublicMeta(slugs, ContentStage.PUBLISHED.code());
+        verify(blogPostMapper, times(2)).selectByIds(List.of(1L));
         verifyNoMoreInteractions(blogPostMapper);
-        verifyNoInteractions(documentService);
+        verify(documentService, times(2)).publishedCandidates(java.util.Set.of(9L));
     }
 
     @Test
@@ -60,13 +67,13 @@ class BlogPublicReadTest {
                 "正式标题", "", "正式正文", List.of(), List.of());
         when(blogPostMapper.selectPublishedArticle("article", 1, 1)).thenReturn(article);
         when(documentService.readPublished(article.getDocument())).thenReturn(document);
-        when(renderer.resources(document, false)).thenReturn(List.of());
+        when(renderer.publicMarkdown(document)).thenReturn("正式正文");
 
         var result = service.publicArticle("article");
 
         assertThat(result.content()).isEqualTo("正式正文");
-        assertThat(result.hasDraft()).isNull();
-        assertThat(result.revision()).isNull();
+        assertThat(result.getClass().getRecordComponents()).extracting(java.lang.reflect.RecordComponent::getName)
+                .doesNotContain("hasDraft", "revision", "resources", "previewIssue");
         verify(documentService).readPublished(article.getDocument());
         verifyNoMoreInteractions(documentService);
         verify(blogPostMapper).selectPublishedArticle("article", 1, 1);

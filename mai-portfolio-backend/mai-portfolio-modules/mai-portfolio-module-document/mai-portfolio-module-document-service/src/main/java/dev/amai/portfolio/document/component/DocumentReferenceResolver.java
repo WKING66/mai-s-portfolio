@@ -57,17 +57,10 @@ final class DocumentReferenceResolver {
         if (previous == null || previous.type() != type) {
             return null;
         }
-        // 旧 key 永不因重试变化；只有明确授权的失败网络资源可以重新抓取。
-        if (previous.canRetryRemote(context.remoteRightsConfirmed())) {
-            return documentResourceLoader.load(previous.originalUri(), type, previous.key(), context);
-        }
         return previous;
     }
 
     private static boolean shouldArchive(String uri, boolean image) {
-        return image
-                || uri.startsWith(DocumentResource.REFERENCE_PREFIX)
-                || uri.startsWith(ASSET_REFERENCE_PREFIX)
-                || !uri.isBlank() && !uri.startsWith("#") && !uri.matches("(?i)^[a-z][a-z0-9+.-]*:.*");
+        return image || !PublicDocument.navigationCandidate(uri);
     }
 }

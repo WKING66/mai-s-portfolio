@@ -38,18 +38,64 @@ class DocumentPipelineTest {
     }
 
     @Test
+    void editorRequiresExactBindingsAndNeverReplaysRemoteHints() {
+        String key = java.util.UUID.randomUUID().toString();
+        String body = "![/home/author/private](resource://" + key + " \"token=private\")";
+        var binding = new ResourceBinding(key, ResourceType.IMAGE, "REMOTE", "https://example.org/p?token=x", null);
+        var draft = resolver.prepareEditor(body, Map.of(), List.of(binding), false, 7);
+        assertThat(draft.content()).isEqualTo("![图片](resource://" + key + ")");
+        var receipt = draft.resources().getFirst();
+        assertThat(receipt.originalUri()).isEqualTo("example.org");
+        assertThat(receipt.assetId()).isNull();
+        assertThatThrownBy(() -> resolver.prepareEditor(body, Map.of(), List.of(), true, 7))
+                .isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> resolver.prepareEditor(body, Map.of(), List.of(binding, binding), true, 7))
+                .isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> resolver.prepareEditor(body, Map.of(key, receipt), List.of(binding), true, 7))
+                .isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> resolver.prepareEditor("正文", Map.of(), List.of(binding), true, 7))
+                .isInstanceOf(ApiException.class);
+        verifyNoInteractions(remote);
+    }
+
+    @Test
+    void publicMarkdownAllowsTechnicalPathsAndOrdinaryQueriesButRejectsDangerousNodes() {
+        var renderer = new DocumentRenderer(assets, "HTTPS://Example.org:443/");
+        String body = "路径 /etc/config\n\n~~~sh\ncat /tmp/info\n~~~\n\n[搜索](https://search.example.org/a?q=abc&page=2)";
+        assertThat(renderer.publicMarkdown(article(body))).isEqualTo(body);
+        for (String target : List.of("https://root@example.net", "http://localhost/a", "http://127.0.0.1",
+                "https://example.org/admin", "https://other.org/a?%74oken=secret", "javascript:x", "/tmp/file",
+                "//example.org", "https://other.org/a?X-Amz-Signature=x", "resource://missing", "asset://1")) {
+            assertThatThrownBy(() -> renderer.publicMarkdown(article("[bad](" + target + ")")))
+                    .as(target).isInstanceOf(ApiException.class);
+        }
+    }
+
+    private Document article(String body) {
+        return new Document(1, 2, 1, ContentStage.PUBLISHED, false, true, "标题", "", body, List.of(), List.of());
+    }
+
+    @Test
+    void referencesAreExpandedAndUnusedDefinitionsAreRemoved() {
+        String body = "[full][id] [id][] [id]\n\n[id]: https://example.org\n[id]: secret\n[unused]: secret";
+        String result = MarkdownProcessor.rewriteDestinations(body, (uri, image) -> uri);
+        assertThat(result).contains("[full](https://example.org) [id](https://example.org) [id](https://example.org)")
+                .doesNotContain("secret", "[id]:");
+    }
+
+    @Test
     void referenceAndNestedResourceLinksChangeOnlyTheirOwnSourceRanges() {
         String body = "before\n\n[![图][image]](report.pdf)\n\n[image]: a.png \"图标题\"\n\n```md\n[code](report.pdf)\n```\n";
         String rewritten = MarkdownProcessor.rewriteDestinations(body, (uri, image) -> "resource://" + (image ? "image" : "file"));
         assertThat(rewritten).contains("[![图](resource://image \"图标题\")](resource://file)",
-                "[image]: a.png \"图标题\"", "```md\n[code](report.pdf)\n```\n").startsWith("before\n\n");
+                "```md\n[code](report.pdf)\n```\n").startsWith("before\n\n").doesNotContain("[image]:", "a.png");
     }
 
     @Test
     void exportDestinationRewritePreservesDialectAndDoesNotTouchCodeExamples() {
         String body = "| A |\n|---|\n| ~~x~~ |\n\n- [x] done\n\n```md\n![example](resource://keep)\n```\n\n![real](resource://keep)\n";
         var doc = new Document(1, 2, 1, ContentStage.DRAFT, true, false, "t", "", body, List.of(), List.of());
-        assertThat(new DocumentRenderer(assets).markdown(doc, Map.of("keep", "resources/a.png")))
+        assertThat(new DocumentRenderer(assets, "https://example.test").markdown(doc, Map.of("keep", "resources/a.png")))
                 .isEqualTo(body.replace("![real](resource://keep)", "![real](resources/a.png)"));
     }
     private final DocumentProperties limits = new DocumentProperties();
@@ -157,7 +203,7 @@ class DocumentPipelineTest {
                         ResourceSource.LOCAL,
                         "a.png",
                         9L,
-                        ResourceStatus.READY);
+                        ResourceStatus.READY, null);
         var drop =
                 new DocumentResource(
                         "drop",
@@ -165,7 +211,7 @@ class DocumentPipelineTest {
                         ResourceSource.LOCAL,
                         "a.pdf",
                         10L,
-                        ResourceStatus.READY);
+                        ResourceStatus.READY, null);
         var doc =
                 resolver.prepare(
                         "![a](resource://keep)",
@@ -231,7 +277,7 @@ class DocumentPipelineTest {
 
     @Test
     void exportPreservesUntrustedMarkdownWithoutRenderingHtml() {
-        var renderer = new DocumentRenderer(assets);
+        var renderer = new DocumentRenderer(assets, "https://example.test");
         var doc =
                 new Document(
                         1,
@@ -267,7 +313,7 @@ class DocumentPipelineTest {
     }
 
     @Test
-    void retryingFailedRemoteResourcePreservesItsKeyAndCredentialsAreNotStored() throws Exception {
+    void historicalRemoteResourceNeverRetriesAndOnlyHostIsStored() throws Exception {
         var failed =
                 new DocumentResource(
                         "retry",
@@ -275,7 +321,7 @@ class DocumentPipelineTest {
                         ResourceSource.REMOTE,
                         "https://example.com/a.png",
                         null,
-                        ResourceStatus.FETCH_FAILED);
+                        ResourceStatus.FETCH_FAILED, null);
         when(remote.fetch(anyString(), anyInt(), anyLong()))
                 .thenReturn(
                         new DocumentInputResource(
@@ -285,7 +331,8 @@ class DocumentPipelineTest {
                 resolver.prepare(
                         "![a](resource://retry)", Map.of("retry", failed), Map.of(), true, 7);
         assertThat(doc.resources().getFirst().key()).isEqualTo("retry");
-        assertThat(doc.resources().getFirst().status()).isEqualTo(ResourceStatus.READY);
+        assertThat(doc.resources().getFirst().status()).isEqualTo(ResourceStatus.FETCH_FAILED);
+        verifyNoInteractions(remote);
         var credentialed =
                 resolver.prepare(
                         "![a](https://user:password@example.com/a.png?token=secret&id=7)",
@@ -294,7 +341,7 @@ class DocumentPipelineTest {
                         false,
                         7);
         assertThat(credentialed.resources().getFirst().originalUri())
-                .isEqualTo("https://example.com/a.png?token=REDACTED&id=7");
+                .isEqualTo("example.com");
     }
 
     @Test
@@ -322,7 +369,7 @@ class DocumentPipelineTest {
                         ResourceSource.LOCAL,
                         "a.png",
                         9L,
-                        ResourceStatus.READY);
+                        ResourceStatus.READY, null);
         var document =
                 new Document(1, 2, 1, ContentStage.DRAFT, true, false, "Title", "", "![a](resource://image)", List.of(resource), List.of());
         when(assets.findReady(Set.of(9L), AssetView.PRIVATE))
@@ -355,7 +402,7 @@ class DocumentPipelineTest {
                 .thenReturn(new AssetFileContent(broken, 100, "a.png", "image/png", AssetType.IMAGE));
         var exporter =
                 new dev.amai.portfolio.document.service.impl.DocumentExportServiceImpl(
-                        files, new DocumentRenderer(assets), "https://example.test");
+                        files, new DocumentRenderer(assets, "https://example.test"));
         var archive = temp.resolve("partial.zip");
         try (var output = java.nio.file.Files.newOutputStream(archive)) {
             assertThatThrownBy(() -> exporter.prepare(document, true, true).writer().write(output))

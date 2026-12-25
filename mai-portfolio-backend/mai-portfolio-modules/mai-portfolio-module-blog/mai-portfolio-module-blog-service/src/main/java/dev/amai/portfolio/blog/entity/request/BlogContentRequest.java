@@ -2,6 +2,9 @@ package dev.amai.portfolio.blog.entity.request;
 
 import static dev.amai.portfolio.document.constant.DocumentPolicy.REQUEST_ID_PATTERN;
 
+import dev.amai.portfolio.document.entity.domain.ResourceBinding;
+import jakarta.validation.Valid;
+import java.util.List;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
@@ -20,4 +23,11 @@ public record BlogContentRequest(
         @NotNull
         String content,
 
-        boolean remoteRightsConfirmed) {}
+        boolean remoteRightsConfirmed,
+
+        // 仅本次正文新增或恢复的引用
+        @NotNull
+        List<
+                @NotNull
+                @Valid
+                ResourceBinding> resourceBindings) {}

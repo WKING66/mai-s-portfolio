@@ -355,12 +355,12 @@ class OpenApiContractTest extends AuthKeyTestSupport {
                         "/api/v1/blogs/{id}/unpublish",
                         "/api/v1/blogs/{id}/export")) assertThat(paths.has(path)).as(path).isTrue();
         assertThat(
-                        paths.path("/api/v1/blogs/{id}/export")
-                                .path("get")
-                                .path("security")
-                                .get(0)
-                                .has("userSession"))
+                        paths.path("/api/v1/blogs/{id}/export").path("get").path("security").isMissingNode())
                 .isTrue();
+        JsonNode schemas = spec.path("components").path("schemas");
+        assertThat(schemas.path("PublicBlogVo").path("properties").has("content")).isTrue();
+        assertThat(schemas.path("PublicBlogVo").path("properties").has("resources")).isFalse();
+        assertThat(schemas.path("BlogContentRequest").path("properties").has("resourceBindings")).isTrue();
         assertThat(
                         paths.path("/api/v1/blogs/by-slug/{slug}")
                                 .path("get")

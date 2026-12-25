@@ -225,7 +225,7 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
         mvc.perform(post(ARTICLE + "/views", blog.slug()).header("Sec-Fetch-Site", "same-origin"))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("HTTPS_REQUIRED"));
-        mvc.perform(get(BLOGS + "/{id}", blog.id()).secure(true))
+        mvc.perform(get(BLOGS + "/{id}", blog.id()).param("view", "MANAGE").secure(true))
                 .andExpect(status().isUnauthorized());
         mvc.perform(post(BLOGS + "/{id}/unpublish", blog.id()).secure(true).cookie(owner.cookie()))
                 .andExpect(status().isForbidden())
@@ -305,26 +305,24 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
     }
 
     @Test
-    void publicCacheHitsButCannotResurrectUnpublishedBody() throws Exception {
+    void publicReadRechecksAuthorizationAndCannotResurrectUnpublishedBody() throws Exception {
         Session owner = login("owner");
         var viewed = transition(create(owner), "publish", 1, owner);
         var blog = transition(create(owner), "publish", 1, owner);
         mvc.perform(get(ARTICLE, blog.slug()).secure(true))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.viewCount").value(0));
         RBucket<String> bucket = redis.getBucket(redisKeys.publicRead("article:" + blog.slug()), StringCodec.INSTANCE);
-        String original = bucket.get();
-        assertThat(original).contains(blog.slug());
-        assertThat(bucket.remainTimeToLive()).isBetween(1L, 120000L);
+        assertThat(bucket.get()).isNull();
         record(sameOriginView(viewed.slug())).andExpect(jsonPath("$.data").value(1));
         // 直接改统计列，区分真实缓存命中与重新查询；搜索必须实时读取。
         jdbc.update("UPDATE blog_post SET view_count = 7 WHERE id = ?", blog.id());
         mvc.perform(get(ARTICLE, blog.slug()).secure(true))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.viewCount").value(0));
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.viewCount").value(7));
         mvc.perform(get(BLOGS).secure(true).param("keyword", blog.slug()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].viewCount").value(7));
         transition(blog, "unpublish", null, owner);
         // 模拟写前的查询在提交后才回填，已撤下正文仍须拒绝。
-        bucket.set(original, Duration.ofMinutes(1));
+        bucket.set(blog.slug(), Duration.ofMinutes(1));
         mvc.perform(get(ARTICLE, blog.slug()).secure(true)).andExpect(status().isNotFound());
     }
 
@@ -370,7 +368,7 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
         BlogVo restored = transition(offline, "restore", null, owner);
         assertThat(restored.viewCount()).isEqualTo(3);
         BlogContentRequest save = new BlogContentRequest(
-                restored.revision(), UUID.randomUUID().toString(), "# New draft", false);
+                restored.revision(), UUID.randomUUID().toString(), "# New draft", false, java.util.List.of());
         MockHttpServletResponse saved = mvc.perform(ownerWrite(patch(BLOGS + "/{id}", blog.id()), owner, save))
                 .andExpect(status().isOk()).andReturn().getResponse();
         assertThat(transition(readBlog(saved.getContentAsByteArray()), "publish", 1, owner).viewCount()).isEqualTo(3);
@@ -456,7 +454,7 @@ class BlogViewCountIntegrationTest extends AuthKeyTestSupport {
 
     private BlogVo create(Session owner) throws Exception {
         BlogRequest request = new BlogRequest(null, UUID.randomUUID().toString(), "view-" + UUID.randomUUID(),
-                "View count fixture", "Summary", "# Public fixture", List.of(), false, false);
+                "View count fixture", "Summary", "# Public fixture", List.of(), false, false, java.util.List.of());
         MvcResult result = mvc.perform(ownerWrite(post(BLOGS), owner, request))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.viewCount").value(0)).andReturn();
         return readBlog(result.getResponse().getContentAsByteArray());

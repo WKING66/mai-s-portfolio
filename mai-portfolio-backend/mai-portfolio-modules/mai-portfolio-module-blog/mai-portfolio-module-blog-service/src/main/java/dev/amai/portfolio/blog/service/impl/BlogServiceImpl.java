@@ -30,6 +30,7 @@ import dev.amai.portfolio.document.api.DocumentService;
 import dev.amai.portfolio.document.entity.domain.Document;
 import dev.amai.portfolio.document.entity.domain.DocumentDraft;
 import dev.amai.portfolio.document.entity.domain.DocumentInputResource;
+import dev.amai.portfolio.document.entity.domain.ResourceBinding;
 import dev.amai.portfolio.document.entity.domain.DocumentResource;
 import dev.amai.portfolio.document.entity.domain.DocumentSummary;
 import dev.amai.portfolio.document.entity.domain.PreparedDocument;
@@ -139,8 +140,18 @@ public class BlogServiceImpl implements BlogService {
         int page = request.getPage();
         int size = request.sizeOrDefault();
         Integer status = listStatus(request, manage);
-        Page<BlogPostDO> result = blogPostMapper.selectListPage(new Page<>(page, size), status,
+        Page<BlogPostDO> result = blogPostMapper.selectListPage(manage ? new Page<>(page, size) : new Page<>(1, -1), status,
                 request.getKeyword(), manage, ContentStage.DRAFT.code(), ContentStage.PUBLISHED.code());
+        if (!manage) {
+            // 公开文章规模有界，先按同一授权快照筛选，再计算页数，避免隐藏文章计入总数。
+            Set<Long> visible = publicBlogIds(result.getRecords());
+            result.setTotal(visible.size());
+            result.setRecords(result.getRecords().stream()
+                    .filter(row -> visible.contains(row.getId()))
+                    .skip((long) (page - 1) * size)
+                    .limit(size)
+                    .toList());
+        }
         Map<Long, DocumentSummary> summaries = documentService.summaries(result.getRecords().stream()
                 .map(BlogPostDO::getDocumentId)
                 .collect(Collectors.toSet()), manage);
@@ -155,6 +166,20 @@ public class BlogServiceImpl implements BlogService {
                 })
                 .toList();
         return new ViewPageVO<>(manage ? MANAGE_VIEW : PUBLIC_VIEW, page, size, result.getTotal(), cards);
+    }
+
+    private Set<Long> publicBlogIds(List<BlogPostDO> blogs) {
+        if (blogs.isEmpty()) {
+            return Set.of();
+        }
+        Set<Long> ids = blogs.stream()
+                .map(BlogPostDO::getDocumentId)
+                .collect(Collectors.toSet());
+        Set<Long> visible = documentResourceViewService.publicIds(documentService.publishedCandidates(ids));
+        return blogs.stream()
+                .filter(row -> visible.contains(row.getDocumentId()))
+                .map(BlogPostDO::getId)
+                .collect(Collectors.toSet());
     }
 
     private Integer listStatus(ContentListRequest request, boolean manage) {
@@ -179,13 +204,13 @@ public class BlogServiceImpl implements BlogService {
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public BlogVo get(long id) {
         var blog = required(id);
-        return project(blog, documentService.read(blog.getDocumentId(), true), true);
+        return project(blog, documentService.read(blog.getDocumentId(), true));
     }
 
     /** 访客只能按固定 slug 读取上架正文；下架后该入口不再提供文章，后台草稿从不在这里展示。 */
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public BlogVo publicArticle(String slug) {
+    public PublicBlogVo publicArticle(String slug) {
         // 先在三表关联中定位上架的正式正文；不能为了少查一次而取草稿，也不把长正文与每张图片重复 JOIN。
         PublishedBlogData publishedArticle = blogPostMapper.selectPublishedArticle(
                 slug, DocumentPublishStatus.PUBLISHED.code(), ContentStage.PUBLISHED.code());
@@ -194,7 +219,25 @@ public class BlogServiceImpl implements BlogService {
             throw missing();
         }
         Document publishedDocument = documentService.readPublished(publishedArticle.getDocument());
-        return project(publishedArticle.getBlog(), publishedDocument, false);
+        return publicView(publishedArticle.getBlog(), publishedDocument);
+    }
+
+    @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public PublicBlogVo publicById(long id) {
+        var blog = required(id);
+        if (blog.getPublishStatus() != DocumentPublishStatus.PUBLISHED.code()
+                || blog.getVisibilityLevel() != DocumentVisibilityLevel.L1.code()) {
+            throw missing();
+        }
+        return publicView(blog, documentService.read(blog.getDocumentId(), false));
+    }
+
+    private PublicBlogVo publicView(BlogPostDO blog, Document published) {
+        return new PublicBlogVo(blog.getId(), state(blog), published.stage().name(), published.contentId(), blog.getSlug(), published.title(), published.summary(),
+                documentResourceViewService.publicMarkdown(published), published.tags(),
+                blog.getAllowVisitorDownload() == VISITOR_DOWNLOAD_ENABLED, blog.getViewCount(),
+                blog.getPublishedAt(), blog.getUpdatedAt());
     }
 
     @Override
@@ -228,12 +271,23 @@ public class BlogServiceImpl implements BlogService {
     }
 
     @Override
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public List<BlogMetaVo> publicMeta(List<String> slugs) {
         // 显式传入的标识均为空白时，不回退到全站目录。
         if (slugs != null && slugs.isEmpty()) {
             return List.of();
         }
-        return blogPostMapper.selectPublicMeta(slugs, ContentStage.PUBLISHED.code());
+        List<BlogMetaVo> rows = blogPostMapper.selectPublicMeta(slugs, ContentStage.PUBLISHED.code());
+        if (rows.isEmpty()) {
+            return rows;
+        }
+        List<Long> ids = rows.stream()
+                .map(BlogMetaVo::id)
+                .toList();
+        Set<Long> visible = publicBlogIds(blogPostMapper.selectByIds(ids));
+        return rows.stream()
+                .filter(row -> visible.contains(row.id()))
+                .toList();
     }
 
     /** 新建保留原有完整输入，创建一份草稿；重复请求找回同一文章，不重复上传资源。 */
@@ -248,12 +302,12 @@ public class BlogServiceImpl implements BlogService {
         }
         requireAvailableSlug(cleanSlug(request.slug()), null);
         var tags = taxonomyQueryService.requireTags(request.tagIds());
-        var prepared = documentResourcePreparationService.prepare(request.content(), Map.of(), Map.of(),
+        var prepared = documentResourcePreparationService.prepareEditor(request.content(), Map.of(), request.resourceBindings(),
                 request.remoteRightsConfirmed(), account);
         var draft = new DocumentDraft(request.title(), request.summary(), prepared, tags,
                 account, request.requestId(), hash);
         var saved = persistNew(request, draft, DocumentOrigin.EDITOR.code(), null, null);
-        return project(saved.blog(), saved.document(), true);
+        return project(saved.blog(), saved.document());
     }
 
     /**
@@ -270,7 +324,7 @@ public class BlogServiceImpl implements BlogService {
         if (current.revision() != request.revision()) {
             return savedRetry(initial, request.revision(), request.requestId(), hash);
         }
-        PreparedDocument prepared = prepareContent(initial, current, request, account);
+        PreparedDocument prepared = prepareContent(current, request, account);
         SavedDraft saved;
         try {
             // 短事务内持文档写锁二次核对修订与幂等键，并写入新草稿与请求记录。
@@ -298,20 +352,19 @@ public class BlogServiceImpl implements BlogService {
         }
         // 事务外回收本次已准备但最终未被采纳的新建资源，避免孤儿对象残留。
         discardUnused(saved, prepared, account);
-        return project(saved.blog(), saved.document(), true);
+        return project(saved.blog(), saved.document());
     }
 
-    private PreparedDocument prepareContent(BlogPostDO initial, Document current, BlogContentRequest request,
+    private PreparedDocument prepareContent(Document current, BlogContentRequest request,
             long account) {
-        boolean retryResources = current.resources()
-                .stream()
-                .anyMatch(resource -> resource.canRetryRemote(request.remoteRightsConfirmed()));
-        // 正文完全未变时不解析 Markdown、不查资源清单；明确重试失败网络图片是实际业务操作，不能跳过。
-        return Objects.equals(current.content(), request.content()) && !retryResources
-                ? new PreparedDocument(current.content(), current.resources(), Set.of())
-                : documentResourcePreparationService.prepare(request.content(),
-                        documentService.references(initial.getDocumentId()), Map.of(),
-                        request.remoteRightsConfirmed(), account);
+        if (request.resourceBindings().isEmpty() && Objects.equals(current.content(), request.content())) {
+            return new PreparedDocument(current.content(), current.resources(), Set.of());
+        }
+        // 只使用当前槽位，避免恢复时误取另一个版本中同名的资源。
+        Map<String, DocumentResource> previous = new HashMap<>();
+        current.resources().forEach(resource -> previous.put(resource.key(), resource));
+        return documentResourcePreparationService.prepareEditor(request.content(), previous,
+                request.resourceBindings(), request.remoteRightsConfirmed(), account);
     }
 
     /**
@@ -366,7 +419,7 @@ public class BlogServiceImpl implements BlogService {
             requireAvailableSlug(cleanSlug(request.slug()), id);
             throw new ApiException(ApiErrorCode.DATA_CONFLICT, "属性发生写入冲突，请重新读取后保存");
         }
-        return project(saved.blog(), saved.document(), true);
+        return project(saved.blog(), saved.document());
     }
 
     private boolean applyPublication(BlogPostDO blogPost, BlogPropertiesRequest request) {
@@ -476,7 +529,7 @@ public class BlogServiceImpl implements BlogService {
                     parsed.resources(), rights, account);
             var request = new BlogRequest(null, requestId, "",
                     StrUtil.subPre(parsed.title(), MAX_TITLE_LENGTH), "",
-                    prepared.content(), tagIds, true, rights);
+                    prepared.content(), tagIds, true, rights, java.util.List.of());
             var draft = new DocumentDraft(request.title(), request.summary(), prepared, tags,
                     account, requestId, writeFingerprint(request));
             // 3. 博客、内容、关系、导入成功及资源问题清单共同提交。
@@ -492,7 +545,7 @@ public class BlogServiceImpl implements BlogService {
             throw failure;
         }
         // 媒体预览投影在提交后生成，不把已成功的导入误报成失败。
-        return project(saved.blog(), saved.document(), true);
+        return project(saved.blog(), saved.document());
     }
 
     /** 按 Markdown 相对路径匹配上传文件，保留目录层级区分同名文件；不读取服务器上的同名路径。 */
@@ -636,10 +689,23 @@ public class BlogServiceImpl implements BlogService {
                 .anyMatch(value -> value.status() != ResourceStatus.READY)) {
             throw invalid("请先解决全部图片和附件问题");
         }
+        documentResourceViewService.validatePublication(document);
+        validatePublicationAssets(document);
+    }
+
+    private void validatePublicationAssets(Document document) {
         // 写事务只校验/锁定元数据，不访问存储字节。
-        assetQueryService.lockReady(document.resources().stream()
+        var locked = assetQueryService.lockReady(document.resources().stream()
                 .map(DocumentResource::assetId)
                 .collect(Collectors.toSet()));
+        for (DocumentResource resource : document.resources()) {
+            AssetUsage expected = resource.type() == dev.amai.portfolio.document.enums.ResourceType.IMAGE
+                    ? AssetUsage.IMAGE : AssetUsage.ATTACHMENT;
+            var asset = locked.get(resource.assetId());
+            if (asset == null || asset.usage() != expected || asset.type() != expected.assetType()) {
+                throw invalid("引用资产用途或类型不匹配");
+            }
+        }
     }
 
     /**
@@ -669,25 +735,27 @@ public class BlogServiceImpl implements BlogService {
      */
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Document exportDocument(long id, String view) {
+    public AuthorizedExport exportDocument(long id, String view) {
         boolean manage = manage(view);
         var blog = required(id);
         if (!manage && (blog.getPublishStatus() != DocumentPublishStatus.PUBLISHED.code()
-                || blog.getVisibilityLevel() != DocumentVisibilityLevel.L1.code()
-                || blog.getAllowVisitorDownload() != VISITOR_DOWNLOAD_ENABLED)) {
+                || blog.getVisibilityLevel() != DocumentVisibilityLevel.L1.code())) {
+            throw missing();
+        }
+        if (!manage && blog.getAllowVisitorDownload() != VISITOR_DOWNLOAD_ENABLED) {
             throw new ApiException(ApiErrorCode.FORBIDDEN, "该文章当前不允许下载");
         }
-        return documentService.read(blog.getDocumentId(), manage);
+        return new AuthorizedExport(documentService.read(blog.getDocumentId(), manage), manage);
     }
 
     /** 组装页面所需资源地址；生成预览地址失败不应把已经保存成功的草稿误报为保存失败。 */
-    private BlogVo project(BlogPostDO blog, Document document, boolean manage) {
+    private BlogVo project(BlogPostDO blog, Document document) {
         List<DocumentResourceVo> resources;
         String previewIssue = null;
         try {
-            resources = documentResourceViewService.resources(document, manage);
+            resources = documentResourceViewService.resources(document, true);
         } catch (ApiException failure) {
-            if (!manage || !failure.code().status().is5xxServerError()) {
+            if (!failure.code().status().is5xxServerError()) {
                 throw failure;
             }
             LOG.warn("Blog preview unavailable, blogId={}, contentId={}", blog.getId(), document.contentId());
@@ -698,7 +766,7 @@ public class BlogServiceImpl implements BlogService {
                 && resources.stream()
                         .allMatch(resource -> resource.status() == ResourceStatus.READY);
         return BlogConvert.MAPPER.to(blog, document, state(blog),
-                manage ? document.revision() : null, manage ? document.hasDraft() : null,
+                document.revision(), document.hasDraft(),
                 resourcesReady, blog.getAllowVisitorDownload() == VISITOR_DOWNLOAD_ENABLED,
                 previewIssue, resources);
     }
@@ -777,8 +845,23 @@ public class BlogServiceImpl implements BlogService {
         addFingerprintField(digest, request.content());
         addFingerprintField(digest, Boolean.toString(request.allowDownload()));
         addFingerprintField(digest, Boolean.toString(request.remoteRightsConfirmed()));
+        fingerprintBindings(digest, request.resourceBindings());
         request.tagIds().forEach(id -> addFingerprintField(digest, id.toString()));
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private void fingerprintBindings(MessageDigest digest, List<ResourceBinding> bindings) {
+        // 集合顺序无关，签名地址与提示仍按完整字段参与幂等判断。
+        addFingerprintField(digest, Integer.toString(bindings.size()));
+        bindings.stream()
+                .sorted(java.util.Comparator.comparing(ResourceBinding::key))
+                .forEach(binding -> {
+                    addFingerprintField(digest, binding.key());
+                    addFingerprintField(digest, binding.type().name());
+                    addFingerprintField(digest, binding.kind());
+                    addFingerprintField(digest, binding.uri());
+                    addFingerprintField(digest, binding.hint());
+                });
     }
 
     private String contentFingerprint(BlogContentRequest request) {
@@ -786,6 +869,7 @@ public class BlogServiceImpl implements BlogService {
         addFingerprintField(digest, "SAVE_CONTENT");
         addFingerprintField(digest, request.content());
         addFingerprintField(digest, Boolean.toString(request.remoteRightsConfirmed()));
+        fingerprintBindings(digest, request.resourceBindings());
         return HexFormat.of().formatHex(digest.digest());
     }
 

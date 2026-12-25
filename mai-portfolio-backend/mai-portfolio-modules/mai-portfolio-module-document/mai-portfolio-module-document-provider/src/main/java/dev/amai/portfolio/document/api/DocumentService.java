@@ -11,13 +11,14 @@ import java.util.Set;
 public interface DocumentService {
     Map<Long, DocumentSummary> summaries(Set<Long> ids, boolean manage);
 
+    /** 按正式槽位批量装配目录候选，避免逐篇查询资源和标签。 */
+    List<Document> publishedCandidates(Set<Long> ids);
+
     Document read(long id, boolean manage);
 
     /** 主体已由博客三表查询定位，只补充这份正式正文的资源和标签，避免再次读取身份和正文。 */
     Document readPublished(PublishedDocumentData published);
 
-    /** 同文档草稿优先、正式正文补充，绝不按 key 跨文档检索。 */
-    Map<String, DocumentResource> references(long id);
 
     record Creation(
             long documentId,

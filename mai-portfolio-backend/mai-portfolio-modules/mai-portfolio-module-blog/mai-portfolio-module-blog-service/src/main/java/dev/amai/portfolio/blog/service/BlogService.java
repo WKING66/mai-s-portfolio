@@ -15,7 +15,9 @@ public interface BlogService {
 
     BlogVo get(long id);
 
-    BlogVo publicArticle(String slug);
+    PublicBlogVo publicById(long id);
+
+    PublicBlogVo publicArticle(String slug);
 
     /**
      * 按文章和访客记录公开文章浏览量，8 小时内去重，Redis 或数据库故障时按 Fail-Open 降级。
@@ -45,5 +47,13 @@ public interface BlogService {
 
     void delete(long id, BlogRevisionRequest request);
 
-    Document exportDocument(long id, String view);
+    AuthorizedExport exportDocument(long id, String view);
+
+    /** 版本和受众一起返回，控制器无需再次解释请求参数。 */
+    record AuthorizedExport(
+            // 已校验下载权限的内容槽位
+            Document document,
+
+            // 管理导出使用私有媒体授权
+            boolean manage) {}
 }

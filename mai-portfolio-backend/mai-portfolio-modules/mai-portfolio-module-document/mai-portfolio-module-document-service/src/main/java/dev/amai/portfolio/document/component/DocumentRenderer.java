@@ -21,8 +21,74 @@ public class DocumentRenderer implements DocumentResourceViewService {
 
     private final AssetQueryService assetQueryService;
 
-    public DocumentRenderer(AssetQueryService assetQueryService) {
+    private final java.net.URI origin;
+
+    public DocumentRenderer(AssetQueryService assetQueryService,
+            @org.springframework.beans.factory.annotation.Value("${portfolio.site-origin}") String configured) {
+        this.origin = PublicDocument.origin(configured);
         this.assetQueryService = assetQueryService;
+    }
+
+    public String siteOrigin() {
+        return origin.resolve("/").toString().replaceFirst("/$", "");
+    }
+
+    @Override
+    public String publicMarkdown(Document document) {
+        return project(document, publicAssets(List.of(document)));
+    }
+
+    @Override
+    public Set<Long> publicIds(List<Document> candidates) {
+        Map<Long, AssetResourceData> assets = publicAssets(candidates);
+        Set<Long> visible = new HashSet<>();
+        for (Document candidate : candidates) {
+            try {
+                project(candidate, assets);
+                visible.add(candidate.id());
+            } catch (ApiException failure) {
+                if (failure.code() != ApiErrorCode.NOT_FOUND) {
+                    throw failure;
+                }
+            }
+        }
+        return visible;
+    }
+
+    private Map<Long, AssetResourceData> publicAssets(List<Document> candidates) {
+        Set<Long> ids = candidates.stream()
+                .flatMap(candidate -> candidate.resources().stream())
+                .map(DocumentResource::assetId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        return assetQueryService.findReady(ids, AssetView.PUBLIC);
+    }
+
+    private String project(Document document, Map<Long, AssetResourceData> assets) {
+        var paths = new HashMap<String, String>();
+        for (var resource : resources(document, false, assets)) {
+            requirePublicMedia(resource);
+            paths.put(resource.key(), resource.resourceUrl());
+        }
+        return publicOutput(document, paths, false).markdown();
+    }
+
+    public void requirePublicMedia(DocumentResourceVo resource) {
+        if (resource.status() != ResourceStatus.READY || resource.resourceUrl() == null
+                || !resource.resourceUrl().matches("/api/v1/media/public/" + resource.assetId() + "/[0-9a-f]{32}")) {
+            throw new ApiException(ApiErrorCode.NOT_FOUND, "公开资源不可用");
+        }
+    }
+
+    public PublicDocument publicOutput(Document document, Map<String, String> paths, boolean absolute) {
+        return PublicDocument.project(document, paths, origin, absolute, ApiErrorCode.NOT_FOUND);
+    }
+
+    @Override
+    public void validatePublication(Document document) {
+        var paths = new HashMap<String, String>();
+        document.resources().forEach(resource -> paths.put(resource.key(), "#media"));
+        PublicDocument.project(document, paths, origin, false, ApiErrorCode.VALIDATION_FAILED);
     }
 
     /** 业务视图决定媒体路径与来源字段；字节权限由媒体入口独立检查。 */
@@ -34,6 +100,11 @@ public class DocumentRenderer implements DocumentResourceViewService {
                 .filter(Objects::nonNull)
                 .collect(Collectors.toSet());
         var assetResourcesById = assetQueryService.findReady(ids, assetView(manage));
+        return resources(document, manage, assetResourcesById);
+    }
+
+    private List<DocumentResourceVo> resources(Document document, boolean manage,
+            Map<Long, AssetResourceData> assetResourcesById) {
         // 2. 当前可用性与版本资源状态分别投影；管理视图额外返回来源，但不提升权限。
         return document.resources().stream()
                 .map(

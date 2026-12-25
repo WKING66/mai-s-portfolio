@@ -27,6 +27,16 @@ public class DocumentImportTaskServiceImpl implements DocumentImportTaskService 
         this.documentImportTaskMapper = documentImportTaskMapper;
     }
 
+    /** 仅同上传者命中已存在任务时返回编号，不从提示文本解析。 */
+    public static final class ImportConflict extends ApiException {
+        public final long taskId;
+
+        ImportConflict(long taskId) {
+            super(ApiErrorCode.DATA_CONFLICT, "该请求已有导入记录，请先核对任务结果");
+            this.taskId = taskId;
+        }
+    }
+
     @Override
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public long begin(long uploader, String requestId, String filename, long size) {
@@ -35,8 +45,7 @@ public class DocumentImportTaskServiceImpl implements DocumentImportTaskService 
                 .eq(DocumentImportTaskDO::getUploaderAccountId, uploader)
                 .eq(DocumentImportTaskDO::getRequestId, requestId));
         if (previous != null) {
-            throw new ApiException(ApiErrorCode.DATA_CONFLICT,
-                    "该导入请求已有记录，请读取导入记录确认结果后再操作，taskId=" + previous.getId());
+            throw new ImportConflict(previous.getId());
         }
         // 正文尚未解析也先保留来源记录；后续解析失败时，用户仍能看到本次导入及原因。
         var task = new DocumentImportTaskDO();

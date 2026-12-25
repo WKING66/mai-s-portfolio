@@ -28,7 +28,7 @@ class BlogExportControllerTest {
         var plan = new DocumentExport(filename,
                 includeResources ? "application/zip" : "text/markdown;charset=UTF-8",
                 output -> output.write(1));
-        when(blogService.exportDocument(3, "MANAGE")).thenReturn(document);
+        when(blogService.exportDocument(3, "MANAGE")).thenReturn(new BlogService.AuthorizedExport(document, true));
         when(documentExportService.prepare(document, includeResources, true)).thenReturn(plan);
 
         var response = new BlogController(blogService, documentExportService, mock(DocumentImportTaskService.class)).export(3, "MANAGE", includeResources);

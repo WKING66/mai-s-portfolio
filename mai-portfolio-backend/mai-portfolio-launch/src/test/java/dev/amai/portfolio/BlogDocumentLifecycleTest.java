@@ -198,14 +198,14 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
 
     private BlogVo create(String slug, String title, String body, boolean download) {
         return blogs.create(new BlogRequest(null, requestId(), slug, title, "summary", body,
-                List.of(), download, false));
+                List.of(), download, false, java.util.List.of()));
     }
 
     private BlogVo edit(BlogVo old, String slug, String title, String body, boolean download) {
         var properties = blogs.saveProperties(old.id(), new BlogPropertiesRequest(old.revision(),
                 requestId(), title, "summary", slug, List.of(), download));
         return blogs.saveContent(old.id(), new BlogContentRequest(properties.revision(),
-                requestId(), body, false));
+                requestId(), body, false, java.util.List.of()));
     }
 
     private BlogVo transition(BlogVo old, BlogAction action) {
@@ -1424,8 +1424,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     void markdownDialectSurvivesDatabaseSavePublishAndPublicProjection() throws Exception {
         String markdown = "# 原文\r\n\r\n| 左 | 右 |\r\n| :--- | ---: |\r\n| ~~旧~~ | 新 |\r\n\r\n"
                 + "- [x] 完成\r\n- [ ] 待办\r\n\r\n```java [Example.java]\r\n"
-                + "// ![code](asset://999) resource://not-a-resource\r\n```\r\n\r\n"
-                + "<script>untrusted()</script>\r\n\r\n`asset://999`\r\n"
+                + "// /usr/local/bin/example\r\n```\r\n\r\n普通路径 /tmp/example\r\n"
                 + "$a^2+b^2=c^2$ 与 $x=\\frac{-b\\pm\\sqrt{b^2-4ac}}{2a}$\r\n\r\n"
                 + "$$\r\n\\int_0^1 x^2\\,dx=\\frac{1}{3}\r\n$$\r\n\r\n"
                 + "$$\r\n\\sum_{k=1}^{n}k=\\frac{n(n+1)}{2}\r\n$$\r\n\r\n"
@@ -1527,7 +1526,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThat(objects).hasSize(2);
         assertThat(draft.content()).contains("resource://").doesNotContain("oss.example");
         assertThat(draft.resources()).allSatisfy(r -> assertThat(r.resourceUrl()).startsWith("/api/v1/media/private/"));
-        var doc = blogs.exportDocument(draft.id(), "MANAGE");
+        var doc = blogs.exportDocument(draft.id(), "MANAGE").document();
         var plan = exports.prepare(doc, true, true);
         assertThat(plan.filename()).endsWith(".zip");
         var output = new ByteArrayOutputStream();
@@ -1563,11 +1562,31 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThat(output.toString(StandardCharsets.UTF_8)).contains("https://example.test/api/v1/media/private/");
         var edited = edit(draft, "resource-snapshot", "Resources", draft.content(), true);
         var published = transition(edited, BlogAction.PUBLISH);
+        var exported = blogs.exportDocument(published.id(), "PUBLIC").document();
+        output.reset();
+        exports.prepare(exported, false, false).writer().write(output);
+        assertThat(output.toString(StandardCharsets.UTF_8)).contains("https://example.test/api/v1/media/public/")
+                .doesNotContain("resource://", "asset://", "report.txt");
+        output.reset();
+        exports.prepare(exported, true, false).writer().write(output);
+        try (var archive = new ZipInputStream(new ByteArrayInputStream(output.toByteArray()))) {
+            assertThat(archive.getNextEntry().getName()).isEqualTo("article.md");
+            assertThat(new String(archive.readAllBytes(), StandardCharsets.UTF_8))
+                    .contains("assets/0001.", "assets/0002.").doesNotContain("resource://", "report.txt");
+            assertThat(archive.getNextEntry().getName()).startsWith("assets/0001.");
+            assertThat(archive.getNextEntry().getName()).startsWith("assets/0002.");
+            assertThat(archive.getNextEntry()).isNull();
+        }
+        mvc.perform(get("/api/v1/blogs/{id}", published.id())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.resources").doesNotExist())
+                .andExpect(jsonPath("$.data.content").value(blogs.publicArticle("resource-snapshot").content()));
+        mvc.perform(get("/api/v1/blogs/{id}/export", published.id())).andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.request().asyncStarted());
         var privateDraft = edit(published, "resource-snapshot", "Private draft", "# No resources", true);
         assertThat(privateDraft.resources()).isEmpty();
         var publicArticle = blogs.publicArticle("resource-snapshot");
-        assertThat(publicArticle.content()).isEqualTo(edited.content()).doesNotContain("Signature=");
-        assertThat(publicArticle.resources()).hasSize(2);
+        assertThat(publicArticle.content()).contains("/api/v1/media/public/")
+                .doesNotContain("Signature=", "resource://", "asset://");
         transition(privateDraft, BlogAction.UNPUBLISH);
         mvc.perform(get("/api/v1/blogs/by-slug/resource-snapshot"))
                 .andExpect(status().isNotFound()).andExpect(header().doesNotExist("ETag"));
@@ -1578,20 +1597,48 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
     }
 
     @Test
+    void bindingReplayAndUndoKeepStableKeysWithoutReusingHistoricalAddresses() {
+        var initial = create("binding-replay", "资源", "body", false);
+        String key = requestId();
+        String markdown = "![图](resource://" + key + ")";
+        var input = new dev.amai.portfolio.document.entity.domain.ResourceBinding(key,
+                dev.amai.portfolio.document.enums.ResourceType.IMAGE, "REMOTE", "https://example.org/a?token=one", null);
+        var first = new BlogContentRequest(initial.revision(), requestId(), markdown, false, List.of(input));
+        var saved = blogs.saveContent(initial.id(), first);
+        assertThat(saved.resources().getFirst().key()).isEqualTo(key);
+        assertThat(saved.resources().getFirst().originalUri()).isEqualTo("example.org");
+        assertThat(blogs.saveContent(initial.id(), first).revision()).isEqualTo(saved.revision());
+        var placeholder = new dev.amai.portfolio.document.entity.domain.ResourceBinding(key, input.type(),
+                "UNRESOLVED", null, null);
+        assertThatThrownBy(() -> blogs.saveContent(initial.id(), new BlogContentRequest(initial.revision(),
+                first.requestId(), markdown, false, List.of(placeholder))))
+                .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.code()).isEqualTo(ApiErrorCode.REQUEST_ID_CONFLICT));
+        var removed = blogs.saveContent(initial.id(), new BlogContentRequest(saved.revision(), requestId(),
+                "body", false, List.of()));
+        assertThat(removed.resources()).isEmpty();
+        var restored = blogs.saveContent(initial.id(), new BlogContentRequest(removed.revision(), requestId(),
+                markdown, true, List.of(placeholder)));
+        assertThat(restored.resources().getFirst().key()).isEqualTo(key);
+        assertThat(restored.resources().getFirst().assetId()).isNull();
+        assertThat(restored.resourcesReady()).isFalse();
+        org.mockito.Mockito.verifyNoInteractions(remote);
+    }
+
+    @Test
     void bodyOnlyStillReturnsMarkdownWhenIncludeResourcesSelectedAndDownloadPolicyIsEnforced()
             throws Exception {
         var draft = create("no-resource", "Text", "body", false);
-        assertThat(exports.prepare(blogs.exportDocument(draft.id(), "MANAGE"), true, true).filename())
+        assertThat(exports.prepare(blogs.exportDocument(draft.id(), "MANAGE").document(), true, true).filename())
                 .endsWith(".md");
-        assertThatThrownBy(() -> blogs.exportDocument(draft.id(), "PUBLIC"))
+        assertThatThrownBy(() -> blogs.exportDocument(draft.id(), "PUBLIC").document())
                 .isInstanceOf(ApiException.class);
         var published = transition(draft, BlogAction.PUBLISH);
-        assertThatThrownBy(() -> blogs.exportDocument(draft.id(), "PUBLIC"))
+        assertThatThrownBy(() -> blogs.exportDocument(draft.id(), "PUBLIC").document())
                 .isInstanceOf(ApiException.class);
         var edited = edit(published, "no-resource", "Text", "body", true);
-        assertThat(blogs.exportDocument(edited.id(), "PUBLIC").content()).contains("body");
+        assertThat(blogs.exportDocument(edited.id(), "PUBLIC").document().content()).contains("body");
 
-        assertThat(blogs.exportDocument(draft.id(), "MANAGE").content()).contains("body");
+        assertThat(blogs.exportDocument(draft.id(), "MANAGE").document().content()).contains("body");
     }
 
     @Test
@@ -1619,7 +1666,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                                                 "Duplicate",
                                                 "summary",
                                                 "![new](https://example.com/a.png)",
-                                                List.of(), true, true)))
+                                                List.of(), true, true, java.util.List.of())))
                 .isInstanceOfSatisfying(ApiException.class,
                         error -> assertThat(error.code()).isEqualTo(ApiErrorCode.BLOG_SLUG_CONFLICT));
         assertThat(jdbc.queryForObject("SELECT count(*) FROM document", Long.class))
@@ -1639,7 +1686,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                         start.await();
                         try (var threadIdentity = bindIdentity()) {
                             blogs.saveContent(draft.id(), new BlogContentRequest(draft.revision(),
-                                    requestId(), "new body", false));
+                                    requestId(), "new body", false, java.util.List.of()));
                             return true;
                         } catch (ApiException e) {
                             assertThat(e.code()).isEqualTo(ApiErrorCode.DOCUMENT_REVISION_CONFLICT);
@@ -1677,7 +1724,7 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         assertThat(draft.resources().getFirst().status()).isEqualTo(ResourceStatus.READY);
         assertThat(blogs.get(draft.id()).revision()).isEqualTo(draft.revision());
         assertThat(jdbc.queryForObject("SELECT count(*) FROM blog_post", Long.class)).isEqualTo(1);
-        assertThatThrownBy(() -> exports.prepare(blogs.exportDocument(draft.id(), "MANAGE"), true, true)
+        assertThatThrownBy(() -> exports.prepare(blogs.exportDocument(draft.id(), "MANAGE").document(), true, true)
                 .writer().write(new ByteArrayOutputStream()))
                 .isInstanceOf(ApiException.class);
     }

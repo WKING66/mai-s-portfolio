@@ -65,7 +65,6 @@ class BlogPartialSaveTest {
         current = document("stored", List.of(), true, false);
         when(blogPostMapper.selectWithPublication(11L)).thenReturn(blog);
         when(documentService.read(9, true)).thenAnswer(call -> current);
-        when(documentService.references(9)).thenReturn(Map.of());
         when(documentService.beginWrite(eq(9L), anyLong(), anyString(), anyString())).thenReturn(true);
         when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         when(renderer.resources(any(), eq(true))).thenReturn(List.of());
@@ -82,7 +81,6 @@ class BlogPartialSaveTest {
             assertThat(service.saveContent(11, body("stored")).revision()).isEqualTo(5);
         }
         verifyNoInteractions(resolver, files, tags);
-        verify(documentService, never()).references(anyLong());
         verify(documentService, never()).saveContent(any(), any(), anyLong());
         verify(documentService, never()).recordWrite(anyLong(), anyString(), anyString());
         verify(blogPostMapper, never()).update(any(), any());
@@ -92,7 +90,7 @@ class BlogPartialSaveTest {
     @Test
     void changedBodyOnlyWritesContentAndKeepsLegacySlugOutOfValidation() {
         var prepared = new PreparedDocument("changed", List.of(), Set.of());
-        when(resolver.prepare(eq("changed"), anyMap(), anyMap(), eq(false), eq(7L))).thenReturn(prepared);
+        when(resolver.prepareEditor(eq("changed"), anyMap(), anyList(), eq(false), eq(7L))).thenReturn(prepared);
         try (var ignored = owner()) {
             service.saveContent(11, body("changed"));
         }
@@ -173,7 +171,7 @@ class BlogPartialSaveTest {
         when(documentService.beginWrite(eq(9L), eq(4L), anyString(), anyString()))
                 .thenThrow(new ApiException(ApiErrorCode.DOCUMENT_REVISION_CONFLICT, "stale"));
         try (var ignored = owner()) {
-            assertCode(() -> service.saveContent(11, new BlogContentRequest(4L, "request", "changed", false)),
+            assertCode(() -> service.saveContent(11, new BlogContentRequest(4L, "request", "changed", false, java.util.List.of())),
                     ApiErrorCode.DOCUMENT_REVISION_CONFLICT);
         }
         verifyNoInteractions(resolver, files);
@@ -182,7 +180,7 @@ class BlogPartialSaveTest {
     @Test
     void revisionChangeDuringPreparationCompensatesOnlyNewAssets() {
         var prepared = new PreparedDocument("changed", List.of(), Set.of(99L));
-        when(resolver.prepare(eq("changed"), anyMap(), anyMap(), eq(false), eq(7L))).thenReturn(prepared);
+        when(resolver.prepareEditor(eq("changed"), anyMap(), anyList(), eq(false), eq(7L))).thenReturn(prepared);
         when(documentService.beginWrite(eq(9L), eq(5L), anyString(), anyString()))
                 .thenThrow(new ApiException(ApiErrorCode.DOCUMENT_REVISION_CONFLICT, "stale"));
         try (var ignored = owner()) {
@@ -193,16 +191,16 @@ class BlogPartialSaveTest {
     }
 
     @Test
-    void explicitRetryOfFailedRemoteResourceIsNotSkippedAsUnchangedBody() {
+    void authorizationAloneCannotRetryHistoricalRemoteSource() {
         var failed = new DocumentResource("remote", ResourceType.IMAGE, ResourceSource.REMOTE,
                 "https://example.test/image.png", null, ResourceStatus.FETCH_FAILED, "timeout");
         current = document("![image](resource://remote)", List.of(failed), true, false);
         var prepared = new PreparedDocument(current.content(), current.resources(), Set.of());
-        when(resolver.prepare(eq(current.content()), anyMap(), anyMap(), eq(true), eq(7L))).thenReturn(prepared);
+        when(resolver.prepareEditor(eq(current.content()), anyMap(), anyList(), eq(true), eq(7L))).thenReturn(prepared);
         try (var ignored = owner()) {
-            service.saveContent(11, new BlogContentRequest(5L, "request", current.content(), true));
+            service.saveContent(11, new BlogContentRequest(5L, "request", current.content(), true, java.util.List.of()));
         }
-        verify(resolver).prepare(eq(current.content()), anyMap(), anyMap(), eq(true), eq(7L));
+        verifyNoInteractions(resolver);
     }
 
     @Test
@@ -220,7 +218,7 @@ class BlogPartialSaveTest {
     void committedBodyRetryDoesNotPrepareFilesOrWriteAgain() {
         when(documentService.beginWrite(eq(9L), eq(4L), anyString(), anyString())).thenReturn(false);
         try (var ignored = owner()) {
-            assertThat(service.saveContent(11, new BlogContentRequest(4L, "request", "changed", false)).revision())
+            assertThat(service.saveContent(11, new BlogContentRequest(4L, "request", "changed", false, java.util.List.of())).revision())
                     .isEqualTo(5);
         }
         verifyNoInteractions(resolver, files);
@@ -242,7 +240,7 @@ class BlogPartialSaveTest {
     }
 
     private BlogContentRequest body(String content) {
-        return new BlogContentRequest(5L, "request", content, false);
+        return new BlogContentRequest(5L, "request", content, false, java.util.List.of());
     }
 
     private BlogPropertiesRequest properties(String slug, String title, boolean download) {

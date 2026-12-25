@@ -83,12 +83,6 @@ public class PublicReadCache {
         return read(call, "profile", CATALOG_TTL);
     }
 
-    @Around("execution(* dev.amai.portfolio.blog.service.BlogService.publicArticle(..))")
-    public Object article(ProceedingJoinPoint call) throws Throwable {
-        String slug = (String) call.getArgs()[0];
-        return slug.length() <= 128 ? read(call, "article:" + slug, WITH_VIEWS_TTL) : call.proceed();
-    }
-
     private Object read(ProceedingJoinPoint call, String identity, Duration ttl) throws Throwable {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             return call.proceed();

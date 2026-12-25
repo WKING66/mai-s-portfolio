@@ -61,7 +61,7 @@ class DocumentPreparationTest {
     void capacityFailureCompensatesOnlyNewUploadsNotHistoryOrExistingAssetReferences() {
         limits.setMaxResources(3);
         var history = new DocumentResource(
-                "history", ResourceType.IMAGE, ResourceSource.LOCAL, "old.png", 11L, ResourceStatus.READY);
+                "history", ResourceType.IMAGE, ResourceSource.LOCAL, "old.png", 11L, ResourceStatus.READY, null);
         when(assetQueryService.findReadyMetadata(19L)).thenReturn(Optional.of(
                 new AssetMetadataData(19L, AssetType.IMAGE, AssetUsage.IMAGE, 7L)));
         when(assetFileService.upload(any(), anyLong(), anyString(), anyString(), any())).thenReturn(31L);
@@ -77,31 +77,22 @@ class DocumentPreparationTest {
     }
 
     @Test
-    void duplicateFailedRemoteReferencesRetryOnceAndKeepTheirStableKey() throws Exception {
+    void duplicateFailedRemoteReferencesKeepTheirKeyWithoutNetwork() throws Exception {
         var failed = new DocumentResource(
                 "retry", ResourceType.IMAGE, ResourceSource.REMOTE,
-                "https://example.test/a.png", null, ResourceStatus.FETCH_FAILED);
-        when(remoteResourceFetcher.fetch(anyString(), anyInt(), anyLong())).thenReturn(
-                new DocumentInputResource("a.png", "image/png", new byte[] {1}, ResourceSource.REMOTE));
-        when(assetFileService.upload(any(), anyLong(), anyString(), anyString(), any())).thenReturn(31L);
-
+                "https://example.test/a.png", null, ResourceStatus.FETCH_FAILED, null);
         var prepared = resolver.prepare(
                 "![one](resource://retry) ![two](resource://retry)",
                 Map.of("retry", failed), Map.of(), true, 7);
-        assertThat(prepared.resources()).singleElement().satisfies(resource -> {
-            assertThat(resource.key()).isEqualTo("retry");
-            assertThat(resource.status()).isEqualTo(ResourceStatus.READY);
-            assertThat(resource.assetId()).isEqualTo(31L);
-        });
-        verify(remoteResourceFetcher, times(1)).fetch(anyString(), anyInt(), anyLong());
-        verify(assetFileService, times(1)).upload(any(), anyLong(), anyString(), anyString(), any());
+        assertThat(prepared.resources()).containsExactly(failed);
+        verifyNoInteractions(remoteResourceFetcher, assetFileService, assetQueryService);
     }
 
     @Test
     void failedHistoryWithoutRightsIsReusedWithoutStartingNetworkOrUpload() {
         var failed = new DocumentResource(
                 "retry", ResourceType.IMAGE, ResourceSource.REMOTE,
-                "https://example.test/a.png", null, ResourceStatus.FETCH_FAILED);
+                "https://example.test/a.png", null, ResourceStatus.FETCH_FAILED, null);
         var prepared = resolver.prepare(
                 "![one](resource://retry)", Map.of("retry", failed), Map.of(), false, 7);
         assertThat(prepared.resources()).containsExactly(failed);

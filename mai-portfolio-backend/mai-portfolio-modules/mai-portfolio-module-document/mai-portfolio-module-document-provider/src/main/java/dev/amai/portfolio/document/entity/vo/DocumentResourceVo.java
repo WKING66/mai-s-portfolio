@@ -13,6 +13,9 @@ public record DocumentResourceVo(
         // 当前引用可用状态
         ResourceStatus status,
 
+        // 持久绑定独立于预览可用性
+        ResourceStatus bindingStatus,
+
         // 资产 ID
         Long assetId,
 

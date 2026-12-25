@@ -57,6 +57,7 @@ public class SensitivePayloadSanitizer {
                     "contentmarkdown",
                     "markdownsource",
                     "content",
+                    "resourcebindings",
                     "html",
                     "body");
 

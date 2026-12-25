@@ -56,41 +56,30 @@ public class DocumentExportServiceImpl implements DocumentExportService {
     private final String siteOrigin;
 
     public DocumentExportServiceImpl(
-            AssetFileService assetFileService, DocumentRenderer documentRenderer,
-            @Value("${portfolio.site-origin}") String siteOrigin) {
+            AssetFileService assetFileService, DocumentRenderer documentRenderer) {
         this.assetFileService = assetFileService;
         this.documentRenderer = documentRenderer;
-        this.siteOrigin = trustedOrigin(siteOrigin);
+        this.siteOrigin = documentRenderer.siteOrigin();
     }
 
     @Override
     public DocumentExport prepare(Document document, boolean includeResources, boolean manage) {
         // 1. 检查版本资源和当前资产状态，先于响应提交；缺失资源不能伪装成完整离线导出。
         var resources = documentRenderer.resources(document, manage);
+        if (!manage) {
+            resources.forEach(documentRenderer::requirePublicMedia);
+        }
         if (resources.stream()
                 .anyMatch(resource -> resource.status() != ResourceStatus.READY)) {
             throw new ApiException(ApiErrorCode.VALIDATION_FAILED, "存在未就绪资源，无法完整导出");
         }
         // 2. 保留正文/携带资源两种选择；只有选择携带资源且确有资源才输出 ZIP。
         boolean zipExport = includeResources && !resources.isEmpty();
-        String baseFilename = safeFilename(document.title(), DEFAULT_DOCUMENT_FILENAME);
+        String baseFilename = manage ? safeFilename(document.title(), DEFAULT_DOCUMENT_FILENAME) : DEFAULT_DOCUMENT_FILENAME;
         var archivePaths = new LinkedHashMap<String, Long>();
-        var markdownDestinations = new HashMap<String, String>();
-        var usedFilenames = new HashSet<String>();
-        for (var resource : resources) {
-            if (zipExport) {
-                String filename = uniqueFilename(resource.filename(), usedFilenames);
-                archivePaths.put(RESOURCE_DIRECTORY + filename, resource.assetId());
-                markdownDestinations.put(
-                        resource.key(),
-                        RESOURCE_DIRECTORY + URLEncoder.encode(filename, StandardCharsets.UTF_8)
-                                .replace("+", "%20"));
-            } else {
-                // 导出在站外打开，需要绝对路径。站点来源只取部署配置，避免 Host 等请求头污染正文。
-                markdownDestinations.put(resource.key(), siteOrigin + resource.resourceUrl());
-            }
-        }
-        String markdown = documentRenderer.markdown(document, markdownDestinations);
+        var markdownDestinations = destinations(resources, zipExport, manage, archivePaths);
+        String markdown = manage ? documentRenderer.markdown(document, markdownDestinations)
+                : documentRenderer.publicOutput(document, markdownDestinations, !zipExport).markdown();
         if (!zipExport) {
             return new DocumentExport(
                     baseFilename + MARKDOWN_EXTENSION,
@@ -104,6 +93,38 @@ public class DocumentExportServiceImpl implements DocumentExportService {
                 baseFilename + ZIP_EXTENSION,
                 ZIP_CONTENT_TYPE,
                 output -> writeArchive(document, baseFilename, archivePaths, markdown, output));
+    }
+
+    private Map<String, String> destinations(java.util.List<dev.amai.portfolio.document.entity.vo.DocumentResourceVo> resources,
+            boolean zipExport, boolean manage, Map<String, Long> archivePaths) {
+        var markdownDestinations = new HashMap<String, String>();
+        var usedFilenames = new HashSet<String>();
+        for (var resource : resources) {
+            if (zipExport && !manage) {
+                String path = String.format(Locale.ROOT, "assets/%04d.%s", archivePaths.size() + 1,
+                        extension(resource.contentType()));
+                archivePaths.put(path, resource.assetId());
+                markdownDestinations.put(resource.key(), path);
+            } else if (zipExport) {
+                String filename = uniqueFilename(resource.filename(), usedFilenames);
+                archivePaths.put(RESOURCE_DIRECTORY + filename, resource.assetId());
+                markdownDestinations.put(
+                        resource.key(),
+                        RESOURCE_DIRECTORY + URLEncoder.encode(filename, StandardCharsets.UTF_8)
+                                .replace("+", "%20"));
+            } else {
+                // 导出在站外打开，需要绝对路径。站点来源只取部署配置，避免 Host 等请求头污染正文。
+                markdownDestinations.put(resource.key(), siteOrigin + resource.resourceUrl());
+            }
+        }
+        return markdownDestinations;
+    }
+
+    private static String extension(String mime) {
+        return Map.ofEntries(Map.entry("image/jpeg", "jpg"), Map.entry("image/png", "png"),
+                Map.entry("image/webp", "webp"), Map.entry("image/avif", "avif"), Map.entry("image/gif", "gif"),
+                Map.entry("application/pdf", "pdf"), Map.entry("application/zip", "zip"),
+                Map.entry("text/plain", "txt"), Map.entry("text/markdown", "md")).getOrDefault(mime, "bin");
     }
 
     private void writeArchive(Document document, String baseFilename, Map<String, Long> archivePaths,
@@ -141,26 +162,6 @@ public class DocumentExportServiceImpl implements DocumentExportService {
         } finally {
             zipArchive.release();
         }
-    }
-
-    private static String trustedOrigin(String configured) {
-        try {
-            URI origin = new URI(configured).parseServerAuthority();
-            if (validAuthority(origin) && origin.getRawQuery() == null
-                    && origin.getRawFragment() == null && origin.getRawPath().isEmpty()) {
-                return origin.toASCIIString();
-            }
-        } catch (java.net.URISyntaxException | NullPointerException ignored) {
-            // 错填的来源可能包含敏感内容，启动失败只报告配置键。
-        }
-        throw new IllegalArgumentException("Invalid portfolio.site-origin");
-    }
-
-    private static boolean validAuthority(URI origin) {
-        String scheme = origin.getScheme();
-        return ("https".equals(scheme) || "http".equals(scheme)) && origin.getHost() != null
-                && origin.getRawUserInfo() == null && origin.getPort() <= 65535
-                && !origin.getRawAuthority().endsWith(":");
     }
 
     /** 平铺目录内大小写不同也视为冲突，保证解压到 Windows 时不互相覆盖。 */

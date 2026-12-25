@@ -76,15 +76,16 @@ public final class MarkdownProcessor {
      * 地址及签名查询参数视为不透明文本；回调异常向外传播，由业务调用方负责补偿。
      */
     public static String rewriteDestinations(String content, BiFunction<String, Boolean, String> destination) {
+        return rewriteDestinations(content, destination, value -> false);
+    }
+
+    /** 展开引用使用处，移除包括未使用在内的全部定义。 */
+    public static String rewriteDestinations(String content, BiFunction<String, Boolean, String> destination,
+            java.util.function.Predicate<String> sensitive) {
         // 1. 公式先作为不可拆分源码消费，内部伪图片/附件没有资源回调，也不会被上传或导出打包。
         // 其余内容沿用 CommonMark；Visitor 只改真实节点并保留原始源码区间。
-        var markdownAst = Parser.builder()
-                .includeSourceSpans(IncludeSourceSpans.BLOCKS_AND_INLINES)
-                .customBlockParserFactory((state, matched) -> MarkdownMathBlockParser.start(state, content))
-                .customInlineContentParserFactory(new MarkdownMathInlineParser(content))
-                .build()
-                .parse(content);
-        var visitor = new MarkdownDestinationVisitor(destination);
+        Node markdownAst = parse(content);
+        var visitor = new MarkdownDestinationVisitor(content, destination, sensitive);
         markdownAst.accept(visitor);
         var edits = new ArrayList<>(visitor.edits());
         // 2. 外层链接渲染包含已修改的子图片，只应用最外层非重叠区间。
@@ -103,8 +104,41 @@ public final class MarkdownProcessor {
                 .build();
         // 3. 从尾向前应用变更，避免源码偏移失效；非资源内容保持原样。
         for (var edit : outerEdits.reversed()) {
-            rewrittenMarkdown.replace(edit.start(), edit.end(), markdownRenderer.render(edit.node()));
+            rewrittenMarkdown.replace(edit.start(), edit.end(), edit.node() instanceof org.commonmark.node.LinkReferenceDefinition
+                    ? "" : markdownRenderer.render(edit.node()));
         }
         return rewrittenMarkdown.toString();
+    }
+
+    private static Node parse(String content) {
+        return Parser.builder()
+                .includeSourceSpans(IncludeSourceSpans.BLOCKS_AND_INLINES)
+                .customBlockParserFactory((state, matched) -> MarkdownMathBlockParser.start(state, content))
+                .customInlineContentParserFactory(new MarkdownMathInlineParser(content))
+                .build()
+                .parse(content);
+    }
+
+    /** 按解析后的文本检查转义、实体与跨强调标记的拼接；不把代码里的伪链接当作节点。 */
+    public static String visibleText(String content) {
+        var text = new StringBuilder();
+        appendVisible(parse(content), text);
+        return text.toString();
+    }
+
+    private static void appendVisible(Node node, StringBuilder text) {
+        if (node instanceof org.commonmark.node.HtmlBlock || node instanceof org.commonmark.node.HtmlInline
+                || node instanceof org.commonmark.node.LinkReferenceDefinition) {
+            throw new IllegalArgumentException("Unexpected Markdown node");
+        }
+        if (node instanceof Text literal) {
+            text.append(literal.getLiteral());
+        }
+        for (Node child = node.getFirstChild(); child != null; child = child.getNext()) {
+            appendVisible(child, text);
+        }
+        if (node instanceof org.commonmark.node.Block) {
+            text.append('\n');
+        }
     }
 }
