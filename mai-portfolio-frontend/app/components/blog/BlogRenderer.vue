@@ -51,6 +51,7 @@ const readerKey = props.publicVersionKey ?? instanceId
 const initialMarkdown = props.markdown
 provide(BLOG_RESOURCES, toRef(props, 'resources'))
 const bodyRoot = useTemplateRef<HTMLElement>('bodyRoot')
+const tocAsideRef = useTemplateRef<HTMLElement>('tocAsideRef')
 const bodyVisible = ref(false)
 let visibilityObserver: IntersectionObserver | undefined
 function observeBodyVisibility() {
@@ -439,6 +440,23 @@ function toggleDocumentSearch() {
 function closeDocumentSearch() {
   documentSearchRef.value?.close(false)
 }
+function resolveMobileSearchAnchor(): HTMLElement | null {
+  return tocAsideRef.value?.querySelector<HTMLElement>('.blog-toc-mobile .mtoc-bar-row') ?? null
+}
+function resolveSearchFallbackFocus(): HTMLElement | null {
+  if (typeof window !== 'undefined' && window.innerWidth <= 1199) {
+    const mobileFind = tocAsideRef.value?.querySelector<HTMLElement>(
+      '.blog-toc-mobile .mtoc-find-btn',
+    )
+    if (mobileFind) {
+      return mobileFind
+    }
+  }
+  return (
+    bodyRoot.value?.querySelector<HTMLElement>('.blog-reading-find .document-search-trigger') ??
+    null
+  )
+}
 const documentSearch = createReadingSearch({
   root: () => bodyRoot.value,
   scrollRoot: () => props.scrollRoot,
@@ -503,6 +521,9 @@ onBeforeUnmount(() => {
               ? 'calc(var(--site-header-height, 4.5rem) + var(--blog-mobile-toc-height, 2.75rem))'
               : undefined
           "
+          :mobile-anchor="toc.length ? resolveMobileSearchAnchor : undefined"
+          :fallback-focus="resolveSearchFallbackFocus"
+          close-on-assistant-open
           @update:open="onSearchOpenChange"
         />
       </div>
@@ -514,7 +535,7 @@ onBeforeUnmount(() => {
       </div>
       <Markdown v-if="chapterDocument" :value="chapterDocument" :components="components" />
     </div>
-    <aside v-if="showToc && toc.length" class="blog-reading-toc">
+    <aside v-if="showToc && toc.length" ref="tocAsideRef" class="blog-reading-toc">
       <BlogTocResizeHandle :side="tocSide" />
       <BlogToc
         :items="toc"

@@ -2,6 +2,7 @@
 import type { TocLink } from 'comark/plugins/toc'
 import { countTocDescendants, visibleToc } from '../../utils/blog/chapters'
 import { computeReadingProgress } from '../../utils/blog/readingProgress'
+import { SITE_ASSISTANT_DRAWER_EVENT } from '../../utils/site/assistantHistory'
 import { useMediaQuery } from '@vueuse/core'
 import BlogTocMobile from './BlogTocMobile.vue'
 import BlogTocTree from './BlogTocTree.vue'
@@ -36,13 +37,16 @@ const compactQuery = useMediaQuery('(max-width: 1199px)')
 const isMounted = ref(false)
 const touchDirectory = computed(() => isMounted.value && touchQuery.value)
 const compactDirectory = computed(() => isMounted.value && compactQuery.value)
-// 小屏弹窗或受侧边栏挤压收起目录时没有目录折叠按钮，不能沿用宽屏手动收起的分支而令内容不可达。
+// 小屏弹窗或桌面受 AI 侧栏挤压收起目录时没有目录折叠按钮，不能沿用宽屏手动收起的分支而令内容不可达。
 const mobileOpen = ref(false)
+const compactOpen = ref(false)
+const compactTrigger = useTemplateRef<{ $el: HTMLElement }>('compactTrigger')
+let compactNavigationTarget: HTMLElement | undefined
 const visibleLinks = computed(() =>
   visibleToc(
     props.items,
     props.contentCollapsedIds ?? new Set(),
-    touchDirectory.value || compactDirectory.value || mobileOpen.value
+    touchDirectory.value || compactDirectory.value || mobileOpen.value || compactOpen.value
       ? new Set()
       : tocCollapsedIds.value,
   ),
@@ -86,6 +90,30 @@ function onMobileOpenChange(open: boolean) {
     emit('closeSearch')
   }
 }
+function restoreCompactFocus(event: Event) {
+  event.preventDefault()
+  const target = compactNavigationTarget ?? compactTrigger.value?.$el
+  if (target) {
+    if (compactNavigationTarget) {
+      target.tabIndex = -1
+    }
+    target.focus({ preventScroll: true })
+  }
+  compactNavigationTarget = undefined
+}
+function onAssistantDrawerState(event: Event) {
+  const detail = (event as CustomEvent<{ open?: boolean }>).detail
+  if (detail?.open && window.innerWidth <= 1199 && mobileOpen.value) {
+    mobileOpen.value = false
+  }
+}
+watch(compactDirectory, (isMobileViewport) => {
+  if (isMobileViewport) {
+    compactOpen.value = false
+  } else {
+    mobileOpen.value = false
+  }
+})
 watch(
   () => props.searchOpen,
   (isSearchOpen) => {
@@ -221,6 +249,10 @@ async function navigate(id: string) {
   const wasMobileOpen = mobileOpen.value
   if (wasMobileOpen) {
     mobileOpen.value = false
+  }
+  if (compactOpen.value) {
+    compactNavigationTarget = element
+    compactOpen.value = false
   }
   // instant 显式覆盖全局或主题的 scroll-behavior，目录不播放长距离滚动。
   // 原生定位按 scroll-margin 留出 Header 空间，仅执行一次。
@@ -435,6 +467,7 @@ watch(
 onMounted(() => {
   isMounted.value = true
   window.addEventListener('blog:heading-navigation', request)
+  window.addEventListener(SITE_ASSISTANT_DRAWER_EVENT, onAssistantDrawerState)
   ;(props.scrollRoot ?? window).addEventListener('scroll', schedule, { passive: true })
   for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
     window.addEventListener(name, manual, { passive: true })
@@ -449,6 +482,7 @@ onBeforeUnmount(() => {
   layoutObserver?.disconnect()
   cancelAnimationFrame(updateFrameId)
   window.removeEventListener('blog:heading-navigation', request)
+  window.removeEventListener(SITE_ASSISTANT_DRAWER_EVENT, onAssistantDrawerState)
   ;(props.scrollRoot ?? window).removeEventListener('scroll', schedule)
   for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
     window.removeEventListener(name, manual)
@@ -473,6 +507,44 @@ onBeforeUnmount(() => {
         @toggle="toggleToc"
       />
     </nav>
+    <!-- 桌面 >= 1200px 且 AI 并排侧栏挤压主内容区 <= 960px 时保留原紧凑抽屉目录，不与 < 1200px 移动条混用 -->
+    <USlideover
+      v-model:open="compactOpen"
+      side="left"
+      title="本篇目录"
+      description="选择章节直接定位正文"
+      :content="{ onCloseAutoFocus: restoreCompactFocus }"
+      :ui="{
+        overlay: 'top-[var(--site-overlay-top)] bg-black/10 backdrop-blur-none',
+        content: 'blog-toc-panel',
+        body: 'flex flex-col p-4 min-h-0 overflow-hidden',
+      }"
+    >
+      <UButton
+        ref="compactTrigger"
+        class="blog-toc-compact-toggle"
+        color="neutral"
+        variant="outline"
+        icon="i-lucide-list-tree"
+        aria-label="打开文章目录"
+      />
+      <template #body>
+        <nav aria-label="文章目录" class="blog-toc-panel-tree">
+          <BlogTocTree
+            :links="links"
+            :visible-ids="visibleIds"
+            :descendant-counts="descendantCounts"
+            :selected="selected"
+            :minimum-depth="minimumDepth"
+            :content-collapsed-ids="contentCollapsedIds"
+            :toc-collapsed-ids="tocCollapsedIds"
+            :touch-directory="true"
+            @navigate="click"
+            @toggle="toggleToc"
+          />
+        </nav>
+      </template>
+    </USlideover>
     <BlogTocMobile
       :items="items"
       :selected="selected"

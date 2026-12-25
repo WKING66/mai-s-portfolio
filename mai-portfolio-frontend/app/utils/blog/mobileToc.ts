@@ -7,11 +7,22 @@ export const MOBILE_TOC_DONE_THRESHOLD = 98
 export const MOBILE_TOC_RAIL_BASE_X = 8
 export const MOBILE_TOC_RAIL_STEP_X = 12
 export const MOBILE_TOC_ITEM_BASE_PADDING = 20
+export const MOBILE_TOC_DROPDOWN_MAX_HEIGHT = 416
+export const MOBILE_TOC_ASSISTANT_GAP = 12
+export const MOBILE_TOC_VIEWPORT_BOTTOM_GAP = 16
+export const MOBILE_TOC_DEFAULT_BOTTOM_RESERVE = 88
 
 export interface MobileTocRingState {
   percent: number
   dashOffset: number
   isDone: boolean
+}
+
+export interface MobileDropdownHeightMetrics {
+  viewportHeight: number
+  barBottom: number
+  assistantTop?: number | null
+  maxHeight?: number
 }
 
 export interface SteppedRailPoint {
@@ -20,6 +31,11 @@ export interface SteppedRailPoint {
   yTop: number
   yMid: number
   yBot: number
+}
+
+export interface RailVertex {
+  x: number
+  y: number
 }
 
 export interface MobileRailState {
@@ -68,51 +84,161 @@ export function computeMobileTocRing(progress: number): MobileTocRingState {
   }
 }
 
+const RAIL_EPSILON = 1e-6
+
 /**
- * 计算单段层级切换的 45° 斜角过渡纵坐标。
- * 正常行距下严格保持 |y2 - y1| === |dx| 形成 45° 折线；跨多级骤缩时钳制在两行安全区间内防止回折。
+ * 计算移动端目录浮层的可用最大高度（px），短视口下自然继续收缩，不设强行下限。
+ * 检测到可见的右下角 AI 悬浮按钮时按其实测顶边预留安全间隙；未挂载时退化为底部安全余量，避免重叠。
+ */
+export function computeMobileDropdownMaxHeight(metrics: MobileDropdownHeightMetrics): number {
+  const ceiling = metrics.maxHeight ?? MOBILE_TOC_DROPDOWN_MAX_HEIGHT
+  const hasAssistant =
+    typeof metrics.assistantTop === 'number' &&
+    Number.isFinite(metrics.assistantTop) &&
+    metrics.assistantTop > 0
+  const safeBottom = hasAssistant
+    ? Math.min(
+        metrics.viewportHeight - MOBILE_TOC_VIEWPORT_BOTTOM_GAP,
+        metrics.assistantTop! - MOBILE_TOC_ASSISTANT_GAP,
+      )
+    : metrics.viewportHeight - MOBILE_TOC_DEFAULT_BOTTOM_RESERVE
+  const available = Math.floor(safeBottom - metrics.barBottom)
+  return Math.max(0, Math.min(ceiling, available))
+}
+
+function formatRailX(value: number): string {
+  const rounded = Number(value.toFixed(1))
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1)
+}
+
+function pushRailVertex(vertices: RailVertex[], x: number, y: number) {
+  const prev = vertices.at(-1)
+  if (prev && Math.abs(prev.x - x) < RAIL_EPSILON && Math.abs(prev.y - y) < RAIL_EPSILON) {
+    return
+  }
+  vertices.push({ x, y })
+}
+
+/**
+ * 计算相邻两行之间的斜角过渡纵坐标，严格约束在 [prev.yMid, cur.yMid] 内。
+ * 纵向空间充足时保持严格 45°（|y2 - y1| === |dx|）；连续跨多级导致单行纵距不足时按可用纵距平滑收束，
+ * 保证整条轨道纵向单调向下无回折，且每个节点的中心圆点始终落在底轨之上。
  */
 function computeDiagonalTransition(
   prev: SteppedRailPoint,
   cur: SteppedRailPoint,
   dx: number,
 ): [number, number] {
+  const minY = prev.yMid
+  const maxY = Math.max(minY, cur.yMid)
+  const dy = Math.min(dx, maxY - minY)
   const midY = (prev.yBot + cur.yTop) / 2
-  const diagHalf = Math.min(dx / 2, Math.max(3, (cur.yTop - prev.yBot + 10) / 2))
-  let y1 = Math.max(prev.yMid, midY - diagHalf)
-  let y2 = y1 + dx
-  if (y2 > cur.yBot - 2) {
-    y2 = cur.yMid
-    y1 = Math.max(prev.yTop + 2, y2 - dx)
+  const half = dy / 2
+  let y1 = midY - half
+  let y2 = midY + half
+  if (y1 < minY) {
+    y1 = minY
+    y2 = Math.min(maxY, y1 + dy)
+  }
+  if (y2 > maxY) {
+    y2 = maxY
+    y1 = Math.max(minY, y2 - dy)
   }
   return [y1, y2]
 }
 
 /**
- * 按目录节点实测坐标生成 45° 阶梯折线 SVG 路径。
- * 同级章节垂直顺延，层级缩进或回退时在过渡点直接切入 45° 斜线，避免半透明已读轨在折角处回折重叠。
+ * 生成全目录唯一共享的纵向单调向下 45° 阶梯折线顶点序列。
+ * 底轨、已读段与激活段全部基于该几何序列格式化或切片生成，确保三层路径严格重合。
  */
-export function buildSteppedRailPath(points: readonly SteppedRailPoint[]): string {
+export function buildSteppedRailVertices(points: readonly SteppedRailPoint[]): RailVertex[] {
   if (!points.length) {
-    return ''
+    return []
   }
   const first = points[0]!
-  let path = `M ${first.x} ${first.yTop.toFixed(1)}`
+  const vertices: RailVertex[] = [{ x: first.x, y: first.yTop }]
   for (let i = 1; i < points.length; i++) {
     const prev = points[i - 1]!
     const cur = points[i]!
     const dx = Math.abs(cur.x - prev.x)
     if (dx > 0) {
       const [y1, y2] = computeDiagonalTransition(prev, cur, dx)
-      path += ` L ${prev.x} ${y1.toFixed(1)} L ${cur.x} ${y2.toFixed(1)}`
+      pushRailVertex(vertices, prev.x, y1)
+      pushRailVertex(vertices, cur.x, y2)
     }
   }
   const last = points.at(-1)!
-  return `${path} L ${last.x} ${last.yBot.toFixed(1)}`
+  pushRailVertex(vertices, last.x, Math.max(last.yBot, vertices.at(-1)!.y))
+  return vertices
+}
+
+function formatRailPath(vertices: readonly RailVertex[]): string {
+  if (vertices.length < 2) {
+    return ''
+  }
+  const [first, ...rest] = vertices
+  const head = `M ${formatRailX(first!.x)} ${first!.y.toFixed(1)}`
+  return rest.reduce(
+    (acc, vertex) => `${acc} L ${formatRailX(vertex.x)} ${vertex.y.toFixed(1)}`,
+    head,
+  )
+}
+
+function interpolateSegmentY(a: RailVertex, b: RailVertex, y: number): RailVertex {
+  const span = b.y - a.y
+  if (span <= RAIL_EPSILON) {
+    return { x: b.x, y }
+  }
+  const ratio = (y - a.y) / span
+  return { x: a.x + (b.x - a.x) * ratio, y }
+}
+
+function clipSegmentByY(
+  a: RailVertex,
+  b: RailVertex,
+  startY: number,
+  endY: number,
+): [RailVertex, RailVertex] | null {
+  if (b.y < startY || a.y > endY) {
+    return null
+  }
+  const segStart = a.y < startY ? interpolateSegmentY(a, b, startY) : a
+  const segEnd = b.y > endY ? interpolateSegmentY(a, b, endY) : b
+  return [segStart, segEnd]
 }
 
 /**
- * 计算移动端目录双态 SVG 轨道：完整未读底轨、已读上层轨道、当前章节高亮段及圆点坐标。
+ * 从单调向下的统一底轨顶点序列中按纵向区间 [startY, endY] 精确切出子折线。
+ * 当斜线跨越区间端点时按线性插值取交点，确保切出的已读段与激活段与底轨严格重合。
+ */
+export function sliceRailVerticesByY(
+  vertices: readonly RailVertex[],
+  startY: number,
+  endY: number,
+): RailVertex[] {
+  if (vertices.length < 2 || endY <= startY) {
+    return []
+  }
+  const sliced: RailVertex[] = []
+  for (let i = 1; i < vertices.length; i++) {
+    const clipped = clipSegmentByY(vertices[i - 1]!, vertices[i]!, startY, endY)
+    if (clipped) {
+      pushRailVertex(sliced, clipped[0].x, clipped[0].y)
+      pushRailVertex(sliced, clipped[1].x, clipped[1].y)
+    }
+  }
+  return sliced
+}
+
+/**
+ * 按目录节点实测坐标生成 45° 阶梯折线 SVG 路径。
+ */
+export function buildSteppedRailPath(points: readonly SteppedRailPoint[]): string {
+  return formatRailPath(buildSteppedRailVertices(points))
+}
+
+/**
+ * 计算移动端目录双态 SVG 轨道：先生成唯一单调向下底轨，再直接切片得到已读上层轨道与激活高亮段。
  */
 export function computeMobileRailState(
   points: readonly SteppedRailPoint[],
@@ -121,18 +247,21 @@ export function computeMobileRailState(
   if (!points.length) {
     return { trackPath: '', readPath: '', activePath: '', dot: null }
   }
-  const trackPath = buildSteppedRailPath(points)
+  const vertices = buildSteppedRailVertices(points)
+  const trackPath = formatRailPath(vertices)
   const activeIndex = points.findIndex((point) => point.id === activeId)
   if (activeIndex < 0) {
     return { trackPath, readPath: '', activePath: '', dot: null }
   }
+  const first = points[0]!
   const current = points[activeIndex]!
-  const readPath = activeIndex > 0 ? buildSteppedRailPath(points.slice(0, activeIndex + 1)) : ''
-  const activePath = `M ${current.x} ${current.yTop.toFixed(1)} L ${current.x} ${current.yBot.toFixed(1)}`
+  const readVertices =
+    activeIndex > 0 ? sliceRailVerticesByY(vertices, first.yTop, current.yMid) : []
+  const activeVertices = sliceRailVerticesByY(vertices, current.yTop, current.yBot)
   return {
     trackPath,
-    readPath,
-    activePath,
+    readPath: formatRailPath(readVertices),
+    activePath: formatRailPath(activeVertices),
     dot: { x: current.x, y: Number(current.yMid.toFixed(1)) },
   }
 }

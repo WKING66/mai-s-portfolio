@@ -17,6 +17,7 @@ import {
   ASSISTANT_MOBILE_BREAKPOINT,
   ASSISTANT_PANEL_DEFAULT_WIDTH,
   ASSISTANT_PANEL_MIN_WIDTH,
+  SITE_ASSISTANT_DRAWER_EVENT,
   clampAssistantPanelWidth,
   readStoredAssistantPanelWidth,
   resolveCurrentConversationTitle,
@@ -577,6 +578,21 @@ function syncResizingAttr(active: boolean) {
   }
 }
 
+function notifyDrawerState(open: boolean) {
+  if (
+    typeof window === 'undefined' ||
+    typeof window.dispatchEvent !== 'function' ||
+    typeof CustomEvent !== 'function'
+  ) {
+    return
+  }
+  window.dispatchEvent(new CustomEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open } }))
+}
+
+watch(drawerOpen, (isOpen) => {
+  notifyDrawerState(isOpen)
+})
+
 watch([drawerOpen, drawerWidth, isMobileViewport], () => {
   if (drawerOpen.value) {
     drawerActivated.value = true
@@ -1017,6 +1033,9 @@ onMounted(() => {
   window.visualViewport?.addEventListener('scroll', hideTools)
 })
 onBeforeUnmount(() => {
+  if (drawerOpen.value) {
+    notifyDrawerState(false)
+  }
   unregisterHost?.()
   unregisterHost = undefined
   hideTools()

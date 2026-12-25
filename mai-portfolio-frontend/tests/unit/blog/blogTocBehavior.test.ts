@@ -6,6 +6,7 @@ import { parse } from 'vue/compiler-sfc'
 import { describe, expect, it, vi } from 'vitest'
 import { countTocDescendants, visibleToc } from '../../../app/utils/blog/chapters'
 import { computeReadingProgress } from '../../../app/utils/blog/readingProgress'
+import { SITE_ASSISTANT_DRAWER_EVENT } from '../../../app/utils/site/assistantHistory'
 
 const tocDescriptor = parse(
   readFileSync(new URL('../../../app/components/blog/BlogToc.vue', import.meta.url), 'utf8'),
@@ -98,6 +99,7 @@ function mountBlogToc({
       countTocDescendants,
       visibleToc,
       computeReadingProgress,
+      SITE_ASSISTANT_DRAWER_EVENT,
       defineProps: () => propsState,
       defineEmits: () => emitMock,
       useMediaQuery: () => ref(false),

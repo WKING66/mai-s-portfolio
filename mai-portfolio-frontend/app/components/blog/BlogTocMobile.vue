@@ -7,6 +7,7 @@ import {
   MOBILE_TOC_RING_CIRCUMFERENCE,
   MOBILE_TOC_RING_RADIUS,
   buildMobileTocEntries,
+  computeMobileDropdownMaxHeight,
   computeMobileRailState,
   computeMobileTocRing,
   computePetPosition,
@@ -149,7 +150,8 @@ function onStepSection(delta: -1 | 1) {
 }
 
 function onScrollTop() {
-  setOpen(false)
+  // 键盘触发「回顶」收起浮层后，将焦点稳定恢复至可见的目录触发按钮（preventScroll 避免打断滚回顶部）。
+  closeAndRestoreFocus()
   emit('scrollTop')
 }
 
@@ -270,14 +272,58 @@ function onDocumentPointerDown(event: PointerEvent) {
   setOpen(false)
 }
 
+function measureVisibleViewportHeight(): number {
+  const vv = window.visualViewport
+  if (!vv) {
+    return window.innerHeight
+  }
+  return Math.min(window.innerHeight, vv.offsetTop + vv.height)
+}
+
+function findAssistantLauncher(): HTMLElement | null {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+    return null
+  }
+  return document.querySelector<HTMLElement>('.assistant-launch')
+}
+
+function isLauncherVisible(launcher: HTMLElement): boolean {
+  const style = getComputedStyle(launcher)
+  return (
+    !launcher.classList?.contains('is-hidden') &&
+    style.display !== 'none' &&
+    style.visibility !== 'hidden'
+  )
+}
+
+function measureAssistantLauncherTop(): number | null {
+  const launcher = findAssistantLauncher()
+  if (!launcher || !isLauncherVisible(launcher)) {
+    return null
+  }
+  const rect = launcher.getBoundingClientRect()
+  return rect.width > 0 && rect.height > 0 ? rect.top : null
+}
+
 function updateDropdownMaxHeight() {
   const bar = wrapRef.value?.querySelector<HTMLElement>('.mtoc-bar-row')
   if (!bar || typeof window === 'undefined') {
     dropdownMaxHeight.value = undefined
     return
   }
-  const available = Math.floor(window.innerHeight - bar.getBoundingClientRect().bottom - 88)
-  dropdownMaxHeight.value = `${Math.max(180, Math.min(416, available))}px`
+  // 按实际可见视口、目录条实测底边及右下角 AI 悬浮按钮占位计算可用高度上限，短视口自然收缩不重叠。
+  const maxHeight = computeMobileDropdownMaxHeight({
+    viewportHeight: measureVisibleViewportHeight(),
+    barBottom: bar.getBoundingClientRect().bottom,
+    assistantTop: measureAssistantLauncherTop(),
+  })
+  dropdownMaxHeight.value = `${maxHeight}px`
+}
+
+function onWindowScroll() {
+  if (props.open) {
+    updateDropdownMaxHeight()
+  }
 }
 
 function onWindowResize() {
@@ -305,6 +351,7 @@ watch(
       dropdownMaxHeight.value = undefined
       return
     }
+    updateDropdownMaxHeight()
     await nextTick()
     updateDropdownMaxHeight()
     scheduleMeasure(false)
@@ -327,6 +374,8 @@ watch(
 onMounted(() => {
   window.addEventListener('keydown', onWindowKeydown)
   window.addEventListener('resize', onWindowResize, { passive: true })
+  window.addEventListener('scroll', onWindowScroll, { passive: true })
+  window.visualViewport?.addEventListener('resize', onWindowResize)
   document.addEventListener('pointerdown', onDocumentPointerDown)
   if (typeof ResizeObserver !== 'undefined' && treeContainerRef.value) {
     containerObserver = new ResizeObserver(() => scheduleMeasure(false))
@@ -340,6 +389,8 @@ onBeforeUnmount(() => {
   containerObserver?.disconnect()
   window.removeEventListener('keydown', onWindowKeydown)
   window.removeEventListener('resize', onWindowResize)
+  window.removeEventListener('scroll', onWindowScroll)
+  window.visualViewport?.removeEventListener('resize', onWindowResize)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
 })
 
@@ -727,8 +778,14 @@ defineExpose({ focusTrigger })
   z-index: 2;
   display: flex;
   flex-direction: column;
-  /* 限制最大高度在 60% 视口内，确保与右下角 AI 悬浮球保持零遮挡安全距离。 */
-  max-height: min(26rem, calc(100svh - var(--site-header-height, 4.5rem) - 9.5rem));
+  /* 限制最大高度并扣除右下角 AI 悬浮球安全区，实际渲染高度由运行时按可见视口与按钮实测位置精确收束。 */
+  max-height: min(
+    26rem,
+    max(
+      0px,
+      calc(100svh - var(--site-header-height, 4.5rem) - var(--blog-mobile-toc-height, 2.75rem) - 5.5rem)
+    )
+  );
   background: var(--site-surface);
   border-bottom: 1px solid var(--mtoc-hairline-strong);
   border-radius: 0 0 16px 16px;
@@ -751,6 +808,7 @@ defineExpose({ focusTrigger })
   }
 }
 .mtoc-filter-wrap {
+  flex-shrink: 0;
   padding: 0.4375rem 0.75rem;
   border-bottom: 1px solid var(--mtoc-hairline);
   display: flex;
@@ -936,6 +994,7 @@ defineExpose({ focusTrigger })
   }
 }
 .mtoc-thumb-bar {
+  flex-shrink: 0;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   border-top: 1px solid var(--mtoc-hairline);

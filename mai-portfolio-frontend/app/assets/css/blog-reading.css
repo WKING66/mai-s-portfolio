@@ -415,8 +415,33 @@
 .blog-toc-mobile {
   display: none;
 }
+.blog-toc-compact-toggle {
+  display: none;
+}
+/* 桌面端受 AI 侧栏挤压切换紧凑目录抽屉时，明确可用高度避免旧 WebKit 压缩目录。 */
+.blog-toc-panel {
+  top: var(--site-overlay-top);
+  bottom: auto;
+  height: calc(100vh - var(--site-overlay-top) - 1rem - env(safe-area-inset-bottom, 0px));
+  height: calc(100svh - var(--site-overlay-top) - 1rem - env(safe-area-inset-bottom, 0px));
+  width: min(20rem, calc(100vw - min(4rem, 15vw)));
+  max-width: none;
+  padding-inline-start: env(safe-area-inset-left, 0px);
+}
+.blog-toc-panel-tree {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.blog-toc-panel-tree .blog-toc-scroll {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
 @media (max-width: 1199px) {
-  .blog-toc-desktop {
+  .blog-toc-desktop,
+  .blog-toc-compact-toggle {
     display: none;
   }
   .blog-toc-mobile {
@@ -569,46 +594,51 @@
     inset-inline-end: auto;
     inset-inline-start: -0.75rem;
   }
-}
-/* 当 AI 并排侧边栏挤压主内容容器至 <= 960px 时，自动切换为单行吸顶目录条，避免正文被过度挤压。 */
-@container site (max-width: 960px) {
-  .blog-reading-layout,
-  .blog-reading-layout.blog-reading-toc-right {
-    grid-template-columns: minmax(0, 1fr);
-    column-gap: 0;
-  }
-  .blog-reading-layout > .blog-renderer,
-  .blog-reading-toc-right > .blog-renderer {
-    grid-column: 1;
-    grid-row: auto;
-  }
-  .blog-reading-layout > .blog-reading-toc,
-  .blog-reading-toc-right > .blog-reading-toc {
-    --blog-mobile-toc-height: 2.75rem;
-    order: -1;
-    grid-column: 1;
-    grid-row: auto;
-    position: sticky;
-    top: var(--site-header-height);
-    z-index: 25;
-    justify-self: stretch;
-    padding: 0;
-    border: 0;
-  }
-  .blog-toc-desktop,
-  .blog-toc-resize-handle {
-    display: none;
-  }
-  .blog-toc-mobile {
-    display: block;
-  }
-  .blog-reading-layout .blog-renderer :where(h1, h2, h3, h4, h5, h6) {
-    scroll-margin-top: calc(
-      var(--site-header-height) + var(--blog-mobile-toc-height, 2.75rem) + 1rem
-    );
-  }
-  .blog-reading-layout > .blog-renderer > .blog-reading-find {
-    display: none;
+  /* 仅在桌面视口 >= 1200px 且 AI 并排侧边栏挤压主内容容器至 <= 960px 时，回落原有紧凑目录按钮与独立查找，
+     严禁触发移动端单行吸顶目录条或隐藏独立查找入口。 */
+  @container site (max-width: 960px) {
+    .blog-reading-layout,
+    .blog-reading-layout.blog-reading-toc-right {
+      grid-template-columns: minmax(0, 1fr);
+      column-gap: 0;
+    }
+    .blog-reading-layout > .blog-renderer,
+    .blog-reading-toc-right > .blog-renderer {
+      grid-column: 1;
+      grid-row: auto;
+    }
+    .blog-reading-layout > .blog-reading-toc,
+    .blog-reading-toc-right > .blog-reading-toc {
+      order: -1;
+      grid-column: 1;
+      grid-row: auto;
+      position: sticky;
+      top: calc(var(--site-header-height) + 0.5rem);
+      z-index: 5;
+      justify-self: end;
+      padding: 0;
+      border: 0;
+    }
+    .blog-reading-with-header > .blog-reading-title,
+    .blog-reading-with-header > .blog-reading-toc {
+      grid-area: 1 / 1;
+      align-self: start;
+    }
+    .blog-reading-with-header > .blog-reading-title {
+      padding-inline-end: 3.25rem;
+    }
+    .blog-toc-desktop,
+    .blog-toc-resize-handle,
+    .blog-toc-mobile {
+      display: none;
+    }
+    .blog-toc-compact-toggle {
+      display: inline-flex;
+    }
+    .blog-reading-layout > .blog-renderer > .blog-reading-find {
+      top: calc(var(--site-header-height) + 3rem);
+      padding-inline-end: 0;
+    }
   }
 }
 

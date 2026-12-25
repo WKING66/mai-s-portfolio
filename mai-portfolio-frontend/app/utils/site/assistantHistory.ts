@@ -15,6 +15,8 @@ export const ASSISTANT_PANEL_MIN_MAIN_WIDTH = 420
 export const ASSISTANT_MOBILE_BREAKPOINT = 900
 /** 桌面端用户偏好侧边栏宽度的本地持久化键。 */
 export const ASSISTANT_PANEL_WIDTH_STORAGE_KEY = 'mai-assistant-panel-width'
+/** AI 向导抽屉开关状态变更事件名，供阅读端在移动端主动互斥关闭浮层（如查找面板、目录浮层）。 */
+export const SITE_ASSISTANT_DRAWER_EVENT = 'site-assistant:drawer-state'
 
 export interface RectOffsetLike {
   left: number

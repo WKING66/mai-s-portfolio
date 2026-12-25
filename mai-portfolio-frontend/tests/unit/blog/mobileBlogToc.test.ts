@@ -7,6 +7,8 @@ import { describe, expect, it, vi } from 'vitest'
 import type { TocLink } from 'comark/plugins/toc'
 import {
   DEFAULT_TOC_PET_URL,
+  MOBILE_TOC_ASSISTANT_GAP,
+  MOBILE_TOC_DROPDOWN_MAX_HEIGHT,
   MOBILE_TOC_ITEM_BASE_PADDING,
   MOBILE_TOC_RAIL_BASE_X,
   MOBILE_TOC_RAIL_STEP_X,
@@ -14,38 +16,41 @@ import {
   MOBILE_TOC_RING_RADIUS,
   buildMobileTocEntries,
   buildSteppedRailPath,
+  buildSteppedRailVertices,
+  computeMobileDropdownMaxHeight,
   computeMobileRailState,
   computeMobileTocRing,
   computePetPosition,
   normalizeTocPetUrl,
+  type RailVertex,
   type SteppedRailPoint,
 } from '../../../app/utils/blog/mobileToc'
 import { countTocDescendants, visibleToc } from '../../../app/utils/blog/chapters'
 import { computeReadingProgress } from '../../../app/utils/blog/readingProgress'
+import { nextTextMatch } from '../../../app/utils/search/textSearch'
+import { SITE_ASSISTANT_DRAWER_EVENT } from '../../../app/utils/site/assistantHistory'
 
-const mobileTocSource = readFileSync(
-  new URL('../../../app/components/blog/BlogTocMobile.vue', import.meta.url),
-  'utf8',
-)
-const mobileTocDescriptor = parse(mobileTocSource).descriptor
-const mobileTocScript = transpileModule(
-  mobileTocDescriptor
-    .scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, '')
-    .replaceAll('import.meta.client', 'true'),
-  { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
-).outputText
+function transpileSfcScript(relativePath: string): { source: string; script: string } {
+  const source = readFileSync(new URL(relativePath, import.meta.url), 'utf8')
+  const descriptor = parse(source).descriptor
+  const script = transpileModule(
+    descriptor
+      .scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, '')
+      .replaceAll('import.meta.client', 'true'),
+    { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
+  ).outputText
+  return { source, script }
+}
 
-const blogTocSource = readFileSync(
-  new URL('../../../app/components/blog/BlogToc.vue', import.meta.url),
-  'utf8',
+const { source: mobileTocSource, script: mobileTocScript } = transpileSfcScript(
+  '../../../app/components/blog/BlogTocMobile.vue',
 )
-const blogTocDescriptor = parse(blogTocSource).descriptor
-const blogTocScript = transpileModule(
-  blogTocDescriptor
-    .scriptSetup!.content.replace(/^import\s+[\s\S]*?\sfrom\s+['"][^'"]+['"]\n/gm, '')
-    .replaceAll('import.meta.client', 'true'),
-  { compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 } },
-).outputText
+const { source: blogTocSource, script: blogTocScript } = transpileSfcScript(
+  '../../../app/components/blog/BlogToc.vue',
+)
+const { script: documentSearchScript } = transpileSfcScript(
+  '../../../app/components/blog/DocumentSearch.vue',
+)
 
 const SAMPLE_TREE: TocLink[] = [
   {
@@ -70,6 +75,61 @@ const SAMPLE_TREE: TocLink[] = [
   },
 ]
 
+function parseSvgPolyline(path: string): RailVertex[] {
+  if (!path.trim()) {
+    return []
+  }
+  const matches = [...path.matchAll(/[ML]\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/g)]
+  return matches.map((match) => ({ x: Number(match[1]), y: Number(match[2]) }))
+}
+
+function pointToSegmentDistance(p: RailVertex, a: RailVertex, b: RailVertex): number {
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  const lenSq = dx * dx + dy * dy
+  if (lenSq < 1e-9) {
+    return Math.hypot(p.x - a.x, p.y - a.y)
+  }
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+}
+
+function distanceToPolyline(point: RailVertex, polyline: readonly RailVertex[]): number {
+  let minDistance = Number.POSITIVE_INFINITY
+  for (let i = 1; i < polyline.length; i++) {
+    minDistance = Math.min(minDistance, pointToSegmentDistance(point, polyline[i - 1]!, polyline[i]!))
+  }
+  return minDistance
+}
+
+function assertMonotonicDownward(vertices: readonly RailVertex[]) {
+  expect(vertices.length).toBeGreaterThanOrEqual(2)
+  for (let i = 1; i < vertices.length; i++) {
+    const prev = vertices[i - 1]!
+    const cur = vertices[i]!
+    expect(cur.y).toBeGreaterThanOrEqual(prev.y)
+    if (Math.abs(cur.x - prev.x) > 1e-6) {
+      expect(cur.y).toBeGreaterThan(prev.y)
+    }
+  }
+}
+
+function assertSubpathCoincident(subPath: string, trackPath: string) {
+  const track = parseSvgPolyline(trackPath)
+  const sub = parseSvgPolyline(subPath)
+  expect(sub.length).toBeGreaterThanOrEqual(2)
+  for (const vertex of sub) {
+    expect(distanceToPolyline(vertex, track)).toBeLessThan(0.15)
+  }
+  for (let i = 1; i < sub.length; i++) {
+    const mid = {
+      x: (sub[i - 1]!.x + sub[i]!.x) / 2,
+      y: (sub[i - 1]!.y + sub[i]!.y) / 2,
+    }
+    expect(distanceToPolyline(mid, track)).toBeLessThan(0.15)
+  }
+}
+
 function mountMobileTocScript({
   petSrc,
   configPetUrl = DEFAULT_TOC_PET_URL,
@@ -78,6 +138,9 @@ function mountMobileTocScript({
   readingProgress = 0,
   searchOpen = false,
   contentCollapsedIds = new Set<string>(),
+  viewportHeight = 844,
+  barBottom = 116,
+  assistantLauncherTop = null,
 }: {
   petSrc?: string
   configPetUrl?: string
@@ -86,6 +149,9 @@ function mountMobileTocScript({
   readingProgress?: number
   searchOpen?: boolean
   contentCollapsedIds?: Set<string>
+  viewportHeight?: number
+  barBottom?: number
+  assistantLauncherTop?: number | null
 } = {}) {
   const propsState = reactive({
     items: SAMPLE_TREE,
@@ -106,18 +172,27 @@ function mountMobileTocScript({
   const triggerFocus = vi.fn()
   const windowListeners = new Map<string, Set<(event: unknown) => void>>()
   const docListeners = new Map<string, Set<(event: unknown) => void>>()
+  const env = { viewportHeight, barBottom, assistantLauncherTop }
   const wrapNode = {
     contains: (node: unknown) => node === insideNode,
-    querySelector: () => ({ getBoundingClientRect: () => ({ bottom: 116 }) }),
+    querySelector: () => ({ getBoundingClientRect: () => ({ bottom: env.barBottom }) }),
   }
   const insideNode = {}
   const outsideNode = {}
+  const launcherNode = {
+    classList: { contains: () => false },
+    getBoundingClientRect: () => ({
+      top: env.assistantLauncherTop ?? 0,
+      width: env.assistantLauncherTop === null ? 0 : 120,
+      height: env.assistantLauncherTop === null ? 0 : 48,
+    }),
+  }
   let mountedCb: (() => void) | undefined
   let unmountCb: (() => void) | undefined
 
   const vm = runInNewContext(
     mobileTocScript +
-      '\n;({ ring, currentTitle, filteredEntries, isPetEnabled, resolvedPetUrl, petVisible, toggleDropdown, closeAndRestoreFocus, onSearchClick, onSelectItem, onStepSection, onScrollTop, onPetError, onPetLoad, filterQuery })',
+      '\n;({ ring, currentTitle, filteredEntries, isPetEnabled, resolvedPetUrl, petVisible, dropdownMaxHeight, toggleDropdown, closeAndRestoreFocus, onSearchClick, onSelectItem, onStepSection, onScrollTop, onPetError, onPetLoad, filterQuery, updateDropdownMaxHeight })',
     {
       ref,
       shallowRef,
@@ -130,6 +205,7 @@ function mountMobileTocScript({
       MOBILE_TOC_RING_CIRCUMFERENCE,
       MOBILE_TOC_RING_RADIUS,
       buildMobileTocEntries,
+      computeMobileDropdownMaxHeight,
       computeMobileRailState,
       computeMobileTocRing,
       computePetPosition,
@@ -163,9 +239,19 @@ function mountMobileTocScript({
       setTimeout,
       clearTimeout,
       Node: Object,
-      getComputedStyle: () => ({ display: 'block' }),
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
       window: {
-        innerHeight: 844,
+        get innerHeight() {
+          return env.viewportHeight
+        },
+        visualViewport: {
+          offsetTop: 0,
+          get height() {
+            return env.viewportHeight
+          },
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        },
         addEventListener: (type: string, cb: (event: unknown) => void) => {
           if (!windowListeners.has(type)) {
             windowListeners.set(type, new Set())
@@ -177,6 +263,10 @@ function mountMobileTocScript({
         },
       },
       document: {
+        querySelector: (selector: string) =>
+          selector === '.assistant-launch' && env.assistantLauncherTop !== null
+            ? launcherNode
+            : null,
         addEventListener: (type: string, cb: (event: unknown) => void) => {
           if (!docListeners.has(type)) {
             docListeners.set(type, new Set())
@@ -195,6 +285,7 @@ function mountMobileTocScript({
     isPetEnabled: { value: boolean }
     resolvedPetUrl: { value: string }
     petVisible: { value: boolean }
+    dropdownMaxHeight: { value: string | undefined }
     filterQuery: { value: string }
     toggleDropdown: () => void
     closeAndRestoreFocus: () => void
@@ -204,16 +295,23 @@ function mountMobileTocScript({
     onScrollTop: () => void
     onPetError: () => void
     onPetLoad: () => void
+    updateDropdownMaxHeight: () => void
   }
 
   mountedCb?.()
   return {
     vm,
+    env,
     propsState,
     emit,
     triggerFocus,
     insideNode,
     outsideNode,
+    dispatchWindowEvent: (type: string, event: unknown) => {
+      for (const cb of [...(windowListeners.get(type) ?? [])]) {
+        cb(event)
+      }
+    },
     dispatchWindowKeydown: (event: {
       key: string
       defaultPrevented?: boolean
@@ -226,6 +324,198 @@ function mountMobileTocScript({
     dispatchDocPointerDown: (target: unknown) => {
       for (const cb of [...(docListeners.get('pointerdown') ?? [])]) {
         cb({ target })
+      }
+    },
+    unmount: () => unmountCb?.(),
+  }
+}
+
+class MockHtmlElement {
+  isConnected = true
+  disabled = false
+  style: { display: string; visibility: string }
+  parentElement: MockHtmlElement | null
+  focus = vi.fn()
+  select = vi.fn()
+  private rect: { left: number; top: number; right: number; bottom: number; width: number; height: number }
+
+  constructor(options?: {
+    display?: string
+    visibility?: string
+    parent?: MockHtmlElement | null
+    rect?: Partial<{ left: number; top: number; right: number; bottom: number; width: number; height: number }>
+  }) {
+    this.style = {
+      display: options?.display ?? 'block',
+      visibility: options?.visibility ?? 'visible',
+    }
+    this.parentElement = options?.parent ?? null
+    this.rect = {
+      left: options?.rect?.left ?? 0,
+      top: options?.rect?.top ?? 0,
+      right: options?.rect?.right ?? 360,
+      bottom: options?.rect?.bottom ?? 44,
+      width: options?.rect?.width ?? 360,
+      height: options?.rect?.height ?? 44,
+    }
+  }
+
+  setRect(next: Partial<{ left: number; top: number; right: number; bottom: number; width: number; height: number }>) {
+    this.rect = { ...this.rect, ...next }
+  }
+
+  getBoundingClientRect() {
+    return this.rect
+  }
+
+  closest() {
+    return null
+  }
+
+  contains(node: unknown) {
+    return node === this
+  }
+}
+
+function mountDocumentSearchScript({
+  innerWidth = 390,
+  innerHeight = 844,
+  headerBottom = 72,
+  mobileAnchor,
+  fallbackFocus,
+  adapterFocus,
+  closeOnAssistantOpen = false,
+}: {
+  innerWidth?: number
+  innerHeight?: number
+  headerBottom?: number
+  mobileAnchor?: () => MockHtmlElement | null
+  fallbackFocus?: () => MockHtmlElement | null
+  adapterFocus?: (index: number) => void
+  closeOnAssistantOpen?: boolean
+} = {}) {
+  const env = { innerWidth, innerHeight, headerBottom }
+  const body = new MockHtmlElement()
+  const activeState: { current: MockHtmlElement } = { current: body }
+  const panelEl = new MockHtmlElement({ rect: { left: 0, top: 172, width: 390, height: 140 } })
+  const searchInputEl = new MockHtmlElement()
+  const windowListeners = new Map<string, Set<(event: unknown) => void>>()
+  const emit = vi.fn()
+  const propsState = reactive({
+    adapter: {
+      find: () => 0,
+      activate: async () => {},
+      observe: () => () => {},
+      clear: () => {},
+      ...(adapterFocus ? { focus: adapterFocus } : {}),
+    },
+    replaceable: false,
+    disabled: false,
+    mobileTop: 'calc(var(--site-header-height, 4.5rem) + var(--blog-mobile-toc-height, 2.75rem))',
+    mobileAnchor,
+    fallbackFocus,
+    closeOnAssistantOpen,
+  })
+  let mountedCb: (() => void) | undefined
+  let unmountCb: (() => void) | undefined
+
+  const vm = runInNewContext(
+    documentSearchScript +
+      '\n;({ opened, panelPosition, panelStyle, open, close, placePanel, movePanel, syncMobileAnchorTop })',
+    {
+      ref,
+      computed,
+      watch,
+      nextTick,
+      nextTextMatch,
+      SITE_ASSISTANT_DRAWER_EVENT,
+      defineProps: () => propsState,
+      withDefaults: (props: unknown) => props,
+      defineEmits: () => emit,
+      defineExpose: () => {},
+      useTemplateRef: (name: string) => {
+        if (name === 'panel') {
+          return { value: panelEl }
+        }
+        if (name === 'searchInput') {
+          return { value: searchInputEl }
+        }
+        return { value: null }
+      },
+      onMounted: (cb: () => void) => {
+        mountedCb = cb
+      },
+      onBeforeUnmount: (cb: () => void) => {
+        unmountCb = cb
+      },
+      setTimeout,
+      clearTimeout,
+      HTMLElement: MockHtmlElement,
+      Element: MockHtmlElement,
+      HTMLInputElement: MockHtmlElement,
+      getComputedStyle: (el: MockHtmlElement) => el.style,
+      window: {
+        get innerWidth() {
+          return env.innerWidth
+        },
+        get innerHeight() {
+          return env.innerHeight
+        },
+        visualViewport: {
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        },
+        addEventListener: (type: string, cb: (event: unknown) => void) => {
+          if (!windowListeners.has(type)) {
+            windowListeners.set(type, new Set())
+          }
+          windowListeners.get(type)!.add(cb)
+        },
+        removeEventListener: (type: string, cb: (event: unknown) => void) => {
+          windowListeners.get(type)?.delete(cb)
+        },
+      },
+      document: {
+        body,
+        get activeElement() {
+          return activeState.current
+        },
+        querySelector: (selector: string) =>
+          selector === '.site-header'
+            ? { getBoundingClientRect: () => ({ bottom: env.headerBottom }) }
+            : null,
+      },
+    },
+  ) as {
+    opened: { value: boolean }
+    panelPosition: { value: { x: number; y: number } | null }
+    panelStyle: { value: Record<string, string> | undefined }
+    open: (replace?: boolean) => Promise<void>
+    close: (focus?: boolean) => void
+    placePanel: (x: number, y: number) => void
+    movePanel: (event: {
+      key: string
+      target: unknown
+      currentTarget: unknown
+      shiftKey?: boolean
+      preventDefault: () => void
+    }) => void
+    syncMobileAnchorTop: () => void
+  }
+
+  mountedCb?.()
+  return {
+    vm,
+    env,
+    emit,
+    panelEl,
+    body,
+    setActiveElement: (el: MockHtmlElement) => {
+      activeState.current = el
+    },
+    dispatchWindowEvent: (type: string, event: unknown) => {
+      for (const cb of [...(windowListeners.get(type) ?? [])]) {
+        cb(event)
       }
     },
     unmount: () => unmountCb?.(),
@@ -250,7 +540,7 @@ describe('移动端目录 45° 阶梯折线轨道计算', () => {
     expect(state.dot).toEqual({ x: 8, y: 16 })
   })
 
-  it('在 H2/H3/H4 层级切换时生成严格 45° 斜角折线并正确切分已读与激活轨道', () => {
+  it('在 H2/H3/H4 层级切换时严格 45° 单调向下，且已读段与激活段与底轨严格重合', () => {
     const points: SteppedRailPoint[] = [
       { id: 'sec-1', x: 8, yTop: 4, yMid: 16, yBot: 28 },
       { id: 'sec-1-1', x: 20, yTop: 36, yMid: 48, yBot: 60 },
@@ -258,21 +548,123 @@ describe('移动端目录 45° 阶梯折线轨道计算', () => {
       { id: 'sec-2', x: 8, yTop: 100, yMid: 112, yBot: 124 },
     ]
     const state = computeMobileRailState(points, 'sec-1-1-1')
-    // 路径全程严格单调向下无回折，且每段缩进/回退严格满足 45° 斜角（|Δy| === |Δx|）
-    expect(state.trackPath).toBe(
-      'M 8 4.0 L 8 26.0 L 20 38.0 L 20 58.0 L 32 70.0 L 32 87.0 L 8 111.0 L 8 124.0',
-    )
-    // 已读路径仅覆盖至当前激活节点，不包含后续未读章节
-    expect(state.readPath).toBe('M 8 4.0 L 8 26.0 L 20 38.0 L 20 58.0 L 32 70.0 L 32 92.0')
-    expect(state.activePath).toBe('M 32 68.0 L 32 92.0')
-    expect(state.dot).toEqual({ x: 32, y: 80 })
+    const trackVertices = parseSvgPolyline(state.trackPath)
+    assertMonotonicDownward(trackVertices)
 
-    // 跨四级骤缩（dx=48 超出单行高度）时自动钳制在安全纵坐标范围内，不越界不回折
-    const deepJump = buildSteppedRailPath([
-      { id: 'h6', x: 56, yTop: 4, yMid: 16, yBot: 28 },
-      { id: 'h2', x: 8, yTop: 36, yMid: 48, yBot: 60 },
-    ])
-    expect(deepJump).toBe('M 56 4.0 L 56 6.0 L 8 48.0 L 8 60.0')
+    // 常规 1~2 级切换每段斜线严格满足 45°（|Δy| === |Δx|）
+    for (let i = 1; i < trackVertices.length; i++) {
+      const dx = Math.abs(trackVertices[i]!.x - trackVertices[i - 1]!.x)
+      const dy = trackVertices[i]!.y - trackVertices[i - 1]!.y
+      if (dx > 0) {
+        expect(dy).toBeCloseTo(dx, 5)
+      }
+    }
+
+    // 精确核对统一几何轨迹以及从中切片的已读段与激活段
+    expect(state.trackPath).toBe(
+      'M 8 4.0 L 8 26.0 L 20 38.0 L 20 58.0 L 32 70.0 L 32 84.0 L 8 108.0 L 8 124.0',
+    )
+    expect(state.readPath).toBe('M 8 4.0 L 8 26.0 L 20 38.0 L 20 58.0 L 32 70.0 L 32 80.0')
+    expect(state.activePath).toBe('M 30 68.0 L 32 70.0 L 32 84.0 L 24 92.0')
+    expect(state.dot).toEqual({ x: 32, y: 80 })
+    assertSubpathCoincident(state.readPath, state.trackPath)
+    assertSubpathCoincident(state.activePath, state.trackPath)
+    expect(distanceToPolyline(state.dot!, trackVertices)).toBeLessThan(0.05)
+  })
+
+  it('连续跨多级（H2→H5→H2、H2→H6→H2）全程单调向下无向上回折，且所有节点的圆点、已读段与激活段严格重合底轨', () => {
+    const cases: SteppedRailPoint[][] = [
+      // H2 -> H5 -> H2 (dx = 36)
+      [
+        { id: 'h2-a', x: 8, yTop: 4, yMid: 16, yBot: 28 },
+        { id: 'h5', x: 44, yTop: 36, yMid: 48, yBot: 60 },
+        { id: 'h2-b', x: 8, yTop: 68, yMid: 80, yBot: 92 },
+      ],
+      // H2 -> H6 -> H2 (dx = 48)
+      [
+        { id: 'h2-a', x: 8, yTop: 4, yMid: 16, yBot: 28 },
+        { id: 'h6', x: 56, yTop: 36, yMid: 48, yBot: 60 },
+        { id: 'h2-b', x: 8, yTop: 68, yMid: 80, yBot: 92 },
+      ],
+      // 连续多峰锯齿 H2 -> H6 -> H3 -> H5 -> H2
+      [
+        { id: 'a', x: 8, yTop: 4, yMid: 16, yBot: 28 },
+        { id: 'b', x: 56, yTop: 36, yMid: 48, yBot: 60 },
+        { id: 'c', x: 20, yTop: 68, yMid: 80, yBot: 92 },
+        { id: 'd', x: 44, yTop: 100, yMid: 112, yBot: 124 },
+        { id: 'e', x: 8, yTop: 132, yMid: 144, yBot: 156 },
+      ],
+    ]
+
+    for (const points of cases) {
+      const vertices = buildSteppedRailVertices(points)
+      assertMonotonicDownward(vertices)
+
+      for (let i = 0; i < points.length; i++) {
+        const state = computeMobileRailState(points, points[i]!.id)
+        const track = parseSvgPolyline(state.trackPath)
+        assertMonotonicDownward(track)
+        expect(state.dot).not.toBeNull()
+        expect(distanceToPolyline(state.dot!, track)).toBeLessThan(0.05)
+        assertSubpathCoincident(state.activePath, state.trackPath)
+        if (i > 0) {
+          assertSubpathCoincident(state.readPath, state.trackPath)
+        } else {
+          expect(state.readPath).toBe('')
+        }
+      }
+    }
+  })
+})
+
+describe('移动端目录短视口高度上限与防遮挡 AI 悬浮按钮', () => {
+  it('短横屏视口（320px/360px）自然收缩且与右下角 AI 按钮保持安全间隙，不再强行撑到 180px 重叠', () => {
+    // 320px 横屏：目录条底边 116px，AI 按钮顶边 256px（bottom:16 + height:48）
+    const landscape320 = computeMobileDropdownMaxHeight({
+      viewportHeight: 320,
+      barBottom: 116,
+      assistantTop: 256,
+    })
+    expect(landscape320).toBe(128)
+    expect(landscape320).toBeLessThan(180)
+    expect(116 + landscape320).toBeLessThanOrEqual(256 - MOBILE_TOC_ASSISTANT_GAP)
+
+    // 360px 横屏：目录条未吸顶（底边 152px），AI 按钮顶边 286px（bottom:24 + height:50）
+    const landscape360Unstuck = computeMobileDropdownMaxHeight({
+      viewportHeight: 360,
+      barBottom: 152,
+      assistantTop: 286,
+    })
+    expect(landscape360Unstuck).toBe(122)
+    expect(152 + landscape360Unstuck).toBeLessThanOrEqual(286 - MOBILE_TOC_ASSISTANT_GAP)
+
+    // 常规竖屏（844px）受 416px 上限封顶；极端压缩视口安全归零不为负
+    expect(
+      computeMobileDropdownMaxHeight({ viewportHeight: 844, barBottom: 116, assistantTop: 760 }),
+    ).toBe(MOBILE_TOC_DROPDOWN_MAX_HEIGHT)
+    expect(
+      computeMobileDropdownMaxHeight({ viewportHeight: 240, barBottom: 220, assistantTop: 180 }),
+    ).toBe(0)
+  })
+
+  it('BlogTocMobile 打开时按实测 AI 按钮与可见视口写入内联 maxHeight，并在滚动/缩窗时实时重算', async () => {
+    const toc = mountMobileTocScript({
+      open: false,
+      viewportHeight: 320,
+      barBottom: 116,
+      assistantLauncherTop: 256,
+    })
+    toc.vm.toggleDropdown()
+    await nextTick()
+    await nextTick()
+    expect(toc.vm.dropdownMaxHeight.value).toBe('128px')
+
+    // 滚动使目录条未吸顶时底边下移，浮层最大高度同步收缩不压 AI 按钮
+    toc.env.barBottom = 156
+    toc.dispatchWindowEvent('scroll', {})
+    expect(toc.vm.dropdownMaxHeight.value).toBe('88px')
+
+    toc.unmount()
   })
 })
 
@@ -372,8 +764,8 @@ describe('移动端目录条目、折叠联动与桌宠资源解析', () => {
   })
 })
 
-describe('BlogTocMobile 交互、互斥关闭、焦点恢复与桌宠降级', () => {
-  it('支持展开/收起、Esc 与遮罩关闭恢复焦点、外部点击关闭以及与篇内查找互斥', async () => {
+describe('BlogTocMobile 交互、互斥关闭、键盘回焦与桌宠降级', () => {
+  it('支持展开/收起、Esc/遮罩/键盘回顶关闭后均恢复焦点到触发按钮，以及与篇内查找互斥', async () => {
     const toc = mountMobileTocScript({ open: false, selected: 'sec-1-2', readingProgress: 0.42 })
     expect(toc.vm.currentTitle.value).toBe('1.2 缓存一致性')
     expect(toc.vm.ring.value.percent).toBe(42)
@@ -389,6 +781,15 @@ describe('BlogTocMobile 交互、互斥关闭、焦点恢复与桌宠降级', ()
     await nextTick()
     expect(preventDefault).toHaveBeenCalledOnce()
     expect(toc.propsState.open).toBe(false)
+    expect(toc.triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
+
+    // 再次展开后键盘触发「回顶」：收起浮层、触发 scrollTop 且稳定回焦到可见触发按钮
+    toc.vm.toggleDropdown()
+    toc.triggerFocus.mockClear()
+    toc.vm.onScrollTop()
+    await nextTick()
+    expect(toc.propsState.open).toBe(false)
+    expect(toc.emit).toHaveBeenCalledWith('scrollTop')
     expect(toc.triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
 
     // 再次展开后点击查找按钮：先关闭目录浮层，再切换篇内查找（严格互斥）
@@ -415,15 +816,13 @@ describe('BlogTocMobile 交互、互斥关闭、焦点恢复与桌宠降级', ()
     expect(toc.propsState.open).toBe(false)
     expect(toc.triggerFocus).not.toHaveBeenCalled()
 
-    // 上一节 / 下一节 / 点击条目 / 回顶事件联动
+    // 上一节 / 下一节 / 点击条目事件联动
     toc.vm.onStepSection(-1)
     expect(toc.emit).toHaveBeenCalledWith('navigate', 'sec-1-1-1')
     toc.vm.onStepSection(1)
     expect(toc.emit).toHaveBeenCalledWith('navigate', 'sec-2')
     toc.vm.onSelectItem('sec-2-1')
     expect(toc.emit).toHaveBeenCalledWith('navigate', 'sec-2-1')
-    toc.vm.onScrollTop()
-    expect(toc.emit).toHaveBeenCalledWith('scrollTop')
 
     toc.unmount()
   })
@@ -433,13 +832,11 @@ describe('BlogTocMobile 交互、互斥关闭、焦点恢复与桌宠降级', ()
     expect(defaultPet.vm.resolvedPetUrl.value).toBe('/images/toc-pet.svg')
     expect(defaultPet.vm.isPetEnabled.value).toBe(true)
 
-    // 模拟图片加载失败（404 / 网络断开）后静默隐藏，不显示破图
     defaultPet.vm.onPetError()
     expect(defaultPet.vm.isPetEnabled.value).toBe(false)
     expect(defaultPet.vm.petVisible.value).toBe(false)
     defaultPet.unmount()
 
-    // 显式置空地址时从初始即隐藏桌宠槽位
     const emptyPet = mountMobileTocScript({ petSrc: '' })
     expect(emptyPet.vm.resolvedPetUrl.value).toBe('')
     expect(emptyPet.vm.isPetEnabled.value).toBe(false)
@@ -447,9 +844,164 @@ describe('BlogTocMobile 交互、互斥关闭、焦点恢复与桌宠降级', ()
   })
 })
 
-describe('BlogToc 与搜索互斥、阅读进度同步及模板/样式红线回归', () => {
-  it('BlogToc 展开移动目录时通知关闭搜索，搜索打开时自动收起移动目录并同步阅读进度', async () => {
+describe('DocumentSearch 移动锚点定位、拖拽下限保护与目录→查找焦点恢复', () => {
+  it('目录未吸顶时查找面板紧贴目录条底边不遮挡，拖拽/方向键受目录条底边下限保护，桌面 >= 1200px 零回归', async () => {
+    const tocBar = new MockHtmlElement({ rect: { top: 128, bottom: 172, width: 390, height: 44 } })
+    const search = mountDocumentSearchScript({
+      innerWidth: 390,
+      innerHeight: 844,
+      headerBottom: 72,
+      mobileAnchor: () => tocBar,
+    })
+
+    // 目录未吸顶（bottom=172）时打开查找，面板直接定位到 172px 下方
+    await search.vm.open(false)
+    expect(search.vm.panelStyle.value?.top).toBe('172px')
+
+    // 尝试拖拽或方向键上移到目录条之上（y=90），被钳制在 172px 不遮挡目录条
+    search.vm.placePanel(0, 90)
+    expect(search.vm.panelPosition.value?.y).toBe(172)
+
+    const headingTarget = {}
+    search.panelEl.setRect({ left: 0, top: 172, width: 390, height: 140 })
+    const preventDefault = vi.fn()
+    search.vm.movePanel({
+      key: 'ArrowUp',
+      target: headingTarget,
+      currentTarget: headingTarget,
+      preventDefault,
+    })
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(search.vm.panelPosition.value?.y).toBe(172)
+
+    // 滚动使目录条吸顶（bottom=116）后，未手动定位时面板同步跟到 116px
+    search.vm.close(false)
+    tocBar.setRect({ top: 72, bottom: 116 })
+    await search.vm.open(false)
+    expect(search.vm.panelStyle.value?.top).toBe('116px')
+
+    // 切换到桌面 >= 1200px：清除移动锚点 top 覆盖，下限恢复为仅看 .site-header（72 + 8 = 80）
+    search.env.innerWidth = 1280
+    search.dispatchWindowEvent('resize', {})
+    expect(search.vm.panelStyle.value?.top).toBeUndefined()
+    search.vm.placePanel(200, 40)
+    expect(search.vm.panelPosition.value).toEqual({ x: 200, y: 80 })
+
+    search.unmount()
+  })
+
+  it('目录筛选框内按 Ctrl/⌘+F 打开查找导致目录浮层互斥隐藏后，按 Esc 焦点稳定回退到可见查找触发按钮', async () => {
+    const dropdown = new MockHtmlElement({ display: 'block' })
+    const filterInput = new MockHtmlElement({ parent: dropdown })
+    const visibleFindBtn = new MockHtmlElement({ display: 'grid' })
+    const search = mountDocumentSearchScript({
+      innerWidth: 390,
+      innerHeight: 844,
+      fallbackFocus: () => visibleFindBtn,
+    })
+
+    // 1. 当前焦点位于已展开的移动目录筛选框内
+    search.setActiveElement(filterInput)
+
+    // 2. 派发真实 Ctrl+F 打开查找，并模拟 BlogToc 互斥隐藏目录浮层（display: none）
+    const openPrevent = vi.fn()
+    search.dispatchWindowEvent('keydown', {
+      key: 'f',
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      defaultPrevented: false,
+      target: filterInput,
+      preventDefault: openPrevent,
+    })
+    await nextTick()
+    expect(openPrevent).toHaveBeenCalledOnce()
+    expect(search.vm.opened.value).toBe(true)
+    dropdown.style.display = 'none'
+
+    // 3. 派发真实 Esc 关闭查找：因原筛选框已隐藏，焦点不能丢失，稳定回到可见查找触发按钮
+    const closePrevent = vi.fn()
+    search.dispatchWindowEvent('keydown', {
+      key: 'Escape',
+      isComposing: false,
+      defaultPrevented: false,
+      target: filterInput,
+      preventDefault: closePrevent,
+    })
+    expect(closePrevent).toHaveBeenCalledOnce()
+    expect(search.vm.opened.value).toBe(false)
+    expect(filterInput.focus).not.toHaveBeenCalled()
+    expect(visibleFindBtn.focus).toHaveBeenCalledWith({ preventScroll: true })
+
+    // 4. 若打开前聚焦元素保持可见（如桌面按钮或移动查找图标），Esc 仍恢复到原按钮
+    const desktopTrigger = new MockHtmlElement({ display: 'inline-flex' })
+    search.setActiveElement(desktopTrigger)
+    await search.vm.open(false)
+    visibleFindBtn.focus.mockClear()
+    search.vm.close(true)
+    expect(desktopTrigger.focus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(visibleFindBtn.focus).not.toHaveBeenCalled()
+
+    search.unmount()
+  })
+
+  it('管理端编辑器提供 adapter.focus 时关闭查找仍优先恢复编辑器选区，零回归', async () => {
+    const editorFocus = vi.fn()
+    const fallbackBtn = new MockHtmlElement()
+    const search = mountDocumentSearchScript({
+      innerWidth: 1440,
+      fallbackFocus: () => fallbackBtn,
+      adapterFocus: editorFocus,
+    })
+    await search.vm.open(false)
+    search.vm.close(true)
+    expect(editorFocus).toHaveBeenCalledWith(-1)
+    expect(fallbackBtn.focus).not.toHaveBeenCalled()
+    search.unmount()
+  })
+
+  it('开启 closeOnAssistantOpen 后：移动端打开 AI 抽屉主动关闭查找且不抢焦点，桌面 >= 1200px 与编辑器保持打开', async () => {
+    const visibleFindBtn = new MockHtmlElement({ display: 'grid' })
+    const mobileSearch = mountDocumentSearchScript({
+      innerWidth: 390,
+      innerHeight: 844,
+      fallbackFocus: () => visibleFindBtn,
+      closeOnAssistantOpen: true,
+    })
+
+    // 移动端：打开查找后收到 HomeAssistant 抽屉打开事件 -> 立即关闭且不回抢焦点
+    await mobileSearch.vm.open(false)
+    expect(mobileSearch.vm.opened.value).toBe(true)
+    mobileSearch.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true } })
+    expect(mobileSearch.vm.opened.value).toBe(false)
+    expect(visibleFindBtn.focus).not.toHaveBeenCalled()
+
+    // 桌面 >= 1200px：打开 AI 并排侧栏不影响桌面端查找面板
+    mobileSearch.env.innerWidth = 1280
+    await mobileSearch.vm.open(false)
+    expect(mobileSearch.vm.opened.value).toBe(true)
+    mobileSearch.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true } })
+    expect(mobileSearch.vm.opened.value).toBe(true)
+    mobileSearch.unmount()
+
+    // 管理端编辑器（closeOnAssistantOpen=false）：不受站点 AI 事件影响
+    const editorSearch = mountDocumentSearchScript({
+      innerWidth: 390,
+      closeOnAssistantOpen: false,
+    })
+    await editorSearch.vm.open(false)
+    editorSearch.dispatchWindowEvent(SITE_ASSISTANT_DRAWER_EVENT, { detail: { open: true } })
+    expect(editorSearch.vm.opened.value).toBe(true)
+    editorSearch.unmount()
+  })
+})
+
+describe('BlogToc 视口隔离、AI 抽屉互斥与阅读进度回归', () => {
+  it('BlogToc 展开移动目录时通知关闭搜索，AI 抽屉在 < 1200px 打开时收起移动目录，切换桌面时自动清空移动态', async () => {
     const emit = vi.fn()
+    const compactMedia = ref(true)
     const propsState = reactive({
       items: SAMPLE_TREE,
       root: null,
@@ -457,13 +1009,16 @@ describe('BlogToc 与搜索互斥、阅读进度同步及模板/样式红线回�
       contentReady: true,
       searchOpen: false,
     })
+    const windowListeners = new Map<string, Set<(event: unknown) => void>>()
     let queuedFrame: (() => void) | undefined
     let mountedCb: (() => void) | undefined
     let unmountCb: (() => void) | undefined
     const scrollState = { scrollY: 600, scrollHeight: 2000, clientHeight: 800 }
+    const env = { innerWidth: 390 }
 
     const vm = runInNewContext(
-      blogTocScript + '\n;({ mobileOpen, readingProgress, onMobileOpenChange, update })',
+      blogTocScript +
+        '\n;({ mobileOpen, compactOpen, readingProgress, onMobileOpenChange, update })',
       {
         ref,
         computed,
@@ -472,9 +1027,10 @@ describe('BlogToc 与搜索互斥、阅读进度同步及模板/样式红线回�
         countTocDescendants,
         visibleToc,
         computeReadingProgress,
+        SITE_ASSISTANT_DRAWER_EVENT,
         defineProps: () => propsState,
         defineEmits: () => emit,
-        useMediaQuery: () => ref(true),
+        useMediaQuery: (query: string) => (query.includes('1199') ? compactMedia : ref(false)),
         useTemplateRef: () => ({ value: null }),
         useRouter: () => ({ currentRoute: ref({ hash: '' }), push: vi.fn() }),
         onMounted: (cb: () => void) => {
@@ -497,12 +1053,22 @@ describe('BlogToc 与搜索互斥、阅读进度同步及模板/样式红线回�
           disconnect() {}
         },
         window: {
+          get innerWidth() {
+            return env.innerWidth
+          },
           get scrollY() {
             return scrollState.scrollY
           },
           scrollTo: vi.fn(),
-          addEventListener: vi.fn(),
-          removeEventListener: vi.fn(),
+          addEventListener: (type: string, cb: (event: unknown) => void) => {
+            if (!windowListeners.has(type)) {
+              windowListeners.set(type, new Set())
+            }
+            windowListeners.get(type)!.add(cb)
+          },
+          removeEventListener: (type: string, cb: (event: unknown) => void) => {
+            windowListeners.get(type)?.delete(cb)
+          },
         },
         document: {
           getElementById: () => null,
@@ -519,6 +1085,7 @@ describe('BlogToc 与搜索互斥、阅读进度同步及模板/样式红线回�
       },
     ) as {
       mobileOpen: { value: boolean }
+      compactOpen: { value: boolean }
       readingProgress: { value: number }
       onMobileOpenChange: (open: boolean) => void
       update: () => void
@@ -533,15 +1100,39 @@ describe('BlogToc 与搜索互斥、阅读进度同步及模板/样式红线回�
     expect(vm.mobileOpen.value).toBe(true)
     expect(emit).toHaveBeenCalledWith('closeSearch')
 
+    // 移动端 AI 抽屉打开事件主动收起已展开的移动目录
+    for (const cb of [...(windowListeners.get(SITE_ASSISTANT_DRAWER_EVENT) ?? [])]) {
+      cb({ detail: { open: true } })
+    }
+    expect(vm.mobileOpen.value).toBe(false)
+
+    // 搜索打开时自动收起移动目录
+    vm.onMobileOpenChange(true)
     propsState.searchOpen = true
     await nextTick()
     expect(vm.mobileOpen.value).toBe(false)
+
+    // 视口切换回桌面 >= 1200px 时关闭 mobileOpen；切回 < 1200px 时关闭 compactOpen
+    vm.mobileOpen.value = true
+    compactMedia.value = false
+    await nextTick()
+    expect(vm.mobileOpen.value).toBe(false)
+
+    vm.compactOpen.value = true
+    compactMedia.value = true
+    await nextTick()
+    expect(vm.compactOpen.value).toBe(false)
+
     unmountCb?.()
   })
 
-  it('严格满足产品红线：替换旧 USlideover、无 # / 问 AI 按钮、无边框激活项、静态像素桌宠带灵动动效且桌面端 >= 1200px 不回归', () => {
+  it('严格满足视口隔离、AI 抽屉关闭查找联动与产品视觉红线', () => {
     const rendererSource = readFileSync(
       new URL('../../../app/components/blog/BlogRenderer.vue', import.meta.url),
+      'utf8',
+    )
+    const assistantSource = readFileSync(
+      new URL('../../../app/components/site/HomeAssistant.vue', import.meta.url),
       'utf8',
     )
     const readingCss = readFileSync(
@@ -550,33 +1141,43 @@ describe('BlogToc 与搜索互斥、阅读进度同步及模板/样式红线回�
     )
     const petSvgPath = new URL('../../../public/images/toc-pet.svg', import.meta.url)
 
-    // 1. 替换旧 USlideover，保留桌面端 BlogTocTree 不变
-    expect(blogTocSource).not.toContain('USlideover')
-    expect(blogTocSource).toContain('<BlogTocMobile')
-    expect(blogTocSource).toContain('<nav aria-label="文章目录" class="blog-toc-desktop">')
-    expect(blogTocSource).toContain('<BlogTocTree')
+    // 1. 严格守住 < 1200px 视口隔离：@container site (max-width: 960px) 仅在 @media (min-width: 1200px) 内生效，
+    //    恢复桌面紧凑按钮（.blog-toc-compact-toggle）与独立查找，绝不误显 .blog-toc-mobile 或隐藏 .blog-reading-find。
+    const containerBlock = readingCss.match(
+      /@media\s*\(min-width:\s*1200px\)\s*\{[\s\S]*?@container\s+site\s*\(max-width:\s*960px\)\s*\{([\s\S]*?)\n\s*\}\n\}/,
+    )
+    expect(containerBlock).not.toBeNull()
+    const desktopCompactCss = containerBlock![1]!
+    expect(desktopCompactCss).toContain('.blog-toc-compact-toggle')
+    expect(desktopCompactCss).toContain('display: inline-flex;')
+    expect(desktopCompactCss).toMatch(/\.blog-toc-mobile\s*\{\s*display:\s*none;\s*\}/)
+    expect(desktopCompactCss).not.toMatch(/\.blog-reading-find\s*\{\s*display:\s*none;\s*\}/)
+    expect(desktopCompactCss).not.toContain('scroll-margin-top')
 
-    // 2. 移动端目录浮层严禁出现 # 复制锚点按钮、问 AI 按钮与激活项方框/边框
+    // 2. < 1200px 独占新版移动目录条并收纳查找入口
+    expect(readingCss).toMatch(
+      /@media\s*\(max-width:\s*1199px\)[\s\S]*?\.blog-toc-mobile\s*\{\s*display:\s*block;\s*\}[\s\S]*?\.blog-reading-layout\s*>\s*\.blog-renderer\s*>\s*\.blog-reading-find\s*\{\s*display:\s*none;\s*\}/,
+    )
+    expect(blogTocSource).toContain('<BlogTocMobile')
+    expect(blogTocSource).toContain('class="blog-toc-compact-toggle"')
+    expect(blogTocSource).toContain('<nav aria-label="文章目录" class="blog-toc-desktop">')
+
+    // 3. HomeAssistant 与 DocumentSearch/BlogRenderer 通过受控事件在移动端打开 AI 抽屉时主动关闭查找
+    expect(assistantSource).toContain('SITE_ASSISTANT_DRAWER_EVENT')
+    expect(rendererSource).toContain('close-on-assistant-open')
+    expect(rendererSource).toContain(':mobile-anchor=')
+    expect(rendererSource).toContain(':fallback-focus=')
+    expect(rendererSource).toContain('@toggle-search="toggleDocumentSearch"')
+    expect(rendererSource).toContain('@close-search="closeDocumentSearch"')
+
+    // 4. 移动端目录浮层严禁出现 # 复制锚点按钮、问 AI 按钮与激活项方框/边框
     expect(mobileTocSource).not.toContain('问 AI')
     expect(mobileTocSource).not.toContain('复制锚点')
     expect(mobileTocSource).toMatch(
       /\.mtoc-item\s*\{[\s\S]*?background:\s*transparent;[\s\S]*?border:\s*0;/,
     )
 
-    // 3. BlogRenderer 接管搜索与目录互斥，且 < 1200px 隐藏重复悬浮搜索触发器，桌面端 >= 1200px 样式完整保留
-    expect(rendererSource).toContain('@toggle-search="toggleDocumentSearch"')
-    expect(rendererSource).toContain('@close-search="closeDocumentSearch"')
-    expect(readingCss).toMatch(
-      /@media\s*\(max-width:\s*1199px\)[\s\S]*?\.blog-reading-layout\s*>\s*\.blog-renderer\s*>\s*\.blog-reading-find\s*\{\s*display:\s*none;\s*\}/,
-    )
-    expect(readingCss).toMatch(
-      /@media\s*\(min-width:\s*1200px\)[\s\S]*?grid-template-columns:\s*var\(--blog-toc-width,\s*18rem\)/,
-    )
-    expect(readingCss).toMatch(
-      /@media\s*\(min-width:\s*1200px\)[\s\S]*?\.blog-reading-layout\.blog-reading-toc-right/,
-    )
-
-    // 4. 静态像素桌宠资源存在、严格像素网格并内建灵动动画与 reduced-motion 降级
+    // 5. 静态像素桌宠资源存在、严格像素网格并内建灵动动画与 reduced-motion 降级
     expect(existsSync(petSvgPath)).toBe(true)
     const petSvg = readFileSync(petSvgPath, 'utf8')
     expect(petSvg).toContain('shape-rendering="crispEdges"')

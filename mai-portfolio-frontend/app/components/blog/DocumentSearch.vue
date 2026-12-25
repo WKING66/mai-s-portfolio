@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { DocumentSearchAdapter } from '../../utils/search/textSearch'
 import { nextTextMatch } from '../../utils/search/textSearch'
+import { SITE_ASSISTANT_DRAWER_EVENT } from '../../utils/site/assistantHistory'
 
 const props = withDefaults(
   defineProps<{
@@ -8,8 +9,18 @@ const props = withDefaults(
     replaceable?: boolean
     disabled?: boolean
     mobileTop?: string
+    mobileAnchor?: () => HTMLElement | null | undefined
+    fallbackFocus?: () => HTMLElement | null | undefined
+    closeOnAssistantOpen?: boolean
   }>(),
-  { replaceable: false, disabled: false, mobileTop: undefined },
+  {
+    replaceable: false,
+    disabled: false,
+    mobileTop: undefined,
+    mobileAnchor: undefined,
+    fallbackFocus: undefined,
+    closeOnAssistantOpen: false,
+  },
 )
 const emit = defineEmits<{ 'update:open': [open: boolean] }>()
 const opened = ref(false)
@@ -23,25 +34,83 @@ const busy = ref(false)
 const message = ref('')
 const historyAction = ref<'undo' | 'redo' | null>(null)
 const searchInput = useTemplateRef<HTMLInputElement>('searchInput')
+const MOBILE_SEARCH_BREAKPOINT = 1199
 const panel = useTemplateRef<HTMLElement>('panel')
 const panelPosition = ref<{ x: number; y: number } | null>(null)
+const mobileAnchorTop = ref<number | null>(null)
+let assistantDrawerOpen = false
 let drag: { id: number; x: number; y: number; left: number; top: number } | null = null
+
+function isMobileViewport(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth <= MOBILE_SEARCH_BREAKPOINT
+}
+
+function measureMobileAnchorBottom(): number | null {
+  if (!isMobileViewport()) {
+    return null
+  }
+  const anchor = props.mobileAnchor?.()
+  if (!anchor) {
+    return null
+  }
+  const rect = anchor.getBoundingClientRect()
+  return rect.width > 0 && rect.height > 0 ? Math.ceil(rect.bottom) : null
+}
+
+function computeMinimumTop(): number {
+  const headerBottom =
+    (document.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0) + 8
+  const anchorBottom = measureMobileAnchorBottom()
+  // 移动端博客查找面板不得越过吸顶目录条底边遮挡目录或查找按钮；桌面与编辑器仍只看顶栏。
+  return anchorBottom === null ? headerBottom : Math.max(headerBottom, anchorBottom)
+}
+
 function placePanel(x: number, y: number) {
   const element = panel.value
   if (!element) {
     return
   }
   const rect = element.getBoundingClientRect()
-  const minimumTop =
-    (document.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0) + 8
+  const minimumTop = computeMinimumTop()
+  const maxTop = Math.max(minimumTop, window.innerHeight - rect.height - 8)
   panelPosition.value = {
-    x: innerWidth <= 1199 ? 0 : Math.max(8, Math.min(x, innerWidth - rect.width - 8)),
-    y: Math.max(minimumTop, Math.min(y, innerHeight - rect.height - 8)),
+    x: isMobileViewport() ? 0 : Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)),
+    y: Math.max(minimumTop, Math.min(y, maxTop)),
   }
 }
+
 function fitPanel() {
   if (panelPosition.value) {
     placePanel(panelPosition.value.x, panelPosition.value.y)
+  }
+}
+
+function syncMobileAnchorTop() {
+  if (!opened.value) {
+    mobileAnchorTop.value = null
+    return
+  }
+  if (props.closeOnAssistantOpen && assistantDrawerOpen && isMobileViewport()) {
+    close(false)
+    return
+  }
+  const anchorBottom = measureMobileAnchorBottom()
+  mobileAnchorTop.value = anchorBottom
+  fitPanel()
+}
+
+function onAssistantDrawerState(event: Event) {
+  const isOpen = Boolean((event as CustomEvent<{ open?: boolean }>).detail?.open)
+  assistantDrawerOpen = isOpen
+  // 移动端 AI 抽屉（z-index: 40）开启时主动关闭移动查找（z-index: 60）且不抢焦点；桌面 >= 1200px 保持互不干扰。
+  if (isOpen && isMobileViewport()) {
+    close(false)
+  }
+}
+
+function onViewportScroll() {
+  if (opened.value && props.mobileAnchor) {
+    syncMobileAnchorTop()
   }
 }
 function dragStart(event: PointerEvent) {
@@ -153,6 +222,49 @@ watch(
     }
   },
 )
+function isElementVisible(element: HTMLElement): boolean {
+  let current: HTMLElement | null = element
+  while (current) {
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(current) : current.style
+    if (style?.display === 'none' || style?.visibility === 'hidden') {
+      return false
+    }
+    current = current.parentElement
+  }
+  return true
+}
+
+function isFocusableVisible(element: HTMLElement | null | undefined): element is HTMLElement {
+  if (!element || element.isConnected === false) {
+    return false
+  }
+  if ('disabled' in element && Boolean((element as HTMLButtonElement).disabled)) {
+    return false
+  }
+  if (
+    typeof element.closest === 'function' &&
+    element.closest('[hidden], [inert], [aria-hidden="true"]')
+  ) {
+    return false
+  }
+  return isElementVisible(element)
+}
+
+function restoreFocusOnClose() {
+  if (props.adapter.focus) {
+    props.adapter.focus(index.value)
+    return
+  }
+  // 若打开查找前聚焦的元素随后被互斥逻辑隐藏（如移动目录浮层内的筛选框），回退到可见的触发按钮。
+  const candidate =
+    previousFocus && previousFocus !== document.body && isFocusableVisible(previousFocus)
+      ? previousFocus
+      : props.fallbackFocus?.()
+  if (isFocusableVisible(candidate)) {
+    candidate.focus({ preventScroll: true })
+  }
+}
+
 async function open(replace = false) {
   if (props.disabled) {
     return
@@ -163,6 +275,7 @@ async function open(replace = false) {
       document.activeElement instanceof HTMLElement ? document.activeElement : undefined
     opened.value = true
     historyAction.value = null
+    syncMobileAnchorTop()
     disconnect = props.adapter.observe(() => {
       historyAction.value = null
       message.value = ''
@@ -171,6 +284,7 @@ async function open(replace = false) {
     schedule(true, 0)
   }
   await nextTick()
+  syncMobileAnchorTop()
   focusSearch()
   searchInput.value?.select()
 }
@@ -181,16 +295,13 @@ function close(focus = true) {
   opened.value = false
   dragEnd()
   panelPosition.value = null
+  mobileAnchorTop.value = null
   version++
   clearTimeout(timer)
   disconnect()
   disconnect = () => {}
   if (focus) {
-    if (props.adapter.focus) {
-      props.adapter.focus(index.value)
-    } else {
-      previousFocus?.focus({ preventScroll: true })
-    }
+    restoreFocusOnClose()
   }
   props.adapter.clear()
   previousFocus = undefined
@@ -367,19 +478,31 @@ const panelStyle = computed(() => {
     style.left = panelPosition.value.x + 'px'
     style.top = panelPosition.value.y + 'px'
     style.right = 'auto'
+    if (mobileAnchorTop.value !== null) {
+      style.maxHeight = `calc(100dvh - ${panelPosition.value.y + 8}px)`
+    }
+  } else if (mobileAnchorTop.value !== null) {
+    style.top = `${mobileAnchorTop.value}px`
+    style.maxHeight = `calc(100dvh - ${mobileAnchorTop.value + 8}px)`
   }
   return Object.keys(style).length ? style : undefined
 })
 defineExpose({ open, close, toggle, opened })
 onMounted(() => {
   window.addEventListener('keydown', keydown)
-  window.addEventListener('resize', fitPanel)
-  window.visualViewport?.addEventListener('resize', fitPanel)
+  window.addEventListener('resize', syncMobileAnchorTop)
+  window.addEventListener('scroll', onViewportScroll, { passive: true })
+  window.visualViewport?.addEventListener('resize', syncMobileAnchorTop)
+  if (props.closeOnAssistantOpen) {
+    window.addEventListener(SITE_ASSISTANT_DRAWER_EVENT, onAssistantDrawerState)
+  }
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', keydown)
-  window.removeEventListener('resize', fitPanel)
-  window.visualViewport?.removeEventListener('resize', fitPanel)
+  window.removeEventListener('resize', syncMobileAnchorTop)
+  window.removeEventListener('scroll', onViewportScroll)
+  window.visualViewport?.removeEventListener('resize', syncMobileAnchorTop)
+  window.removeEventListener(SITE_ASSISTANT_DRAWER_EVENT, onAssistantDrawerState)
   close(false)
 })
 </script>
