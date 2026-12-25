@@ -23,12 +23,12 @@ it('Worker 运输只保留最新待执行任务，故障拒绝请求且不回退
   }
   vi.stubGlobal('Worker', Transport)
   const client = createCanvasValidator()
-  const first = client.check({ kind: 'canvas-import', markdown: 'A', resources: [] })
+  const first = client.check({ kind: 'canvas-import', markdown: 'A' })
   const superseded = client
-    .check({ kind: 'canvas-import', markdown: 'B', resources: [] })
+    .check({ kind: 'canvas-import', markdown: 'B' })
     .catch((error: Error) => error.message)
   const latest = client
-    .check({ kind: 'canvas-import', markdown: 'C', resources: [] })
+    .check({ kind: 'canvas-import', markdown: 'C' })
     .catch((error: Error) => error.message)
   const transport = transports[0]!
   expect(transport.sent).toHaveLength(1)
@@ -45,7 +45,7 @@ it('Worker 运输只保留最新待执行任务，故障拒绝请求且不回退
   transport.onerror()
   expect(await latest).toContain('后台校验不可用')
   await expect(
-    client.check({ kind: 'canvas-import', markdown: 'D', resources: [] }),
+    client.check({ kind: 'canvas-import', markdown: 'D' }),
   ).rejects.toThrow('后台校验不可用')
   expect(transport.terminate).toHaveBeenCalledTimes(1)
   client.dispose()

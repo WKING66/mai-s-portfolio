@@ -1,18 +1,16 @@
 import type { Editor, JSONContent } from '@tiptap/core'
 import { Plugin } from '@tiptap/pm/state'
 import type { Slice } from '@tiptap/pm/model'
-import type { DocumentResource } from '../../../api/blogs'
 import { createCanvasValidator } from '../markdown/validationClient'
 
 /** 识别需要完整 Markdown 解析的剪贴板；普通富文本、内部块复制和表格粘贴走原有流程。 */
 export function isCanvasMarkdownClipboard(text: string) {
-  return /(?:^|\n) {0,3}(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|[-+*>]\s|\d+[.)]\s|\$\$|\\\[)|\|.*\||\$[^\n$]+\$|\\\([^\n]*\\\)|\*[^\n*]+\*|_[^\n_]+_|~~|!?\[[^\n]*\]\(/.test(
+  return /(?:^|\n) {0,3}(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|[-+*>]\s|\d+[.)]\s|\$\$|\\\[)|\|.*\||\$[^\n$]+\$|\\\([^\n]*\\\)|\*[^\n*]+\*|_[^\n_]+_|~~|!?\[[^\n]*\](?:\(|\[|:)/.test(
     text,
   )
 }
 
 interface PasteOptions {
-  resources: () => DocumentResource[]
   registerPaste?: (document: JSONContent) => JSONContent
   notice: (message: string) => void
   pendingChanged?: (pending: boolean) => void
@@ -32,8 +30,6 @@ export function canvasMarkdownClipboard(editor: Editor, options: PasteOptions) {
       const result = await validator.check({
         kind: 'canvas-import',
         markdown,
-        // 投影字段均为标量；解开 Vue 的数组/对象代理后才能发送给 Worker。
-        resources: options.resources().map((resource) => ({ ...resource })),
       })
       if (result.kind !== 'canvas-import') {
         throw new Error('粘贴解析结果不匹配。')

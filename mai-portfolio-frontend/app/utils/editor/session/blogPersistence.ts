@@ -29,6 +29,11 @@ export interface BlogTransitionOptions {
   purgeVectorPayload?: boolean
 }
 
+function newBindings(post: Blog | null | undefined, bindings: BlogContentInput['resourceBindings']) {
+  const bound = new Set(post?.resources.map((resource) => resource.key))
+  return bindings.filter((binding) => !bound.has(binding.key))
+}
+
 /** 正文和属性独立提交；共享修订与请求队列，响应绝不替换正在编辑的文档。 */
 export function createBlogPersistence(
   api: BlogApi,
@@ -188,10 +193,7 @@ export function createBlogPersistence(
               return
             }
             // 未决请求确认后再排除仍在当前版本的键。会话回执保留已删除键供 Undo。
-            const bound = new Set(post.value?.resources.map((resource) => resource.key))
-            content.resourceBindings = content.resourceBindings.filter(
-              (binding) => !bound.has(binding.key),
-            )
+            content.resourceBindings = newBindings(post.value, content.resourceBindings)
             // 已有文章且正文未变化、资源也已就绪时直接短路，不产生无效修订。
             if (post.value) {
               if (post.value.content === content.content && !content.resourceBindings.length) {

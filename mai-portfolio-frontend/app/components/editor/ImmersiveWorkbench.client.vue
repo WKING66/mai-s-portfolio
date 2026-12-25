@@ -548,7 +548,6 @@ const editorExtensions = [
     addProseMirrorPlugins() {
       return [
         canvasMarkdownClipboard(this.editor, {
-          resources: () => props.resources ?? [],
           registerPaste: canvas.localResources.registerPaste,
           pendingChanged: (pending) => {
             pastePending.value = pending

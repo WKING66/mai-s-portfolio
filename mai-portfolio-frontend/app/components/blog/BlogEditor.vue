@@ -125,7 +125,6 @@ async function load() {
     const result = await importer.check({
       kind: 'canvas-import',
       markdown: post?.content ?? '',
-      resources: post?.resources ?? [],
     })
     if (result.kind !== 'canvas-import') {
       throw new Error('正文加载结果不匹配。')

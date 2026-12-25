@@ -18,7 +18,6 @@ function setup(source = '', parse = async (text: string) => importCanvasMarkdown
   const notice = vi.fn()
   const pendingChanged = vi.fn()
   const plugin = canvasMarkdownClipboard(editor, {
-    resources: () => [],
     parse,
     notice,
     pendingChanged,

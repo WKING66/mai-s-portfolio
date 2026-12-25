@@ -24,7 +24,7 @@ export function useCanvasDocument(
 ) {
   // 本地导入先检查成功再替换画布；复用该快照，避免挂载时再次解析整篇 Markdown。
   const initialDocument = markRaw(
-    typeof initial === 'string' ? importCanvasMarkdown(initial, resources) : initial,
+    typeof initial === 'string' ? importCanvasMarkdown(initial) : initial,
   )
   const editor = shallowRef<Editor | null>(null)
   const totalBlocks = initialDocument.content?.length ?? 0

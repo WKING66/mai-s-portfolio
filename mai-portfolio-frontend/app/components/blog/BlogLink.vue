@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { PREVIEW_TARGET, classifyTarget } from '../../utils/blog/resources'
-import { getSafeSiteOrigin } from '../../../shared/utils/seo'
+import { getSafeSiteOrigin } from '#shared/utils/seo'
 
 defineOptions({ inheritAttrs: false })
 const props = defineProps<{ href?: string; title?: string }>()

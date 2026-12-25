@@ -1,9 +1,8 @@
 import type { JSONContent } from '@tiptap/core'
 import { exportCanvasMarkdown, importCanvasMarkdown } from './canvasMarkdown'
-import type { DocumentResource } from '../../../api/blogs'
 
 export type CanvasValidationInput =
-  | { kind: 'canvas-import'; markdown: string; resources: DocumentResource[] }
+  | { kind: 'canvas-import'; markdown: string }
   | { kind: 'canvas'; document: JSONContent }
 export type CanvasValidationResult =
   { kind: 'canvas-import'; document: JSONContent } | { kind: 'canvas'; markdown: string }
@@ -20,7 +19,7 @@ export function validateCanvasMarkdown(input: CanvasValidationInput): CanvasVali
   if (input.kind === 'canvas-import') {
     return {
       kind: 'canvas-import',
-      document: importCanvasMarkdown(input.markdown, input.resources),
+      document: importCanvasMarkdown(input.markdown),
     }
   }
   return { kind: 'canvas', markdown: exportCanvasMarkdown(input.document) }

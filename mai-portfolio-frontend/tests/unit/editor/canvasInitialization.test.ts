@@ -59,25 +59,14 @@ describe('单画布长文首次初始化', () => {
     expect(undoDepth(editor.state)).toBe(1)
   })
 
-  it('后台导入沿用同一解析与资源转换，返回完整且可校验的文档', () => {
+  it('后台导入保留资源键且无需传输管理资源表，返回完整且可校验的文档', () => {
     const markdown = '## 章节\n\n公式 $x^2$\n\n![图片](resource://image)'
-    const resources = [
-      {
-        key: 'image',
-        type: 'IMAGE' as const,
-        bindingStatus: 'READY' as const,
-        status: 'READY' as const,
-        assetId: 1,
-        originalUri: 'local.png',
-        resourceUrl: null,
-      },
-    ]
-    const result = validateCanvasMarkdown({ kind: 'canvas-import', markdown, resources })
+    const result = validateCanvasMarkdown({ kind: 'canvas-import', markdown })
     expect(result.kind).toBe('canvas-import')
     if (result.kind !== 'canvas-import') {
       throw new Error('Unexpected result')
     }
-    expect(result.document).toEqual(importCanvasMarkdown(markdown, resources))
+    expect(result.document).toEqual(importCanvasMarkdown(markdown))
     const document = canvasSchema.nodeFromJSON(result.document)
     expect(() => document.check()).not.toThrow()
     expect(document.lastChild?.firstChild?.attrs.src).toBe('resource://image')

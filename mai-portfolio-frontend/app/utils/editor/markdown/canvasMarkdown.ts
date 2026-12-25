@@ -5,7 +5,6 @@ import { CanvasMarkdownWriter } from './canvasMarkdownOutput'
 import { Marked, type Token, type marked } from 'marked'
 import { BLOG_EDITOR_EXTENSIONS, EDITOR_STARTER_KIT, isEditorUrl } from './markdownExtensions'
 import { serializeEditorDocument } from './markdownOutput'
-import type { DocumentResource } from '../../../api/blogs'
 
 export const ALERT_KINDS = ['NOTE', 'TIP', 'IMPORTANT', 'WARNING', 'CAUTION'] as const
 export const CANVAS_STARTER_KIT = { ...EDITOR_STARTER_KIT, orderedList: false } as const
@@ -200,10 +199,7 @@ export function createCanvasMarkdownManager() {
 }
 
 /** 一次性导入边界；本地测试资源转为清单中的稳定引用，不让文件系统地址进入编辑链接。 */
-export function importCanvasMarkdown(
-  source: string,
-  _resources: DocumentResource[] = [],
-): JSONContent {
+export function importCanvasMarkdown(source: string): JSONContent {
   const manager = createCanvasMarkdownManager()
   const parsed = manager.parse(source)
   const imported = canvasSchema.nodeFromJSON(parsed)
