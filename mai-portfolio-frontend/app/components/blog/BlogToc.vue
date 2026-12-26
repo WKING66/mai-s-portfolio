@@ -317,7 +317,8 @@ function update() {
     high = headingPositions.length
   while (low < high) {
     const middle = (low + high) >>> 1
-    if (top(middle) <= boundary) {
+    // 浏览器按设备像素舍入锚点落位，避免解除导航锁定后高亮回退一节。
+    if (top(middle) <= boundary + 1) {
       low = middle + 1
     } else {
       high = middle
@@ -438,7 +439,7 @@ onBeforeUnmount(() => {
     <slot
       v-if="mobileBar"
       name="compact"
-      :links="visibleLinks"
+      :links="links"
       :selected="selected"
       :minimum-depth="minimumDepth"
       :navigate="click"

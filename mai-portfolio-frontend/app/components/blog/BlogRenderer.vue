@@ -525,6 +525,7 @@ onBeforeUnmount(() => {
             :links="links"
             :selected="selected"
             :minimum-depth="minimumDepth"
+            :collapsed="contentCollapsedIds"
             :search-open="search?.opened"
             :disabled="!readingReady"
             @search="search?.open()"
