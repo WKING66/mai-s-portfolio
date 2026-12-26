@@ -9,6 +9,7 @@ import {
   buildMobileTocEntries,
   computeMobileDropdownMaxHeight,
   computeMobileRailState,
+  computeMobileTocNavDelay,
   computeMobileTocRing,
   computePetPosition,
   normalizeTocPetUrl,
@@ -24,12 +25,14 @@ const props = withDefaults(
     contentCollapsedIds?: Set<string>
     readingProgress: number
     open: boolean
+    visible?: boolean
     searchOpen?: boolean
     searchDisabled?: boolean
     petSrc?: string
   }>(),
   {
     contentCollapsedIds: undefined,
+    visible: true,
     searchOpen: false,
     searchDisabled: false,
     petSrc: undefined,
@@ -56,6 +59,7 @@ const treeContainerRef = useTemplateRef<HTMLElement>('treeContainerRef')
 const listRef = useTemplateRef<HTMLUListElement>('listRef')
 
 const filterQuery = ref('')
+const pendingTargetId = ref<string | null>(null)
 const petLoadError = ref(false)
 const petVisible = ref(false)
 const petHopping = ref(false)
@@ -72,6 +76,7 @@ const railState = shallowRef<MobileRailState>({
 
 let layoutFrameId = 0
 let petHopTimer: ReturnType<typeof setTimeout> | undefined
+let pendingNavTimer: ReturnType<typeof setTimeout> | undefined
 let containerObserver: ResizeObserver | undefined
 
 // 1. 解析可替换单一静态桌宠地址；为空或加载失败时静默隐藏槽位，零破图占位。
@@ -96,9 +101,10 @@ const allEntries = computed(() =>
 const filteredEntries = computed(() =>
   buildMobileTocEntries(props.items, collapsedSet.value, props.minimumDepth, filterQuery.value),
 )
-const activeEntry = computed(
-  () => allEntries.value.find((entry) => entry.id === props.selected) ?? allEntries.value[0],
-)
+const activeEntry = computed(() => {
+  const targetId = pendingTargetId.value ?? props.selected
+  return allEntries.value.find((entry) => entry.id === targetId) ?? allEntries.value[0]
+})
 const activeId = computed(() => activeEntry.value?.id ?? '')
 const currentTitle = computed(() => activeEntry.value?.text || '本篇目录')
 const activeFullIndex = computed(() =>
@@ -109,21 +115,42 @@ const canGoNext = computed(
   () => activeFullIndex.value >= 0 && activeFullIndex.value < allEntries.value.length - 1,
 )
 
+function isReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+function cancelPendingNavigation() {
+  clearTimeout(pendingNavTimer)
+  pendingNavTimer = undefined
+  pendingTargetId.value = null
+}
+
 function focusTrigger() {
   triggerRef.value?.focus({ preventScroll: true })
 }
 
 function setOpen(nextOpen: boolean) {
+  if (!nextOpen) {
+    cancelPendingNavigation()
+  }
   if (props.open !== nextOpen) {
     emit('update:open', nextOpen)
   }
 }
 
 function toggleDropdown() {
+  if (!props.visible && !props.open) {
+    return
+  }
   setOpen(!props.open)
 }
 
 function closeAndRestoreFocus() {
+  cancelPendingNavigation()
   if (!props.open) {
     return
   }
@@ -132,24 +159,61 @@ function closeAndRestoreFocus() {
 }
 
 function onSearchClick() {
+  cancelPendingNavigation()
   if (props.open) {
     setOpen(false)
   }
   emit('toggleSearch')
 }
 
+function isTargetVisibleInList(targetId: string): boolean {
+  return filteredEntries.value.some((entry) => entry.id === targetId)
+}
+
+function commitDelayedNavigation(targetId: string) {
+  pendingNavTimer = undefined
+  if (!props.open || !props.visible || pendingTargetId.value !== targetId) {
+    pendingTargetId.value = null
+    return
+  }
+  pendingTargetId.value = null
+  emit('navigate', targetId)
+}
+
+function scheduleNavigation(targetId: string) {
+  const previousActiveId = activeId.value
+  cancelPendingNavigation()
+  const delay = computeMobileTocNavDelay({
+    isOpen: props.open,
+    isPetEnabled: isPetEnabled.value,
+    targetVisibleInList: isTargetVisibleInList(targetId),
+    prefersReducedMotion: isReducedMotion(),
+    targetId,
+    currentActiveId: previousActiveId,
+  })
+  if (delay <= 0) {
+    emit('navigate', targetId)
+    return
+  }
+  // 先切换预览高亮、阶梯导轨与桌宠跳跃动画，待桌宠落位后再关闭浮层并滚动正文。
+  pendingTargetId.value = targetId
+  requestAnimationFrame(scrollActiveIntoView)
+  pendingNavTimer = setTimeout(() => commitDelayedNavigation(targetId), delay)
+}
+
 function onSelectItem(id: string) {
-  emit('navigate', id)
+  scheduleNavigation(id)
 }
 
 function onStepSection(delta: -1 | 1) {
   const target = allEntries.value[activeFullIndex.value + delta]
   if (target) {
-    emit('navigate', target.id)
+    scheduleNavigation(target.id)
   }
 }
 
 function onScrollTop() {
+  cancelPendingNavigation()
   // 键盘触发「回顶」收起浮层后，将焦点稳定恢复至可见的目录触发按钮（preventScroll 避免打断滚回顶部）。
   closeAndRestoreFocus()
   emit('scrollTop')
@@ -339,6 +403,41 @@ function onWindowResize() {
   scheduleMeasure(false)
 }
 
+function blurIfFocusedInside() {
+  if (typeof document === 'undefined') {
+    return
+  }
+  const active = document.activeElement
+  if (
+    active &&
+    typeof (active as HTMLElement).blur === 'function' &&
+    wrapRef.value?.contains(active)
+  ) {
+    ;(active as HTMLElement).blur()
+  }
+}
+
+watch(
+  () => props.visible,
+  (isVisible) => {
+    if (isVisible) {
+      return
+    }
+    cancelPendingNavigation()
+    if (props.open) {
+      setOpen(false)
+    }
+    blurIfFocusedInside()
+  },
+)
+
+watch(
+  () => props.items,
+  () => {
+    cancelPendingNavigation()
+  },
+)
+
 watch(
   () => props.open,
   async (isOpen) => {
@@ -346,6 +445,7 @@ watch(
       return
     }
     if (!isOpen) {
+      cancelPendingNavigation()
       filterQuery.value = ''
       petHopping.value = false
       dropdownMaxHeight.value = undefined
@@ -384,6 +484,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  cancelPendingNavigation()
   cancelAnimationFrame(layoutFrameId)
   clearTimeout(petHopTimer)
   containerObserver?.disconnect()
@@ -398,7 +499,12 @@ defineExpose({ focusTrigger })
 </script>
 
 <template>
-  <div ref="wrapRef" class="blog-toc-mobile" :class="{ 'is-open': open }">
+  <div
+    ref="wrapRef"
+    class="blog-toc-mobile"
+    :class="{ 'is-open': open, 'is-visible': visible }"
+    :inert="!visible || undefined"
+  >
     <div class="mtoc-bar-row">
       <button
         ref="triggerRef"
@@ -611,11 +717,16 @@ defineExpose({ focusTrigger })
 
 <style scoped>
 .blog-toc-mobile {
-  position: relative;
   --mtoc-hairline: color-mix(in srgb, var(--site-line) 76%, transparent);
   --mtoc-hairline-strong: color-mix(in srgb, var(--site-border-accented) 68%, transparent);
   --mtoc-glass-bg: color-mix(in srgb, var(--site-surface) 88%, transparent);
   --mtoc-pet-filter: drop-shadow(0 1px 0 rgb(35 51 48 / 14%));
+  visibility: hidden;
+  pointer-events: none;
+}
+.blog-toc-mobile.is-visible {
+  visibility: visible;
+  pointer-events: auto;
 }
 :global(:root[data-theme='dark']) .blog-toc-mobile {
   --mtoc-hairline: rgb(255 255 255 / 9%);
@@ -630,11 +741,38 @@ defineExpose({ focusTrigger })
   display: flex;
   align-items: center;
   gap: 0.25rem;
-  padding: 0 0.375rem 0 0.75rem;
+  padding-inline: max(var(--site-gutter, 1rem), env(safe-area-inset-left))
+    max(calc(var(--site-gutter, 1rem) - 0.375rem), env(safe-area-inset-right));
   background: var(--mtoc-glass-bg);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--mtoc-hairline);
+  opacity: 0;
+  transform: translateY(-100%);
+}
+.blog-toc-mobile.is-visible .mtoc-bar-row {
+  opacity: 1;
+  transform: translateY(0);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .blog-toc-mobile {
+    transition:
+      right 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0s linear 220ms;
+  }
+  .blog-toc-mobile.is-visible {
+    transition:
+      right 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0s linear 0s;
+  }
+  .mtoc-bar-row {
+    transition:
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease;
+  }
+}
+:global(:root[data-assistant-resizing='true']) .blog-toc-mobile {
+  transition: none;
 }
 .mtoc-main-btn {
   appearance: none;
@@ -766,7 +904,8 @@ defineExpose({ focusTrigger })
 }
 .mtoc-backdrop {
   position: fixed;
-  inset: var(--site-header-height, 4.5rem) 0 0 0;
+  inset: var(--blog-mobile-toc-top, var(--site-header-height, 4.5rem))
+    var(--site-assistant-offset, 0px) 0 0;
   z-index: 1;
   background: rgb(12 18 17 / 24%);
 }
@@ -783,7 +922,10 @@ defineExpose({ focusTrigger })
     26rem,
     max(
       0px,
-      calc(100svh - var(--site-header-height, 4.5rem) - var(--blog-mobile-toc-height, 2.75rem) - 5.5rem)
+      calc(
+        100svh - var(--blog-mobile-toc-top, var(--site-header-height, 4.5rem)) -
+          var(--blog-mobile-toc-height, 2.75rem) - 5.5rem
+      )
     )
   );
   background: var(--site-surface);
@@ -809,7 +951,8 @@ defineExpose({ focusTrigger })
 }
 .mtoc-filter-wrap {
   flex-shrink: 0;
-  padding: 0.4375rem 0.75rem;
+  padding: 0.4375rem max(var(--site-gutter, 1rem), env(safe-area-inset-right)) 0.4375rem
+    max(var(--site-gutter, 1rem), env(safe-area-inset-left));
   border-bottom: 1px solid var(--mtoc-hairline);
   display: flex;
   align-items: center;
@@ -840,7 +983,8 @@ defineExpose({ focusTrigger })
   overflow-y: auto;
   flex: 1 1 auto;
   min-height: 0;
-  padding: 0.75rem 0.625rem 0.625rem 0.75rem;
+  padding: 0.75rem max(var(--site-gutter, 1rem), env(safe-area-inset-right)) 0.625rem
+    max(var(--site-gutter, 1rem), env(safe-area-inset-left));
   overscroll-behavior: contain;
 }
 .mtoc-tree-container {

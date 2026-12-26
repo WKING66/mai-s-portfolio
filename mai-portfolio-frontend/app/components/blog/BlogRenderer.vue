@@ -441,12 +441,15 @@ function closeDocumentSearch() {
   documentSearchRef.value?.close(false)
 }
 function resolveMobileSearchAnchor(): HTMLElement | null {
-  return tocAsideRef.value?.querySelector<HTMLElement>('.blog-toc-mobile .mtoc-bar-row') ?? null
+  return (
+    tocAsideRef.value?.querySelector<HTMLElement>('.blog-toc-mobile.is-visible .mtoc-bar-row') ??
+    null
+  )
 }
 function resolveSearchFallbackFocus(): HTMLElement | null {
   if (typeof window !== 'undefined' && window.innerWidth <= 1199) {
     const mobileFind = tocAsideRef.value?.querySelector<HTMLElement>(
-      '.blog-toc-mobile .mtoc-find-btn',
+      '.blog-toc-mobile.is-visible .mtoc-find-btn',
     )
     if (mobileFind) {
       return mobileFind

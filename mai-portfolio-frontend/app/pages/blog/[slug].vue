@@ -116,8 +116,15 @@ const readingMinutes = computed(() =>
 )
 // 顶部 2px 阅读进度条状态；支持原生 scroll-timeline 且非减少动态效果时交由 CSS 驱动，仅在需要兜底时挂载 JS 监听。
 const readingMain = useTemplateRef<HTMLElement>('readingMain')
+const hasArticleToc = ref(false)
 const readingProgress = ref(0)
 const useJsReadingProgress = ref(false)
+function onArticleToc(items: readonly unknown[]) {
+  hasArticleToc.value = items.length > 0
+}
+watch([articleSlug, () => blogPost.value?.contentId], () => {
+  hasArticleToc.value = false
+})
 const readingProgressStyle = computed(() =>
   useJsReadingProgress.value ? { transform: `scaleX(${readingProgress.value})` } : undefined,
 )
@@ -259,6 +266,7 @@ async function downloadBlogPost() {
     <div
       v-if="blogPost && !blogError"
       class="blog-reading-meter"
+      :class="{ 'is-mobile-toc-active': hasArticleToc }"
       aria-hidden="true"
       :style="readingProgressStyle"
     />
@@ -295,6 +303,7 @@ async function downloadBlogPost() {
         :markdown="blogPost.content"
         :resources="blogPost.resources"
         @share="copyArticleLink"
+        @toc="onArticleToc"
       >
         <div
           v-if="blogPost.allowDownload"
@@ -338,6 +347,12 @@ async function downloadBlogPost() {
 }
 :global(:root[data-assistant-resizing='true']) .blog-reading-meter {
   transition: none;
+}
+/* 策略 3A：移动端/窄屏（<= 1199px）启用移动目录条时隐藏顶沿 2px 线性进度条，仅保留目录圆形进度环，消除双进度条。 */
+@media (max-width: 1199px) {
+  .blog-reading-meter.is-mobile-toc-active {
+    display: none;
+  }
 }
 @media (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: scroll()) {

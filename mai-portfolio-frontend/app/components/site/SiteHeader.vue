@@ -5,7 +5,12 @@ import { useAuthState } from '../../composables/useAuthState'
 import { useSiteNavigation } from '../../composables/useSiteNavigation'
 import { useSiteTheme } from '../../composables/useSiteTheme'
 import { LOGIN_MESSAGES } from '../../constants/messages'
-import { ACCOUNT_MENU_MESSAGES, SITE_NAVIGATION } from '../../constants/navigation'
+import {
+  ACCOUNT_MENU_MESSAGES,
+  BLOG_MOBILE_TOC_EVENT,
+  SITE_MOBILE_NAV_EVENT,
+  SITE_NAVIGATION,
+} from '../../constants/navigation'
 import { useFeedback } from '../../composables/useFeedback'
 const headerElement = useTemplateRef<HTMLElement>('header')
 let headerObserver: ResizeObserver | undefined
@@ -55,9 +60,26 @@ function restoreHeaderSession() {
       .catch((cause) => feedback.error(cause, LOGIN_MESSAGES.sessionFailed))
   }
 }
+function onMobileTocState(event: Event) {
+  const detail = (event as CustomEvent<{ open?: boolean }>).detail
+  if (detail?.open && mobileOpen.value) {
+    mobileOpen.value = false
+  }
+}
+
 onMounted(() => {
   // 普通页面共用同一个会话恢复；从其他页面返回首页时也确认展示快照对应的身份。
   watch(() => headerRoute.path, restoreHeaderSession, { immediate: true })
+  // 顶栏移动端菜单与博客移动端目录严格互斥，避免双浮层叠压。
+  watch(mobileOpen, (open) => {
+    if (open && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(SITE_MOBILE_NAV_EVENT, { detail: { open: true } }))
+    }
+  })
+  window.addEventListener(BLOG_MOBILE_TOC_EVENT, onMobileTocState)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener(BLOG_MOBILE_TOC_EVENT, onMobileTocState)
 })
 </script>
 

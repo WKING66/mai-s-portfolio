@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { DocumentResource } from '../../api/blogs'
+import type { TocLink } from 'comark/plugins/toc'
 import BlogArticleIntro from './BlogArticleIntro.vue'
 import BlogRenderer from './BlogRenderer.vue'
 withDefaults(
@@ -30,7 +31,7 @@ withDefaults(
     scrollRoot: undefined,
   },
 )
-defineEmits<{ share: [] }>()
+defineEmits<{ share: []; toc: [items: TocLink[]] }>()
 </script>
 <template>
   <article class="blog-reading-article blog-article">
@@ -53,6 +54,7 @@ defineEmits<{ share: [] }>()
       :scroll-root="scrollRoot"
       show-toc
       toc-side="right"
+      @toc="$emit('toc', $event)"
     />
     <slot />
   </article>

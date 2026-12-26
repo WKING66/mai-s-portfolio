@@ -440,21 +440,40 @@
   max-height: none;
 }
 @media (max-width: 1199px) {
+  .blog-reading-layout {
+    --blog-mobile-toc-height: 2.75rem;
+    row-gap: 0;
+  }
   .blog-toc-desktop,
   .blog-toc-compact-toggle {
     display: none;
   }
   .blog-toc-mobile {
     display: block;
-  }
-  .blog-reading-toc {
-    --blog-mobile-toc-height: 2.75rem;
-    position: sticky;
-    top: var(--site-header-height);
+    position: fixed;
+    top: var(--blog-mobile-toc-top, var(--site-header-height));
+    left: 0;
+    right: var(--site-assistant-offset, 0px);
     z-index: 25;
-    justify-self: stretch;
+    transition: right 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  :root[data-assistant-resizing='true'] .blog-toc-mobile {
+    transition: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .blog-toc-mobile {
+      transition: none;
+    }
+  }
+  /* 移动端目录条改为滚动触发型固定吸顶条，脱离文档流零占位，不再插入文章头部与正文之间。 */
+  .blog-reading-toc {
+    position: static;
+    height: 0;
+    min-height: 0;
+    margin: 0;
     padding: 0;
     border: 0;
+    overflow: visible;
   }
   .blog-reading-layout .blog-renderer :where(h1, h2, h3, h4, h5, h6) {
     scroll-margin-top: calc(
@@ -465,10 +484,9 @@
   .blog-reading-layout > .blog-renderer > .blog-reading-find {
     display: none;
   }
-}
-@media (max-width: 808px) {
-  .blog-reading-page .blog-reading-toc {
-    margin-inline: calc(var(--site-gutter) * -1);
+  /* 策略 3A：移动端/窄屏存在移动目录条时隐藏页面顶沿 2px 线性进度条，仅保留目录圆形百分比进度环。 */
+  .blog-editorial-canvas:has(.blog-toc-mobile) .blog-reading-meter {
+    display: none;
   }
 }
 /* 父章节维持普通布局，避免整篇估算高度导致即时锚点漂移。 */

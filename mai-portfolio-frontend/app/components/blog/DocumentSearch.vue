@@ -72,8 +72,7 @@ function measureVisibleViewportHeight(): number {
 }
 
 function measureSiteHeaderTop(): number {
-  const headerBottom =
-    document.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0
+  const headerBottom = document.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0
   const preferredTop = Math.ceil(Math.max(0, headerBottom)) + MOBILE_SEARCH_VIEWPORT_GAP
   const viewportHeight = measureVisibleViewportHeight()
   if (viewportHeight <= 0) {
@@ -87,31 +86,39 @@ function measureSiteHeaderTop(): number {
   return Math.min(preferredTop, maxVisibleTop)
 }
 
-function measureDockableMobileAnchorBottom(): number | null {
+function readVisibleMobileAnchorRect(): DOMRect | null {
   if (!isMobileViewport()) {
     return null
   }
-  const anchor = props.mobileAnchor?.()
-  if (!anchor) {
+  const rect = props.mobileAnchor?.()?.getBoundingClientRect()
+  if (!rect || rect.width <= 0 || rect.height <= 0) {
     return null
   }
-  const rect = anchor.getBoundingClientRect()
-  if (rect.width <= 0 || rect.height <= 0) {
-    return null
-  }
-  const viewportHeight = measureVisibleViewportHeight()
-  const anchorBottom = Math.ceil(rect.bottom)
-  // 首屏长导语或短视口把目录条挤到视口外/底边附近时，不再将固定面板贴到视口外或极窄缝隙。
-  if (rect.top >= viewportHeight || anchorBottom <= 0 || anchorBottom >= viewportHeight) {
-    return null
-  }
+  return rect
+}
+
+function hasEnoughSpaceBelowAnchor(anchorBottom: number, viewportHeight: number): boolean {
   const safeHeaderTop = measureSiteHeaderTop()
   const minVisibleHeight = Math.min(
     MOBILE_SEARCH_MIN_VISIBLE_HEIGHT,
     Math.max(88, viewportHeight - safeHeaderTop - MOBILE_SEARCH_VIEWPORT_GAP),
   )
-  const availableBelow = viewportHeight - anchorBottom - MOBILE_SEARCH_VIEWPORT_GAP
-  return availableBelow >= minVisibleHeight ? anchorBottom : null
+  return viewportHeight - anchorBottom - MOBILE_SEARCH_VIEWPORT_GAP >= minVisibleHeight
+}
+
+function measureDockableMobileAnchorBottom(): number | null {
+  const rect = readVisibleMobileAnchorRect()
+  if (!rect) {
+    return null
+  }
+  const viewportHeight = measureVisibleViewportHeight()
+  const anchorBottom = Math.ceil(rect.bottom)
+  // 首屏长导语或短视口把目录条挤到视口外/底边附近时，不再将固定面板贴到视口外或极窄缝隙。
+  const inViewport = rect.top < viewportHeight && anchorBottom > 0 && anchorBottom < viewportHeight
+  if (!inViewport || !hasEnoughSpaceBelowAnchor(anchorBottom, viewportHeight)) {
+    return null
+  }
+  return anchorBottom
 }
 
 function resolveMobilePanelTop(): number | null {
@@ -344,37 +351,54 @@ function restoreFocusOnClose() {
   }
 }
 
-async function open(replace = false) {
-  if (props.disabled || isDisposed || isBlockedByAssistantOverlay()) {
-    return
+function canOpenSearch(): boolean {
+  return !props.disabled && !isDisposed && !isBlockedByAssistantOverlay()
+}
+
+function isSearchStillActive(): boolean {
+  if (opened.value && !isDisposed) {
+    return true
   }
-  replacing.value = replace && props.replaceable
-  if (!opened.value) {
-    previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : undefined
-    opened.value = true
+  stopObserving()
+  return false
+}
+
+function startSearchSession(): boolean {
+  previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
+  opened.value = true
+  historyAction.value = null
+  syncMobileAnchorTop()
+  if (!isSearchStillActive()) {
+    return false
+  }
+  stopObserving()
+  disconnect = props.adapter.observe(() => {
     historyAction.value = null
-    syncMobileAnchorTop()
-    if (!opened.value || isDisposed) {
-      stopObserving()
-      return
-    }
-    stopObserving()
-    disconnect = props.adapter.observe(() => {
-      historyAction.value = null
-      message.value = ''
-      schedule()
-    })
-    schedule(true, 0)
-  }
-  await nextTick()
-  if (!opened.value || isDisposed) {
-    stopObserving()
-    return
+    message.value = ''
+    schedule()
+  })
+  schedule(true, 0)
+  return true
+}
+
+function syncActiveSearchLayout(): boolean {
+  if (!isSearchStillActive()) {
+    return false
   }
   syncMobileAnchorTop()
-  if (!opened.value || isDisposed) {
-    stopObserving()
+  return isSearchStillActive()
+}
+
+async function open(replace = false) {
+  if (!canOpenSearch()) {
+    return
+  }
+  replacing.value = Boolean(replace && props.replaceable)
+  if (!opened.value && !startSearchSession()) {
+    return
+  }
+  await nextTick()
+  if (!syncActiveSearchLayout()) {
     return
   }
   focusSearch()

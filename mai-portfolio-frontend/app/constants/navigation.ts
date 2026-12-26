@@ -9,6 +9,9 @@ export const SITE_NAVIGATION = [
 
 export type SiteSection = (typeof SITE_NAVIGATION)[number]['id']
 
+export const SITE_MOBILE_NAV_EVENT = 'site:mobile-nav-drawer'
+export const BLOG_MOBILE_TOC_EVENT = 'blog:mobile-toc-drawer'
+
 export const ACCOUNT_MENU_MESSAGES = {
   account: '账户',
   verifying: '正在恢复账户…',

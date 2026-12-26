@@ -11,11 +11,28 @@ export const MOBILE_TOC_DROPDOWN_MAX_HEIGHT = 416
 export const MOBILE_TOC_ASSISTANT_GAP = 12
 export const MOBILE_TOC_VIEWPORT_BOTTOM_GAP = 16
 export const MOBILE_TOC_DEFAULT_BOTTOM_RESERVE = 88
+export const MOBILE_TOC_PET_NAV_DELAY_MS = 380
 
 export interface MobileTocRingState {
   percent: number
   dashOffset: number
   isDone: boolean
+}
+
+export interface MobileTocVisibilityMetrics {
+  scrollOffset: number
+  anchorTop: number
+  introBottom: number | null
+  bodyTop: number | null
+}
+
+export interface MobileTocNavDelayOptions {
+  isOpen: boolean
+  isPetEnabled: boolean
+  targetVisibleInList: boolean
+  prefersReducedMotion: boolean
+  targetId: string
+  currentActiveId: string
 }
 
 export interface MobileDropdownHeightMetrics {
@@ -300,6 +317,47 @@ export function buildMobileTocEntries(
     return entries
   }
   return entries.filter((entry) => entry.text.toLowerCase().includes(keyword))
+}
+
+/**
+ * 判断移动端/窄屏固定目录条是否应当出现：首屏位于文章头部（BlogArticleIntro）时完全隐藏，
+ * 仅在正向滚动越过文章头部进入正文区域后吸附于顶栏下方，避免首屏占位与遮挡导语。
+ */
+export function shouldShowMobileTocBar(metrics: MobileTocVisibilityMetrics): boolean {
+  if (!Number.isFinite(metrics.scrollOffset) || metrics.scrollOffset <= 0) {
+    return false
+  }
+  if (typeof metrics.introBottom === 'number' && Number.isFinite(metrics.introBottom)) {
+    return metrics.introBottom <= metrics.anchorTop
+  }
+  if (typeof metrics.bodyTop === 'number' && Number.isFinite(metrics.bodyTop)) {
+    return metrics.bodyTop <= metrics.anchorTop
+  }
+  return true
+}
+
+function canAnimatePetNavigation(options: MobileTocNavDelayOptions): boolean {
+  return (
+    options.isOpen &&
+    options.isPetEnabled &&
+    options.targetVisibleInList &&
+    !options.prefersReducedMotion
+  )
+}
+
+/**
+ * 计算移动端目录浮层点击章节后的桌宠过渡延迟（ms）。
+ * 桌宠启用、目标在当前列表中可见且未开启减少动态效果时等待桌宠完成位移与跳跃后再跳转；
+ * 点击当前已激活项、减少动态效果、或桌宠禁用/不可见时直接返回 0ms，不空等。
+ */
+export function computeMobileTocNavDelay(options: MobileTocNavDelayOptions): number {
+  if (!canAnimatePetNavigation(options)) {
+    return 0
+  }
+  if (!options.targetId || options.targetId === options.currentActiveId) {
+    return 0
+  }
+  return MOBILE_TOC_PET_NAV_DELAY_MS
 }
 
 /**

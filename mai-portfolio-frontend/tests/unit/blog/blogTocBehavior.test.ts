@@ -4,7 +4,9 @@ import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { parse } from 'vue/compiler-sfc'
 import { describe, expect, it, vi } from 'vitest'
+import { BLOG_MOBILE_TOC_EVENT, SITE_MOBILE_NAV_EVENT } from '../../../app/constants/navigation'
 import { countTocDescendants, visibleToc } from '../../../app/utils/blog/chapters'
+import { shouldShowMobileTocBar } from '../../../app/utils/blog/mobileToc'
 import { computeReadingProgress } from '../../../app/utils/blog/readingProgress'
 import { SITE_ASSISTANT_DRAWER_EVENT } from '../../../app/utils/site/assistantHistory'
 
@@ -98,7 +100,10 @@ function mountBlogToc({
       nextTick,
       countTocDescendants,
       visibleToc,
+      shouldShowMobileTocBar,
       computeReadingProgress,
+      BLOG_MOBILE_TOC_EVENT,
+      SITE_MOBILE_NAV_EVENT,
       SITE_ASSISTANT_DRAWER_EVENT,
       defineProps: () => propsState,
       defineEmits: () => emitMock,

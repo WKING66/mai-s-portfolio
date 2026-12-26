@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import type { TocLink } from 'comark/plugins/toc'
+import { BLOG_MOBILE_TOC_EVENT, SITE_MOBILE_NAV_EVENT } from '../../constants/navigation'
 import { countTocDescendants, visibleToc } from '../../utils/blog/chapters'
+import { shouldShowMobileTocBar } from '../../utils/blog/mobileToc'
 import { computeReadingProgress } from '../../utils/blog/readingProgress'
 import { SITE_ASSISTANT_DRAWER_EVENT } from '../../utils/site/assistantHistory'
 import { useMediaQuery } from '@vueuse/core'
@@ -84,10 +86,27 @@ function toggleToc(id: string) {
 const minimumDepth = computed(() => Math.min(...links.value.map((item) => item.depth)))
 const activeHeadingId = ref('')
 const readingProgress = ref(0)
+const mobileBarVisible = ref(false)
+const mobileDockTop = ref<string | undefined>(undefined)
+
+function dispatchMobileTocState(open: boolean) {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent(BLOG_MOBILE_TOC_EVENT, { detail: { open } }))
+  }
+}
+
 function onMobileOpenChange(open: boolean) {
   mobileOpen.value = open
   if (open) {
     emit('closeSearch')
+    dispatchMobileTocState(true)
+  }
+}
+
+function onSiteMobileNavState(event: Event) {
+  const detail = (event as CustomEvent<{ open?: boolean }>).detail
+  if (detail?.open && mobileOpen.value) {
+    mobileOpen.value = false
   }
 }
 function restoreCompactFocus(event: Event) {
@@ -336,14 +355,62 @@ function syncReadingProgress() {
     scrollContainer.clientHeight,
   )
 }
+function findArticleHeaderElement(): HTMLElement | null {
+  if (!props.root) {
+    return null
+  }
+  return (
+    props.root.closest('article')?.querySelector<HTMLElement>('.article-intro') ??
+    props.root.parentElement?.querySelector<HTMLElement>('.blog-reading-title') ??
+    null
+  )
+}
+
+function measureMobileBarAnchorTop(): number {
+  if (props.scrollRoot) {
+    return props.scrollRoot.getBoundingClientRect().top
+  }
+  return document.querySelector('.site-header')?.getBoundingClientRect().bottom || 72
+}
+
+function applyMobileBarVisibility(nextVisible: boolean) {
+  if (mobileBarVisible.value === nextVisible) {
+    return
+  }
+  mobileBarVisible.value = nextVisible
+  arePositionsDirty = true
+  if (!nextVisible) {
+    mobileOpen.value = false
+  }
+}
+
+function syncMobileBarVisibility() {
+  const anchorTop = measureMobileBarAnchorTop()
+  mobileDockTop.value = props.scrollRoot ? `${Math.max(0, Math.round(anchorTop))}px` : undefined
+  const introBottom = findArticleHeaderElement()?.getBoundingClientRect().bottom ?? null
+  const bodyTop = props.root?.getBoundingClientRect().top ?? null
+  applyMobileBarVisibility(
+    shouldShowMobileTocBar({
+      scrollOffset: scrollOffset(),
+      anchorTop,
+      introBottom,
+      bodyTop,
+    }),
+  )
+}
+
 function measureStickyHeaderOffset() {
   if (props.scrollRoot) {
     return 0
   }
   const siteHeaderHeight =
     document.querySelector('.site-header')?.getBoundingClientRect().height || 72
+  if (!mobileBarVisible.value) {
+    return siteHeaderHeight
+  }
   const mobileBarHeight =
-    document.querySelector('.blog-toc-mobile .mtoc-bar-row')?.getBoundingClientRect().height || 0
+    document.querySelector('.blog-toc-mobile.is-visible .mtoc-bar-row')?.getBoundingClientRect()
+      .height || 0
   return siteHeaderHeight + mobileBarHeight
 }
 // 3. 每帧至多更新一次高亮；几何缓存失效时只测量二分查找所需标题。
@@ -353,6 +420,7 @@ function update() {
     return
   }
   syncReadingProgress()
+  syncMobileBarVisibility()
   if (isNavigationPinned) {
     // 跳过的正文首次参与布局可能改变文档高度。只在尺寸失效且平滑定位结束后稳定明确点击的锚点，
     // 不在每次 scroll 上调整位置；任何手动阅读操作立即解除锁定。
@@ -454,6 +522,8 @@ watch(
     tocCollapsedIds.value = new Set()
     activeHeadingId.value = ''
     readingProgress.value = 0
+    mobileBarVisible.value = false
+    mobileOpen.value = false
     clearFlash()
   },
 )
@@ -468,6 +538,7 @@ onMounted(() => {
   isMounted.value = true
   window.addEventListener('blog:heading-navigation', request)
   window.addEventListener(SITE_ASSISTANT_DRAWER_EVENT, onAssistantDrawerState)
+  window.addEventListener(SITE_MOBILE_NAV_EVENT, onSiteMobileNavState)
   ;(props.scrollRoot ?? window).addEventListener('scroll', schedule, { passive: true })
   for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
     window.addEventListener(name, manual, { passive: true })
@@ -483,6 +554,7 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(updateFrameId)
   window.removeEventListener('blog:heading-navigation', request)
   window.removeEventListener(SITE_ASSISTANT_DRAWER_EVENT, onAssistantDrawerState)
+  window.removeEventListener(SITE_MOBILE_NAV_EVENT, onSiteMobileNavState)
   ;(props.scrollRoot ?? window).removeEventListener('scroll', schedule)
   for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
     window.removeEventListener(name, manual)
@@ -552,6 +624,8 @@ onBeforeUnmount(() => {
       :content-collapsed-ids="contentCollapsedIds"
       :reading-progress="readingProgress"
       :open="mobileOpen"
+      :visible="mobileBarVisible"
+      :style="mobileDockTop ? { '--blog-mobile-toc-top': mobileDockTop } : undefined"
       :search-open="searchOpen"
       :search-disabled="searchDisabled"
       :pet-src="petSrc"
