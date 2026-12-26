@@ -37,25 +37,32 @@ function mountDirectory() {
   const motion = ref('no-preference')
   const y = ref(600)
   const vm = scope.run(() =>
-    runInNewContext(code + '\n;({ open, choose, petIndex, petFailed, percent, current, pet })', {
-      ref,
-      computed,
-      watch,
-      useTimeoutFn,
-      computeReadingProgress,
-      defineProps: () => props,
-      defineEmits: () => emit,
-      useRuntimeConfig: () => ({ public: { tocPetUrl: '/default.svg' } }),
-      useWindowScroll: () => ({ y }),
-      useWindowSize: () => ({ height: ref(800) }),
-      usePreferredReducedMotion: () => motion,
-      useResizeObserver: (_element: unknown, measure: () => void) => measure(),
-      document: { body: {}, documentElement: { scrollHeight: 2000 } },
-    }),
+    runInNewContext(
+      code +
+        '\n;({ open, choose, activeId, chapters, perch, showPet, petFailed, percent, current, pet })',
+      {
+        ref,
+        computed,
+        watch,
+        useTimeoutFn,
+        computeReadingProgress,
+        defineProps: () => props,
+        defineEmits: () => emit,
+        useRuntimeConfig: () => ({ public: { tocPetUrl: '/default.svg' } }),
+        useWindowScroll: () => ({ y }),
+        useWindowSize: () => ({ height: ref(800) }),
+        usePreferredReducedMotion: () => motion,
+        useResizeObserver: (_element: unknown, measure: () => void) => measure(),
+        document: { body: {}, documentElement: { scrollHeight: 2000 } },
+      },
+    ),
   ) as {
     open: Ref<boolean>
     choose: (id: string) => void
-    petIndex: Ref<number>
+    activeId: Ref<string>
+    chapters: Ref<unknown>
+    perch: Ref<string | undefined>
+    showPet: Ref<boolean>
     petFailed: Ref<boolean>
     percent: Ref<number>
     current: Ref<{ text: string }>
@@ -75,7 +82,7 @@ describe('移动阅读目录', () => {
     toc.props.selected = 'c'
     toc.y.value = 1200
     expect(toc.current.value.text).toBe('总结')
-    expect(toc.petIndex.value).toBe(2)
+    expect(toc.activeId.value).toBe('c')
     expect(toc.percent.value).toBe(100)
     toc.scope.stop()
   })
@@ -85,10 +92,10 @@ describe('移动阅读目录', () => {
     toc.open.value = true
     await nextTick()
     toc.choose('b')
-    expect(toc.petIndex.value).toBe(1)
+    expect(toc.activeId.value).toBe('b')
     vi.advanceTimersByTime(200)
     toc.choose('c')
-    expect(toc.petIndex.value).toBe(2)
+    expect(toc.activeId.value).toBe('c')
     vi.advanceTimersByTime(349)
     expect(toc.open.value).toBe(true)
     expect(toc.emit).not.toHaveBeenCalledWith('navigate', 'b')
@@ -107,7 +114,7 @@ describe('移动阅读目录', () => {
     toc.props.searchOpen = true
     await nextTick()
     expect(toc.open.value).toBe(false)
-    expect(toc.petIndex.value).toBe(0)
+    expect(toc.activeId.value).toBe('a')
     vi.runAllTimers()
     expect(toc.emit).not.toHaveBeenCalledWith('navigate', 'c')
     toc.scope.stop()
@@ -119,6 +126,20 @@ describe('移动阅读目录', () => {
     toc.scope.stop()
     vi.runAllTimers()
     expect(toc.emit).not.toHaveBeenCalled()
+  })
+
+  it('按截断后的标题宽度定位，空资源不占位也不延迟跳转', async () => {
+    const toc = mountDirectory()
+    toc.chapters.value = {
+      querySelector: () => ({ offsetLeft: 16, offsetWidth: 100, offsetTop: 18, offsetHeight: 17 }),
+    }
+    await nextTick()
+    expect(toc.perch.value).toBe('translate(121px, 15px)')
+    toc.props.petSrc = ''
+    expect(toc.showPet.value).toBe(false)
+    toc.choose('c')
+    expect(toc.emit).toHaveBeenCalledWith('navigate', 'c')
+    toc.scope.stop()
   })
 
   it('减少动态效果时立即跳转', () => {
