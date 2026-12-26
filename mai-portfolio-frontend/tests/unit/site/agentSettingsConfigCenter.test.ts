@@ -1,9 +1,8 @@
 import { readFileSync } from 'node:fs'
-import { runInNewContext } from 'node:vm'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
 import * as Vue from 'vue'
 import { compileTemplate, parse } from 'vue/compiler-sfc'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   AGENT_SETTINGS_ERROR_CODE,
   AGENT_SETTINGS_HTTP_STATUS,
@@ -316,13 +315,28 @@ describe('5 Tab 收口、界面去内部术语与固定视口工作台结构', (
     )
 
     const hintSource = readFrontendSource('app/components/admin/AdminFieldLabelHint.vue')
-    expect(hintSource).toContain('UTooltip')
-    expect(hintSource).toContain(':disable-closing-trigger="true"')
-    expect(hintSource).toContain(':reference="wrapperRef ?? undefined"')
+    expect(hintSource).toContain('<UPopover')
+    expect(hintSource).toContain('mode="hover"')
+    expect(hintSource).toContain(':enable-touch="true"')
+    expect(hintSource).toContain(':open-delay=')
+    expect(hintSource).toContain(':close-delay=')
     expect(hintSource).toContain(':aria-expanded="open"')
-    expect(hintSource).toContain('onEscapeKeyDown: dismiss')
-    expect(hintSource).toContain('onPointerDownOutside: handlePointerDownOutside')
     expect(hintSource).toContain('whitespace-normal break-words')
+    for (const removedPattern of [
+      'v-model:open',
+      ':open=',
+      'setTimeout',
+      'clearTimeout',
+      'hovered',
+      'focused',
+      'pinned',
+      'pointerInWrapper',
+      'pointerInContent',
+      'handleOpenChange',
+      'handlePointerDownOutside',
+    ]) {
+      expect(hintSource).not.toContain(removedPattern)
+    }
   })
 })
 
@@ -333,20 +347,10 @@ interface TestNode {
   props: Record<string, unknown>
   children: TestNode[]
   parent: TestNode | null
-  contains: (target: unknown) => boolean
 }
 
 function createTestNode(kind: TestNode['kind'], tag = '', text = ''): TestNode {
-  const node: TestNode = {
-    kind,
-    tag,
-    text,
-    props: {},
-    children: [],
-    parent: null,
-    contains: (target) => node === target || node.children.some((child) => child.contains(target)),
-  }
-  return node
+  return { kind, tag, text, props: {}, children: [], parent: null }
 }
 
 function removeChildNode(child: TestNode) {
@@ -418,30 +422,7 @@ function readNodeText(node: TestNode): string {
   return node.children.map(readNodeText).join('')
 }
 
-function readEventHandler(node: TestNode, eventName: string): ((event?: unknown) => void) | null {
-  const key = `on${eventName[0]!.toUpperCase()}${eventName.slice(1)}`
-  const handler = node.props[key]
-  if (typeof handler === 'function') {
-    return handler as (event?: unknown) => void
-  }
-  return null
-}
-
-function createFakeEvent(target: TestNode | null = null) {
-  let defaultPrevented = false
-  return {
-    target,
-    detail: { originalEvent: { target } },
-    preventDefault() {
-      defaultPrevented = true
-    },
-    get defaultPrevented() {
-      return defaultPrevented
-    },
-  }
-}
-
-function compileLabelHintComponent() {
+function compileLabelHintRender(): Vue.RenderFunction {
   const source = readFrontendSource('app/components/admin/AdminFieldLabelHint.vue')
   const { descriptor } = parse(source, { filename: 'AdminFieldLabelHint.vue' })
   const { code, errors } = compileTemplate({
@@ -453,16 +434,12 @@ function compileLabelHintComponent() {
   if (errors.length) {
     throw new Error(`AdminFieldLabelHint 模板编译失败: ${errors.join('; ')}`)
   }
-  const render = new Function(
+  return new Function(
     'Vue',
     transpileModule(code, {
       compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 },
     }).outputText,
   )(Vue) as Vue.RenderFunction
-  const script = transpileModule(descriptor.scriptSetup!.content, {
-    compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 },
-  }).outputText
-  return { render, script }
 }
 
 function mountLabelHint(props: {
@@ -472,49 +449,30 @@ function mountLabelHint(props: {
   descriptionId?: string
   required?: boolean
 }) {
-  const { render, script } = compileLabelHintComponent()
-  const docListeners = new Map<string, Set<() => void>>()
-  const fakeDocument = {
-    addEventListener(name: string, fn: () => void) {
-      const bucket = docListeners.get(name) ?? new Set<() => void>()
-      bucket.add(fn)
-      docListeners.set(name, bucket)
-    },
-    removeEventListener(name: string, fn: () => void) {
-      docListeners.get(name)?.delete(fn)
-    },
-    emit(name: string) {
-      for (const fn of [...(docListeners.get(name) ?? [])]) {
-        fn()
-        docListeners.get(name)?.delete(fn)
-      }
-    },
-  }
+  const render = compileLabelHintRender()
+  const slotOpen = Vue.ref(false)
+  let latestPopoverProps: Record<string, unknown> = {}
 
-  let latestTooltipProps: Record<string, unknown> = {}
-  let emitTooltipUpdateOpen: ((value: boolean) => void) | undefined
-
-  const UTooltipStub = Vue.defineComponent({
-    name: 'UTooltip',
+  const UPopoverStub = Vue.defineComponent({
+    name: 'UPopover',
     props: {
-      open: { type: Boolean, default: false },
-      text: { type: String, default: '' },
-      reference: { type: Object, default: undefined },
-      disableClosingTrigger: { type: Boolean, default: false },
+      mode: { type: String, default: 'click' },
+      open: { type: Boolean, default: undefined },
+      openDelay: { type: Number, default: 0 },
+      closeDelay: { type: Number, default: 0 },
+      enableTouch: { type: Boolean, default: false },
       content: { type: Object, default: undefined },
       ui: { type: Object, default: undefined },
     },
-    emits: ['update:open'],
-    setup(stubProps, { slots, emit }) {
-      emitTooltipUpdateOpen = (value: boolean) => emit('update:open', value)
+    setup(stubProps, { slots }) {
       return () => {
-        latestTooltipProps = { ...stubProps }
-        const triggerNodes = slots.default?.() ?? []
-        const contentNodes = stubProps.open ? (slots.content?.() ?? []) : []
-        return Vue.h('div', { 'data-tooltip-root': 'true', 'data-open': String(stubProps.open) }, [
+        latestPopoverProps = { ...stubProps }
+        const triggerNodes = slots.default?.({ open: slotOpen.value }) ?? []
+        const contentNodes = slotOpen.value ? (slots.content?.() ?? []) : []
+        return Vue.h('div', { 'data-popover-root': 'true', 'data-open': String(slotOpen.value) }, [
           ...triggerNodes,
           ...(contentNodes.length
-            ? [Vue.h('div', { 'data-tooltip-content': 'true' }, contentNodes)]
+            ? [Vue.h('div', { 'data-popover-content': 'true' }, contentNodes)]
             : []),
         ])
       }
@@ -531,7 +489,7 @@ function mountLabelHint(props: {
   const container = createTestNode('element', 'root')
   const app = testRenderer.createApp(
     Vue.defineComponent({
-      components: { UTooltip: UTooltipStub, UIcon: UIconStub },
+      components: { UPopover: UPopoverStub, UIcon: UIconStub },
       props: {
         label: { type: String, required: true },
         hint: { type: String, required: true },
@@ -539,112 +497,29 @@ function mountLabelHint(props: {
         descriptionId: { type: String, default: undefined },
         required: { type: Boolean, default: false },
       },
-      setup(componentProps) {
-        const wrapperRef = Vue.shallowRef<TestNode | null>(null)
-        const bindings = runInNewContext(
-          script +
-            '\n;({ wrapperRef, hovered, focused, pinned, open, handlePointerDown, handleEnter, handleLeave, handleFocus, handleBlur, dismiss, handlePointerDownOutside, handleToggle, handleOpenChange })',
-          {
-            ...Vue,
-            defineProps: () => componentProps,
-            useTemplateRef: () => wrapperRef,
-            document: fakeDocument,
-            setTimeout,
-            clearTimeout,
-          },
-        ) as Record<string, unknown>
-        return bindings
-      },
       render,
     }),
     props,
   )
   app.mount(container)
 
-  const getButton = () => findNode(container, (node) => node.tag === 'button')!
-  const getLabel = () => findNode(container, (node) => node.tag === 'label')
-  const getHoverZone = () =>
-    findNode(
-      container,
-      (node) => node.tag === 'span' && typeof node.props.onPointerenter === 'function',
-    )!
-  const getContentSpan = () => {
-    const contentRoot = findNode(container, (node) => node.props['data-tooltip-content'] === 'true')
-    return contentRoot ? findNode(contentRoot, (node) => node.tag === 'span') : null
-  }
-  const getSrOnlyDesc = () =>
-    findNode(container, (node) => node.tag === 'span' && node.props.class === 'sr-only')
-
-  async function dispatch(node: TestNode, eventName: string, event = createFakeEvent()) {
-    const handler = readEventHandler(node, eventName)
-    handler?.(event)
-    await Vue.nextTick()
-    return event
-  }
-
-  /** 模拟 Reka UI TooltipTrigger / TooltipContent 点击顺序：打开态下先触发 pointerDownOutside。 */
-  async function activateButton(withPointer = false) {
-    const button = getButton()
-    if (withPointer) {
-      await dispatch(button, 'pointerdown')
-      if (latestTooltipProps.open) {
-        const outsideEvent = createFakeEvent(button)
-        if (latestTooltipProps.disableClosingTrigger) {
-          outsideEvent.preventDefault()
-        }
-        await triggerContentCallback('onPointerDownOutside', outsideEvent)
-      }
-      fakeDocument.emit('pointerup')
-      await dispatch(button, 'focus')
-    }
-    if (!latestTooltipProps.disableClosingTrigger) {
-      emitTooltipUpdateOpen?.(false)
-      await Vue.nextTick()
-    }
-    return dispatch(button, 'click')
-  }
-
-  async function triggerContentCallback(
-    name: 'onEscapeKeyDown' | 'onPointerDownOutside',
-    event = createFakeEvent(),
-  ) {
-    const contentConfig = latestTooltipProps.content as Record<
-      string,
-      ((payload?: ReturnType<typeof createFakeEvent>) => void) | undefined
-    >
-    contentConfig?.[name]?.(event)
-    await Vue.nextTick()
-    return event
-  }
-
-  async function emitGraceExit() {
-    emitTooltipUpdateOpen?.(false)
-    await Vue.nextTick()
-  }
-
   return {
-    container,
-    getButton,
-    getLabel,
-    getHoverZone,
-    getContentSpan,
-    getSrOnlyDesc,
-    getTooltipProps: () => latestTooltipProps,
-    dispatch,
-    activateButton,
-    triggerContentCallback,
-    emitGraceExit,
+    getButton: () => findNode(container, (node) => node.tag === 'button')!,
+    getLabel: () => findNode(container, (node) => node.tag === 'label'),
+    getContent: () => findNode(container, (node) => node.props['data-popover-content'] === 'true'),
+    getSrOnlyDesc: () =>
+      findNode(container, (node) => node.tag === 'span' && node.props.class === 'sr-only'),
+    getPopoverProps: () => latestPopoverProps,
+    setSlotOpen: async (value: boolean) => {
+      slotOpen.value = value
+      await Vue.nextTick()
+    },
     unmount: () => app.unmount(),
   }
 }
 
-describe('AdminFieldLabelHint 真实渲染交互与无障碍行为', () => {
-  afterEach(() => {
-    vi.useRealTimers()
-  })
-
-  it('悬停标签打开，移入浮层保持打开，移出浮层后延迟关闭', async () => {
-    vi.useFakeTimers()
+describe('AdminFieldLabelHint 原生复用与无障碍契约', () => {
+  it('复用非受控 UPopover hover 模式并保持兄弟 label 与表单安全按钮', async () => {
     const mounted = mountLabelHint({
       label: '供应商标识',
       hint: '同一计费平台使用相同标识。',
@@ -653,112 +528,46 @@ describe('AdminFieldLabelHint 真实渲染交互与无障碍行为', () => {
       required: true,
     })
 
-    expect(mounted.getLabel()?.props.for).toBe('provider-code')
-    expect(findNode(mounted.getLabel()!, (node) => node.tag === 'button')).toBeNull()
+    const popoverProps = mounted.getPopoverProps()
+    expect(popoverProps.mode).toBe('hover')
+    expect(popoverProps.open).toBeUndefined()
+    expect(popoverProps.enableTouch).toBe(true)
+    expect(popoverProps.openDelay).toBeGreaterThan(0)
+    expect(popoverProps.closeDelay).toBeGreaterThan(0)
+    expect((popoverProps.content as Record<string, unknown>)?.side).toBe('top')
+    expect((popoverProps.ui as Record<string, unknown>)?.content).toContain(
+      'whitespace-normal break-words',
+    )
+
+    const label = mounted.getLabel()!
+    expect(label.props.for).toBe('provider-code')
+    expect(findNode(label, (node) => node.tag === 'button')).toBeNull()
+
+    const button = mounted.getButton()
+    expect(button.props.type).toBe('button')
+    expect(button.props['aria-label']).toBe('供应商标识说明')
+    expect(button.props['aria-expanded']).toBe(false)
+    expect(mounted.getContent()).toBeNull()
+
     expect(mounted.getSrOnlyDesc()?.props.id).toBe('provider-code-desc')
     expect(readNodeText(mounted.getSrOnlyDesc()!)).toBe('同一计费平台使用相同标识。')
+
+    await mounted.setSlotOpen(true)
+    expect(mounted.getButton().props['aria-expanded']).toBe(true)
+    expect(readNodeText(mounted.getContent()!)).toBe('同一计费平台使用相同标识。')
+
+    await mounted.setSlotOpen(false)
     expect(mounted.getButton().props['aria-expanded']).toBe(false)
-
-    await mounted.dispatch(mounted.getHoverZone(), 'pointerenter')
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-    expect(readNodeText(mounted.getContentSpan()!)).toBe('同一计费平台使用相同标识。')
-
-    // 纯悬停下指针仍在标签容器内时，Reka 提前发出的 update:open(false) 不得误关浮层
-    await mounted.emitGraceExit()
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-    expect(mounted.getContentSpan()).not.toBeNull()
-
-    await mounted.dispatch(mounted.getHoverZone(), 'pointerleave')
-    vi.advanceTimersByTime(160)
-    await Vue.nextTick()
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-
-    await mounted.dispatch(mounted.getContentSpan()!, 'pointerenter')
-    vi.advanceTimersByTime(300)
-    await Vue.nextTick()
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-
-    // 指针位于浮层内容内收到 Reka update:open(false) 也应保持打开
-    await mounted.emitGraceExit()
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-
-    await mounted.dispatch(mounted.getContentSpan()!, 'pointerleave')
-    vi.advanceTimersByTime(240)
-    await Vue.nextTick()
-    expect(mounted.getButton().props['aria-expanded']).toBe(false)
-    expect(mounted.getContentSpan()).toBeNull()
+    expect(mounted.getContent()).toBeNull()
     mounted.unmount()
   })
 
-  it('聚焦打开后再次激活可关闭与重开，且点击帮助按钮不触发表单提交', async () => {
-    vi.useFakeTimers()
-    const mounted = mountLabelHint({
-      label: 'API 地址',
-      hint: '填写基础接口地址。',
-      forId: 'api-base-url',
-    })
-
-    expect(mounted.getButton().props.type).toBe('button')
-    expect(mounted.getTooltipProps().disableClosingTrigger).toBe(true)
-
-    await mounted.dispatch(mounted.getButton(), 'focus')
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-
-    const closeEvent = await mounted.activateButton(false)
-    expect(closeEvent.defaultPrevented).toBe(true)
-    expect(mounted.getButton().props['aria-expanded']).toBe(false)
-
-    const reopenEvent = await mounted.activateButton(false)
-    expect(reopenEvent.defaultPrevented).toBe(true)
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-
-    // 模拟启用 disableClosingTrigger 时点击已打开按钮：先触发 defaultPrevented=true 的 pointerDownOutside，再 click 稳定关闭
-    const touchCloseEvent = await mounted.activateButton(true)
-    expect(touchCloseEvent.defaultPrevented).toBe(true)
-    expect(mounted.getButton().props['aria-expanded']).toBe(false)
-
-    const touchOpenEvent = await mounted.activateButton(true)
-    expect(touchOpenEvent.defaultPrevented).toBe(true)
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-
-    // 点击同一标签容器内的 label 文本（目标位于 wrapperRef 内）同样不得误清打开态
-    await mounted.triggerContentCallback(
-      'onPointerDownOutside',
-      createFakeEvent(mounted.getLabel()!),
-    )
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-
-    // 点击组件外部（defaultPrevented: false）应立即关闭
-    const outsideNode = createTestNode('element', 'div')
-    await mounted.triggerContentCallback('onPointerDownOutside', createFakeEvent(outsideNode))
-    expect(mounted.getButton().props['aria-expanded']).toBe(false)
-    mounted.unmount()
-  })
-
-  it('指针移出及 Reka 宽限区退出不会误关焦点打开态，Escape/点击外部/失焦可正常关闭', async () => {
-    vi.useFakeTimers()
+  it('未传 forId/descriptionId 时渲染普通文本且不生成孤立 label 或 sr-only 节点', () => {
     const mounted = mountLabelHint({ label: '钱包别名', hint: '共用计费账户填相同别名。' })
 
-    await mounted.dispatch(mounted.getButton(), 'focus')
-    await mounted.dispatch(mounted.getHoverZone(), 'pointerenter')
-    await mounted.dispatch(mounted.getHoverZone(), 'pointerleave')
-    vi.advanceTimersByTime(500)
-    await mounted.emitGraceExit()
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-
-    await mounted.triggerContentCallback('onEscapeKeyDown')
-    expect(mounted.getButton().props['aria-expanded']).toBe(false)
-
-    await mounted.activateButton(true)
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-    const outsideEvent = createFakeEvent(createTestNode('element', 'div'))
-    expect(outsideEvent.defaultPrevented).toBe(false)
-    await mounted.triggerContentCallback('onPointerDownOutside', outsideEvent)
-    expect(mounted.getButton().props['aria-expanded']).toBe(false)
-
-    await mounted.dispatch(mounted.getButton(), 'focus')
-    expect(mounted.getButton().props['aria-expanded']).toBe(true)
-    await mounted.dispatch(mounted.getButton(), 'blur')
+    expect(mounted.getLabel()).toBeNull()
+    expect(mounted.getSrOnlyDesc()).toBeNull()
+    expect(mounted.getButton().props.type).toBe('button')
     expect(mounted.getButton().props['aria-expanded']).toBe(false)
     mounted.unmount()
   })
