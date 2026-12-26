@@ -23,8 +23,12 @@ const style = ref({ left: '0px', top: '0px' })
 const resources = inject(BLOG_RESOURCES)
 const previewHref = computed(() => resolveBlogResource(range.value?.href, resources?.value ?? []))
 const attachment = computed(() => findBlogResource(range.value?.href, resources?.value ?? []))
-const failure = computed(() => attachment.value?.status !== 'READY' ? attachment.value : undefined)
-const filename = computed(() => attachment.value ? attachment.value.filename || '附件' : undefined)
+const failure = computed(() =>
+  attachment.value?.status !== 'READY' ? attachment.value : undefined,
+)
+const filename = computed(() =>
+  attachment.value ? attachment.value.filename || '附件' : undefined,
+)
 
 function editableHref(value: string) {
   return /^(?:resource|asset):\/\//.test(value) ? '' : value
