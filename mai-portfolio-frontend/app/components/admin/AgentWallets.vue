@@ -62,11 +62,15 @@ async function read() {
 onMounted(read)
 </script>
 <template>
-  <section class="space-y-5">
-    <div class="flex items-start justify-between gap-4">
+  <section class="space-y-4 px-4 pb-4 border-b border-default">
+    <div
+      class="-mx-4 flex flex-wrap items-center justify-between gap-3 border-b border-default bg-muted/40 px-4 py-3"
+    >
       <div>
         <h2 class="font-semibold">供应商钱包</h2>
-        <p class="mt-1 text-sm text-muted">按计费账户查看可用余额，共用钱包的卡片合并展示。</p>
+        <p class="mt-1 text-xs leading-5 text-muted">
+          按计费账户查看可用余额，共用钱包的卡片合并展示。
+        </p>
       </div>
       <UButton
         variant="outline"
@@ -92,13 +96,13 @@ onMounted(read)
     />
     <div
       v-if="pending && !loaded"
-      class="grid gap-5 sm:grid-cols-2"
+      class="grid gap-3 sm:grid-cols-2"
       role="status"
       aria-label="正在读取供应商余额"
     >
       <USkeleton v-for="index in 2" :key="index" class="h-48 rounded-xl" />
     </div>
-    <div class="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
+    <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
       <article
         v-for="(wallet, index) in wallets"
         :key="index"

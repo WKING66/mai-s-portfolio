@@ -10,13 +10,15 @@ import AgentWallets from './AgentWallets.vue'
 import AgentSiteSettings from './AgentSiteSettings.vue'
 import AgentProtectionEditor from './AgentProtectionEditor.vue'
 import { useAdminFormLeave } from '../../composables/useAdminFormLeave'
-const providerForm = useTemplateRef('providerForm')
-const modelForm = useTemplateRef('modelForm')
-const chatChain = useTemplateRef('chatChain')
-const embeddingChain = useTemplateRef('embeddingChain')
-const promptEditor = useTemplateRef('promptEditor')
-const siteSettings = useTemplateRef('siteSettings')
-const protectionEditor = useTemplateRef('protectionEditor')
+defineProps<{ contained: boolean }>()
+type EditorState = { dirty: boolean; pending: boolean }
+const providerForm = useTemplateRef<EditorState>('providerForm')
+const modelForm = useTemplateRef<EditorState>('modelForm')
+const chatChain = useTemplateRef<EditorState>('chatChain')
+const embeddingChain = useTemplateRef<EditorState>('embeddingChain')
+const promptEditor = useTemplateRef<EditorState>('promptEditor')
+const siteSettings = useTemplateRef<EditorState>('siteSettings')
+const protectionEditor = useTemplateRef<EditorState & { ruleCount?: number }>('protectionEditor')
 const forms = computed(() => [
   providerForm.value,
   modelForm.value,
@@ -77,6 +79,23 @@ const modelOpen = computed({
 })
 const modelsFor = (id: number) =>
   catalog.value?.models.filter((model) => model.modelProviderId === id) ?? []
+const selectedId = ref<number>()
+const provider = computed(() => {
+  const providers = catalog.value?.providers
+  return providers?.find((item) => item.id === selectedId.value) ?? providers?.[0]
+})
+const activeChains = computed(
+  () => catalog.value?.routes.filter((route) => route.modelIds.length).length,
+)
+const ruleCount = ref<number>()
+watch(
+  () => protectionEditor.value?.ruleCount,
+  (count) => {
+    if (count !== undefined) {
+      ruleCount.value = count
+    }
+  },
+)
 async function read() {
   if (pending.value) {
     reloadRequested = true
@@ -168,178 +187,239 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <div class="min-w-0 space-y-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="max-w-full min-w-0 overflow-x-auto">
-        <UTabs
-          :model-value="tab"
-          activation-mode="manual"
-          :items="tabs"
-          :content="false"
-          class="w-max"
-          @update:model-value="switchTab"
-        />
+  <div
+    class="workbench flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border bg-default shadow-sm"
+    :class="{ contained }"
+  >
+    <div class="ribbon flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2">
+      <div class="flex flex-wrap items-center gap-y-1 divide-x divide-default text-xs text-muted">
+        <span class="pr-3"
+          >供应商 <strong>{{ catalog?.providers.length ?? '—' }}</strong></span
+        >
+        <span class="px-3"
+          >模型 <strong>{{ catalog?.models.length ?? '—' }}</strong></span
+        >
+        <span class="inline-flex items-center gap-1.5 pl-3">
+          <span
+            v-if="catalog"
+            class="size-1.5 rounded-full"
+            :class="activeChains === 2 ? 'bg-success' : 'bg-warning'"
+          />
+          已配置执行链 <strong>{{ activeChains ?? '—' }}/2</strong>
+        </span>
       </div>
-      <div class="flex flex-wrap gap-2">
+      <div v-if="tab === 'providers' || tab === 'routes'" class="flex gap-2">
         <UButton
-          v-if="tab === 'providers' || tab === 'routes'"
+          size="sm"
           color="neutral"
-          variant="outline"
+          variant="ghost"
           icon="i-lucide-refresh-cw"
           :loading="pending"
           @click="read"
           >刷新目录</UButton
-        ><UButton v-if="tab === 'providers'" icon="i-lucide-plus" @click="editProvider()"
+        >
+        <UButton v-if="tab === 'providers'" size="sm" icon="i-lucide-plus" @click="editProvider()"
           >添加供应商</UButton
         >
       </div>
     </div>
-    <UAlert
-      v-if="error && tab !== 'site'"
-      color="error"
-      variant="subtle"
-      title="读取配置失败"
-      :description="error"
-      :actions="[{ label: '重试', onClick: read }]"
-    />
-    <div
-      v-if="!catalog && pending && tab !== 'site'"
-      class="grid gap-5 xl:grid-cols-2"
-      role="status"
-      aria-label="正在读取模型目录"
-    >
-      <USkeleton v-for="index in 2" :key="index" class="h-64 rounded-xl" />
-    </div>
-    <template v-if="catalog">
-      <section v-if="tab === 'providers'" class="space-y-5">
-        <div
-          v-if="!catalog.providers.length"
-          class="rounded-xl border border-dashed border-default bg-default p-12 text-center"
-        >
-          <UIcon name="i-lucide-boxes" class="size-9 text-primary" />
-          <h2 class="mt-3 font-semibold">连接你的第一个供应商</h2>
-          <p class="mt-2 text-sm text-muted">添加接入信息，在卡片下配置模型，再加入执行链。</p>
-          <UButton class="mt-5" icon="i-lucide-plus" @click="editProvider()">添加供应商</UButton>
-        </div>
-        <div class="grid items-start gap-5 xl:grid-cols-2">
-          <article
-            v-for="provider in catalog.providers"
-            :key="provider.id"
-            class="overflow-hidden rounded-xl border border-default bg-default shadow-sm"
+    <div class="shrink-0 overflow-x-auto border-b border-default">
+      <UTabs
+        :model-value="tab"
+        activation-mode="manual"
+        :items="tabs"
+        :content="false"
+        variant="link"
+        class="w-max px-3"
+        :ui="{ list: 'border-0 gap-2', trigger: 'grow-0 px-2 py-3' }"
+        @update:model-value="switchTab"
+      >
+        <template #trailing="{ item }">
+          <span v-if="item.value === 'providers' && catalog" class="count">{{
+            catalog.models.length
+          }}</span>
+          <span v-if="item.value === 'site' && ruleCount !== undefined" class="count">{{
+            ruleCount
+          }}</span>
+          <span v-if="item.value === tab && dirty" class="size-1.5 rounded-full bg-warning"
+            ><span class="sr-only">未保存</span></span
           >
-            <header class="flex items-start gap-3 border-b border-default p-5">
-              <span class="rounded-lg bg-primary/10 p-2.5 text-primary"
-                ><UIcon name="i-lucide-plug-zap" class="size-5"
-              /></span>
-              <div class="min-w-0 flex-1">
-                <h2 class="truncate font-semibold">{{ provider.title }}</h2>
-                <p class="mt-1 truncate text-xs text-muted">
-                  {{ provider.providerCode }} · OpenAI 兼容
-                </p>
-              </div>
-              <UButton
-                icon="i-lucide-settings-2"
-                variant="ghost"
-                color="neutral"
-                :aria-label="`编辑 ${provider.title} 接入信息`"
-                @click="editProvider(provider)"
-              />
-              <UButton
-                icon="i-lucide-trash-2"
-                color="error"
-                variant="ghost"
-                :aria-label="'删除供应商 ' + provider.title"
-                @click="removal = { kind: '供应商', id: provider.id, name: provider.title }"
-              />
-            </header>
-            <div class="space-y-3 border-b border-default bg-muted/30 px-5 py-4">
-              <p class="truncate font-mono text-xs text-muted" :title="provider.baseUrl">
-                {{ provider.baseUrl }}
-              </p>
-              <div class="flex flex-wrap gap-2">
-                <UBadge
-                  :color="provider.keyConfigured ? 'success' : 'warning'"
-                  variant="subtle"
-                  size="sm"
-                  >{{ provider.keyConfigured ? '密钥已配置' : '待配置密钥' }}</UBadge
-                ><UBadge v-if="provider.walletKey" color="neutral" variant="outline" size="sm">{{
-                  provider.walletKey
-                }}</UBadge
-                ><span class="ml-auto text-xs text-muted"
-                  >{{ modelsFor(provider.id).length }} 个模型</span
-                >
-              </div>
-            </div>
-            <ul class="divide-y divide-default px-5">
-              <li
-                v-for="model in modelsFor(provider.id)"
-                :key="model.id"
-                class="flex flex-wrap items-center gap-1 py-4"
+        </template>
+      </UTabs>
+    </div>
+    <div
+      class="min-h-0 flex-1 overflow-auto"
+      :class="{ 'flex flex-col': contained && tab === 'providers' }"
+    >
+      <UAlert
+        v-if="error && tab !== 'site'"
+        color="error"
+        variant="subtle"
+        title="读取配置失败"
+        :description="error"
+        :actions="[{ label: '重试', onClick: read }]"
+      />
+      <div
+        v-if="!catalog && pending && tab !== 'site'"
+        class="grid gap-5 xl:grid-cols-2"
+        role="status"
+        aria-label="正在读取模型目录"
+      >
+        <USkeleton v-for="index in 2" :key="index" class="h-64 rounded-xl" />
+      </div>
+      <template v-if="catalog">
+        <section v-if="tab === 'providers'" class="split">
+          <div v-if="!provider" class="col-span-full self-center p-8 text-center">
+            <UIcon name="i-lucide-boxes" class="size-9 text-primary" />
+            <h2 class="mt-3 font-semibold">连接你的第一个供应商</h2>
+            <p class="mt-2 text-sm text-muted">添加接入信息，配置模型，再加入执行链。</p>
+            <UButton class="mt-5" icon="i-lucide-plus" @click="editProvider()">添加供应商</UButton>
+          </div>
+          <template v-else>
+            <aside class="master">
+              <h2 class="px-4 py-3 text-xs font-medium text-muted">
+                供应商 · {{ catalog.providers.length }}
+              </h2>
+              <div
+                v-for="item in catalog.providers"
+                :key="item.id"
+                class="mx-2 mb-1 flex items-center rounded-lg border px-2"
+                :class="
+                  provider.id === item.id
+                    ? 'border-primary/25 bg-primary/8'
+                    : 'border-transparent hover:bg-muted'
+                "
               >
-                <span
-                  class="size-2 shrink-0 rounded-full"
-                  :class="model.isActive ? 'bg-success' : 'bg-muted'"
-                />
-                <div class="min-w-0 flex-1 basis-32">
-                  <p class="truncate text-sm font-medium">{{ model.modelNickname }}</p>
-                  <p class="mt-1 truncate font-mono text-xs text-muted">{{ model.modelKey }}</p>
-                  <AgentModelTest
-                    :model="model"
-                    :provider-revision="provider.revision"
-                    class="mt-2"
-                  />
-                </div>
-                <UBadge color="neutral" variant="subtle" size="sm">{{
-                  model.modelType === 1 ? 'Chat' : 'Embedding'
-                }}</UBadge
-                ><UButton
-                  icon="i-lucide-pencil"
-                  color="neutral"
+                <button
+                  type="button"
+                  class="min-w-0 flex-1 py-2.5 text-left"
+                  :aria-pressed="provider.id === item.id"
+                  @click="selectedId = item.id"
+                >
+                  <span class="flex items-center gap-2 text-sm font-medium">
+                    <span
+                      class="size-1.5 shrink-0 rounded-full"
+                      :class="item.keyConfigured ? 'bg-success' : 'bg-warning'"
+                      ><span class="sr-only">{{
+                        item.keyConfigured ? '密钥已配置' : '待配置密钥'
+                      }}</span></span
+                    >
+                    <span class="truncate" :title="item.title">{{ item.title }}</span>
+                  </span>
+                  <span class="mt-1 flex gap-2 pl-3.5 font-mono text-xs text-muted"
+                    ><span class="truncate">{{ item.providerCode }}</span
+                    ><span class="shrink-0">{{ modelsFor(item.id).length }} 模型</span></span
+                  >
+                </button>
+                <UButton
+                  size="xs"
+                  icon="i-lucide-settings-2"
                   variant="ghost"
-                  :aria-label="`编辑模型 ${model.modelNickname}`"
-                  @click="modelToEdit = { provider, model }"
+                  color="neutral"
+                  :aria-label="`编辑 ${item.title} 接入信息`"
+                  @click="editProvider(item)"
                 />
                 <UButton
+                  size="xs"
                   icon="i-lucide-trash-2"
                   color="error"
                   variant="ghost"
-                  :aria-label="'删除模型 ' + model.modelNickname"
-                  @click="removal = { kind: '模型', id: model.id, name: model.modelNickname }"
+                  :aria-label="'删除供应商 ' + item.title"
+                  @click="removal = { kind: '供应商', id: item.id, name: item.title }"
                 />
-              </li>
-            </ul>
-            <p v-if="!modelsFor(provider.id).length" class="px-5 py-6 text-sm text-muted">
-              添加该供应商支持的对话或向量模型。
-            </p>
-            <footer class="border-t border-default px-5 py-3">
-              <UButton
-                icon="i-lucide-plus"
-                variant="ghost"
-                size="sm"
-                @click="modelToEdit = { provider }"
-                >添加模型</UButton
-              >
-            </footer>
-          </article>
-        </div>
-      </section>
-      <section v-if="tab === 'routes'" class="space-y-5">
-        <AgentExecutionChain
-          ref="chatChain"
-          :type="1"
-          :catalog="catalog"
-          @saved="read"
-        /><AgentExecutionChain ref="embeddingChain" :type="2" :catalog="catalog" @saved="read" />
-      </section>
-      <AgentPromptEditor v-if="tab === 'prompts'" ref="promptEditor" />
-      <KeepAlive
-        ><AgentWallets v-if="tab === 'wallets'" :providers="catalog.providers"
-      /></KeepAlive>
-    </template>
-    <template v-if="tab === 'site'">
-      <AgentSiteSettings ref="siteSettings" />
-      <AgentProtectionEditor ref="protectionEditor" />
-    </template>
+              </div>
+            </aside>
+            <article :key="provider.id" class="detail min-w-0">
+              <header class="space-y-2 px-4 py-3">
+                <div class="flex flex-wrap items-center gap-2">
+                  <h2 class="truncate font-semibold">{{ provider.title }}</h2>
+                  <UBadge color="neutral" variant="subtle" size="sm">OpenAI 兼容</UBadge>
+                  <UBadge
+                    :color="provider.keyConfigured ? 'success' : 'warning'"
+                    variant="subtle"
+                    size="sm"
+                    >{{ provider.keyConfigured ? '密钥已配置' : '待配置密钥' }}</UBadge
+                  >
+                  <span v-if="provider.walletKey" class="truncate font-mono text-xs text-muted"
+                    >钱包 · {{ provider.walletKey }}</span
+                  >
+                </div>
+                <p class="truncate font-mono text-xs text-muted" :title="provider.baseUrl">
+                  {{ provider.baseUrl }}
+                </p>
+              </header>
+              <div class="toolbar flex items-center justify-between border-y px-4 py-1.5">
+                <h3 class="text-xs font-medium">模型列表 · {{ modelsFor(provider.id).length }}</h3>
+                <UButton
+                  icon="i-lucide-plus"
+                  variant="ghost"
+                  size="sm"
+                  @click="modelToEdit = { provider }"
+                  >添加模型</UButton
+                >
+              </div>
+              <ul class="divide-y divide-default">
+                <li
+                  v-for="model in modelsFor(provider.id)"
+                  :key="model.id"
+                  class="flex flex-wrap items-center gap-2 px-4 py-2.5 hover:bg-muted/50"
+                >
+                  <span
+                    class="size-2 shrink-0 rounded-full"
+                    :class="model.isActive ? 'bg-success' : 'bg-muted'"
+                  />
+                  <div class="min-w-0 flex-1 basis-32">
+                    <p class="truncate text-sm font-medium">{{ model.modelNickname }}</p>
+                    <p class="mt-1 truncate font-mono text-xs text-muted">{{ model.modelKey }}</p>
+                  </div>
+                  <AgentModelTest
+                    :model="model"
+                    :provider-revision="provider.revision"
+                    class="max-w-full sm:max-w-[42%]"
+                  />
+                  <UBadge color="neutral" variant="subtle" size="sm">{{
+                    model.modelType === 1 ? 'Chat' : 'Embedding'
+                  }}</UBadge
+                  ><UButton
+                    icon="i-lucide-pencil"
+                    color="neutral"
+                    variant="ghost"
+                    :aria-label="`编辑模型 ${model.modelNickname}`"
+                    @click="modelToEdit = { provider, model }"
+                  />
+                  <UButton
+                    icon="i-lucide-trash-2"
+                    color="error"
+                    variant="ghost"
+                    :aria-label="'删除模型 ' + model.modelNickname"
+                    @click="removal = { kind: '模型', id: model.id, name: model.modelNickname }"
+                  />
+                </li>
+              </ul>
+              <p v-if="!modelsFor(provider.id).length" class="px-5 py-6 text-sm text-muted">
+                添加该供应商支持的对话或向量模型。
+              </p>
+            </article>
+          </template>
+        </section>
+        <section v-if="tab === 'routes'" class="divide-y divide-default">
+          <AgentExecutionChain
+            ref="chatChain"
+            :type="1"
+            :catalog="catalog"
+            @saved="read"
+          /><AgentExecutionChain ref="embeddingChain" :type="2" :catalog="catalog" @saved="read" />
+        </section>
+        <AgentPromptEditor v-if="tab === 'prompts'" ref="promptEditor" />
+        <KeepAlive
+          ><AgentWallets v-if="tab === 'wallets'" :providers="catalog.providers"
+        /></KeepAlive>
+      </template>
+      <template v-if="tab === 'site'">
+        <AgentSiteSettings ref="siteSettings" />
+        <AgentProtectionEditor ref="protectionEditor" />
+      </template>
+    </div>
     <AdminDiscardChanges :open="!!nextTab" @decision="decideTab" />
     <UModal
       v-if="removal"
@@ -397,3 +477,52 @@ onBeforeUnmount(() => {
     <AdminDiscardChanges :open="leaveOpen" @decision="decideLeave" />
   </div>
 </template>
+
+<style scoped>
+.workbench {
+  --line: color-mix(in srgb, var(--site-line) 76%, transparent);
+  --secondary: color-mix(in srgb, var(--ui-bg-muted) 55%, var(--ui-bg));
+  border-color: var(--site-line);
+}
+.ribbon,
+.master,
+.toolbar {
+  background: var(--secondary);
+  border-color: var(--line);
+  flex-shrink: 0;
+}
+.ribbon strong,
+.count {
+  font: 600 0.75rem var(--font-mono);
+  color: var(--ui-text-highlighted);
+}
+.count {
+  background: var(--ui-bg-muted);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+.master {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0.5rem;
+}
+.contained .split {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.contained .master {
+  border-right: 1px solid var(--line);
+  border-bottom: 0;
+}
+.contained .master,
+.contained .detail {
+  overflow: auto;
+}
+.contained .toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+</style>

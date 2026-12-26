@@ -169,21 +169,44 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <section class="space-y-5 rounded-xl border border-default bg-default p-5 sm:p-6">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+  <section class="space-y-4 px-4 pb-4 border-b border-default">
+    <div
+      class="-mx-4 flex flex-wrap items-center justify-between gap-3 border-b border-default bg-muted/40 px-4 py-3"
+    >
       <div>
         <h2 class="font-semibold">Prompt 版本</h2>
-        <p class="mt-1 text-sm text-muted">发布新版本或切回历史版本，新轮次使用当前生效内容。</p>
+        <p class="mt-1 text-xs leading-5 text-muted">
+          发布新版本或切回历史版本，新轮次使用当前生效内容。
+        </p>
       </div>
-      <UButton
-        variant="outline"
-        color="neutral"
-        icon="i-lucide-refresh-cw"
-        :loading="reading"
-        :disabled="pending"
-        @click="confirmSwitch(read)"
-        >重新读取</UButton
-      >
+      <div class="flex flex-wrap gap-2">
+        <UButton
+          variant="outline"
+          color="neutral"
+          icon="i-lucide-refresh-cw"
+          :loading="reading"
+          :disabled="pending"
+          @click="confirmSwitch(read)"
+          >重新读取</UButton
+        >
+        <template v-if="current && !reading">
+          <UButton
+            color="neutral"
+            variant="ghost"
+            :disabled="pending || !dirty"
+            @click="content = active?.content ?? ''"
+            >撤销更改</UButton
+          >
+          <UButton
+            type="submit"
+            form="agent-prompt-version"
+            icon="i-lucide-upload"
+            :loading="pending"
+            :disabled="!content.trim() || content === active?.content"
+            >发布新版本</UButton
+          >
+        </template>
+      </div>
     </div>
     <UAlert v-if="error" color="error" variant="subtle" :description="error" />
     <UAlert v-if="notice" color="success" variant="subtle" :description="notice" />
@@ -199,8 +222,8 @@ onBeforeUnmount(() => {
       暂无可配置的 Prompt。
     </p>
     <USkeleton v-if="reading" class="h-64 rounded-lg" />
-    <div v-else-if="current" class="grid gap-6 xl:grid-cols-2">
-      <form class="space-y-4" @submit.prevent="change(true)">
+    <div v-else-if="current" class="grid gap-4 lg:grid-cols-2">
+      <form id="agent-prompt-version" class="min-w-0 space-y-4" @submit.prevent="change(true)">
         <AgentFormField
           label="新版本内容"
           :help="`当前生效版本 ${active ? `v${active.versionNo}` : '暂无'}`"
@@ -213,17 +236,10 @@ onBeforeUnmount(() => {
             class="w-full"
         /></AgentFormField>
         <div class="flex items-center justify-between gap-3">
-          <span class="text-xs text-muted">{{ content.length }} / 2000</span
-          ><UButton
-            type="submit"
-            icon="i-lucide-upload"
-            :loading="pending"
-            :disabled="!content.trim() || content === active?.content"
-            >发布新版本</UButton
-          >
+          <span class="text-xs text-muted">{{ content.length }} / 2000</span>
         </div>
       </form>
-      <div class="space-y-4">
+      <div class="min-w-0 space-y-4">
         <AgentFormField label="历史版本"
           ><USelect
             v-model="versionId"
