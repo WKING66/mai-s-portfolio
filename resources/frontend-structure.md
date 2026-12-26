@@ -51,6 +51,7 @@ tests/
 ## 管理端数字人配置中心
 
 - `components/admin/AgentSettingsEditor.vue` 组织 5-Tab 工作台：**供应商与模型**（`providers`）、**执行链**（`routes`）、**钱包**（`wallets`，`KeepAlive` 缓存）、**Prompt**（`prompts`）、**站点与保护**（`site`，同 Tab 挂载 `AgentSiteSettings.vue` 与 `AgentProtectionEditor.vue`，站点限额与保护规则各自保持独立保存）。
+- **执行链**：`AgentExecutionChain.vue` 按供应商分组筛选候选，右栏按主备顺序展示故障转移。Chat 和 Embedding 独立保留草稿、顺位数及未保存标记，加入、设为主用、调整顺序、移出均需显式保存。撤销只影响当前场景，保存空链会暂停该能力。
 - **受保护删除与状态同步**：`api/agentSettings.ts` 提供 `deleteProvider` / `deleteModel` 与 `shouldRefreshCatalog`。删除前弹出 `UModal` 二次确认（删除中禁用关闭与按钮）；后端受保护校验拒绝被执行链引用的模型或仍有模型的供应商，错误提示保留具体原因，返回 `409`、`404` 或相关错误码（`AI_SETTINGS_MODEL_IN_ROUTE`、`AI_SETTINGS_PROVIDER_HAS_MODELS`、`AI_SETTINGS_CONFLICT`、`AI_SETTINGS_NOT_FOUND`）时自动刷新目录。
 - **未保存离开保护**：汇总所有表单 `dirty` 与 `pending`（含删除中状态）；`UTabs` 采用 `activation-mode="manual"`，有未保存变更时切换 Tab 经 `AdminDiscardChanges` 确认放弃后才卸载原面板，取消则保留原表单与版本基线；路由离开由 `useAdminFormLeave` 统一保护。
 - **字段帮助提示**：`components/admin/AgentFormField.vue` 将说明放入 `UFormField` label 旁的 `#hint` 插槽，使用非受控 `UPopover`（`mode="hover"`、`:open-delay="150"`、`:enable-touch="true"`），保证同排控件起点对齐。

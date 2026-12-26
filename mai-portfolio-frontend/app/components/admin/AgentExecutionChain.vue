@@ -12,7 +12,17 @@ const pending = ref(false)
 const error = ref('')
 const query = ref('')
 const differs = computed(() => JSON.stringify(selected.value) !== JSON.stringify(original.value))
-defineExpose({ dirty: differs, pending })
+defineExpose({ dirty: differs, pending, count: computed(() => selected.value.length) })
+const changes = computed(
+  () =>
+    selected.value.filter((id, i) => original.value[i] !== id).length +
+    original.value.filter((id) => !selected.value.includes(id)).length,
+)
+function promote(index: number) {
+  const ids = [...selected.value]
+  ids.unshift(...ids.splice(index, 1))
+  selected.value = ids
+}
 const providerTitle = (id: number) =>
   props.catalog.providers.find((provider) => provider.id === id)?.title ?? '未知供应商'
 const candidates = computed(() =>
@@ -29,6 +39,14 @@ const filtered = computed(() =>
       .toLocaleLowerCase()
       .includes(query.value.trim().toLocaleLowerCase()),
   ),
+)
+const groups = computed(() =>
+  props.catalog.providers
+    .map((provider) => ({
+      provider,
+      models: filtered.value.filter((model) => model.modelProviderId === provider.id),
+    }))
+    .filter((group) => group.models.length),
 )
 const ordered = computed(() =>
   selected.value.map((id) => candidates.value.find((model) => model.id === id)),
@@ -85,113 +103,169 @@ async function save() {
 }
 </script>
 <template>
-  <section class="min-w-0">
-    <div class="flex flex-wrap items-center gap-3 border-b border-default bg-muted/40 px-4 py-3">
-      <span class="rounded-lg bg-primary/10 p-2 text-primary"
-        ><UIcon
-          :name="type === 1 ? 'i-lucide-messages-square' : 'i-lucide-workflow'"
-          class="size-5"
-      /></span>
-      <div class="min-w-0 flex-1 basis-56">
-        <h2 class="font-semibold">{{ type === 1 ? 'CHAT 对话' : 'EMBEDDING 向量化' }}</h2>
-        <p class="mt-1 text-xs leading-5 text-muted">
-          首项为主模型，其余按顺序回退。测试连接后仍需保存非空执行链才能启用。
-        </p>
-      </div>
-      <div class="ml-auto flex flex-wrap justify-end gap-2">
-        <UButton variant="ghost" color="neutral" :disabled="pending || !differs" @click="reset"
-          >撤销更改</UButton
-        ><UButton :loading="pending" :disabled="!differs" @click="save">{{
-          selected.length ? '保存' : '保存并暂停此能力'
-        }}</UButton>
-      </div>
-    </div>
-    <UAlert v-if="error" color="error" variant="subtle" :description="error" class="mx-4 mt-4" />
-    <fieldset :disabled="pending" class="grid min-w-0 gap-4 p-4 lg:grid-cols-2">
-      <div class="min-w-0 space-y-3">
-        <h3 class="text-sm font-medium">选择模型</h3>
+  <fieldset
+    :disabled="pending"
+    class="grid min-h-0 min-w-0 flex-1 lg:grid-cols-[minmax(290px,0.92fr)_minmax(0,1.18fr)]"
+  >
+    <aside
+      class="max-h-72 min-w-0 overflow-auto border-b border-default bg-muted/30 lg:max-h-none lg:border-r lg:border-b-0"
+    >
+      <div class="sticky top-0 z-10 h-13 border-b border-default bg-default p-2.5">
         <UInput
           v-model="query"
-          icon="i-lucide-search"
-          placeholder="搜索供应商、模型名称或 ID"
+          placeholder="搜索候选模型、供应商或 ID…"
+          aria-label="搜索候选模型"
           class="w-full"
         />
-        <div class="max-h-80 space-y-1 overflow-y-auto rounded-lg border border-default p-2">
-          <label
-            v-for="model in filtered"
-            :key="model.id"
-            class="flex cursor-pointer items-start gap-3 rounded-md p-2 hover:bg-muted"
-            ><UCheckbox
-              :model-value="selected.includes(model.id)"
-              :aria-label="model.label"
-              @update:model-value="toggle(model.id, $event === true)"
-            /><span class="min-w-0 text-sm"
-              ><span class="block break-words font-medium">{{ model.label }}</span
-              ><span class="mt-1 block break-all text-xs text-muted"
-                >{{ model.modelKey }} · {{ model.isActive ? '已启用' : '保存链时启用' }}</span
-              ></span
-            ></label
-          >
-          <p v-if="!filtered.length" class="p-4 text-center text-sm text-muted">
-            暂无匹配模型，请先在供应商中添加。
-          </p>
-        </div>
       </div>
-      <div class="min-w-0 space-y-3">
-        <h3 class="text-sm font-medium">
-          执行顺序 <span class="text-muted">{{ selected.length }} 个候选</span>
+      <section v-for="{ provider, models } in groups" :key="provider.id">
+        <h3
+          class="sticky top-13 z-[1] flex justify-between border-b border-default bg-muted px-3 py-1.5 text-xs font-semibold text-muted"
+        >
+          {{ provider.title }} <span>{{ models.length }}</span>
         </h3>
-        <ol class="space-y-2">
-          <li
-            v-for="(model, index) in ordered"
-            :key="selected[index]"
-            class="flex flex-wrap items-center gap-1 rounded-lg border border-default p-2"
+        <div
+          v-for="model in models"
+          :key="model.id"
+          class="flex items-center gap-2 border-b border-default px-3 py-2"
+          :class="{ 'bg-primary/5': selected.includes(model.id) }"
+        >
+          <div class="min-w-0 flex-1">
+            <p class="truncate text-[13px] font-semibold" :title="model.label">
+              <span
+                class="mr-1.5 inline-block size-2 rounded-full"
+                :class="model.isActive ? 'bg-primary' : 'bg-accented'"
+                :title="model.isActive ? '已启用' : '保存链时启用'"
+              />{{ model.modelNickname }}
+            </p>
+            <p class="truncate pl-3.5 font-mono text-[11px] text-muted" :title="model.modelKey">
+              {{ model.modelKey }}
+            </p>
+          </div>
+          <UBadge
+            v-if="selected.includes(model.id)"
+            :color="selected[0] === model.id ? 'primary' : 'info'"
+            size="sm"
+            variant="subtle"
+            >{{ selected[0] === model.id ? '主用' : '备用 #' + selected.indexOf(model.id) }}</UBadge
           >
-            <span class="text-sm font-medium tabular-nums text-primary">{{
-              String(index + 1).padStart(2, '0')
-            }}</span>
-            <div class="min-w-0 flex-1 basis-32">
-              <p class="truncate text-sm font-medium">
-                {{ model?.modelNickname ?? '模型已不存在' }}
-              </p>
-              <p class="truncate text-xs text-muted">{{ model?.label }}</p>
+          <UButton
+            v-else
+            size="xs"
+            variant="outline"
+            :aria-label="'加入 ' + model.label"
+            @click="toggle(model.id, true)"
+            >+ 加入</UButton
+          >
+        </div>
+      </section>
+      <p v-if="!groups.length" class="p-4 text-sm text-muted">暂无匹配模型，请先在供应商中添加。</p>
+    </aside>
+    <section class="min-w-0 overflow-auto">
+      <header
+        class="sticky top-0 z-10 flex flex-wrap items-center gap-2 border-b border-default bg-default px-4 py-2.5"
+      >
+        <h2 class="text-sm font-semibold">
+          {{ type === 1 ? 'Chat 主备故障转移管线' : 'Embedding 向量执行链' }}
+        </h2>
+        <span class="mr-auto text-xs text-muted">{{ selected.length }} 顺位</span>
+        <template v-if="differs">
+          <UButton size="xs" variant="ghost" color="neutral" :disabled="pending" @click="reset"
+            >撤销更改</UButton
+          >
+          <UButton size="xs" :loading="pending" @click="save">{{
+            selected.length ? '保存变更 · ' + changes : '保存并暂停此能力'
+          }}</UButton> </template
+        ><UBadge v-else size="sm" variant="subtle">{{
+          selected.length ? '● 已同步生效' : '已暂停'
+        }}</UBadge>
+      </header>
+      <UAlert v-if="error" color="error" variant="subtle" :description="error" class="mt-3" />
+      <div class="p-4">
+        <span class="inline-block rounded-full border border-default bg-muted/50 px-3 py-1 text-xs"
+          ><span class="text-primary">●</span> 请求入口 · 按顺位故障转移</span
+        >
+        <ol>
+          <li v-for="(model, index) in ordered" :key="selected[index]">
+            <p class="my-1 ml-4 border-l border-dashed border-accented pl-3 text-[11px] text-muted">
+              {{
+                index === 0 ? '优先派发首用模型' : '首包前失败 / 超时 → 故障转移至备用 #' + index
+              }}
+            </p>
+            <div
+              class="flex flex-wrap items-center gap-2 rounded-xl border p-3"
+              :class="
+                index === 0
+                  ? 'border-primary/60 bg-linear-to-br from-primary/5 to-transparent'
+                  : 'border-accented'
+              "
+            >
+              <span
+                class="grid size-7 place-items-center rounded-md font-mono text-xs font-semibold"
+                :class="index === 0 ? 'bg-primary text-inverted' : 'bg-muted'"
+                >{{ String(index + 1).padStart(2, '0') }}</span
+              >
+              <div class="min-w-0 flex-1 basis-36">
+                <p class="truncate text-[13px] font-semibold" :title="model?.modelNickname">
+                  <UBadge
+                    class="mr-1"
+                    size="sm"
+                    variant="subtle"
+                    :color="index ? 'neutral' : 'primary'"
+                    >{{ index ? '备用 #' + index : '主用' }}</UBadge
+                  >{{ model?.modelNickname ?? '模型已不存在' }}
+                </p>
+                <p v-if="model" class="truncate text-xs text-muted">
+                  {{ providerTitle(model.modelProviderId) }} ·
+                  <span class="font-mono">{{ model.modelKey }}</span>
+                </p>
+              </div>
+              <div class="ml-auto flex items-center">
+                <UButton
+                  v-if="index"
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  @click="promote(index)"
+                  >设为主用</UButton
+                >
+                <UButton
+                  size="xs"
+                  icon="i-lucide-arrow-up"
+                  aria-label="上移候选模型"
+                  color="neutral"
+                  variant="ghost"
+                  :disabled="index === 0"
+                  @click="move(index, -1)"
+                />
+                <UButton
+                  size="xs"
+                  icon="i-lucide-arrow-down"
+                  aria-label="下移候选模型"
+                  color="neutral"
+                  variant="ghost"
+                  :disabled="index === selected.length - 1"
+                  @click="move(index, 1)"
+                />
+                <UButton
+                  size="xs"
+                  color="error"
+                  variant="ghost"
+                  aria-label="移出执行链"
+                  @click="toggle(selected[index]!, false)"
+                  >移出</UButton
+                >
+              </div>
             </div>
-            <UBadge variant="subtle" size="sm">{{
-              index === 0 ? '主模型' : '备用 ' + index
-            }}</UBadge
-            ><UButton
-              icon="i-lucide-arrow-up"
-              aria-label="上移候选模型"
-              color="neutral"
-              variant="ghost"
-              :disabled="index === 0"
-              @click="move(index, -1)"
-            /><UButton
-              icon="i-lucide-arrow-down"
-              aria-label="下移候选模型"
-              color="neutral"
-              variant="ghost"
-              :disabled="index === selected.length - 1"
-              @click="move(index, 1)"
-            /><UButton
-              icon="i-lucide-x"
-              aria-label="移出执行链"
-              color="neutral"
-              variant="ghost"
-              @click="toggle(selected[index]!, false)"
-            />
           </li>
         </ol>
         <p
           v-if="!selected.length"
-          class="rounded-lg border border-dashed border-default p-6 text-center text-sm text-muted"
+          class="mt-3 rounded-lg border border-dashed border-default p-6 text-center text-sm text-muted"
         >
           此链暂无候选，保存空链后将暂停该能力。
         </p>
       </div>
-    </fieldset>
-    <p v-if="type === 2" class="px-4 pb-4 text-xs text-muted">
-      链中模型的标识与有效输出维度须一致，保存时整条校验。
-    </p>
-  </section>
+    </section>
+  </fieldset>
 </template>

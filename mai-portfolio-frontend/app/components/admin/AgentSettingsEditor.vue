@@ -14,8 +14,8 @@ defineProps<{ contained: boolean }>()
 type EditorState = { dirty: boolean; pending: boolean }
 const providerForm = useTemplateRef<EditorState>('providerForm')
 const modelForm = useTemplateRef<EditorState>('modelForm')
-const chatChain = useTemplateRef<EditorState>('chatChain')
-const embeddingChain = useTemplateRef<EditorState>('embeddingChain')
+const chatChain = useTemplateRef<EditorState & { count: number }>('chatChain')
+const embeddingChain = useTemplateRef<EditorState & { count: number }>('embeddingChain')
 const promptEditor = useTemplateRef<EditorState>('promptEditor')
 const siteSettings = useTemplateRef<EditorState>('siteSettings')
 const protectionEditor = useTemplateRef<EditorState & { ruleCount?: number }>('protectionEditor')
@@ -38,6 +38,7 @@ const pending = ref(false)
 const error = ref('')
 let reloadRequested = false
 let disposed = false
+const scene = ref<1 | 2>(1)
 const tab = ref('providers')
 const nextTab = ref('')
 function switchTab(value: string | number) {
@@ -407,13 +408,54 @@ onBeforeUnmount(() => {
             </article>
           </template>
         </section>
-        <section v-if="tab === 'routes'" class="divide-y divide-default">
+        <section v-if="tab === 'routes'" class="flex flex-col lg:h-full">
+          <div
+            class="flex flex-wrap items-center justify-between gap-2 border-b border-default px-4 py-2"
+          >
+            <div
+              role="group"
+              aria-label="执行链场景切换"
+              class="flex rounded-lg border border-default bg-muted p-0.5"
+            >
+              <button
+                v-for="entry in [1, 2] as const"
+                :key="entry"
+                type="button"
+                :aria-pressed="scene === entry"
+                class="rounded-md px-2.5 py-1 text-xs font-medium aria-pressed:bg-default aria-pressed:shadow-sm"
+                @click="scene = entry"
+              >
+                {{ entry === 1 ? 'Chat 对话回复' : 'Embedding 向量化' }}
+                <span class="text-muted">{{
+                  (entry === 1 ? chatChain : embeddingChain)?.count
+                }}</span>
+                <span
+                  v-if="(entry === 1 ? chatChain : embeddingChain)?.dirty"
+                  aria-label="未保存"
+                  class="text-warning"
+                  >●</span
+                >
+              </button>
+            </div>
+            <span class="text-xs text-muted">{{
+              scene === 1
+                ? '仅在首段正文输出前故障切备，避免拼接不同回答'
+                : '链中模型的标识与有效输出维度须一致，保存时整链校验。'
+            }}</span>
+          </div>
           <AgentExecutionChain
+            v-show="scene === 1"
             ref="chatChain"
             :type="1"
             :catalog="catalog"
             @saved="read"
-          /><AgentExecutionChain ref="embeddingChain" :type="2" :catalog="catalog" @saved="read" />
+          /><AgentExecutionChain
+            v-show="scene === 2"
+            ref="embeddingChain"
+            :type="2"
+            :catalog="catalog"
+            @saved="read"
+          />
         </section>
         <AgentPromptEditor v-if="tab === 'prompts'" ref="promptEditor" />
         <KeepAlive
