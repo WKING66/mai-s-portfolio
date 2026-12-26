@@ -72,13 +72,16 @@ export function classifyBlogLink(
   uri: string | undefined,
   resources: DocumentResource[],
   origin: string,
-): { href: string; hostname?: string } | undefined {
+): { href: string; hostname?: string; download?: true } | undefined {
   const href = resolveBlogResource(uri, resources)?.trim()
   if (!href) {
     return
   }
   // 已授权资源可能使用 API 下载地址，不套用正文路由限制。
-  if (/^(?:resource|asset):\/\//.test(uri!) || /^(?:#|mailto:|tel:)/i.test(href)) {
+  if (/^(?:resource|asset):\/\//.test(uri!)) {
+    return { href, download: true }
+  }
+  if (/^(?:#|mailto:|tel:)/i.test(href)) {
     return { href }
   }
   if (/^\/(?!\/)/.test(href)) {

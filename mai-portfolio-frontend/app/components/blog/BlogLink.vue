@@ -69,6 +69,9 @@ function proceed(href: string) {
       </template>
     </UModal>
   </template>
+  <!-- 授权资源由浏览器直接请求，避免站内路由把下载 API 当成页面。 -->
+  <a v-else-if="link?.download" :href="link.href" :title="title" download
+    class="font-medium text-primary hover:underline" rel="noopener noreferrer"><slot /></a>
   <ProseA v-else-if="link" :href="link.href" :title="title" rel="noopener noreferrer"
     ><slot
   /></ProseA>

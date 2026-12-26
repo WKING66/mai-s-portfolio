@@ -72,7 +72,8 @@ describe('blog link destinations', () => {
     ]) {
       expect(classify(href)).toEqual({ href })
     }
-    expect(classify('asset://7')).toEqual({ href: resource.resourceUrl })
+    expect(classify('asset://7')).toEqual({ href: resource.resourceUrl, download: true })
+    expect(classify('resource://' + resource.key)).toEqual({ href: resource.resourceUrl, download: true })
     expect(classify('resource://missing')).toBeUndefined()
   })
   it('blocks reserved routes and traversal while preserving the entire external URL', () => {
