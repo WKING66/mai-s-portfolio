@@ -24,6 +24,7 @@ import {
   computeMobileTocRing,
   computePetPosition,
   normalizeTocPetUrl,
+  parseTransformTranslateY,
   shouldShowMobileTocBar,
   type RailVertex,
   type SteppedRailPoint,
@@ -148,9 +149,11 @@ function mountMobileTocScript({
   selected = 'sec-1',
   readingProgress = 0,
   searchOpen = false,
+  routeState = '/blog/demo#sec-1',
   contentCollapsedIds = new Set<string>(),
   viewportHeight = 844,
   barBottom = 116,
+  barTransform = 'none',
   assistantLauncherTop = null,
   reducedMotion = false,
 }: {
@@ -161,9 +164,11 @@ function mountMobileTocScript({
   selected?: string
   readingProgress?: number
   searchOpen?: boolean
+  routeState?: string
   contentCollapsedIds?: Set<string>
   viewportHeight?: number
   barBottom?: number
+  barTransform?: string
   assistantLauncherTop?: number | null
   reducedMotion?: boolean
 } = {}) {
@@ -178,6 +183,7 @@ function mountMobileTocScript({
     searchOpen,
     searchDisabled: false,
     petSrc,
+    routeState,
   })
   const emit = vi.fn((event: string, value?: unknown) => {
     if (event === 'update:open' && typeof value === 'boolean') {
@@ -188,13 +194,14 @@ function mountMobileTocScript({
   const insideBlur = vi.fn()
   const windowListeners = new Map<string, Set<(event: unknown) => void>>()
   const docListeners = new Map<string, Set<(event: unknown) => void>>()
-  const env = { viewportHeight, barBottom, assistantLauncherTop, reducedMotion }
+  const env = { viewportHeight, barBottom, barTransform, assistantLauncherTop, reducedMotion }
   const insideNode = { blur: insideBlur }
   const outsideNode = {}
   const activeState: { current: unknown } = { current: outsideNode }
+  const barNode = { getBoundingClientRect: () => ({ bottom: env.barBottom }) }
   const wrapNode = {
     contains: (node: unknown) => node === insideNode,
-    querySelector: () => ({ getBoundingClientRect: () => ({ bottom: env.barBottom }) }),
+    querySelector: () => barNode,
   }
   const launcherNode = {
     classList: { contains: () => false },
@@ -209,7 +216,7 @@ function mountMobileTocScript({
 
   const vm = runInNewContext(
     mobileTocScript +
-      '\n;({ ring, activeId, currentTitle, pendingTargetId, filteredEntries, isPetEnabled, resolvedPetUrl, petVisible, dropdownMaxHeight, toggleDropdown, closeAndRestoreFocus, onSearchClick, onSelectItem, onStepSection, onScrollTop, onPetError, onPetLoad, filterQuery, updateDropdownMaxHeight })',
+      '\n;({ ring, activeId, committedActiveId, currentTitle, pendingTargetId, filteredEntries, isPetEnabled, resolvedPetUrl, petVisible, dropdownMaxHeight, toggleDropdown, closeAndRestoreFocus, onSearchClick, onSelectItem, onStepSection, onScrollTop, onPetError, onPetLoad, filterQuery, updateDropdownMaxHeight })',
     {
       ref,
       shallowRef,
@@ -228,6 +235,7 @@ function mountMobileTocScript({
       computeMobileTocRing,
       computePetPosition,
       normalizeTocPetUrl,
+      parseTransformTranslateY,
       defineProps: () => propsState,
       withDefaults: (props: unknown) => props,
       defineEmits: () => emit,
@@ -257,7 +265,10 @@ function mountMobileTocScript({
       setTimeout: (...args: Parameters<typeof setTimeout>) => setTimeout(...args),
       clearTimeout: (...args: Parameters<typeof clearTimeout>) => clearTimeout(...args),
       Node: Object,
-      getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+      getComputedStyle: (el: unknown) =>
+        el === barNode
+          ? { display: 'flex', visibility: 'visible', transform: env.barTransform }
+          : { display: 'block', visibility: 'visible', transform: 'none' },
       window: {
         get innerHeight() {
           return env.viewportHeight
@@ -303,6 +314,7 @@ function mountMobileTocScript({
   ) as {
     ring: { value: { percent: number; dashOffset: number; isDone: boolean } }
     activeId: { value: string }
+    committedActiveId: { value: string }
     currentTitle: { value: string }
     pendingTargetId: { value: string | null }
     filteredEntries: { value: ReturnType<typeof buildMobileTocEntries> }
@@ -361,7 +373,8 @@ function mountMobileTocScript({
 class MockHtmlElement {
   isConnected = true
   disabled = false
-  style: { display: string; visibility: string }
+  offsetHeight?: number
+  style: { display: string; visibility: string; transform?: string }
   parentElement: MockHtmlElement | null
   focus = vi.fn()
   select = vi.fn()
@@ -377,6 +390,8 @@ class MockHtmlElement {
   constructor(options?: {
     display?: string
     visibility?: string
+    transform?: string
+    offsetHeight?: number
     parent?: MockHtmlElement | null
     rect?: Partial<{
       left: number
@@ -387,9 +402,11 @@ class MockHtmlElement {
       height: number
     }>
   }) {
+    this.offsetHeight = options?.offsetHeight
     this.style = {
       display: options?.display ?? 'block',
       visibility: options?.visibility ?? 'visible',
+      transform: options?.transform ?? 'none',
     }
     this.parentElement = options?.parent ?? null
     this.rect = {
@@ -1430,6 +1447,8 @@ describe('BlogToc 视口隔离、AI 抽屉互斥与阅读进度回归', () => {
     expect(rendererSource).toContain(':fallback-focus=')
     expect(rendererSource).toContain('@toggle-search="toggleDocumentSearch"')
     expect(rendererSource).toContain('@close-search="closeDocumentSearch"')
+    expect(rendererSource).toContain('@mobile-bar-visibility-change="onMobileBarVisibilityChange"')
+    expect(rendererSource).toContain(".querySelector<HTMLElement>('.blog-toc-mobile.is-visible')")
 
     // 4. 移动端目录浮层严禁出现 # 复制锚点按钮、问 AI 按钮与激活项方框/边框
     expect(mobileTocSource).not.toContain('问 AI')
@@ -1788,5 +1807,425 @@ describe('移动端目录桌宠过渡延迟跳转与竞态取消', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('High 2 回归：380ms 延迟期间路由 hash 变更/清空或浏览器历史导航立即取消待执行跳转，不覆盖历史恢复', async () => {
+    vi.useFakeTimers()
+    try {
+      const toc = mountMobileTocScript({
+        open: true,
+        visible: true,
+        selected: 'sec-1',
+        routeState: '/blog/demo#sec-1',
+      })
+
+      // 1. 点击另一节进入 380ms 桌宠过渡，在延迟内模拟浏览器后退清空 hash（'/blog/demo#sec-1' -> '/blog/demo'）
+      toc.vm.onSelectItem('sec-2')
+      expect(toc.vm.pendingTargetId.value).toBe('sec-2')
+      vi.advanceTimersByTime(150)
+      toc.propsState.routeState = '/blog/demo'
+      await nextTick()
+      expect(toc.vm.pendingTargetId.value).toBeNull()
+      expect(toc.vm.activeId.value).toBe('sec-1')
+      vi.advanceTimersByTime(MOBILE_TOC_PET_NAV_DELAY_MS * 2)
+      expect(toc.emit).not.toHaveBeenCalledWith('navigate', expect.anything())
+
+      // 2. 延迟内切换至其它 hash（历史前进/站内锚点）同样立即取消待执行跳转
+      toc.vm.onSelectItem('sec-2-1')
+      expect(toc.vm.pendingTargetId.value).toBe('sec-2-1')
+      vi.advanceTimersByTime(120)
+      toc.propsState.routeState = '/blog/demo#sec-1-2'
+      await nextTick()
+      expect(toc.vm.pendingTargetId.value).toBeNull()
+      vi.advanceTimersByTime(MOBILE_TOC_PET_NAV_DELAY_MS * 2)
+      expect(toc.emit).not.toHaveBeenCalledWith('navigate', expect.anything())
+
+      // 3. popstate / hashchange / blog:heading-navigation 外部导航事件亦立即取消待执行 timer
+      for (const eventName of ['popstate', 'hashchange', 'blog:heading-navigation']) {
+        toc.vm.onSelectItem('sec-2')
+        expect(toc.vm.pendingTargetId.value).toBe('sec-2')
+        vi.advanceTimersByTime(100)
+        toc.dispatchWindowEvent(eventName, {})
+        expect(toc.vm.pendingTargetId.value).toBeNull()
+        vi.advanceTimersByTime(MOBILE_TOC_PET_NAV_DELAY_MS * 2)
+        expect(toc.emit).not.toHaveBeenCalledWith('navigate', expect.anything())
+      }
+
+      toc.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('Medium 1 回归：快速双击同一未激活标题保留原 timer 不提前打断桌宠跳跃，点回正文当前选中项则立即响应', () => {
+    vi.useFakeTimers()
+    try {
+      const toc = mountMobileTocScript({ open: true, visible: true, selected: 'sec-1' })
+
+      // 1. 第一次点击未激活标题 sec-2：进入 380ms 预览过渡，committedActiveId 仍保持正文实际选中项 sec-1
+      toc.vm.onSelectItem('sec-2')
+      expect(toc.vm.committedActiveId.value).toBe('sec-1')
+      expect(toc.vm.pendingTargetId.value).toBe('sec-2')
+      expect(toc.vm.activeId.value).toBe('sec-2')
+      expect(toc.emit).not.toHaveBeenCalledWith('navigate', expect.anything())
+
+      // 2. 在 120ms 时再次点击同一待跳转标题 sec-2（双击）：绝不走 0ms 提前结束动画，也不断开原 timer
+      vi.advanceTimersByTime(120)
+      toc.vm.onSelectItem('sec-2')
+      expect(toc.vm.pendingTargetId.value).toBe('sec-2')
+      expect(toc.emit).not.toHaveBeenCalledWith('navigate', expect.anything())
+
+      // 3. 推进至 379ms 仍未提前触发，满 380ms 时原 timer 按时触发唯一一次 navigate('sec-2')
+      vi.advanceTimersByTime(MOBILE_TOC_PET_NAV_DELAY_MS - 121)
+      expect(toc.emit).not.toHaveBeenCalledWith('navigate', expect.anything())
+      vi.advanceTimersByTime(1)
+      expect(toc.emit).toHaveBeenCalledTimes(1)
+      expect(toc.emit).toHaveBeenCalledWith('navigate', 'sec-2')
+      expect(toc.vm.pendingTargetId.value).toBeNull()
+
+      // 4. 点击未激活项 sec-2 后，在延迟内点回正文当前实际所在章节 sec-1：按 props.selected 判定为当前项立即 0ms 跳转
+      toc.emit.mockClear()
+      toc.vm.onSelectItem('sec-2')
+      vi.advanceTimersByTime(100)
+      toc.vm.onSelectItem('sec-1')
+      expect(toc.vm.pendingTargetId.value).toBeNull()
+      expect(toc.emit).toHaveBeenCalledTimes(1)
+      expect(toc.emit).toHaveBeenCalledWith('navigate', 'sec-1')
+      vi.advanceTimersByTime(MOBILE_TOC_PET_NAV_DELAY_MS * 2)
+      expect(toc.emit).toHaveBeenCalledTimes(1)
+
+      toc.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('High 1 与 Medium 2 回归：短文阈值不可达兜底、首帧 DOM 提交重算与入场 transform 稳定测量', () => {
+  it('High 1：shouldShowMobileTocBar 在短文不可达阈值、触底与零滚动余量时显露目录条，长文首屏保持隐藏', () => {
+    // 1. 长文（maxScroll=1600 >= needed=308）：首屏及文章头部区域严格保持隐藏，滚过头部后才显现
+    expect(
+      shouldShowMobileTocBar({
+        scrollOffset: 0,
+        anchorTop: 72,
+        introBottom: 380,
+        bodyTop: 412,
+        maxScroll: 1600,
+      }),
+    ).toBe(false)
+    expect(
+      shouldShowMobileTocBar({
+        scrollOffset: 160,
+        anchorTop: 72,
+        introBottom: 220,
+        bodyTop: 252,
+        maxScroll: 1600,
+      }),
+    ).toBe(false)
+    expect(
+      shouldShowMobileTocBar({
+        scrollOffset: 308,
+        anchorTop: 72,
+        introBottom: 72,
+        bodyTop: 104,
+        maxScroll: 1600,
+      }),
+    ).toBe(true)
+
+    // 2. 零滚动余量短文（maxScroll=0，整篇正文完全落在较高视口内不可滚动）：立即显现移动目录条
+    expect(
+      shouldShowMobileTocBar({
+        scrollOffset: 0,
+        anchorTop: 72,
+        introBottom: 380,
+        bodyTop: 412,
+        maxScroll: 0,
+      }),
+    ).toBe(true)
+
+    // 3. 仅可轻微滚动但阈值不可达短文（maxScroll=120 < needed=308）：顶部、滚动中与触底均保留目录/查找/唯一进度指示
+    expect(
+      shouldShowMobileTocBar({
+        scrollOffset: 0,
+        anchorTop: 72,
+        introBottom: 380,
+        bodyTop: 412,
+        maxScroll: 120,
+      }),
+    ).toBe(true)
+    expect(
+      shouldShowMobileTocBar({
+        scrollOffset: 120,
+        anchorTop: 72,
+        introBottom: 260,
+        bodyTop: 292,
+        maxScroll: 120,
+      }),
+    ).toBe(true)
+
+    // 4. 临界可达短文（maxScroll=308 === needed=308）：首屏保持隐藏，滚至触底容差内（scrollOffset=306）立即显现
+    expect(
+      shouldShowMobileTocBar({
+        scrollOffset: 0,
+        anchorTop: 72,
+        introBottom: 380,
+        bodyTop: 412,
+        maxScroll: 308,
+      }),
+    ).toBe(false)
+    expect(
+      shouldShowMobileTocBar({
+        scrollOffset: 306,
+        anchorTop: 72,
+        introBottom: 74,
+        bodyTop: 106,
+        maxScroll: 308,
+      }),
+    ).toBe(true)
+  })
+
+  it('High 1 + Medium 2：单次滚过阈值停住后在 DOM 提交首帧自动补齐章节 44px 偏移并同步已打开查找面板，短文零滚动余量同样自动显现', async () => {
+    const scrollState = {
+      scrollY: 0,
+      scrollHeight: 2400,
+      clientHeight: 844,
+      introBottom: 360,
+    }
+    // 模拟真实 Vue 渲染：只有当 mobileBarVisible 提交到 DOM 后，.blog-toc-mobile.is-visible 才可被查询
+    let domHasVisibleBar = false
+    const barElement = new MockHtmlElement({
+      offsetHeight: 44,
+      transform: 'matrix(1, 0, 0, 1, 0, -44)',
+      rect: { top: 28, bottom: 72, width: 390, height: 44 },
+    })
+    const search = mountDocumentSearchScript({
+      innerWidth: 390,
+      innerHeight: 844,
+      headerBottom: 72,
+      mobileAnchor: () => (domHasVisibleBar ? barElement : null),
+    })
+
+    // 预先在首屏打开查找面板：此时移动目录条尚未出现，查找面板停在顶栏下方 80px
+    await search.vm.open(false)
+    expect(search.vm.panelStyle.value?.top).toBe('80px')
+
+    const introNode = { getBoundingClientRect: () => ({ bottom: scrollState.introBottom }) }
+    const headingTops = new Map<string, number>([
+      ['sec-1', 400],
+      ['sec-2', 450],
+    ])
+    const makeHeading = (id: string) => ({
+      id,
+      getBoundingClientRect: () => ({ top: headingTops.get(id)! - scrollState.scrollY }),
+      closest: () => null,
+    })
+    const headings = new Map([
+      ['sec-1', makeHeading('sec-1')],
+      ['sec-2', makeHeading('sec-2')],
+    ])
+    const rootNode = {
+      getBoundingClientRect: () => ({ top: scrollState.introBottom + 32 }),
+      closest: (selector: string) =>
+        selector === 'article' ? { querySelector: () => introNode } : null,
+      querySelector: (selector: string) => headings.get(selector.replace(/^#/, '')) ?? null,
+      parentElement: null,
+    }
+    const routeRef = ref({ fullPath: '/blog/demo#sec-1', path: '/blog/demo', hash: '#sec-1' })
+    const emit = vi.fn((event: string) => {
+      if (event === 'mobileBarVisibilityChange') {
+        search.vm.syncMobileAnchorTop()
+      }
+    })
+    const propsState = reactive({
+      items: [
+        { id: 'sec-1', depth: 2, text: '第一章' },
+        { id: 'sec-2', depth: 2, text: '第二章' },
+      ],
+      root: rootNode,
+      scrollRoot: undefined,
+      contentReady: true,
+      searchOpen: true,
+    })
+    let queuedFrame: (() => void) | undefined
+    let mountedCb: (() => void) | undefined
+    let unmountCb: (() => void) | undefined
+
+    const vm = runInNewContext(
+      blogTocScript +
+        '\n;({ activeHeadingId, mobileBarVisible, mobileRouteState, update, measureStickyHeaderOffset })',
+      {
+        ref,
+        computed,
+        watch,
+        nextTick,
+        countTocDescendants,
+        visibleToc,
+        shouldShowMobileTocBar,
+        computeReadingProgress,
+        BLOG_MOBILE_TOC_EVENT,
+        SITE_MOBILE_NAV_EVENT,
+        SITE_ASSISTANT_DRAWER_EVENT,
+        defineProps: () => propsState,
+        defineEmits: () => emit,
+        useMediaQuery: () => ref(true),
+        useTemplateRef: () => ({ value: null }),
+        useRouter: () => ({ currentRoute: routeRef, push: vi.fn() }),
+        onMounted: (cb: () => void) => {
+          mountedCb = cb
+        },
+        onBeforeUnmount: (cb: () => void) => {
+          unmountCb = cb
+        },
+        requestAnimationFrame: (cb: () => void) => {
+          queuedFrame = cb
+          return 1
+        },
+        cancelAnimationFrame: () => {
+          queuedFrame = undefined
+        },
+        setTimeout,
+        clearTimeout,
+        CSS: { escape: (value: string) => value },
+        matchMedia: () => ({ matches: false }),
+        getComputedStyle: () => ({ scrollMarginTop: '96px' }),
+        ResizeObserver: class {
+          observe() {}
+          disconnect() {}
+        },
+        window: {
+          innerWidth: 390,
+          get scrollY() {
+            return scrollState.scrollY
+          },
+          scrollTo: vi.fn(),
+          dispatchEvent: vi.fn(),
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        },
+        document: {
+          getElementById: (id: string) => headings.get(id) ?? null,
+          querySelector: (selector: string) => {
+            if (selector === '.site-header') {
+              return { getBoundingClientRect: () => ({ height: 72, bottom: 72 }) }
+            }
+            if (selector.includes('.blog-toc-mobile.is-visible')) {
+              return domHasVisibleBar ? barElement : null
+            }
+            return null
+          },
+          scrollingElement: {
+            get scrollHeight() {
+              return scrollState.scrollHeight
+            },
+            get clientHeight() {
+              return scrollState.clientHeight
+            },
+          },
+        },
+      },
+    ) as {
+      activeHeadingId: { value: string }
+      mobileBarVisible: { value: boolean }
+      mobileRouteState: { value: string }
+      update: () => void
+      measureStickyHeaderOffset: () => number
+    }
+
+    // 同步模拟 Vue 在 pre-flush 渲染阶段把 :class="{ 'is-visible': mobileBarVisible }" 写入 DOM
+    watch(
+      () => vm.mobileBarVisible.value,
+      (visible) => {
+        domHasVisibleBar = visible
+      },
+      { flush: 'pre' },
+    )
+
+    mountedCb?.()
+    await nextTick()
+    queuedFrame?.()
+    expect(vm.mobileBarVisible.value).toBe(false)
+    expect(vm.activeHeadingId.value).toBe('')
+
+    // 单次滚动跨过文章头部阈值后停住（不再触发第二次 scroll）
+    // scrollY=320 时：旧偏移 72+36 -> boundary=428（错停 sec-1@400）；含目录条 116+36 -> boundary=472（正确命中 sec-2@450）
+    scrollState.scrollY = 320
+    scrollState.introBottom = 40
+    vm.update()
+    // 同步帧内 DOM 尚未刷新，mobileBarVisible 已置 true，此时尚未拿到目录条高度（暂落 sec-1）
+    expect(vm.mobileBarVisible.value).toBe(true)
+    expect(vm.activeHeadingId.value).toBe('sec-1')
+
+    // Vue 刷新 DOM 后（nextTick），无需第二次滚动事件，post-flush 自动重算偏移并同步查找面板到最终落位 116px
+    await nextTick()
+    expect(vm.measureStickyHeaderOffset()).toBe(116)
+    expect(vm.activeHeadingId.value).toBe('sec-2')
+    expect(emit).toHaveBeenCalledWith('mobileBarVisibilityChange', true)
+    expect(search.vm.panelStyle.value?.top).toBe('116px')
+
+    // 路由后退清空 hash 时，mobileRouteState 同步变化供 BlogTocMobile 立即取消待执行 timer
+    const beforeRouteState = vm.mobileRouteState.value
+    routeRef.value = { fullPath: '/blog/demo', path: '/blog/demo', hash: '' }
+    await nextTick()
+    expect(vm.mobileRouteState.value).not.toBe(beforeRouteState)
+
+    // 切换为零滚动余量短文回到顶部（scrollY=0, scrollHeight=760 <= clientHeight=844）：目录条保持显现不丢失入口
+    scrollState.scrollY = 0
+    scrollState.scrollHeight = 760
+    scrollState.introBottom = 360
+    vm.update()
+    await nextTick()
+    expect(vm.mobileBarVisible.value).toBe(true)
+
+    unmountCb?.()
+    search.unmount()
+  })
+
+  it('Medium 2：入场 translateY 动画期间（matrix / matrix3d），DocumentSearch 与 BlogTocMobile 均按最终落位底边稳定定位', async () => {
+    expect(parseTransformTranslateY('none')).toBe(0)
+    expect(parseTransformTranslateY('matrix(1, 0, 0, 1, 0, -44)')).toBe(-44)
+    expect(
+      parseTransformTranslateY('matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -22, 0, 1)'),
+    ).toBe(-22)
+
+    // 1. DocumentSearch：锚点处于入场 translateY(-44px) 首帧时，rect.bottom=72，但还原后最终底边为 116px
+    const animatingBar = new MockHtmlElement({
+      offsetHeight: 44,
+      transform: 'matrix(1, 0, 0, 1, 0, -44)',
+      rect: { top: 28, bottom: 72, width: 390, height: 44 },
+    })
+    const search = mountDocumentSearchScript({
+      innerWidth: 390,
+      innerHeight: 844,
+      headerBottom: 72,
+      mobileAnchor: () => animatingBar,
+    })
+    await search.vm.open(false)
+    expect(search.vm.panelStyle.value?.top).toBe('116px')
+
+    // 拖拽上移下限同样受最终落位 116px 保护，不覆盖正在滑入的目录条
+    search.vm.placePanel(0, 80)
+    expect(search.vm.panelPosition.value?.y).toBe(116)
+
+    // 动画中段 matrix3d(-22px) 时依然稳定为 116px
+    animatingBar.style.transform = 'matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -22, 0, 1)'
+    animatingBar.setRect({ top: 50, bottom: 94 })
+    search.vm.syncMobileAnchorTop()
+    expect(search.vm.panelStyle.value?.y).toBeUndefined()
+    expect(search.vm.panelPosition.value?.y).toBe(116)
+    search.unmount()
+
+    // 2. BlogTocMobile：目录条入场位移期间打开浮层，dropdownMaxHeight 按最终落位底边 116px 计算而非失真的 72px
+    const toc = mountMobileTocScript({
+      open: false,
+      viewportHeight: 320,
+      barBottom: 72,
+      barTransform: 'matrix(1, 0, 0, 1, 0, -44)',
+      assistantLauncherTop: 256,
+    })
+    toc.vm.toggleDropdown()
+    await nextTick()
+    await nextTick()
+    expect(toc.vm.dropdownMaxHeight.value).toBe('128px')
+    toc.unmount()
   })
 })

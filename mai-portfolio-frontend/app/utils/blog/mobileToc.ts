@@ -24,6 +24,7 @@ export interface MobileTocVisibilityMetrics {
   anchorTop: number
   introBottom: number | null
   bodyTop: number | null
+  maxScroll?: number | null
 }
 
 export interface MobileTocNavDelayOptions {
@@ -319,21 +320,84 @@ export function buildMobileTocEntries(
   return entries.filter((entry) => entry.text.toLowerCase().includes(keyword))
 }
 
+const MOBILE_TOC_BOTTOM_TOLERANCE_PX = 2
+
+function resolveVisibilityThreshold(metrics: MobileTocVisibilityMetrics): number | null {
+  if (typeof metrics.introBottom === 'number' && Number.isFinite(metrics.introBottom)) {
+    return metrics.introBottom
+  }
+  if (typeof metrics.bodyTop === 'number' && Number.isFinite(metrics.bodyTop)) {
+    return metrics.bodyTop
+  }
+  return null
+}
+
+function isScrollThresholdUnreachable(
+  metrics: MobileTocVisibilityMetrics,
+  threshold: number | null,
+): boolean {
+  if (typeof metrics.maxScroll !== 'number' || !Number.isFinite(metrics.maxScroll)) {
+    return false
+  }
+  const maxScroll = Math.max(0, metrics.maxScroll)
+  if (maxScroll <= 0) {
+    return true
+  }
+  if (threshold === null) {
+    return false
+  }
+  const currentScroll = Number.isFinite(metrics.scrollOffset)
+    ? Math.max(0, metrics.scrollOffset)
+    : 0
+  const remainingScroll = Math.max(0, maxScroll - currentScroll)
+  return threshold - metrics.anchorTop > remainingScroll + MOBILE_TOC_BOTTOM_TOLERANCE_PX
+}
+
+function isScrolledToBottom(metrics: MobileTocVisibilityMetrics): boolean {
+  if (typeof metrics.maxScroll !== 'number' || !Number.isFinite(metrics.maxScroll)) {
+    return false
+  }
+  return (
+    metrics.maxScroll > 0 &&
+    metrics.scrollOffset >= metrics.maxScroll - MOBILE_TOC_BOTTOM_TOLERANCE_PX
+  )
+}
+
 /**
- * 判断移动端/窄屏固定目录条是否应当出现：首屏位于文章头部（BlogArticleIntro）时完全隐藏，
- * 仅在正向滚动越过文章头部进入正文区域后吸附于顶栏下方，避免首屏占位与遮挡导语。
+ * 判断移动端/窄屏固定目录条是否应当出现：
+ * - 长文/常规文章在首屏位于文章头部（BlogArticleIntro）时完全隐藏，滚过头部或触底后吸附于顶栏下方；
+ * - 对可滚动余量为零或总滚动范围不足以将文章头部滚过顶栏底边的短文，判定阈值不可达后直接显现，
+ *   确保读者始终保留目录、查找与唯一阅读进度指示。
  */
 export function shouldShowMobileTocBar(metrics: MobileTocVisibilityMetrics): boolean {
+  const threshold = resolveVisibilityThreshold(metrics)
+  if (isScrollThresholdUnreachable(metrics, threshold)) {
+    return true
+  }
   if (!Number.isFinite(metrics.scrollOffset) || metrics.scrollOffset <= 0) {
     return false
   }
-  if (typeof metrics.introBottom === 'number' && Number.isFinite(metrics.introBottom)) {
-    return metrics.introBottom <= metrics.anchorTop
+  if (isScrolledToBottom(metrics)) {
+    return true
   }
-  if (typeof metrics.bodyTop === 'number' && Number.isFinite(metrics.bodyTop)) {
-    return metrics.bodyTop <= metrics.anchorTop
+  return threshold === null || threshold <= metrics.anchorTop
+}
+
+/**
+ * 解析 CSS transform 计算值（matrix / matrix3d）中的纵向位移分量（px），
+ * 用于在目录条入场 translateY 过渡期间还原其最终落位坐标，避免测得瞬时偏移值。
+ */
+export function parseTransformTranslateY(transform?: string | null): number {
+  if (!transform || transform === 'none') {
+    return 0
   }
-  return true
+  const match = /^matrix(?:3d)?\(([^)]+)\)$/.exec(transform)
+  if (!match) {
+    return 0
+  }
+  const values = match[1]!.split(',').map(Number)
+  const ty = transform.startsWith('matrix3d(') ? values[13] : values[5]
+  return Number.isFinite(ty) ? ty! : 0
 }
 
 function canAnimatePetNavigation(options: MobileTocNavDelayOptions): boolean {

@@ -429,6 +429,7 @@ const documentSearchRef = useTemplateRef<{
   open: (replace?: boolean) => Promise<void>
   close: (focus?: boolean) => void
   toggle: (replace?: boolean) => void
+  syncMobileAnchorTop: () => void
 }>('documentSearchRef')
 const searchOpen = ref(false)
 function onSearchOpenChange(open: boolean) {
@@ -440,11 +441,11 @@ function toggleDocumentSearch() {
 function closeDocumentSearch() {
   documentSearchRef.value?.close(false)
 }
+function onMobileBarVisibilityChange() {
+  documentSearchRef.value?.syncMobileAnchorTop()
+}
 function resolveMobileSearchAnchor(): HTMLElement | null {
-  return (
-    tocAsideRef.value?.querySelector<HTMLElement>('.blog-toc-mobile.is-visible .mtoc-bar-row') ??
-    null
-  )
+  return tocAsideRef.value?.querySelector<HTMLElement>('.blog-toc-mobile.is-visible') ?? null
 }
 function resolveSearchFallbackFocus(): HTMLElement | null {
   if (typeof window !== 'undefined' && window.innerWidth <= 1199) {
@@ -551,6 +552,7 @@ onBeforeUnmount(() => {
         :search-disabled="!readingReady"
         @toggle-search="toggleDocumentSearch"
         @close-search="closeDocumentSearch"
+        @mobile-bar-visibility-change="onMobileBarVisibilityChange"
       />
     </aside>
   </div>

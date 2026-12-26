@@ -22,7 +22,9 @@ const props = defineProps<{
 const emit = defineEmits<{
   toggleSearch: []
   closeSearch: []
+  mobileBarVisibilityChange: [visible: boolean]
 }>()
+const tocRootRef = useTemplateRef<HTMLElement>('tocRootRef')
 function flatten(items: TocLink[]): TocLink[] {
   return items.flatMap((item) => [item, ...flatten(item.children || [])])
 }
@@ -147,6 +149,14 @@ function scrollToTop() {
   ;(props.scrollRoot ?? window).scrollTo({ top: 0, behavior })
 }
 const router = useRouter()
+const externalNavRevision = ref(0)
+const routeKey = computed(() => {
+  const current = router.currentRoute.value
+  const path = current.fullPath ?? current.path ?? ''
+  const hash = current.hash ?? ''
+  return path.includes('#') || !hash ? path : `${path}${hash}`
+})
+const mobileRouteState = computed(() => `${routeKey.value}|${externalNavRevision.value}`)
 let layoutObserver: ResizeObserver | undefined,
   updateFrameId = 0,
   navigationRevision = 0,
@@ -287,6 +297,7 @@ function request(event: Event) {
   if (!links.value.some((link) => link.id === detail.id)) {
     return
   }
+  externalNavRevision.value++
   detail.handled = true
   void navigate(detail.id)
 }
@@ -384,6 +395,14 @@ function applyMobileBarVisibility(nextVisible: boolean) {
   }
 }
 
+function measureMaxScroll(): number | null {
+  const scrollContainer = props.scrollRoot ?? document.scrollingElement
+  if (!scrollContainer || scrollContainer.clientHeight <= 0) {
+    return null
+  }
+  return Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight)
+}
+
 function syncMobileBarVisibility() {
   const anchorTop = measureMobileBarAnchorTop()
   mobileDockTop.value = props.scrollRoot ? `${Math.max(0, Math.round(anchorTop))}px` : undefined
@@ -395,8 +414,27 @@ function syncMobileBarVisibility() {
       anchorTop,
       introBottom,
       bodyTop,
+      maxScroll: measureMaxScroll(),
     }),
   )
+}
+
+function queryVisibleMobileBar(): HTMLElement | null {
+  const scope = tocRootRef.value ?? document
+  return (
+    scope.querySelector<HTMLElement>('.blog-toc-mobile.is-visible .mtoc-bar-row') ??
+    scope.querySelector<HTMLElement>('.blog-toc-mobile.is-visible')
+  )
+}
+
+function measureElementLayoutHeight(element: HTMLElement | null): number {
+  if (!element) {
+    return 0
+  }
+  if (typeof element.offsetHeight === 'number' && element.offsetHeight > 0) {
+    return element.offsetHeight
+  }
+  return element.getBoundingClientRect?.().height || 0
 }
 
 function measureStickyHeaderOffset() {
@@ -408,10 +446,7 @@ function measureStickyHeaderOffset() {
   if (!mobileBarVisible.value) {
     return siteHeaderHeight
   }
-  const mobileBarHeight =
-    document.querySelector('.blog-toc-mobile.is-visible .mtoc-bar-row')?.getBoundingClientRect()
-      .height || 0
-  return siteHeaderHeight + mobileBarHeight
+  return siteHeaderHeight + measureElementLayoutHeight(queryVisibleMobileBar())
 }
 // 3. 每帧至多更新一次高亮；几何缓存失效时只测量二分查找所需标题。
 function update() {
@@ -534,11 +569,50 @@ watch(
     invalidatePositions()
   },
 )
+function decodeCurrentHashId(): string {
+  const hash = router.currentRoute.value.hash ?? ''
+  if (!hash.startsWith('#')) {
+    return ''
+  }
+  try {
+    return decodeURIComponent(hash.slice(1))
+  } catch {
+    return ''
+  }
+}
+
+watch(routeKey, () => {
+  const hashId = decodeCurrentHashId()
+  if (isNavigationPinned && (!hashId || hashId !== activeHeadingId.value)) {
+    navigationRevision++
+    isNavigationPinned = false
+    clearSmoothScrollLock()
+    arePositionsDirty = true
+    schedule()
+  }
+})
+
+watch(
+  mobileBarVisible,
+  (visible) => {
+    if (!import.meta.client || isDisposed) {
+      return
+    }
+    emit('mobileBarVisibilityChange', visible)
+    arePositionsDirty = true
+    cancelAnimationFrame(updateFrameId)
+    updateFrameId = 0
+    update()
+  },
+  { flush: 'post' },
+)
+
 onMounted(() => {
   isMounted.value = true
   window.addEventListener('blog:heading-navigation', request)
   window.addEventListener(SITE_ASSISTANT_DRAWER_EVENT, onAssistantDrawerState)
   window.addEventListener(SITE_MOBILE_NAV_EVENT, onSiteMobileNavState)
+  window.addEventListener('resize', invalidatePositions, { passive: true })
   ;(props.scrollRoot ?? window).addEventListener('scroll', schedule, { passive: true })
   for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
     window.addEventListener(name, manual, { passive: true })
@@ -555,6 +629,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('blog:heading-navigation', request)
   window.removeEventListener(SITE_ASSISTANT_DRAWER_EVENT, onAssistantDrawerState)
   window.removeEventListener(SITE_MOBILE_NAV_EVENT, onSiteMobileNavState)
+  window.removeEventListener('resize', invalidatePositions)
   ;(props.scrollRoot ?? window).removeEventListener('scroll', schedule)
   for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
     window.removeEventListener(name, manual)
@@ -563,7 +638,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="blog-toc">
+  <div ref="tocRootRef" class="blog-toc">
     <nav aria-label="文章目录" class="blog-toc-desktop">
       <p class="blog-toc-title">本篇目录</p>
       <BlogTocTree
@@ -629,6 +704,7 @@ onBeforeUnmount(() => {
       :search-open="searchOpen"
       :search-disabled="searchDisabled"
       :pet-src="petSrc"
+      :route-state="mobileRouteState"
       @update:open="onMobileOpenChange"
       @navigate="click"
       @toggle-search="emit('toggleSearch')"

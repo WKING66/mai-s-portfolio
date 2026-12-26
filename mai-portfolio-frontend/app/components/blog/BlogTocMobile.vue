@@ -13,6 +13,7 @@ import {
   computeMobileTocRing,
   computePetPosition,
   normalizeTocPetUrl,
+  parseTransformTranslateY,
   type MobileRailState,
   type SteppedRailPoint,
 } from '../../utils/blog/mobileToc'
@@ -29,6 +30,7 @@ const props = withDefaults(
     searchOpen?: boolean
     searchDisabled?: boolean
     petSrc?: string
+    routeState?: string
   }>(),
   {
     contentCollapsedIds: undefined,
@@ -36,6 +38,7 @@ const props = withDefaults(
     searchOpen: false,
     searchDisabled: false,
     petSrc: undefined,
+    routeState: undefined,
   },
 )
 
@@ -77,6 +80,7 @@ const railState = shallowRef<MobileRailState>({
 let layoutFrameId = 0
 let petHopTimer: ReturnType<typeof setTimeout> | undefined
 let pendingNavTimer: ReturnType<typeof setTimeout> | undefined
+let pendingNavigationEpoch = 0
 let containerObserver: ResizeObserver | undefined
 
 // 1. 解析可替换单一静态桌宠地址；为空或加载失败时静默隐藏槽位，零破图占位。
@@ -101,9 +105,18 @@ const allEntries = computed(() =>
 const filteredEntries = computed(() =>
   buildMobileTocEntries(props.items, collapsedSet.value, props.minimumDepth, filterQuery.value),
 )
+const selectedEntry = computed(
+  () => allEntries.value.find((entry) => entry.id === props.selected) ?? allEntries.value[0],
+)
+const committedActiveId = computed(() => selectedEntry.value?.id ?? '')
 const activeEntry = computed(() => {
-  const targetId = pendingTargetId.value ?? props.selected
-  return allEntries.value.find((entry) => entry.id === targetId) ?? allEntries.value[0]
+  if (pendingTargetId.value) {
+    const pending = allEntries.value.find((entry) => entry.id === pendingTargetId.value)
+    if (pending) {
+      return pending
+    }
+  }
+  return selectedEntry.value
 })
 const activeId = computed(() => activeEntry.value?.id ?? '')
 const currentTitle = computed(() => activeEntry.value?.text || '本篇目录')
@@ -123,10 +136,25 @@ function isReducedMotion(): boolean {
   )
 }
 
+function readRouteSnapshot(): string {
+  if (props.routeState !== undefined) {
+    return props.routeState
+  }
+  if (typeof window !== 'undefined' && window.location) {
+    return `${window.location.pathname ?? ''}${window.location.search ?? ''}${window.location.hash ?? ''}`
+  }
+  return ''
+}
+
 function cancelPendingNavigation() {
   clearTimeout(pendingNavTimer)
   pendingNavTimer = undefined
   pendingTargetId.value = null
+}
+
+function invalidatePendingNavigation() {
+  pendingNavigationEpoch++
+  cancelPendingNavigation()
 }
 
 function focusTrigger() {
@@ -170,9 +198,23 @@ function isTargetVisibleInList(targetId: string): boolean {
   return filteredEntries.value.some((entry) => entry.id === targetId)
 }
 
-function commitDelayedNavigation(targetId: string) {
+function isPendingNavigationValid(
+  targetId: string,
+  scheduledEpoch: number,
+  scheduledRoute: string,
+): boolean {
+  return (
+    props.open &&
+    props.visible &&
+    pendingTargetId.value === targetId &&
+    scheduledEpoch === pendingNavigationEpoch &&
+    readRouteSnapshot() === scheduledRoute
+  )
+}
+
+function commitDelayedNavigation(targetId: string, scheduledEpoch: number, scheduledRoute: string) {
   pendingNavTimer = undefined
-  if (!props.open || !props.visible || pendingTargetId.value !== targetId) {
+  if (!isPendingNavigationValid(targetId, scheduledEpoch, scheduledRoute)) {
     pendingTargetId.value = null
     return
   }
@@ -181,7 +223,9 @@ function commitDelayedNavigation(targetId: string) {
 }
 
 function scheduleNavigation(targetId: string) {
-  const previousActiveId = activeId.value
+  if (pendingNavTimer !== undefined && pendingTargetId.value === targetId) {
+    return
+  }
   cancelPendingNavigation()
   const delay = computeMobileTocNavDelay({
     isOpen: props.open,
@@ -189,16 +233,21 @@ function scheduleNavigation(targetId: string) {
     targetVisibleInList: isTargetVisibleInList(targetId),
     prefersReducedMotion: isReducedMotion(),
     targetId,
-    currentActiveId: previousActiveId,
+    currentActiveId: committedActiveId.value,
   })
   if (delay <= 0) {
     emit('navigate', targetId)
     return
   }
+  const scheduledEpoch = pendingNavigationEpoch
+  const scheduledRoute = readRouteSnapshot()
   // 先切换预览高亮、阶梯导轨与桌宠跳跃动画，待桌宠落位后再关闭浮层并滚动正文。
   pendingTargetId.value = targetId
   requestAnimationFrame(scrollActiveIntoView)
-  pendingNavTimer = setTimeout(() => commitDelayedNavigation(targetId), delay)
+  pendingNavTimer = setTimeout(
+    () => commitDelayedNavigation(targetId, scheduledEpoch, scheduledRoute),
+    delay,
+  )
 }
 
 function onSelectItem(id: string) {
@@ -369,16 +418,25 @@ function measureAssistantLauncherTop(): number | null {
   return rect.width > 0 && rect.height > 0 ? rect.top : null
 }
 
+function measureStableBarBottom(bar: HTMLElement): number {
+  const rect = bar.getBoundingClientRect()
+  const translateY =
+    typeof getComputedStyle === 'function'
+      ? parseTransformTranslateY(getComputedStyle(bar)?.transform)
+      : 0
+  return rect.bottom - translateY
+}
+
 function updateDropdownMaxHeight() {
   const bar = wrapRef.value?.querySelector<HTMLElement>('.mtoc-bar-row')
   if (!bar || typeof window === 'undefined') {
     dropdownMaxHeight.value = undefined
     return
   }
-  // 按实际可见视口、目录条实测底边及右下角 AI 悬浮按钮占位计算可用高度上限，短视口自然收缩不重叠。
+  // 按实际可见视口、目录条最终落位底边及右下角 AI 悬浮按钮占位计算可用高度上限，短视口自然收缩不重叠。
   const maxHeight = computeMobileDropdownMaxHeight({
     viewportHeight: measureVisibleViewportHeight(),
-    barBottom: bar.getBoundingClientRect().bottom,
+    barBottom: measureStableBarBottom(bar),
     assistantTop: measureAssistantLauncherTop(),
   })
   dropdownMaxHeight.value = `${maxHeight}px`
@@ -434,7 +492,14 @@ watch(
 watch(
   () => props.items,
   () => {
-    cancelPendingNavigation()
+    invalidatePendingNavigation()
+  },
+)
+
+watch(
+  () => props.routeState,
+  () => {
+    invalidatePendingNavigation()
   },
 )
 
@@ -475,6 +540,9 @@ onMounted(() => {
   window.addEventListener('keydown', onWindowKeydown)
   window.addEventListener('resize', onWindowResize, { passive: true })
   window.addEventListener('scroll', onWindowScroll, { passive: true })
+  window.addEventListener('popstate', invalidatePendingNavigation)
+  window.addEventListener('hashchange', invalidatePendingNavigation)
+  window.addEventListener('blog:heading-navigation', invalidatePendingNavigation)
   window.visualViewport?.addEventListener('resize', onWindowResize)
   document.addEventListener('pointerdown', onDocumentPointerDown)
   if (typeof ResizeObserver !== 'undefined' && treeContainerRef.value) {
@@ -484,13 +552,16 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  cancelPendingNavigation()
+  invalidatePendingNavigation()
   cancelAnimationFrame(layoutFrameId)
   clearTimeout(petHopTimer)
   containerObserver?.disconnect()
   window.removeEventListener('keydown', onWindowKeydown)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('scroll', onWindowScroll)
+  window.removeEventListener('popstate', invalidatePendingNavigation)
+  window.removeEventListener('hashchange', invalidatePendingNavigation)
+  window.removeEventListener('blog:heading-navigation', invalidatePendingNavigation)
   window.visualViewport?.removeEventListener('resize', onWindowResize)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
 })

@@ -86,15 +86,58 @@ function measureSiteHeaderTop(): number {
   return Math.min(preferredTop, maxVisibleTop)
 }
 
-function readVisibleMobileAnchorRect(): DOMRect | null {
+function parseTransformTranslateY(transform?: string): number {
+  if (!transform || transform === 'none') {
+    return 0
+  }
+  const match = /^matrix(?:3d)?\(([^)]+)\)$/.exec(transform)
+  if (!match) {
+    return 0
+  }
+  const values = match[1]!.split(',').map(Number)
+  const ty = transform.startsWith('matrix3d(') ? values[13] : values[5]
+  return Number.isFinite(ty) ? ty! : 0
+}
+
+function readElementTranslateY(element: HTMLElement): number {
+  if (typeof getComputedStyle !== 'function') {
+    return 0
+  }
+  return parseTransformTranslateY(getComputedStyle(element)?.transform)
+}
+
+function normalizeAnchorRect(
+  anchor: HTMLElement,
+  rect: DOMRect,
+): { top: number; bottom: number; width: number; height: number } {
+  const translateY = readElementTranslateY(anchor)
+  const top = rect.top - translateY
+  if (typeof anchor.offsetHeight === 'number' && anchor.offsetHeight > 0) {
+    return {
+      top,
+      bottom: top + anchor.offsetHeight,
+      width: rect.width,
+      height: anchor.offsetHeight,
+    }
+  }
+  return { top, bottom: rect.bottom - translateY, width: rect.width, height: rect.height }
+}
+
+function readVisibleMobileAnchorRect(): {
+  top: number
+  bottom: number
+  width: number
+  height: number
+} | null {
   if (!isMobileViewport()) {
     return null
   }
-  const rect = props.mobileAnchor?.()?.getBoundingClientRect()
-  if (!rect || rect.width <= 0 || rect.height <= 0) {
+  const anchor = props.mobileAnchor?.()
+  const rect = anchor?.getBoundingClientRect()
+  if (!anchor || !rect || rect.width <= 0 || rect.height <= 0) {
     return null
   }
-  return rect
+  return normalizeAnchorRect(anchor, rect)
 }
 
 function hasEnoughSpaceBelowAnchor(anchorBottom: number, viewportHeight: number): boolean {
@@ -618,7 +661,7 @@ const panelStyle = computed(() => {
   }
   return Object.keys(style).length ? style : undefined
 })
-defineExpose({ open, close, toggle, opened })
+defineExpose({ open, close, toggle, opened, syncMobileAnchorTop })
 onMounted(() => {
   window.addEventListener('keydown', keydown)
   window.addEventListener('resize', syncMobileAnchorTop)
