@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AgentFormField from './AgentFormField.vue'
 import type { AgentModel, AgentProvider } from '../../api/agentSettings'
 import { useAgentSettingsApi } from '../../api/agentSettings'
 
@@ -83,17 +84,17 @@ function payload(): Parameters<typeof api.saveModel>[0] {
   <form class="space-y-5" @submit.prevent="save">
     <p class="text-sm text-muted">{{ provider.title }}</p>
     <UAlert v-if="error" color="error" variant="subtle" :description="error" />
-    <fieldset :disabled="pending" class="space-y-4">
-      <UFormField label="显示名称" required
+    <fieldset :disabled="pending" class="grid min-w-0 gap-4 sm:grid-cols-2">
+      <AgentFormField label="显示名称" required
         ><UInput v-model="nickname" required :maxlength="100" class="w-full"
-      /></UFormField>
-      <UFormField label="模型 ID" required description="填写供应商接口使用的模型标识。"
+      /></AgentFormField>
+      <AgentFormField label="模型 ID" required help="填写供应商接口使用的模型标识。"
         ><UInput v-model="modelKey" required :maxlength="200" class="w-full"
-      /></UFormField>
-      <UFormField label="模型能力"
+      /></AgentFormField>
+      <AgentFormField label="模型能力"
         ><USelect v-model="type" :items="types" class="w-full"
-      /></UFormField>
-      <UFormField v-if="type === 1" label="最大输出 Token"
+      /></AgentFormField>
+      <AgentFormField v-if="type === 1" label="最大输出 Token"
         ><UInput
           v-model="maxOutputTokens"
           type="number"
@@ -101,14 +102,16 @@ function payload(): Parameters<typeof api.saveModel>[0] {
           :max="32767"
           required
           class="w-full"
-      /></UFormField>
-      <UFormField v-else label="输出维度" description="加入执行链前需明确有效输出维度。"
+      /></AgentFormField>
+      <AgentFormField v-else label="输出维度" help="加入执行链前需明确有效输出维度。"
         ><UInput v-model="dimensions" type="number" :min="1" class="w-full"
-      /></UFormField>
-      <UFormField v-if="type === 1" label="思考模式" description="仅在供应商和模型支持时生效。">
+      /></AgentFormField>
+      <AgentFormField v-if="type === 1" label="思考模式" help="仅在供应商和模型支持时生效。">
         <USelect v-model="thinkingMode" :items="thinkingOptions" class="w-full" />
-      </UFormField>
-      <USwitch v-model="isActive" label="启用此模型" description="加入执行链后才会参与站点请求。" />
+      </AgentFormField>
+      <AgentFormField label="启用此模型" help="加入执行链后才会参与站点请求。"
+        ><USwitch v-model="isActive"
+      /></AgentFormField>
     </fieldset>
     <div class="flex justify-end gap-2">
       <UButton variant="ghost" color="neutral" :disabled="pending" @click="emit('cancel')"

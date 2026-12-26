@@ -1,11 +1,34 @@
 import { useAuthState } from '../composables/useAuthState'
 import { AUTH_ACCESS } from '../constants/auth'
-import { LONG_API_TIMEOUT_MS } from './request'
+import { ApiRequestError, LONG_API_TIMEOUT_MS } from './request'
 
 export const AGENT_SETTINGS_HTTP_STATUS = {
   NOT_FOUND: 404,
   CONFLICT: 409,
 } as const
+
+export const AGENT_SETTINGS_ERROR = {
+  MODEL_IN_ROUTE: 'AI_SETTINGS_MODEL_IN_ROUTE',
+  PROVIDER_HAS_MODELS: 'AI_SETTINGS_PROVIDER_HAS_MODELS',
+  CONFLICT: 'AI_SETTINGS_CONFLICT',
+  NOT_FOUND: 'AI_SETTINGS_NOT_FOUND',
+} as const
+
+export function shouldRefreshCatalog(failure: unknown) {
+  if (!(failure instanceof ApiRequestError)) {
+    return false
+  }
+  return (
+    failure.status === AGENT_SETTINGS_HTTP_STATUS.CONFLICT ||
+    failure.status === AGENT_SETTINGS_HTTP_STATUS.NOT_FOUND ||
+    Object.values(AGENT_SETTINGS_ERROR).some((code) => code === failure.code)
+  )
+}
+
+interface CatalogDeletion {
+  id: number
+  deleted: true
+}
 
 const settingsEndpoint = '/api/v1/admin/agent/settings'
 const endpoint = `${settingsEndpoint}/catalog`
@@ -148,6 +171,20 @@ export function useAgentSettingsApi() {
         '切换 Prompt 版本失败',
       ),
     read: () => request<AgentModelCatalog>(endpoint, {}, AUTH_ACCESS.OWNER, '读取模型目录失败'),
+    deleteProvider: (id: number) =>
+      request<CatalogDeletion>(
+        `${endpoint}/providers/${id}`,
+        { method: 'DELETE' },
+        AUTH_ACCESS.OWNER,
+        '删除供应商失败',
+      ),
+    deleteModel: (id: number) =>
+      request<CatalogDeletion>(
+        `${endpoint}/models/${id}`,
+        { method: 'DELETE' },
+        AUTH_ACCESS.OWNER,
+        '删除模型失败',
+      ),
     saveProvider: (body: AgentProviderWrite, id?: number) =>
       request<AgentProvider>(
         id === undefined ? `${endpoint}/providers` : `${endpoint}/providers/${id}`,
