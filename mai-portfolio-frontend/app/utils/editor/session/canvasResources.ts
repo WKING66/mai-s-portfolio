@@ -1,12 +1,11 @@
 import type { InjectionKey } from 'vue'
 import type { Editor, JSONContent } from '@tiptap/core'
+import { DOCUMENT_RESOURCE_REFERENCE_PREFIX as PREFIX } from '../../../constants/blogs'
+import type { DocumentResource, ResourceBinding } from '../../../api/blogs'
 
 /** 只接收当前编辑会话自己持有的预览地址，绝不放宽公开阅读器的 URL 规则。 */
 export const CANVAS_RESOURCE_PREVIEW: InjectionKey<(uri: string) => string | undefined> =
   Symbol('canvas-resource-preview')
-export const CANVAS_RESOURCE_NORMALIZATION = 'canvas-resource-normalization'
-// 沿用已生成的临时引用格式；与已删除的演示路由无关，保存前仍须上传换成稳定身份。
-const PENDING_PREFIX = 'resource://showcase-pending-'
 const IMAGE_TYPES = new Set([
   'image/png',
   'image/jpeg',
@@ -18,144 +17,138 @@ const IMAGE_TYPES = new Set([
 
 interface LocalResource {
   file: File
-  pending: string
-  stable: string
   preview?: string
-  ready: boolean
   preparing?: Promise<void>
 }
 
-function visitReferences(document: JSONContent, replace: (uri: string) => string) {
+function visitReferences(document: JSONContent, replace: (uri: string, image: boolean) => string) {
   if (document.type === 'image' && typeof document.attrs?.src === 'string') {
-    document.attrs.src = replace(document.attrs.src)
+    document.attrs.src = replace(document.attrs.src, true)
   }
-  for (const mark of document.marks ?? []) {
+  document.marks?.forEach((mark) => {
     if (mark.type === 'link' && typeof mark.attrs?.href === 'string') {
-      mark.attrs.href = replace(mark.attrs.href)
+      mark.attrs.href = replace(mark.attrs.href, false)
     }
-  }
+  })
   document.content?.forEach((child) => visitReferences(child, replace))
 }
 
-/** 会话只持有文件与临时预览；稳定资源身份由调用方的真实上传入口返回。 */
-export function createCanvasResources(upload: (file: File, image: boolean) => Promise<string>) {
-  const resources = new Map<string, LocalResource>()
+/** 文件和绑定在会话内保留，删除保存后 Undo 仍能复用同一个 UUID。 */
+export function createCanvasResources(
+  upload: (file: File, image: boolean, key: string) => Promise<number>,
+) {
+  const files = new Map<string, LocalResource>()
+  const bindings = new Map<string, ResourceBinding>()
+  const remote = new Map<string, string>()
   let disposed = false
+
+  function accept(resources: DocumentResource[]) {
+    for (const { key, assetId, type } of resources) {
+      // 失败回执只保留占位身份，撤销时不能自动重抓。
+      bindings.set(PREFIX + key, assetId ? { key, assetId, type } : { key, type })
+    }
+  }
+
   function add(file: File): JSONContent {
     if (disposed) {
       throw new Error('当前编辑页面已经关闭。')
     }
-    const id = crypto.randomUUID()
+    const uri = PREFIX + crypto.randomUUID()
     const image = IMAGE_TYPES.has(file.type)
-    const entry: LocalResource = {
-      file,
-      pending: PENDING_PREFIX + id,
-      stable: PENDING_PREFIX + id,
-      preview: image ? URL.createObjectURL(file) : undefined,
-      ready: false,
-    }
-    resources.set(entry.pending, entry)
+    files.set(uri, { file, preview: image ? URL.createObjectURL(file) : undefined })
     return image
-      ? { type: 'image', attrs: { src: entry.pending, alt: file.name } }
-      : {
-          type: 'text',
-          text: file.name || '附件',
-          marks: [{ type: 'link', attrs: { href: entry.pending } }],
-        }
+      ? { type: 'image', attrs: { src: uri, alt: file.name } }
+      : { type: 'text', text: file.name || '附件', marks: [{ type: 'link', attrs: { href: uri } }] }
   }
+
   function release(references: string[]) {
     for (const uri of references) {
-      const entry = resources.get(uri)
-      if (!entry) {
-        continue
+      const preview = files.get(uri)?.preview
+      if (preview) {
+        URL.revokeObjectURL(preview)
       }
-      resources.delete(entry.pending)
-      resources.delete(entry.stable)
-      if (entry.preview) {
-        URL.revokeObjectURL(entry.preview)
+      files.delete(uri)
+      bindings.delete(uri)
+    }
+  }
+
+  async function prepareFile(uri: string, entry: LocalResource) {
+    const image = IMAGE_TYPES.has(entry.file.type)
+    const key = uri.slice(PREFIX.length)
+    const assetId = await upload(entry.file, image, key)
+    if (disposed) {
+      throw new Error('当前编辑页面已经关闭。')
+    }
+    bindings.set(uri, {
+      key,
+      type: image ? 'IMAGE' : 'ATTACHMENT',
+      assetId,
+    })
+  }
+
+  // 只有本次会话仍有原始地址的失败图片，才能在重新授权后换新 UUID。
+  function authorizeRemoteImages() {
+    for (const [url, uri] of remote) {
+      const binding = bindings.get(uri)
+      if (binding && !binding.assetId && !binding.remoteUrl) {
+        remote.delete(url)
       }
     }
   }
+
+  function remoteImage(url: string) {
+    const existing = remote.get(url)
+    if (existing) {
+      return existing
+    }
+    const key = crypto.randomUUID()
+    const uri = PREFIX + key
+    remote.set(url, uri)
+    bindings.set(uri, { key, type: 'IMAGE', remoteUrl: url })
+    return uri
+  }
+
   async function prepare(document: JSONContent) {
     if (disposed) {
       throw new Error('当前编辑页面已经关闭。')
     }
     const output = structuredClone(document)
-    const pending = new Set<LocalResource>()
-    visitReferences(output, (uri) => {
-      const entry = resources.get(uri)
-      if (entry) {
-        pending.add(entry)
-      } else if (uri.startsWith(PENDING_PREFIX)) {
-        throw new Error('本地临时资源不属于当前页面，请重新插入文件；正文未保存。')
+    const active = new Set<string>()
+    visitReferences(output, (uri, image) => {
+      const ref = image && /^https?:\/\//i.test(uri) ? remoteImage(uri) : uri
+      if (ref.startsWith(PREFIX)) {
+        active.add(ref)
       }
-      return uri
+      return ref
     })
     await Promise.all(
-      [...pending].map(async (entry) => {
-        if (entry.ready) {
-          return
+      [...active].map(async (uri) => {
+        const entry = files.get(uri)
+        if (entry && !bindings.has(uri)) {
+          entry.preparing ??= prepareFile(uri, entry).finally(() => {
+            entry.preparing = undefined
+          })
+          await entry.preparing
         }
-        entry.preparing ??= (async () => {
-          entry.stable = await upload(entry.file, IMAGE_TYPES.has(entry.file.type))
-          if (disposed) {
-            throw new Error('当前编辑页面已经关闭。')
-          }
-          entry.ready = true
-          resources.set(entry.stable, entry)
-        })().finally(() => {
-          entry.preparing = undefined
-        })
-        await entry.preparing
       }),
     )
-    const replacements = new Map([...pending].map((entry) => [entry.pending, entry.stable]))
-    visitReferences(output, (uri) => replacements.get(uri) ?? uri)
-    return { document: output, replacements }
+    const resourceBindings = [...active].flatMap((uri) => bindings.get(uri) ?? [])
+    return { document: output, resourceBindings }
   }
+
   return {
     add,
+    accept,
+    authorizeRemoteImages,
     release,
     prepare,
-    preview: (uri: string) => resources.get(uri)?.preview,
+    preview: (uri: string) => files.get(uri)?.preview,
     dispose() {
       disposed = true
-      release([...resources.keys()])
+      release([...files.keys()])
+      bindings.clear()
+      remote.clear()
     },
-  }
-}
-
-/** 只更新仍然存在的资源属性，不拿旧快照替换用户继续编辑的正文，不进入撤销历史。 */
-export function normalizeCanvasResources(editor: Editor, replacements: Map<string, string>) {
-  if (!replacements.size) {
-    return
-  }
-  const before = editor.state.doc
-  const transaction = editor.state.tr
-  transaction.doc.descendants((node, position) => {
-    const source = node.type.name === 'image' ? replacements.get(String(node.attrs.src)) : undefined
-    if (source) {
-      transaction.setNodeMarkup(position, undefined, { ...node.attrs, src: source }, node.marks)
-    }
-    for (const mark of node.marks) {
-      const href = mark.type.name === 'link' ? replacements.get(String(mark.attrs.href)) : undefined
-      if (href) {
-        transaction.removeMark(position, position + node.nodeSize, mark)
-        transaction.addMark(
-          position,
-          position + node.nodeSize,
-          mark.type.create({ ...mark.attrs, href }),
-        )
-      }
-    }
-  })
-  if (transaction.docChanged) {
-    editor.view.dispatch(
-      transaction.setMeta('addToHistory', false).setMeta(CANVAS_RESOURCE_NORMALIZATION, true),
-    )
-    if (editor.state.doc === before) {
-      throw new Error('资源引用更新被编辑器拒绝，请重试；当前正文未保存。')
-    }
   }
 }
 

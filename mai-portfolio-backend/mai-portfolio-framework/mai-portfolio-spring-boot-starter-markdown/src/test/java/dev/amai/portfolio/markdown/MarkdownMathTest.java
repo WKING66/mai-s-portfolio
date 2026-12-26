@@ -8,14 +8,13 @@ import org.junit.jupiter.api.Test;
 
 class MarkdownMathTest {
     @Test
-    void sharedDefinitionsAndSurroundingRealReferencesRemainUsable() {
+    void sharedDefinitionIsRemovedAfterExpandingTheRealReference() {
         String source = "[before](files/before.txt) $[fake][m]$ [real][m]\n\n[m]: files/shared.txt";
         var targets = new ArrayList<String>();
         String rewritten = rewrite(source, targets);
         assertThat(targets).containsExactly("files/before.txt", "files/shared.txt");
         assertThat(rewritten).isEqualTo(
-                "[before](resolved://files/before.txt) $[fake][m]$ [real](resolved://files/shared.txt)"
-                        + "\n\n[m]: files/shared.txt");
+                "[before](resolved://files/before.txt) $[fake][m]$ [real](resolved://files/shared.txt)\n\n");
     }
 
     @Test

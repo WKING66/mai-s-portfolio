@@ -14,14 +14,11 @@ import dev.amai.portfolio.web.exception.ApiException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import org.slf4j.Logger;
@@ -35,9 +32,18 @@ public class DocumentExportServiceImpl implements DocumentExportService {
     private static final String MARKDOWN_CONTENT_TYPE = "text/markdown;charset=UTF-8";
     private static final String ZIP_CONTENT_TYPE = "application/zip";
     private static final String ZIP_EXTENSION = ".zip";
-    private static final String RESOURCE_DIRECTORY = "resources/";
-    private static final String DEFAULT_ATTACHMENT_FILENAME = "attachment.bin";
     private static final String DEFAULT_DOCUMENT_FILENAME = "article";
+    private static final Map<String, String> MIME_EXTENSIONS = Map.ofEntries(
+            Map.entry("image/png", "png"),
+            Map.entry("image/jpeg", "jpg"),
+            Map.entry("image/webp", "webp"),
+            Map.entry("image/gif", "gif"),
+            Map.entry("image/avif", "avif"),
+            Map.entry("image/bmp", "bmp"),
+            Map.entry("application/pdf", "pdf"),
+            Map.entry("text/plain", "txt"),
+            Map.entry("text/markdown", "md"),
+            Map.entry("application/zip", "zip"));
     private static final Logger LOG = LoggerFactory.getLogger(DocumentExportServiceImpl.class);
 
     /** 失败时释放压缩器但不写中央目录，禁止把部分资源包装成完整 ZIP。 */
@@ -76,21 +82,18 @@ public class DocumentExportServiceImpl implements DocumentExportService {
         String baseFilename = safeFilename(document.title(), DEFAULT_DOCUMENT_FILENAME);
         var archivePaths = new LinkedHashMap<String, Long>();
         var markdownDestinations = new HashMap<String, String>();
-        var usedFilenames = new HashSet<String>();
         for (var resource : resources) {
             if (zipExport) {
-                String filename = uniqueFilename(resource.filename(), usedFilenames);
-                archivePaths.put(RESOURCE_DIRECTORY + filename, resource.assetId());
-                markdownDestinations.put(
-                        resource.key(),
-                        RESOURCE_DIRECTORY + URLEncoder.encode(filename, StandardCharsets.UTF_8)
-                                .replace("+", "%20"));
+                String path = String.format(Locale.ROOT, "assets/%04d.%s",
+                        archivePaths.size() + 1, extension(resource.contentType()));
+                archivePaths.put(path, resource.assetId());
+                markdownDestinations.put(resource.key(), path);
             } else {
                 // 导出在站外打开，需要绝对路径。站点来源只取部署配置，避免 Host 等请求头污染正文。
                 markdownDestinations.put(resource.key(), siteOrigin + resource.resourceUrl());
             }
         }
-        String markdown = documentRenderer.markdown(document, markdownDestinations);
+        String markdown = documentRenderer.markdown(document, markdownDestinations, siteOrigin);
         if (!zipExport) {
             return new DocumentExport(
                     baseFilename + MARKDOWN_EXTENSION,
@@ -163,18 +166,8 @@ public class DocumentExportServiceImpl implements DocumentExportService {
                 && !origin.getRawAuthority().endsWith(":");
     }
 
-    /** 平铺目录内大小写不同也视为冲突，保证解压到 Windows 时不互相覆盖。 */
-    private String uniqueFilename(String raw, Set<String> usedFilenames) {
-        String filename = safeFilename(raw, DEFAULT_ATTACHMENT_FILENAME);
-        int extensionIndex = filename.lastIndexOf('.');
-        String stem = extensionIndex > 0 ? filename.substring(0, extensionIndex) : filename;
-        String extension = extensionIndex > 0 ? filename.substring(extensionIndex) : "";
-        String candidate = filename;
-        int suffix = 2;
-        while (!usedFilenames.add(candidate.toLowerCase(Locale.ROOT))) {
-            candidate = stem + " (" + suffix++ + ")" + extension;
-        }
-        return candidate;
+    private static String extension(String mime) {
+        return mime == null ? "bin" : MIME_EXTENSIONS.getOrDefault(mime, "bin");
     }
 
     /** 只保留安全叶子名与可读 Unicode；非法字符、目录穿越及 Windows 保留名在此统一处理。 */

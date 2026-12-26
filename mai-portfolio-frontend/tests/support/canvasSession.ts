@@ -37,7 +37,7 @@ export function createTestResources(fail: () => boolean = () => false) {
     if (fail()) {
       throw new Error('模拟资源处理失败；文件仍保留。')
     }
-    return 'asset://' + identity++
+    return identity++
   })
 }
 export function useTestCanvasDocument(

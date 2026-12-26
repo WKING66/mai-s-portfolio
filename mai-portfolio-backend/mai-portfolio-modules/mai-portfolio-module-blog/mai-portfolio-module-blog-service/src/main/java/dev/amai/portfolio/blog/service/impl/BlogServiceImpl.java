@@ -185,7 +185,7 @@ public class BlogServiceImpl implements BlogService {
     /** 访客只能按固定 slug 读取上架正文；下架后该入口不再提供文章，后台草稿从不在这里展示。 */
     @Override
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public BlogVo publicArticle(String slug) {
+    public PublicBlogVo publicArticle(String slug) {
         // 先在三表关联中定位上架的正式正文；不能为了少查一次而取草稿，也不把长正文与每张图片重复 JOIN。
         PublishedBlogData publishedArticle = blogPostMapper.selectPublishedArticle(
                 slug, DocumentPublishStatus.PUBLISHED.code(), ContentStage.PUBLISHED.code());
@@ -194,7 +194,9 @@ public class BlogServiceImpl implements BlogService {
             throw missing();
         }
         Document publishedDocument = documentService.readPublished(publishedArticle.getDocument());
-        return project(publishedArticle.getBlog(), publishedDocument, false);
+        var article = project(publishedArticle.getBlog(), publishedDocument, false);
+        return PublicBlogVo.from(article, documentResourceViewService.publicMarkdown(
+                publishedDocument, article.resources()));
     }
 
     @Override
@@ -248,7 +250,7 @@ public class BlogServiceImpl implements BlogService {
         }
         requireAvailableSlug(cleanSlug(request.slug()), null);
         var tags = taxonomyQueryService.requireTags(request.tagIds());
-        var prepared = documentResourcePreparationService.prepare(request.content(), Map.of(), Map.of(),
+        var prepared = documentResourcePreparationService.prepareEditor(request.content(), Map.of(), request.resourceBindings(),
                 request.remoteRightsConfirmed(), account);
         var draft = new DocumentDraft(request.title(), request.summary(), prepared, tags,
                 account, request.requestId(), hash);
@@ -270,7 +272,7 @@ public class BlogServiceImpl implements BlogService {
         if (current.revision() != request.revision()) {
             return savedRetry(initial, request.revision(), request.requestId(), hash);
         }
-        PreparedDocument prepared = prepareContent(initial, current, request, account);
+        PreparedDocument prepared = prepareContent(current, request, account);
         SavedDraft saved;
         try {
             // 短事务内持文档写锁二次核对修订与幂等键，并写入新草稿与请求记录。
@@ -301,17 +303,14 @@ public class BlogServiceImpl implements BlogService {
         return project(saved.blog(), saved.document(), true);
     }
 
-    private PreparedDocument prepareContent(BlogPostDO initial, Document current, BlogContentRequest request,
+    private PreparedDocument prepareContent(Document current, BlogContentRequest request,
             long account) {
-        boolean retryResources = current.resources()
-                .stream()
-                .anyMatch(resource -> resource.canRetryRemote(request.remoteRightsConfirmed()));
-        // 正文完全未变时不解析 Markdown、不查资源清单；明确重试失败网络图片是实际业务操作，不能跳过。
-        return Objects.equals(current.content(), request.content()) && !retryResources
-                ? new PreparedDocument(current.content(), current.resources(), Set.of())
-                : documentResourcePreparationService.prepare(request.content(),
-                        documentService.references(initial.getDocumentId()), Map.of(),
-                        request.remoteRightsConfirmed(), account);
+        if (Objects.equals(current.content(), request.content()) && request.resourceBindings().isEmpty()) {
+            return new PreparedDocument(current.content(), current.resources(), Set.of());
+        }
+        var previous = current.resources().stream().collect(Collectors.toMap(DocumentResource::key, r -> r));
+        return documentResourcePreparationService.prepareEditor(request.content(), previous,
+                request.resourceBindings(), request.remoteRightsConfirmed(), account);
     }
 
     /**
@@ -636,6 +635,7 @@ public class BlogServiceImpl implements BlogService {
                 .anyMatch(value -> value.status() != ResourceStatus.READY)) {
             throw invalid("请先解决全部图片和附件问题");
         }
+        documentResourceViewService.validateNavigation(document);
         // 写事务只校验/锁定元数据，不访问存储字节。
         assetQueryService.lockReady(document.resources().stream()
                 .map(DocumentResource::assetId)
@@ -775,6 +775,7 @@ public class BlogServiceImpl implements BlogService {
         addFingerprintField(digest, request.title());
         addFingerprintField(digest, request.summary());
         addFingerprintField(digest, request.content());
+        request.resourceBindings().forEach(binding -> addFingerprintField(digest, binding.toString()));
         addFingerprintField(digest, Boolean.toString(request.allowDownload()));
         addFingerprintField(digest, Boolean.toString(request.remoteRightsConfirmed()));
         request.tagIds().forEach(id -> addFingerprintField(digest, id.toString()));
@@ -785,6 +786,7 @@ public class BlogServiceImpl implements BlogService {
         var digest = sha256Digest();
         addFingerprintField(digest, "SAVE_CONTENT");
         addFingerprintField(digest, request.content());
+        request.resourceBindings().forEach(binding -> addFingerprintField(digest, binding.toString()));
         addFingerprintField(digest, Boolean.toString(request.remoteRightsConfirmed()));
         return HexFormat.of().formatHex(digest.digest());
     }

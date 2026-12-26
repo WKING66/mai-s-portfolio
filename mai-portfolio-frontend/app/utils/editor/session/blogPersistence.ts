@@ -186,6 +186,7 @@ export function createBlogPersistence(
             if (await confirmPending(fingerprint)) {
               return
             }
+            const bindings = missingBindings(post.value, snapshot)
             // 已有文章且正文未变化、资源也已就绪时直接短路，不产生无效修订。
             if (post.value) {
               if (post.value.content === content.content && post.value.resourcesReady) {
@@ -197,6 +198,7 @@ export function createBlogPersistence(
                 fingerprint,
                 body: {
                   ...content,
+                  ...bindings,
                   revision: post.value.revision!,
                   requestId: crypto.randomUUID(),
                 },
@@ -208,6 +210,7 @@ export function createBlogPersistence(
                 fingerprint,
                 body: {
                   ...content,
+                  ...bindings,
                   title: '',
                   summary: '',
                   slug: '',
@@ -313,4 +316,11 @@ export function createBlogPersistence(
       })
     },
   }
+}
+
+function missingBindings(post: Blog | null, snapshot: CanvasSaveSnapshot) {
+  // 重放确认后再按最新版本过滤，Undo 恢复的旧 key 可能已从服务端移除。
+  const known = new Set(post?.resources.map((item) => item.key))
+  const resourceBindings = snapshot.resourceBindings?.filter((item) => !known.has(item.key))
+  return resourceBindings?.length ? { resourceBindings } : {}
 }

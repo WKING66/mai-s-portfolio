@@ -11,6 +11,12 @@ const elements = (nodes: Node[]): ElementNode[] =>
     Array.isArray(node) ? [node as ElementNode, ...elements(node.slice(2) as Node[])] : [],
   )
 describe('Markdown rendering and format comparison', () => {
+  it('keeps telephone links after sanitization', async () => {
+    const tree = await parseBlogMarkdown('[电话](tel:+8613800000000)')
+    expect(elements(tree.nodes).find((node) => node[0] === 'a')?.[1].href).toBe(
+      'tel:+8613800000000',
+    )
+  })
   it('loads C and C++ used by real algorithm articles through the same Shiki renderer', async () => {
     for (const language of ['C', 'C++']) {
       const tree = await parseBlogMarkdown('```' + language + '\nint main() { return 0; }\n```')
