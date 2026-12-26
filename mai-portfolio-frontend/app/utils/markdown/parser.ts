@@ -89,7 +89,7 @@ const securityPlugin = security({
     'mermaid',
   ],
   // 内部引用只交给受控的图片/链接组件，经当前版本资源列表解析后才能请求。
-  allowedProtocols: ['http', 'https', 'mailto', 'asset', 'resource'],
+  allowedProtocols: ['http', 'https', 'mailto', 'tel', 'asset', 'resource'],
   allowDataImages: false,
 })
 const allowedNodeAttributes: Record<string, string[]> = {
