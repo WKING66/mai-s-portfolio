@@ -68,9 +68,6 @@ function received(post: Blog, scope: BlogSaveScope) {
   if (scope === 'properties' || scope === 'create') {
     metadata.value = { ...metadata.value, ...editableBlogProperties(post) }
   }
-  if (post.previewIssue || !post.resourcesReady) {
-    feedback.info(post.previewIssue || '正文已保存，部分资源尚未就绪。')
-  }
   // new 与 id 共用同一路由组件；只替换 URL，不卸载画布、不清空保存期间的新输入。
   if (props.id === null && !disposed) {
     void navigateTo(`${ADMIN_PATHS.blogs}/${post.id}`, { replace: true })
@@ -260,6 +257,9 @@ onBeforeUnmount(() => {
       <UButton @click="load">重新读取</UButton>
     </UCard>
     <div v-else class="flex min-h-0 flex-1 flex-col">
+      <p v-if="savedPost?.previewIssue" class="text-sm text-warning">
+        {{ savedPost.previewIssue }}
+      </p>
       <section
         v-if="failures.length || (savedPost && !savedPost.resourcesReady && !hasPendingEdits())"
         class="shrink-0 rounded-lg bg-warning/10 p-2 text-sm"
@@ -276,15 +276,7 @@ onBeforeUnmount(() => {
             {{ failures.length }} 个资源加载失败 · 点击任意行直达正文修复
           </button>
           <span v-else>已保存的草稿仍有资源未就绪，暂时无法发布。</span>
-          <UButton
-            color="warning"
-            variant="soft"
-            :disabled="
-              !workbench || session?.busy.value || session?.conflicted.value || workbench.isSaving()
-            "
-            @click="workbench?.retryResources()"
-            >重试资源处理</UButton
-          >
+          <span v-if="failures.length" class="text-xs">重新上传或修改链接后，请手动保存正文。</span>
         </div>
         <div v-if="failures.length && expanded" class="max-h-[20dvh] overflow-auto">
           <button

@@ -342,13 +342,6 @@ async function saveDraft() {
   })
   return success
 }
-async function retryResources() {
-  if (!ready.value || waitForPaste()) {
-    return false
-  }
-  canvas.saved.changed(false)
-  return saveDraft()
-}
 function workbenchKeydown(event: KeyboardEvent) {
   if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || event.altKey) {
     return
@@ -1041,7 +1034,6 @@ defineExpose({
   failures,
   locateFailure,
   requestLeave,
-  retryResources,
   getRevision: () => canvas.saved.revision.value,
   isDirty: () => dirty.value || propertiesDirty.value || pastePending.value,
   isSaving: () => saving.value || propertiesSaving.value || pastePending.value,

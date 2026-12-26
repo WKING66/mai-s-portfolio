@@ -400,7 +400,7 @@ it('已保存草稿仍有未就绪资源且没有可定位行时保留重试入�
   const page = mountEditor(1)
   page.api.get.mockResolvedValueOnce({ ...post(1), resourcesReady: false })
   await page.start()
-  expect(page.text).toContain('重试资源处理')
+  expect(page.text).not.toContain('重试资源处理')
 })
 
 it('Windows 路径缺少文件名时标题仅显示末段', async () => {

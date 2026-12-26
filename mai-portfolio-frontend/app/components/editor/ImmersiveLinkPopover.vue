@@ -9,7 +9,7 @@ import {
 } from '../../utils/editor/interaction/immersiveLinks'
 import { IMMERSIVE_OVERLAY_HOST } from '../../utils/editor/session/immersiveContext'
 import { isEditorUrl } from '../../utils/editor/markdown/markdownExtensions'
-import { BLOG_RESOURCES, safeBlogUrl } from '../../utils/blog/resources'
+import { BLOG_RESOURCES, resolveBlogResource } from '../../utils/blog/resources'
 const props = defineProps<{ editor: Editor }>()
 const emit = defineEmits<{ active: [active: boolean] }>()
 const host = inject(IMMERSIVE_OVERLAY_HOST)
@@ -20,8 +20,8 @@ const error = ref('')
 const panel = useTemplateRef<HTMLElement>('panel')
 const input = useTemplateRef<HTMLInputElement>('input')
 const style = ref({ left: '0px', top: '0px' })
-const previewHref = computed(() => safeBlogUrl(range.value?.href))
 const resources = inject(BLOG_RESOURCES)
+const previewHref = computed(() => resolveBlogResource(range.value?.href, resources?.value ?? []))
 const failure = computed(() =>
   resources?.value.find((r) => r.status !== 'READY' && 'resource://' + r.key === range.value?.href),
 )
@@ -163,11 +163,11 @@ function repair(url?: string) {
   return Boolean(apply(!url, url))
 }
 async function copy() {
-  if (!range.value) {
+  if (!previewHref.value) {
     return
   }
   try {
-    await navigator.clipboard.writeText(range.value.href)
+    await navigator.clipboard.writeText(previewHref.value)
     toast.add({ title: '链接已复制', icon: 'i-lucide-check' })
   } catch {
     toast.add({ title: '复制失败，请手动复制链接地址。', color: 'warning' })
@@ -326,9 +326,9 @@ onBeforeUnmount(() => {
           aria-label="打开链接预览"
           class="link-preview text-primary truncate"
           @pointerdown.stop
-          >{{ range?.href }}</a
+          >{{ previewHref }}</a
         >
-        <span v-else class="link-preview text-muted truncate">{{ range?.href }}</span>
+        <span v-else class="link-preview text-muted truncate">附件或链接暂不可用</span>
         <UButton
           icon="i-lucide-pencil"
           aria-label="修改文本链接"
@@ -338,6 +338,7 @@ onBeforeUnmount(() => {
         />
         <UButton
           icon="i-lucide-copy"
+          :disabled="!previewHref"
           aria-label="复制文本链接"
           size="xs"
           variant="ghost"
