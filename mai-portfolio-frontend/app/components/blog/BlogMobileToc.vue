@@ -58,7 +58,9 @@ function rail(end: number) {
     .slice(0, end + 1)
     .map(({ x, y }, i) => {
       const prev = points.value[i - 1]
-      if (!prev) return 'M' + x + ' ' + (y - 12) + ' V' + y
+      if (!prev) {
+        return 'M' + x + ' ' + (y - 12) + ' V' + y
+      }
       const bend = Math.min(12, Math.abs(x - prev.x) / 2)
       return 'V' + (y - 16 - bend) + ' L' + x + ' ' + (y - 16 + bend) + ' V' + y
     })
@@ -320,8 +322,8 @@ function focusChapter(event: Event) {
 }
 .chapters {
   position: relative;
+  min-height: 0;
   width: 100%;
-  max-height: min(416px, 60dvh, var(--reka-popover-content-available-height));
   overflow: auto;
   overscroll-behavior: contain;
   padding-block: 8px;
