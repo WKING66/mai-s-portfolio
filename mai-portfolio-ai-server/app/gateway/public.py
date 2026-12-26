@@ -39,6 +39,8 @@ from .wallet_reader import WALLET_READ_TIMEOUT, WalletReader
 
 if TYPE_CHECKING:
     from .repository.catalog import (
+        delete_model,
+        delete_provider,
         load_candidates,
         load_probe_target,
         load_wallet_providers,
@@ -74,6 +76,8 @@ _CATALOG_MODELS = (
     "RouteWrite",
 )
 _CATALOG_OPERATIONS = (
+    "delete_model",
+    "delete_provider",
     "load_candidates",
     "load_probe_target",
     "load_wallet_providers",
@@ -128,6 +132,8 @@ __all__ += [
     "ProviderWrite",
     "RouteView",
     "RouteWrite",
+    "delete_model",
+    "delete_provider",
     "load_candidates",
     "load_probe_target",
     "load_wallet_providers",

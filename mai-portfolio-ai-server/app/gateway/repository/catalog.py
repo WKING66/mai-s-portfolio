@@ -6,7 +6,7 @@ from typing import Any
 from cryptography.fernet import InvalidToken
 from httpx import URL
 from pydantic import SecretStr
-from sqlalchemy import func
+from sqlalchemy import delete, func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -41,7 +41,7 @@ from .catalog_models import (
 
 
 async def lock_catalog(session: AsyncSession) -> None:
-    # 管理员改模型和改执行链共用事务锁，避免链校验通过后模型被另一次保存停用。
+    # 目录写入和执行链替换共用事务锁，引用校验与保存、删除在同一事务完成。
     await session.scalar(select(func.pg_advisory_xact_lock(317341, 3)))
 
 
@@ -124,6 +124,38 @@ async def save_provider(
         provider.api_key = encrypt_provider_key(encryption_key, body.api_key)
     await flush_catalog(session)
     return provider_view(provider)
+
+
+async def delete_provider(session: AsyncSession, provider_id: int) -> None:
+    await lock_catalog(session)
+    provider = await session.get(ModelProvider, provider_id)
+    if provider is None:
+        raise GatewayError(GatewayErrorReason.PROVIDER_NOT_FOUND)
+    # 草稿和停用模型也属于供应商，必须先显式删除。
+    count = await session.scalar(
+        select(func.count()).select_from(ModelConfig).where(col(ModelConfig.model_provider_id) == provider_id)
+    )
+    if count:
+        raise GatewayError(GatewayErrorReason.PROVIDER_HAS_MODELS, model_count=count)
+    await session.delete(provider)
+
+
+async def delete_model(session: AsyncSession, model_id: int) -> None:
+    await lock_catalog(session)
+    model = await session.get(ModelConfig, model_id)
+    if model is None:
+        raise GatewayError(GatewayErrorReason.MODEL_NOT_FOUND)
+    member = col(ModelRoute.model_config_id) == model_id
+    types = await session.exec(
+        select(ModelRoute.type).where(member, col(ModelRoute.is_removed).is_(False))
+        .order_by(col(ModelRoute.type))
+    )
+    route_types = tuple(RouteType(route_type) for route_type in types)
+    if route_types:
+        raise GatewayError(GatewayErrorReason.MODEL_IN_ROUTE, route_types=route_types)
+    # 已移出的成员记录仅用于重新加入，随模型清理以免留下悬空引用。
+    await session.exec(delete(ModelRoute).where(member, col(ModelRoute.is_removed).is_(True)))
+    await session.delete(model)
 
 
 def check_embedding_chain(models: list[ModelConfig]) -> None:

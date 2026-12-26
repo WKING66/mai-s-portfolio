@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useMediaQuery } from '@vueuse/core'
+import BlogMobileToc from './BlogMobileToc.vue'
 import DocumentSearch from './DocumentSearch.vue'
 import { createReadingSearch } from '../../utils/blog/readingSearch'
 import BlogImage from './BlogImage.vue'
@@ -52,6 +54,15 @@ const initialMarkdown = props.markdown
 provide(BLOG_RESOURCES, toRef(props, 'resources'))
 const bodyRoot = useTemplateRef<HTMLElement>('bodyRoot')
 const bodyVisible = ref(false)
+const search = useTemplateRef('search')
+const narrow = useMediaQuery('(width < 1200px)')
+const assistantOpen = useState('site-assistant-open', () => false)
+const toolsBlocked = computed(() => props.showToc && narrow.value && assistantOpen.value)
+watch(toolsBlocked, (blocked) => {
+  if (blocked) {
+    search.value?.close(false)
+  }
+})
 let visibilityObserver: IntersectionObserver | undefined
 function observeBodyVisibility() {
   visibilityObserver?.disconnect()
@@ -109,14 +120,40 @@ function applyBodySizes() {
     }
   }
 }
+const progressiveReading = computed(
+  () => (props.showToc || props.progressive) && props.markdown.length >= 20000,
+)
+function updateRootWidth(entry: ResizeObserverEntry) {
+  const width = entry.borderBoxSize[0]?.inlineSize ?? entry.contentRect.width
+  if (width <= 0) {
+    return false
+  }
+  const changed = measuredRootWidth > 0 && Math.abs(width - measuredRootWidth) > 0.5
+  measuredRootWidth = width
+  if (changed) {
+    // 折叠后代也不能沿用旧宽度下的高度。
+    for (const body of measuredChapterBodies.values()) {
+      if (body.applied > 0) {
+        body.measured(0)
+        body.applied = 0
+      }
+    }
+  }
+  return changed
+}
+function updateBodyHeight(entry: ResizeObserverEntry) {
+  const height = entry.borderBoxSize[0]?.blockSize ?? entry.contentRect.height
+  const body = measuredChapterBodies.get(entry.target as HTMLElement)
+  if (!body || height <= 0) {
+    return false
+  }
+  body.height = height
+  return true
+}
 // 仅对超长文章（>=20000 字符）且浏览器支持 content-visibility 时启用章节高度观测，
 // 用于为离屏章节回填稳定 contain-intrinsic-size，宽度变化时清空旧高度缓存重新测量。
 function observeBody(element: HTMLElement, measured: (height: number) => void) {
-  if (
-    (!props.showToc && !props.progressive) ||
-    props.markdown.length < 20000 ||
-    !CSS.supports('content-visibility', 'auto')
-  ) {
+  if (!progressiveReading.value || !CSS.supports('content-visibility', 'auto')) {
     return () => {}
   }
   const firstObserver = !bodyResizeObserver
@@ -125,30 +162,9 @@ function observeBody(element: HTMLElement, measured: (height: number) => void) {
       heightUpdated = false
     for (const entry of entries) {
       if (entry.target === bodyRoot.value) {
-        const width = entry.borderBoxSize[0]?.inlineSize ?? entry.contentRect.width
-        if (width > 0 && measuredRootWidth > 0 && Math.abs(width - measuredRootWidth) > 0.5) {
-          // 也清除折叠后代的旧宽度缓存；它们展开后才恢复跳过，不能复用旧高度。
-          for (const body of measuredChapterBodies.values()) {
-            if (body.applied > 0) {
-              body.measured(0)
-              body.applied = 0
-            }
-          }
-          widthChanged = true
-        }
-        if (width > 0) {
-          measuredRootWidth = width
-        }
-        continue
-      }
-      const height = entry.borderBoxSize[0]?.blockSize ?? entry.contentRect.height
-      const body = measuredChapterBodies.get(entry.target as HTMLElement)
-      if (!body) {
-        continue
-      }
-      if (height > 0) {
-        body.height = height
-        heightUpdated = true
+        widthChanged = updateRootWidth(entry) || widthChanged
+      } else {
+        heightUpdated = updateBodyHeight(entry) || heightUpdated
       }
     }
     if (widthChanged) {
@@ -195,7 +211,7 @@ function prepareContent() {
   isInitialPreparation = false
   // SSR 保留完整正文。支持脚本的浏览器先跳过待准备章节的布局，水合后逐帧显示。
   // CSR 同时分散首次组件挂载；准备完毕后折叠只切换可见性，不卸载内容。
-  if ((!props.showToc && !props.progressive) || props.markdown.length < 20000) {
+  if (!progressiveReading.value) {
     readySections.value = null
     remainingHydration.value = null
     contentMountPromise = Promise.resolve()
@@ -479,7 +495,11 @@ onBeforeUnmount(() => {
         :class="{ invisible: !bodyVisible }"
         data-document-search-ignore
       >
-        <DocumentSearch :adapter="documentSearch" :disabled="!readingReady" />
+        <DocumentSearch
+          ref="search"
+          :adapter="documentSearch"
+          :disabled="!readingReady || toolsBlocked"
+        />
       </div>
       <p v-if="!readingReady" data-document-search-ignore role="status" class="text-sm text-muted">
         正在准备长文内容…
@@ -498,7 +518,22 @@ onBeforeUnmount(() => {
         :reveal="reveal"
         :content-collapsed-ids="contentCollapsedIds"
         :content-ready="readingReady"
-      />
+      >
+        <template #compact="{ links, selected, minimumDepth, navigate }">
+          <BlogMobileToc
+            v-if="bodyVisible && !toolsBlocked"
+            :links="links"
+            :selected="selected"
+            :minimum-depth="minimumDepth"
+            :collapsed="contentCollapsedIds"
+            :search-open="search?.opened"
+            :disabled="!readingReady"
+            @search="search?.open()"
+            @close-search="search?.close(false)"
+            @navigate="navigate"
+          />
+        </template>
+      </BlogToc>
     </aside>
   </div>
 </template>

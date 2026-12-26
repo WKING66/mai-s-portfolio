@@ -200,6 +200,7 @@ function mountAssistantAnswer(options: {
         options.loadQuestionModule ?? (() => Promise.resolve({ default: () => null })),
       defineProps: () => ({ name: '阿霾' }),
       withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
+      useState: () => Vue.ref(false),
       useNuxtApp: () => ({ payload: {}, static: {} }),
       useFeedback: () => ({ error: vi.fn(), info: vi.fn(), success: vi.fn() }),
       useTemplateRef: (name: string) => ({
@@ -521,6 +522,7 @@ function createAssistantVm(options: {
         options.loadQuestionModule ?? (() => Promise.resolve({ default: () => null })),
       defineProps: () => ({ name: '阿霾' }),
       withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
+      useState: () => Vue.ref(false),
       useNuxtApp: () => ({ payload: {}, static: {} }),
       useFeedback: () => ({ error: vi.fn(), info: vi.fn(), success: vi.fn() }),
       useTemplateRef: (name: string) =>

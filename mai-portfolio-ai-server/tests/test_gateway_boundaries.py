@@ -349,6 +349,7 @@ def test_fernet_wire_compatibility() -> None:
     ("config_revision_conflict", 409, "REVISION_CONFLICT", "配置已被修改，请刷新后重试。"),
     ("route_revision_conflict", 409, "REVISION_CONFLICT", "执行链已被修改，请刷新后重试。"),
     ("catalog_conflict", 409, "CATALOG_CONFLICT", "供应商名称或模型配置已存在。"),
+    ("provider_has_models", 409, "PROVIDER_HAS_MODELS", "请先删除供应商下的全部模型配置。"),
     ("provider_not_found", 404, "PROVIDER_NOT_FOUND", "供应商配置不存在。"),
     ("provider_domain_key_required", 422, "PROVIDER_KEY_REQUIRED", "更换域名时请填写供应商密钥。"),
     ("route_provider_key_required", 422, "PROVIDER_KEY_REQUIRED", "请先为供应商配置密钥。"),
@@ -363,3 +364,10 @@ def test_model_error_translation(reason: str, status: int, code: str, message: s
     assert set(MODEL_ERRORS) == set(public.GatewayErrorReason)
     error = model_error(public.GatewayError(public.GatewayErrorReason(reason)))
     assert (error.status, error.code, error.message) == (status, code, message)
+
+
+def test_model_error_translation_for_deletion_with_route_types() -> None:
+    error = model_error(public.GatewayError(
+        public.GatewayErrorReason.MODEL_IN_ROUTE, route_types=(public.RouteType.CHAT_REPLY, public.RouteType.EMBEDDING),
+    ))
+    assert (error.status, error.code, error.message) == (409, "MODEL_IN_ROUTE", "请先将模型从执行链移出，再删除模型。")

@@ -45,3 +45,9 @@ flowchart TD
 在 A 和 B 读同一修订号。A 实际修改标题并保存，B 再保存旧正文。检查 B 的 PATCH 是否携带旧 `revision`，对照 A 的响应和 `GET /api/v1/blogs/{id}`。若为 `409 DOCUMENT_REVISION_CONFLICT`，`blogPersistence.failed` 会保留输入、锁住后续写并尝试读取最新稿，读失败也不解除保护。先复制本地改动，重新读取，人工合并后再保存。`BLOG_SLUG_CONFLICT` 则先改 slug。不要只替换版本号重发。
 
 若同一页面连续保存也发生冲突，检查 `serial`、`accept` 和回包的修订号。若跨页面旧稿写入成功，检查 `beginWrite` 与事务范围。后端回归见 [DocumentPartialWriteTest.java](../mai-portfolio-backend/mai-portfolio-modules/mai-portfolio-module-document/mai-portfolio-module-document-service/src/test/java/dev/amai/portfolio/document/service/impl/DocumentPartialWriteTest.java) 的 `staleRevisionHasDedicatedCodeBeforeAnyContentWrite`，该用例验证旧修订号在正文写入前触发 `DOCUMENT_REVISION_CONFLICT`。前端目录运行 `pnpm test tests/unit/blog/blogPersistence.test.ts`，再按上面步骤验证真实 409 和匿名页。
+
+## 保存与资源修复
+
+`BlogEditor.vue` 持有本次会话的资源清单和新上传附件。`resourceRecovery.ts` 从当前画布定位失败引用，点击清单行可跳转，由 `ResourceRepair.vue` 重传、修改路径、移除图片或取消链接。修复通过编辑器原生撤销和重做回退，不在通知中另设撤销操作。附件浮层展示文件名并用原生链接下载。撤销只改变正文引用，不删除已上传文件，以便重做并保护其他版本的引用。独立上传后未绑定的文件不属于保存期间新建资源的失败补偿范围。修复作为一次可撤销的正文修改，仍走手动保存或空闲自动保存。没有独立的资源重试请求，查看清单不会提交正文。
+
+`blogPersistence.ts` 将提交快照与同次响应交给 `canvasResources.ts`。新上传的 asset ID 映射至稳定 key，图片和附件分别按前后正文的引用顺序和对应类型清单配对，数量不一致时跳过该类配对，不能用可能脱敏的来源反推原 URL。归一化只作用于仍匹配的引用，不入撤销栈。会话保留已移出正文的失败记录，供撤销后重新定位，重新装载则以服务器清单为准。编辑浮层、预览和公开阅读均通过当前清单解析 READY 资源，不能用任意资产编号构造下载地址。

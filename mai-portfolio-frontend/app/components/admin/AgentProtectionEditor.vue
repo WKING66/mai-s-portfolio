@@ -72,7 +72,8 @@ const dirty = computed(() =>
   Boolean(systemModalRef.value?.dirty || blockModalRef.value?.dirty || faqModalRef.value?.dirty),
 )
 
-defineExpose({ dirty, pending: admin.pending })
+const ruleCount = computed(() => (admin.loadedOnce.value ? admin.totalRuleCount.value : undefined))
+defineExpose({ dirty, pending: admin.pending, ruleCount })
 
 const sectionItems = computed<TabsItem[]>(() => [
   {
@@ -263,7 +264,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="space-y-4" aria-label="数字人保护规则">
+  <section class="space-y-3 p-4" aria-label="数字人保护规则">
     <UAlert
       v-if="admin.loadError.value"
       color="error"

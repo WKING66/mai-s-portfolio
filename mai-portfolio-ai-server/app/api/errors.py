@@ -22,8 +22,15 @@ async def rejected(_: Request, error: ExecutionRejected) -> JSONResponse:
     return error_response(error.status, error.code, error.message)
 
 
-async def gateway_rejected(request: Request, error: GatewayError) -> JSONResponse:
-    return await rejected(request, model_error(error))
+async def gateway_rejected(_: Request, error: GatewayError) -> JSONResponse:
+    rejection = model_error(error)
+    body = ExecutionError(code=rejection.code, message=rejection.message).model_dump(mode="json")
+    # 仅输出目录引用元数据，异常链和事务细节留在服务内。
+    if error.route_types:
+        body["routeTypes"] = list(error.route_types)
+    if error.model_count is not None:
+        body["modelCount"] = error.model_count
+    return JSONResponse(body, status_code=rejection.status)
 
 
 async def invalid(_: Request, error: RequestValidationError) -> JSONResponse:

@@ -289,7 +289,7 @@ describe('正文与文章属性独立保存（受控 API，不冒充真实联调
     expect(api.saveContent.mock.calls[0]![1].requestId).not.toBe(
       api.saveContent.mock.calls[1]![1].requestId,
     )
-    expect(accepted).toHaveBeenCalledWith(post(3), 'content')
+    expect(accepted).toHaveBeenCalledWith(post(3), 'content', snapshot().markdown)
     api.transition.mockRejectedValueOnce(new ApiRequestError('断线', 502, null))
     await expect(session.transition('restore')).rejects.toThrow('断线')
     await expect(session.adapter.save(snapshot())).rejects.toThrow('上次发布状态尚未确认')

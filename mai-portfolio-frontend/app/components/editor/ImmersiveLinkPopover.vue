@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Editor } from '@tiptap/core'
 import { Plugin } from '@tiptap/pm/state'
-import { closeHistory } from '@tiptap/pm/history'
+import { changeLink } from '../../utils/editor/session/resourceRecovery'
 import {
   IMMERSIVE_LINK_KEY,
   immersiveLinkRange,
@@ -9,7 +9,7 @@ import {
 } from '../../utils/editor/interaction/immersiveLinks'
 import { IMMERSIVE_OVERLAY_HOST } from '../../utils/editor/session/immersiveContext'
 import { isEditorUrl } from '../../utils/editor/markdown/markdownExtensions'
-import { safeBlogUrl } from '../../utils/blog/resources'
+import { BLOG_RESOURCES, findBlogResource, resolveBlogResource } from '../../utils/blog/resources'
 const props = defineProps<{ editor: Editor }>()
 const emit = defineEmits<{ active: [active: boolean] }>()
 const host = inject(IMMERSIVE_OVERLAY_HOST)
@@ -20,12 +20,25 @@ const error = ref('')
 const panel = useTemplateRef<HTMLElement>('panel')
 const input = useTemplateRef<HTMLInputElement>('input')
 const style = ref({ left: '0px', top: '0px' })
-const previewHref = computed(() => safeBlogUrl(range.value?.href))
+const resources = inject(BLOG_RESOURCES)
+const previewHref = computed(() => resolveBlogResource(range.value?.href, resources?.value ?? []))
+const attachment = computed(() => findBlogResource(range.value?.href, resources?.value ?? []))
+const failure = computed(() =>
+  attachment.value?.status !== 'READY' ? attachment.value : undefined,
+)
+const filename = computed(() =>
+  attachment.value ? attachment.value.filename || '附件' : undefined,
+)
+
+function editableHref(value: string) {
+  return /^(?:resource|asset):\/\//.test(value) ? '' : value
+}
 const toast = useToast()
 let frame = 0
 let leaveTimer: ReturnType<typeof setTimeout> | undefined
 let applying = false
 watch(mode, (value) => emit('active', Boolean(value)), { flush: 'sync' })
+watch(failure, schedule)
 function reposition() {
   frame = 0
   if (!range.value || !panel.value) {
@@ -88,7 +101,7 @@ function show(position?: number, nextMode: 'preview' | 'edit' = 'edit') {
     return
   }
   range.value = selected
-  href.value = selected.href
+  href.value = editableHref(selected.href)
   error.value = ''
   mode.value = nextMode
   void nextTick(() => {
@@ -102,7 +115,7 @@ function edit() {
   if (!range.value) {
     return
   }
-  href.value = range.value.href
+  href.value = editableHref(range.value.href)
   error.value = ''
   mode.value = 'edit'
   void nextTick(() => {
@@ -123,12 +136,12 @@ function validUrl(url: string) {
   }
   return true
 }
-function apply(remove = false) {
+function apply(remove = false, replacement?: string) {
   const selected = range.value
   if (!selected) {
     return
   }
-  const url = href.value.trim()
+  const url = replacement ?? href.value.trim()
   if (!remove && !validUrl(url)) {
     error.value = '请输入有效的 HTTP(S)、站内路径或锚点。'
     return
@@ -139,33 +152,30 @@ function apply(remove = false) {
     return
   }
   // 只有明确确认/移除才写入真实 Mark；外部点击和 Esc 从不提交输入。
-  const before = props.editor.state.doc
-  props.editor.view.dispatch(closeHistory(props.editor.state.tr))
   applying = true
   let applied = false
   try {
-    const chain = props.editor.chain().setTextSelection({ from: selected.from, to: selected.to })
-    applied = (remove ? chain.unsetLink() : chain.setLink({ href: url }))
-      .setTextSelection(selected.to)
-      .run()
-    applied &&= props.editor.state.doc !== before
+    applied = changeLink(props.editor, selected, remove ? undefined : url)
   } finally {
     applying = false
   }
-  props.editor.view.dispatch(closeHistory(props.editor.state.tr))
   if (applied) {
     close()
     props.editor.view.focus()
   } else {
     error.value = '当前位置无法设置链接，原文保持不变。'
   }
+  return applied
+}
+function repair(url?: string) {
+  return Boolean(apply(!url, url))
 }
 async function copy() {
-  if (!range.value) {
+  if (!previewHref.value) {
     return
   }
   try {
-    await navigator.clipboard.writeText(range.value.href)
+    await navigator.clipboard.writeText(previewHref.value)
     toast.add({ title: '链接已复制', icon: 'i-lucide-check' })
   } catch {
     toast.add({ title: '复制失败，请手动复制链接地址。', color: 'warning' })
@@ -233,6 +243,9 @@ onMounted(() => {
           ) {
             event.preventDefault()
             show(position, 'preview')
+            if (failure.value) {
+              mode.value = 'edit'
+            }
             return true
           }
           return false
@@ -288,7 +301,15 @@ onBeforeUnmount(() => {
       @pointerleave="leavePreview"
       @keydown.esc.prevent.stop="close(true)"
     >
-      <form v-if="mode === 'edit'" class="flex items-center gap-1" @submit.prevent="apply()">
+      <EditorResourceRepair
+        v-if="failure"
+        :key="failure.key"
+        :resource="failure"
+        :editor="editor"
+        :apply="repair"
+        @pointerdown="mode = 'edit'"
+      />
+      <form v-else-if="mode === 'edit'" class="flex items-center gap-1" @submit.prevent="apply()">
         <input
           ref="input"
           v-model="href"
@@ -308,14 +329,16 @@ onBeforeUnmount(() => {
         <a
           v-if="previewHref"
           :href="previewHref"
-          target="_blank"
+          :download="filename"
+          :title="filename"
+          :target="filename ? undefined : '_blank'"
           rel="noopener noreferrer"
-          aria-label="打开链接预览"
+          :aria-label="filename ? '下载附件 ' + filename : '打开链接预览'"
           class="link-preview text-primary truncate"
           @pointerdown.stop
-          >{{ range?.href }}</a
+          >{{ filename || previewHref }}</a
         >
-        <span v-else class="link-preview text-muted truncate">{{ range?.href }}</span>
+        <span v-else class="link-preview text-muted truncate">附件或链接暂不可用</span>
         <UButton
           icon="i-lucide-pencil"
           aria-label="修改文本链接"
@@ -325,6 +348,7 @@ onBeforeUnmount(() => {
         />
         <UButton
           icon="i-lucide-copy"
+          :disabled="!previewHref"
           aria-label="复制文本链接"
           size="xs"
           variant="ghost"

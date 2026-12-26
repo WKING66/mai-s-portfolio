@@ -8,7 +8,7 @@ import {
 } from '../../../app/api/request'
 import { useAssetApi } from '../../../app/api/assets'
 import { useBlogApi } from '../../../app/api/blogs'
-import { useAgentSettingsApi } from '../../../app/api/agentSettings'
+import { shouldRefreshCatalog, useAgentSettingsApi } from '../../../app/api/agentSettings'
 import { createKnowledgeAdminApi } from '../../../app/api/knowledgeAdmin'
 
 const authRequestMock = vi.hoisted(() => vi.fn())
@@ -34,6 +34,29 @@ afterEach(() => {
 })
 
 describe('requestApi', () => {
+  it.each([
+    ['deleteProvider', 'providers'],
+    ['deleteModel', 'models'],
+  ] as const)('通过管理员目录接口执行 %s', async (method, resource) => {
+    await useAgentSettingsApi()[method](17)
+    expect(authRequestMock).toHaveBeenCalledWith(
+      '/api/v1/admin/agent/settings/catalog/' + resource + '/17',
+      { method: 'DELETE' },
+      'owner',
+      expect.any(String),
+    )
+  })
+
+  it.each([
+    [null, 'AI_SETTINGS_MODEL_IN_ROUTE', true],
+    [null, 'AI_SETTINGS_PROVIDER_HAS_MODELS', true],
+    [409, 'AI_SETTINGS_CONFLICT', true],
+    [404, 'AI_SETTINGS_NOT_FOUND', true],
+    [503, 'AI_SETTINGS_UNAVAILABLE', false],
+  ] as const)('按目录删除错误 %s %s 判断是否刷新', (status, code, refresh) => {
+    expect(shouldRefreshCatalog(new ApiRequestError('删除失败', status, code))).toBe(refresh)
+  })
+
   it.each([401, 403, 429])(
     'extracts a business message from a real rejected HTTP %i response',
     async (status) => {

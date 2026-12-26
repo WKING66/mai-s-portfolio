@@ -22,11 +22,12 @@ const contentLinks = computed(() =>
 )
 const tocCollapsedIds = ref(new Set<string>())
 const touchQuery = useMediaQuery('(hover: none), (pointer: coarse)')
-const compactQuery = useMediaQuery('(max-width: 1199px)')
+const compactQuery = useMediaQuery('(width < 1200px)')
 // 延后水合时媒体查询可能已经就绪；第一次 VNode 必须仍与 SSR 的形状一致。
 const isMounted = ref(false)
 const touchDirectory = computed(() => isMounted.value && touchQuery.value)
 const compactDirectory = computed(() => isMounted.value && compactQuery.value)
+const mobileBar = computed(() => compactDirectory.value && !props.scrollRoot)
 // 小屏弹窗或受侧边栏挤压收起目录时没有目录折叠按钮，不能沿用宽屏手动收起的分支而令内容不可达。
 const mobileOpen = ref(false)
 const visibleLinks = computed(() =>
@@ -273,17 +274,7 @@ function stabilizePinnedHeading() {
   }
 }
 // 3. 每帧至多更新一次高亮；几何缓存失效时只测量二分查找所需标题。
-function update() {
-  updateFrameId = 0
-  if (props.contentReady === false) {
-    return
-  }
-  if (isNavigationPinned) {
-    // 跳过的正文首次参与布局可能改变文档高度。只在尺寸失效且平滑定位结束后稳定明确点击的锚点，
-    // 不在每次 scroll 上调整位置；任何手动阅读操作立即解除锁定。
-    stabilizePinnedHeading()
-    return
-  }
+function refreshPositions() {
   if (arePositionsDirty) {
     // 尺寸变化只使缓存过期；跳过内容/图片会在滚动中多次改变正文高度，
     // 不能因此每次重新测量所有标题。二分定位仅测量本次需要的节点。
@@ -300,6 +291,19 @@ function update() {
     })
     isTopologyDirty = false
   }
+}
+function update() {
+  updateFrameId = 0
+  if (props.contentReady === false) {
+    return
+  }
+  if (isNavigationPinned) {
+    // 跳过的正文首次参与布局可能改变文档高度。只在尺寸失效且平滑定位结束后稳定明确点击的锚点，
+    // 不在每次 scroll 上调整位置；任何手动阅读操作立即解除锁定。
+    stabilizePinnedHeading()
+    return
+  }
+  refreshPositions()
   function top(index: number) {
     const position = headingPositions[index]!
     if (position.revision !== geometryRevision) {
@@ -308,12 +312,13 @@ function update() {
     }
     return position.top
   }
-  const boundary = scrollOffset() + headerHeight + 36
+  const boundary = scrollOffset() + headerHeight + (mobileBar.value ? 60 : 36)
   let low = 0,
     high = headingPositions.length
   while (low < high) {
     const middle = (low + high) >>> 1
-    if (top(middle) <= boundary) {
+    // 浏览器按设备像素舍入锚点落位，避免解除导航锁定后高亮回退一节。
+    if (top(middle) <= boundary + 1) {
       low = middle + 1
     } else {
       high = middle
@@ -431,7 +436,16 @@ onBeforeUnmount(() => {
         @toggle="toggleToc"
       />
     </nav>
+    <slot
+      v-if="mobileBar"
+      name="compact"
+      :links="links"
+      :selected="selected"
+      :minimum-depth="minimumDepth"
+      :navigate="click"
+    />
     <USlideover
+      v-else
       v-model:open="mobileOpen"
       side="left"
       title="本篇目录"

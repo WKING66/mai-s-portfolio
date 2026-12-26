@@ -176,7 +176,8 @@ function collectCachedPublicBlogTitles(): Record<string, string> {
   return titles
 }
 
-const drawerOpen = ref(false)
+// 窄屏阅读工具订阅同一开关，避免与助手抽屉同时占用视口。
+const drawerOpen = useState('site-assistant-open', () => false)
 // 首次打开抽屉后才挂载历史菜单，关闭后保留实例以维持筛选与展开状态。
 const drawerActivated = ref(false)
 const viewportWidth = ref(1280)
@@ -1017,6 +1018,7 @@ onMounted(() => {
   window.visualViewport?.addEventListener('scroll', hideTools)
 })
 onBeforeUnmount(() => {
+  drawerOpen.value = false
   unregisterHost?.()
   unregisterHost = undefined
   hideTools()

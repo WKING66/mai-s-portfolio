@@ -33,7 +33,7 @@ export interface BlogTransitionOptions {
 export function createBlogPersistence(
   api: BlogApi,
   initial: Blog | null,
-  accepted: (post: Blog, scope: BlogSaveScope) => void,
+  accepted: (post: Blog, scope: BlogSaveScope, submitted?: string) => void,
 ) {
   const post = shallowRef(initial)
   const busy = ref(false)
@@ -59,12 +59,12 @@ export function createBlogPersistence(
     queue = result.catch(() => {})
     return result
   }
-  function accept(value: Blog, scope: BlogSaveScope) {
+  function accept(value: Blog, scope: BlogSaveScope, submitted?: string) {
     if (!Number.isSafeInteger(value.revision) || value.revision === null || value.revision < 1) {
       throw new Error('服务器没有返回有效的管理修订号，请重新读取；本地输入已保留。')
     }
     post.value = value
-    accepted(value, scope)
+    accepted(value, scope, submitted)
   }
   // 区分 409 版本冲突（进入冲突保护并回查服务端最新快照）与普通 4xx 业务拒绝（清空待重放请求以允许修正重提）；
   // 网络异常或 5xx 保留 pending/pendingAction，供下次操作按原 requestId 幂等查证。
@@ -105,7 +105,7 @@ export function createBlogPersistence(
     } else {
       value = await api.saveProperties(request.id, request.body)
     }
-    accept(value, request.kind)
+    accept(value, request.kind, request.kind === 'properties' ? undefined : request.body.content)
     pending = undefined
   }
   // 发起新写入前先确认上次未决请求：存在未决状态迁移时阻断普通写入，存在未决普通写入时先按原 requestId 重放；

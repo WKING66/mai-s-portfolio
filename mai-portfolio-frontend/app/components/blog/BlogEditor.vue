@@ -22,6 +22,8 @@ const assets = useAssetApi()
 const feedback = useFeedback()
 const importer = createCanvasValidator()
 const workbench = useTemplateRef('workbench')
+const failures = computed(() => workbench.value?.failures ?? [])
+const expanded = ref(true)
 const metadata = ref<CanvasMetadata>({
   ...editableBlogProperties(null),
   remoteRightsConfirmed: false,
@@ -53,16 +55,18 @@ function askPublication(action: typeof publication.value) {
 let generation = 0
 let disposed = false
 
-function received(post: Blog, scope: BlogSaveScope) {
+function received(post: Blog, scope: BlogSaveScope, submitted?: string) {
   if (scope !== 'properties') {
-    resources.value = post.resources
-    workbench.value?.acceptResources(post.resources)
+    // 保存会裁掉已移除的引用，保留本会话的失败记录供原生撤销恢复。
+    const latest = new Set(post.resources.map((r) => r.key))
+    resources.value = [
+      ...post.resources,
+      ...resources.value.filter((r) => r.status !== 'READY' && !latest.has(r.key)),
+    ]
+    workbench.value?.acceptResources(post.resources, submitted, post.content)
   }
   if (scope === 'properties' || scope === 'create') {
     metadata.value = { ...metadata.value, ...editableBlogProperties(post) }
-  }
-  if (post.previewIssue || !post.resourcesReady) {
-    feedback.info(post.previewIssue || '正文已保存，部分资源尚未就绪。')
   }
   // new 与 id 共用同一路由组件；只替换 URL，不卸载画布、不清空保存期间的新输入。
   if (props.id === null && !disposed) {
@@ -253,30 +257,50 @@ onBeforeUnmount(() => {
       <UButton @click="load">重新读取</UButton>
     </UCard>
     <div v-else class="flex min-h-0 flex-1 flex-col">
-      <UAlert
-        v-if="savedPost && !savedPost.resourcesReady"
-        color="warning"
-        title="正文已保存，部分资源尚未就绪"
-        :description="
-          savedPost.previewIssue ||
-          savedPost.resources
-            .filter((resource) => resource.status !== 'READY')
-            .map((resource) => resource.errorMessage || resource.filename || resource.key)
-            .join('；')
-        "
+      <p v-if="savedPost?.previewIssue" class="text-sm text-warning">
+        {{ savedPost.previewIssue }}
+      </p>
+      <section
+        v-if="failures.length || (savedPost && !savedPost.resourcesReady && !hasPendingEdits())"
+        class="shrink-0 rounded-lg bg-warning/10 p-2 text-sm"
       >
-        <template #actions>
-          <UButton
-            color="warning"
-            variant="soft"
-            :disabled="
-              !workbench || session?.busy.value || session?.conflicted.value || workbench.isSaving()
-            "
-            @click="workbench?.retryResources()"
-            >重试资源处理</UButton
+        <div class="flex items-center justify-between gap-2">
+          <button
+            v-if="failures.length"
+            type="button"
+            class="text-left font-medium"
+            :aria-expanded="expanded"
+            @click="expanded = !expanded"
           >
-        </template>
-      </UAlert>
+            <UIcon :name="expanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" />
+            {{ failures.length }} 个资源加载失败 · 点击任意行直达正文修复
+          </button>
+          <span v-else>已保存的草稿仍有资源未就绪，暂时无法发布。</span>
+          <span v-if="failures.length" class="text-xs"
+            >重新上传或修改链接后，可手动保存正文，空闲 60 秒后自动保存。</span
+          >
+        </div>
+        <div v-if="failures.length && expanded" class="max-h-[20dvh] overflow-auto">
+          <button
+            v-for="row in failures"
+            :key="row.resource.key"
+            type="button"
+            class="flex w-full flex-wrap items-center gap-2 rounded p-2 text-left hover:bg-warning/10"
+            @click="workbench?.locateFailure(row)"
+          >
+            <UIcon :name="row.image ? 'i-lucide-image' : 'i-lucide-paperclip'" />
+            <strong class="max-w-48 truncate">{{
+              row.resource.filename ||
+              row.resource.originalUri?.split(/[\\/]/).pop() ||
+              row.resource.key
+            }}</strong>
+            <code class="min-w-20 flex-1 truncate text-xs">{{ row.resource.originalUri }}</code>
+            <span class="text-xs text-warning"
+              >资源加载失败，无法自动转存 <code>ResourceLoadException</code></span
+            >
+          </button>
+        </div>
+      </section>
       <UAlert
         v-if="session?.conflicted.value"
         color="warning"

@@ -1,3 +1,11 @@
+import {
+  changeLink,
+  recoveryKey,
+  recoveryPlugin,
+  repairImage,
+  validRepairPath,
+} from '../../../app/utils/editor/session/resourceRecovery'
+import { immersiveLinkRange } from '../../../app/utils/editor/interaction/immersiveLinks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
 import { Editor } from '@tiptap/core'
@@ -13,6 +21,8 @@ import {
   CANVAS_RESOURCE_NORMALIZATION,
   createCanvasResources,
   insertCanvasFiles,
+  normalizeCanvasResources,
+  acceptCanvasResources,
 } from '../../../app/utils/editor/session/canvasResources'
 import { ImmersiveMarkdownGuard } from '../../../app/utils/editor/interaction/immersiveCapabilities'
 
@@ -275,4 +285,169 @@ describe('Showcase 本地资源准备与保存', () => {
       dispose()
     }
   })
+})
+
+it('只定位仍有引用的失败项，图片和链接修复在保存归一化后仍可逐步撤销', () => {
+  const { editor, dispose } = setup()
+  try {
+    editor.registerPlugin(
+      recoveryPlugin(() =>
+        ['pic', 'file', 'unused', 'ok'].map((key) => ({
+          key,
+          status: key === 'ok' ? 'READY' : 'INVALID',
+          type: key === 'pic' ? 'IMAGE' : 'ATTACHMENT',
+          assetId: null,
+          resourceUrl: null,
+          originalUri: key,
+        })),
+      ),
+    )
+    const rows = () => recoveryKey.getState(editor.state)!.rows
+    const image = { type: 'image', attrs: { src: 'resource://pic', alt: '图' } }
+    editor.commands.setContent({
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            image,
+            {
+              type: 'text',
+              text: '附件',
+              marks: [{ type: 'link', attrs: { href: 'resource://file' } }],
+            },
+            image,
+            {
+              type: 'text',
+              text: '正常',
+              marks: [{ type: 'link', attrs: { href: 'resource://ok' } }],
+            },
+          ],
+        },
+      ],
+    })
+    expect(rows().map((row) => row.position)).toEqual([1, 2])
+    expect(recoveryKey.getState(editor.state)!.decorations.find()).toHaveLength(1)
+    expect(repairImage(editor, 1, 'asset://8')).toBe(true)
+    expect(rows()[1]?.position).toBe(4)
+    expect(repairImage(editor, 4)).toBe(true)
+    const range = immersiveLinkRange(editor, rows()[0]!.position)!
+    expect(range.href).toBe('resource://file')
+    expect(changeLink(editor, range, 'asset://9')).toBe(true)
+    expect(rows()).toEqual([])
+    normalizeCanvasResources(
+      editor,
+      new Map([
+        ['asset://8', 'resource://newpic'],
+        ['asset://9', 'resource://newfile'],
+      ]),
+    )
+    editor.commands.undo()
+    expect(rows()[0]?.resource.key).toBe('file')
+    editor.commands.undo()
+    expect(rows()[1]?.position).toBe(4)
+    editor.commands.undo()
+    expect(rows()[0]?.position).toBe(1)
+    expect(changeLink(editor, range)).toBe(true)
+    expect(editor.getText()).toContain('附件')
+    expect(rows()).toHaveLength(1)
+    editor.commands.undo()
+    expect(rows()).toHaveLength(2)
+  } finally {
+    dispose()
+  }
+})
+it('修复路径仅接受完整 HTTP(S) 地址', () => {
+  expect(['http://example.com/a', 'https://example.com/a'].every(validRepairPath)).toBe(true)
+  expect(
+    ['/img/a.png', '//other', 'https://', 'javascript:void(0)', 'asset://1'].some(validRepairPath),
+  ).toBe(false)
+})
+
+it.each(['INVALID', 'FETCH_FAILED', 'READY'] as const)(
+  '保存外链图片后按回包定位 %s，保留同址超链接和后续编辑',
+  (status) => {
+    const { editor, dispose } = setup()
+    const url = 'https://example.com/new.png?token=fixture'
+    const resource = {
+      key: 'new',
+      type: 'IMAGE' as const,
+      originalUri: 'https://example.com/new.png?token=REDACTED',
+      status,
+      assetId: status === 'READY' ? 8 : null,
+      resourceUrl: null,
+    }
+    try {
+      editor.registerPlugin(recoveryPlugin(() => [resource]))
+      editor.commands.setContent({
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'image', attrs: { src: 'resource://old', alt: '图' } },
+              { type: 'text', text: '查看', marks: [{ type: 'link', attrs: { href: url } }] },
+              { type: 'image', attrs: { src: 'https://example.com/edited.png', alt: '新图' } },
+            ],
+          },
+        ],
+      })
+      expect(repairImage(editor, 1, url)).toBe(true)
+      acceptCanvasResources(editor, [resource], '![图](' + url + ')', '![图](resource://new)')
+      expect(references(editor)).toEqual(['resource://new', url, 'https://example.com/edited.png'])
+      expect(recoveryKey.getState(editor.state)?.rows.map((row) => row.position)).toEqual(
+        status === 'READY' ? [] : [1],
+      )
+      editor.commands.undo()
+      expect(references(editor)[0]).toBe('resource://old')
+    } finally {
+      dispose()
+    }
+  },
+)
+
+it('同址图片和附件按类型分别配对，失败附件保存后仍可定位，数量不一致时跳过图片', () => {
+  const { editor, dispose } = setup()
+  const resources = ['ATTACHMENT', 'IMAGE', 'IMAGE'].map((type, index) => ({
+    key: 'key' + index,
+    type: type as 'IMAGE' | 'ATTACHMENT',
+    status: 'INVALID' as const,
+    assetId: null,
+    resourceUrl: null,
+    originalUri: null,
+  }))
+  try {
+    editor.registerPlugin(recoveryPlugin(() => resources))
+    editor.commands.setContent({
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: '附件', marks: [{ type: 'link', attrs: { href: '/a' } }] },
+            { type: 'image', attrs: { src: '/a' } },
+            { type: 'image', attrs: { src: '/b' } },
+          ],
+        },
+      ],
+    })
+    const input = '[附件](/a) ![甲](/a) ![乙](/b)'
+    acceptCanvasResources(
+      editor,
+      resources,
+      input,
+      '[附件](resource://key0) ![乙](resource://key2)',
+    )
+    expect(references(editor)).toEqual(['resource://key0', '/a', '/b'])
+    expect(recoveryKey.getState(editor.state)?.rows[0]?.position).toBe(1)
+    acceptCanvasResources(
+      editor,
+      resources,
+      input,
+      '[附件](resource://key0) ![甲](resource://key1) ![乙](resource://key2)',
+    )
+    expect(references(editor)).toEqual(['resource://key0', 'resource://key1', 'resource://key2'])
+  } finally {
+    dispose()
+  }
 })

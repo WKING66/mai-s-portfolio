@@ -11,7 +11,7 @@
 | `site-guide.ai-base-url` | Spring 访问 Python AI 服务的地址，本地默认 `http://127.0.0.1:9344` |
 | `site-guide.ai-server-token` | 通过 Spring 配置或环境变量 `SITE_GUIDE_AI_TOKEN` 指定，与 Python 的 `AI_SERVER_TOKEN` 相同 |
 
-站点开关和对话限额由 Spring 的 `site_config` 管理，通过后台「站点与限额」修改。全站限额由匿名访客和登录账号共同使用。个人限额按访客或账号统计最近 24 小时，清空会话不退还额度，同一请求重试不重复计数。模型供应商自行计费。
+站点开关和对话限额由 Spring 的 `site_config` 管理，通过后台「站点与保护」修改；该页与保护规则同处一个 Tab，但站点限额与保护规则各自保持独立保存。全站限额由匿名访客和登录账号共同使用。个人限额按访客或账号统计最近 24 小时，清空会话不退还额度，同一请求重试不重复计数。模型供应商自行计费。
 
 ## 发布与回退
 
@@ -36,7 +36,10 @@ Java 的 2C4G 配置基线为 Druid 初始/最小/最大连接数 1/1/8，取连
 
 ## 配置中心
 
-用各自原有启动方式运行 Nuxt `3000`、Spring `9333` 和 Python `9344`。使用站长账号进入「数字人配置」。模型、执行链和 Prompt 接口位于 `/api/v1/admin/agent/settings/catalog`，站点开关和限额位于 `/api/v1/admin/agent/settings/site`。写入需要站点会话、OWNER 权限和 CSRF 校验。
+用各自原有启动方式运行 Nuxt `3000`、Spring `9333` 和 Python `9344`。使用站长账号进入「数字人配置」。工作台按 5 个 Tab 组织：**供应商与模型**、**执行链**、**钱包**（`KeepAlive` 保留状态）、**Prompt**、**站点与保护**（同 Tab 挂载站点开关限额与保护规则，各自保持独立保存）。模型、执行链和 Prompt 接口位于 `/api/v1/admin/agent/settings/catalog`，站点开关和限额位于 `/api/v1/admin/agent/settings/site`。写入需要站点会话、OWNER 权限和 CSRF 校验。
+
+- **受保护删除与冲突刷新**：删除供应商或模型前通过 `UModal` 二次确认（执行中禁用关闭与重复提交），调用 `DELETE .../catalog/providers/{id}` 或 `.../models/{id}`。后端受保护前置校验会拒绝仍在执行链生效的模型（`AI_SETTINGS_MODEL_IN_ROUTE`）或仍有模型的供应商（`AI_SETTINGS_PROVIDER_HAS_MODELS`）；失败提示保留后端具体原因，遇到 `409`、`404` 或目录冲突错误码（`AI_SETTINGS_MODEL_IN_ROUTE`、`AI_SETTINGS_PROVIDER_HAS_MODELS`、`AI_SETTINGS_CONFLICT`、`AI_SETTINGS_NOT_FOUND`）时由 `shouldRefreshCatalog` 触发自动刷新目录。
+- **未保存保护与字段提示**：`UTabs` 使用手动激活；任意子表单有未保存修改时切换 Tab 会弹出 `AdminDiscardChanges` 二次确认，确认放弃后才卸载当前面板并切换，取消则保留原表单与版本基线；保存或删除进行中阻止切换。路由离开复用 `useAdminFormLeave` 保护。表单帮助说明统一经 `AgentFormField.vue` 放入 label 旁的 `#hint` 插槽，使用非受控 `UPopover`（`mode="hover"`、`:open-delay="150"`、`:enable-touch="true"`），避免说明行数影响同排控件对齐。
 
 | 页面字段 | 用途 |
 | --- | --- |
