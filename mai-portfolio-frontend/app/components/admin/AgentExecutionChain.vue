@@ -150,7 +150,7 @@ async function save() {
             <span class="text-sm font-medium tabular-nums text-primary">{{
               String(index + 1).padStart(2, '0')
             }}</span>
-            <div class="min-w-0 flex-1">
+            <div class="min-w-0 flex-1 basis-32">
               <p class="truncate text-sm font-medium">
                 {{ model?.modelNickname ?? '模型已不存在' }}
               </p>

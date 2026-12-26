@@ -98,6 +98,7 @@ onBeforeUnmount(() => {
         ><UInput
           v-model="apiKey"
           type="password"
+          :placeholder="provider?.keyConfigured ? '已配置，留空保持不变' : '请输入 API 密钥'"
           autocomplete="new-password"
           :maxlength="2048"
           class="w-full"
