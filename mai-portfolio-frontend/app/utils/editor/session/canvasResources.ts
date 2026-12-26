@@ -114,6 +114,7 @@ export function createCanvasResources(upload: (file: File, image: boolean) => Pr
     return { document: output, replacements }
   }
   return {
+    upload,
     add,
     release,
     prepare,
@@ -135,7 +136,7 @@ export function normalizeCanvasResources(editor: Editor, replacements: Map<strin
   transaction.doc.descendants((node, position) => {
     const source = node.type.name === 'image' ? replacements.get(String(node.attrs.src)) : undefined
     if (source) {
-      transaction.setNodeMarkup(position, undefined, { ...node.attrs, src: source }, node.marks)
+      transaction.setNodeAttribute(position, 'src', source)
     }
     for (const mark of node.marks) {
       const href = mark.type.name === 'link' ? replacements.get(String(mark.attrs.href)) : undefined

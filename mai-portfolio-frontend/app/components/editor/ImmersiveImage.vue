@@ -2,9 +2,21 @@
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/vue-3'
 import BlogImage from '../blog/BlogImage.vue'
 import { CANVAS_RESOURCE_PREVIEW } from '../../utils/editor/session/canvasResources'
+import { BLOG_RESOURCES } from '../../utils/blog/resources'
+import { repairImage } from '../../utils/editor/session/resourceRecovery'
+const resources = inject(BLOG_RESOURCES)
 const props = defineProps<NodeViewProps>()
 const localPreview = inject(CANVAS_RESOURCE_PREVIEW, undefined)
 const previewSource = computed(() => localPreview?.(String(props.node.attrs.src)))
+const failure = computed(() =>
+  resources?.value.find(
+    (r) => r.status !== 'READY' && 'resource://' + r.key === props.node.attrs.src,
+  ),
+)
+function apply(url?: string) {
+  const position = props.getPos()
+  return position !== undefined && repairImage(props.editor, position, url)
+}
 </script>
 <template>
   <NodeViewWrapper
@@ -24,6 +36,14 @@ const previewSource = computed(() => localPreview?.(String(props.node.attrs.src)
       :zoom="false"
       loading="lazy"
       decoding="async"
+    />
+    <EditorResourceRepair
+      v-else-if="failure"
+      :key="failure.key"
+      :resource="failure"
+      :editor="editor"
+      image
+      :apply="apply"
     />
     <BlogImage v-else :src="node.attrs.src" :alt="node.attrs.alt" :title="node.attrs.title" />
   </NodeViewWrapper>

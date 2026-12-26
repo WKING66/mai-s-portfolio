@@ -22,6 +22,8 @@ const assets = useAssetApi()
 const feedback = useFeedback()
 const importer = createCanvasValidator()
 const workbench = useTemplateRef('workbench')
+const failures = computed(() => workbench.value?.failures ?? [])
+const expanded = ref(true)
 const metadata = ref<CanvasMetadata>({
   ...editableBlogProperties(null),
   remoteRightsConfirmed: false,
@@ -55,7 +57,12 @@ let disposed = false
 
 function received(post: Blog, scope: BlogSaveScope) {
   if (scope !== 'properties') {
-    resources.value = post.resources
+    // 保存会裁掉已移除的引用，保留本会话的失败记录供原生撤销恢复。
+    const latest = new Set(post.resources.map((r) => r.key))
+    resources.value = [
+      ...post.resources,
+      ...resources.value.filter((r) => r.status !== 'READY' && !latest.has(r.key)),
+    ]
     workbench.value?.acceptResources(post.resources)
   }
   if (scope === 'properties' || scope === 'create') {
@@ -253,19 +260,17 @@ onBeforeUnmount(() => {
       <UButton @click="load">重新读取</UButton>
     </UCard>
     <div v-else class="flex min-h-0 flex-1 flex-col">
-      <UAlert
-        v-if="savedPost && !savedPost.resourcesReady"
-        color="warning"
-        title="正文已保存，部分资源尚未就绪"
-        :description="
-          savedPost.previewIssue ||
-          savedPost.resources
-            .filter((resource) => resource.status !== 'READY')
-            .map((resource) => resource.errorMessage || resource.filename || resource.key)
-            .join('；')
-        "
-      >
-        <template #actions>
+      <section v-if="failures.length" class="shrink-0 rounded-lg bg-warning/10 p-2 text-sm">
+        <div class="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            class="text-left font-medium"
+            :aria-expanded="expanded"
+            @click="expanded = !expanded"
+          >
+            <UIcon :name="expanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" />
+            {{ failures.length }} 个资源加载失败 · 点击任意行直达正文修复
+          </button>
           <UButton
             color="warning"
             variant="soft"
@@ -275,8 +280,28 @@ onBeforeUnmount(() => {
             @click="workbench?.retryResources()"
             >重试资源处理</UButton
           >
-        </template>
-      </UAlert>
+        </div>
+        <div v-show="expanded" class="max-h-[20dvh] overflow-auto">
+          <button
+            v-for="row in failures"
+            :key="row.resource.key"
+            type="button"
+            class="flex w-full flex-wrap items-center gap-2 rounded p-2 text-left hover:bg-warning/10"
+            @click="workbench?.locateFailure(row)"
+          >
+            <UIcon :name="row.image ? 'i-lucide-image' : 'i-lucide-paperclip'" />
+            <strong class="max-w-48 truncate">{{
+              row.resource.filename ||
+              row.resource.originalUri?.split('/').pop() ||
+              row.resource.key
+            }}</strong>
+            <code class="min-w-20 flex-1 truncate text-xs">{{ row.resource.originalUri }}</code>
+            <span class="text-xs text-warning"
+              >资源加载失败，无法自动转存 <code>ResourceLoadException</code></span
+            >
+          </button>
+        </div>
+      </section>
       <UAlert
         v-if="session?.conflicted.value"
         color="warning"

@@ -147,7 +147,7 @@ function mountEditor(initial: number | null) {
       }),
     )
   }
-  for (const name of ['UModal', 'UAlert', 'USwitch', 'EditorCanvasLoading']) {
+  for (const name of ['UIcon', 'UModal', 'UAlert', 'USwitch', 'EditorCanvasLoading']) {
     app.component(name, Vue.defineComponent({ inheritAttrs: false, render: () => null }))
   }
   let retryTags!: () => Promise<void>

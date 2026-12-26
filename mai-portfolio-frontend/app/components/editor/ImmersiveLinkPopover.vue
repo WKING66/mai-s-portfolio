@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Editor } from '@tiptap/core'
 import { Plugin } from '@tiptap/pm/state'
-import { closeHistory } from '@tiptap/pm/history'
+import { changeLink } from '../../utils/editor/session/resourceRecovery'
 import {
   IMMERSIVE_LINK_KEY,
   immersiveLinkRange,
@@ -9,7 +9,7 @@ import {
 } from '../../utils/editor/interaction/immersiveLinks'
 import { IMMERSIVE_OVERLAY_HOST } from '../../utils/editor/session/immersiveContext'
 import { isEditorUrl } from '../../utils/editor/markdown/markdownExtensions'
-import { safeBlogUrl } from '../../utils/blog/resources'
+import { BLOG_RESOURCES, safeBlogUrl } from '../../utils/blog/resources'
 const props = defineProps<{ editor: Editor }>()
 const emit = defineEmits<{ active: [active: boolean] }>()
 const host = inject(IMMERSIVE_OVERLAY_HOST)
@@ -21,11 +21,16 @@ const panel = useTemplateRef<HTMLElement>('panel')
 const input = useTemplateRef<HTMLInputElement>('input')
 const style = ref({ left: '0px', top: '0px' })
 const previewHref = computed(() => safeBlogUrl(range.value?.href))
+const resources = inject(BLOG_RESOURCES)
+const failure = computed(() =>
+  resources?.value.find((r) => r.status !== 'READY' && 'resource://' + r.key === range.value?.href),
+)
 const toast = useToast()
 let frame = 0
 let leaveTimer: ReturnType<typeof setTimeout> | undefined
 let applying = false
 watch(mode, (value) => emit('active', Boolean(value)), { flush: 'sync' })
+watch(failure, schedule)
 function reposition() {
   frame = 0
   if (!range.value || !panel.value) {
@@ -123,12 +128,12 @@ function validUrl(url: string) {
   }
   return true
 }
-function apply(remove = false) {
+function apply(remove = false, replacement?: string) {
   const selected = range.value
   if (!selected) {
     return
   }
-  const url = href.value.trim()
+  const url = replacement ?? href.value.trim()
   if (!remove && !validUrl(url)) {
     error.value = '请输入有效的 HTTP(S)、站内路径或锚点。'
     return
@@ -139,26 +144,23 @@ function apply(remove = false) {
     return
   }
   // 只有明确确认/移除才写入真实 Mark；外部点击和 Esc 从不提交输入。
-  const before = props.editor.state.doc
-  props.editor.view.dispatch(closeHistory(props.editor.state.tr))
   applying = true
   let applied = false
   try {
-    const chain = props.editor.chain().setTextSelection({ from: selected.from, to: selected.to })
-    applied = (remove ? chain.unsetLink() : chain.setLink({ href: url }))
-      .setTextSelection(selected.to)
-      .run()
-    applied &&= props.editor.state.doc !== before
+    applied = changeLink(props.editor, selected, remove ? undefined : url)
   } finally {
     applying = false
   }
-  props.editor.view.dispatch(closeHistory(props.editor.state.tr))
   if (applied) {
     close()
     props.editor.view.focus()
   } else {
     error.value = '当前位置无法设置链接，原文保持不变。'
   }
+  return applied
+}
+function repair(url?: string) {
+  return Boolean(apply(!url, url))
 }
 async function copy() {
   if (!range.value) {
@@ -233,6 +235,9 @@ onMounted(() => {
           ) {
             event.preventDefault()
             show(position, 'preview')
+            if (failure.value) {
+              mode.value = 'edit'
+            }
             return true
           }
           return false
@@ -288,7 +293,15 @@ onBeforeUnmount(() => {
       @pointerleave="leavePreview"
       @keydown.esc.prevent.stop="close(true)"
     >
-      <form v-if="mode === 'edit'" class="flex items-center gap-1" @submit.prevent="apply()">
+      <EditorResourceRepair
+        v-if="failure"
+        :key="failure.key"
+        :resource="failure"
+        :editor="editor"
+        :apply="repair"
+        @pointerdown="mode = 'edit'"
+      />
+      <form v-else-if="mode === 'edit'" class="flex items-center gap-1" @submit.prevent="apply()">
         <input
           ref="input"
           v-model="href"
