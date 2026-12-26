@@ -311,12 +311,18 @@ it('切文释放旧预览，迟到上传不能登记到新画布，新上传仍�
     resourceUrl: '/api/v1/media/private/9',
     contentType: file.type,
   })
-  const result = await next.prepare(next.add(file))
-  expect(result.document.attrs!.src).toBe('asset://9')
+  const added = next.add(file)
+  const result = await next.prepare(added)
+  const src = result.document.attrs!.src as string
+  expect(src).toBe(added.attrs!.src)
+  expect(src).toMatch(/^resource:\/\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
+  const key = src.slice('resource://'.length)
+  expect(result.resourceBindings).toEqual([{ key, type: 'IMAGE', assetId: 9 }])
   expect(page.active!.resources).toEqual([
     ...post(2).resources,
     expect.objectContaining({
-      key: 'pending-asset-9',
+      key,
+      assetId: 9,
       type: 'IMAGE',
       filename: file.name,
       resourceUrl: '/api/v1/media/private/9',
