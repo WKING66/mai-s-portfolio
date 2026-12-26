@@ -32,6 +32,7 @@ const dirty = computed(() =>
 defineExpose({ dirty, pending })
 
 function apply(result: NonNullable<typeof saved.value>) {
+  error.value = ''
   saved.value = result
   const {
     agentEnabled,

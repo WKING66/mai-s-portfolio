@@ -62,7 +62,7 @@ async function read() {
 onMounted(read)
 </script>
 <template>
-  <section class="space-y-4 px-4 pb-4 border-b border-default">
+  <section class="space-y-4 px-4 pb-4">
     <div
       class="-mx-4 flex flex-wrap items-center justify-between gap-3 border-b border-default bg-muted/40 px-4 py-3"
     >

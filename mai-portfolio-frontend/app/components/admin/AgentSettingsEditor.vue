@@ -223,7 +223,7 @@ onBeforeUnmount(() => {
         >
       </div>
     </div>
-    <div class="shrink-0 overflow-x-auto border-b border-default">
+    <div class="shrink-0 overflow-x-auto overflow-y-hidden border-b border-default">
       <UTabs
         :model-value="tab"
         activation-mode="manual"
@@ -231,7 +231,11 @@ onBeforeUnmount(() => {
         :content="false"
         variant="link"
         class="w-max px-3"
-        :ui="{ list: 'border-0 gap-2', trigger: 'grow-0 px-2 py-3' }"
+        :ui="{
+          list: 'mb-0 gap-2 border-b-0',
+          indicator: 'bottom-0 h-[2px]',
+          trigger: 'grow-0 px-2 py-3',
+        }"
         @update:model-value="switchTab"
       >
         <template #trailing="{ item }">
@@ -253,6 +257,7 @@ onBeforeUnmount(() => {
     >
       <UAlert
         v-if="error && tab !== 'site'"
+        class="m-4 w-auto shrink-0"
         color="error"
         variant="subtle"
         title="读取配置失败"
@@ -261,7 +266,7 @@ onBeforeUnmount(() => {
       />
       <div
         v-if="!catalog && pending && tab !== 'site'"
-        class="grid gap-5 xl:grid-cols-2"
+        class="grid shrink-0 gap-5 p-4 xl:grid-cols-2"
         role="status"
         aria-label="正在读取模型目录"
       >
