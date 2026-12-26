@@ -49,20 +49,21 @@ function proceed(href: string) {
       :ui="{ footer: 'flex-wrap justify-end gap-2' }"
     >
       <template #body>
-        <div class="rounded-lg border border-default bg-elevated p-3 break-all">
-          <strong class="text-highlighted">{{ link.hostname }}</strong>
-          <p class="mt-1 text-sm text-muted">{{ link.href }}</p>
+        <div class="flex items-center gap-2 rounded-xl border border-accented bg-muted/60 p-3">
+          <UIcon name="i-lucide-link" class="size-4 shrink-0 text-muted" />
+          <p class="min-w-0 text-sm break-all text-highlighted select-all">{{ link.href }}</p>
+          <UButton
+            icon="i-lucide-copy"
+            aria-label="复制链接"
+            title="复制链接"
+            class="shrink-0"
+            color="neutral"
+            variant="outline"
+            @click="copyLink(link.href)"
+          />
         </div>
       </template>
       <template #footer>
-        <UButton
-          size="sm"
-          color="neutral"
-          variant="outline"
-          class="mr-auto"
-          @click="copyLink(link.href)"
-          >复制链接</UButton
-        >
         <UButton size="sm" color="neutral" variant="outline" @click="open = false">取消</UButton>
         <UButton size="sm" @click="proceed(link.href)">继续前往</UButton>
       </template>
