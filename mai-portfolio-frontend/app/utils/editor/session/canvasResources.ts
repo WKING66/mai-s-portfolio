@@ -1,3 +1,4 @@
+import { marked } from 'marked'
 import type { DocumentResource } from '../../../api/blogs'
 import type { InjectionKey } from 'vue'
 import type { Editor, JSONContent } from '@tiptap/core'
@@ -128,7 +129,20 @@ export function createCanvasResources(upload: (file: File, image: boolean) => Pr
 }
 
 // 网络图片无论转存成败都有稳定 key；同地址的普通超链接不参与图片归一化。
-export function acceptCanvasResources(editor: Editor, resources: DocumentResource[]) {
+function imageSources(markdown: string) {
+  const sources: string[] = []
+  marked.walkTokens(marked.lexer(markdown), (token) => {
+    if (token.type === 'image') sources.push(token.href)
+  })
+  return sources
+}
+
+export function acceptCanvasResources(
+  editor: Editor,
+  resources: DocumentResource[],
+  submitted?: string,
+  saved?: string,
+) {
   const images = new Map<string, string>()
   const links = new Map<string, string>()
   for (const resource of resources) {
@@ -137,8 +151,22 @@ export function acceptCanvasResources(editor: Editor, resources: DocumentResourc
     if (resource.assetId !== null) {
       target.set('asset://' + resource.assetId, reference)
     }
-    if (resource.originalUri && !resource.originalUri.startsWith('resource://')) {
+    if (!submitted && resource.originalUri && !resource.originalUri.startsWith('resource://')) {
       target.set(resource.originalUri, reference)
+    }
+  }
+  // 按同一次写入的两份正文配对，来源字段可能已脱敏。只更新当前仍匹配提交地址的图片。
+  if (submitted && saved && resources.some((item) => item.type === 'IMAGE')) {
+    const before = imageSources(submitted)
+    const after = imageSources(saved)
+    const valid = new Set(
+      resources.filter((item) => item.type === 'IMAGE').map((item) => 'resource://' + item.key),
+    )
+    if (before.length === after.length) {
+      before.forEach((src, index) => {
+        const reference = after[index]
+        if (reference && src !== reference && valid.has(reference)) images.set(src, reference)
+      })
     }
   }
   normalizeCanvasResources(editor, images, links)

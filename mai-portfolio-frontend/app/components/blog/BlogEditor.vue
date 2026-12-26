@@ -55,7 +55,7 @@ function askPublication(action: typeof publication.value) {
 let generation = 0
 let disposed = false
 
-function received(post: Blog, scope: BlogSaveScope) {
+function received(post: Blog, scope: BlogSaveScope, submitted?: string) {
   if (scope !== 'properties') {
     // 保存会裁掉已移除的引用，保留本会话的失败记录供原生撤销恢复。
     const latest = new Set(post.resources.map((r) => r.key))
@@ -63,7 +63,7 @@ function received(post: Blog, scope: BlogSaveScope) {
       ...post.resources,
       ...resources.value.filter((r) => r.status !== 'READY' && !latest.has(r.key)),
     ]
-    workbench.value?.acceptResources(post.resources)
+    workbench.value?.acceptResources(post.resources, submitted, post.content)
   }
   if (scope === 'properties' || scope === 'create') {
     metadata.value = { ...metadata.value, ...editableBlogProperties(post) }
@@ -276,7 +276,9 @@ onBeforeUnmount(() => {
             {{ failures.length }} 个资源加载失败 · 点击任意行直达正文修复
           </button>
           <span v-else>已保存的草稿仍有资源未就绪，暂时无法发布。</span>
-          <span v-if="failures.length" class="text-xs">重新上传或修改链接后，请手动保存正文。</span>
+          <span v-if="failures.length" class="text-xs"
+            >重新上传或修改链接后，可手动保存正文，空闲 60 秒后自动保存。</span
+          >
         </div>
         <div v-if="failures.length && expanded" class="max-h-[20dvh] overflow-auto">
           <button

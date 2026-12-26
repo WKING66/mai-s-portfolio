@@ -368,11 +368,11 @@ it.each(['INVALID', 'FETCH_FAILED', 'READY'] as const)(
   '保存外链图片后按回包定位 %s，保留同址超链接和后续编辑',
   (status) => {
     const { editor, dispose } = setup()
-    const url = 'https://example.com/new.png'
+    const url = 'https://example.com/new.png?token=fixture'
     const resource = {
       key: 'new',
       type: 'IMAGE' as const,
-      originalUri: url,
+      originalUri: 'https://example.com/new.png?token=REDACTED',
       status,
       assetId: status === 'READY' ? 8 : null,
       resourceUrl: null,
@@ -393,7 +393,7 @@ it.each(['INVALID', 'FETCH_FAILED', 'READY'] as const)(
         ],
       })
       expect(repairImage(editor, 1, url)).toBe(true)
-      acceptCanvasResources(editor, [resource])
+      acceptCanvasResources(editor, [resource], '![图](' + url + ')', '![图](resource://new)')
       expect(references(editor)).toEqual(['resource://new', url, 'https://example.com/edited.png'])
       expect(recoveryKey.getState(editor.state)?.rows.map((row) => row.position)).toEqual(
         status === 'READY' ? [] : [1],

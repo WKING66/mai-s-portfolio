@@ -988,9 +988,9 @@ async function exportMarkdown() {
     })
   }
 }
-function acceptResources(resources: DocumentResource[]) {
+function acceptResources(resources: DocumentResource[], submitted?: string, saved?: string) {
   if (editor.value) {
-    acceptCanvasResources(editor.value, resources)
+    acceptCanvasResources(editor.value, resources, submitted, saved)
   }
 }
 const documentSearch = createCanvasSearch({
