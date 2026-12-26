@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 15" width="36" height="30" shape-rendering="crispEdges">
+  <style>
+    .cat-upper {
+      animation: cat-breathe 2.8s steps(1, end) infinite;
+    }
+    .cat-ear-right {
+      transform-origin: 9px 5px;
+      animation: cat-ear-twitch 5.4s steps(1, end) infinite;
+    }
+    .cat-tail {
+      transform-origin: 13px 10px;
+      animation: cat-tail-wag 2.2s ease-in-out infinite;
+    }
+    .eyes-open {
+      animation: cat-eyes-open 4.4s steps(1, end) infinite;
+    }
+    .eyes-closed {
+      opacity: 0;
+      animation: cat-eyes-closed 4.4s steps(1, end) infinite;
+    }
+    @keyframes cat-breathe {
+      0%, 56%, 100% {
+        transform: translateY(0px);
+      }
+      57%, 88% {
+        transform: translateY(-0.5px);
+      }
+    }
+    @keyframes cat-ear-twitch {
+      0%, 84%, 92%, 100% {
+        transform: translateY(0px) rotate(0deg);
+      }
+      85%, 88% {
+        transform: translateY(-0.5px) rotate(6deg);
+      }
+      89%, 91% {
+        transform: translateY(0px) rotate(-3deg);
+      }
+    }
+    @keyframes cat-tail-wag {
+      0%, 100% {
+        transform: rotate(-7deg);
+      }
+      50% {
+        transform: rotate(9deg);
+      }
+    }
+    @keyframes cat-eyes-open {
+      0%, 44%, 49%, 86%, 91%, 94%, 97%, 100% {
+        opacity: 1;
+      }
+      45%, 48%, 87%, 90%, 95%, 96% {
+        opacity: 0;
+      }
+    }
+    @keyframes cat-eyes-closed {
+      0%, 44%, 49%, 86%, 91%, 94%, 97%, 100% {
+        opacity: 0;
+      }
+      45%, 48%, 87%, 90%, 95%, 96% {
+        opacity: 1;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .cat-upper,
+      .cat-ear-right,
+      .cat-tail,
+      .eyes-open,
+      .eyes-closed {
+        animation: none !important;
+      }
+      .eyes-open {
+        opacity: 1 !important;
+      }
+      .eyes-closed {
+        opacity: 0 !important;
+      }
+    }
+  </style>
+
+  <!-- 灵动摇摆的像素猫尾（独立分组，绕根部轻轻摆动） -->
+  <g class="cat-tail">
+    <rect x="14" y="5" width="2" height="1" fill="#233330"/>
+    <rect x="13" y="6" width="1" height="1" fill="#233330"/>
+    <rect x="14" y="6" width="1" height="1" fill="#4a8a7f"/>
+    <rect x="15" y="6" width="1" height="1" fill="#fffdf9"/>
+    <rect x="16" y="6" width="1" height="1" fill="#233330"/>
+    <rect x="14" y="7" width="1" height="1" fill="#233330"/>
+    <rect x="15" y="7" width="1" height="1" fill="#fffdf9"/>
+    <rect x="16" y="7" width="1" height="1" fill="#233330"/>
+    <rect x="13" y="8" width="2" height="1" fill="#233330"/>
+    <rect x="15" y="8" width="1" height="1" fill="#fffdf9"/>
+    <rect x="16" y="8" width="1" height="1" fill="#233330"/>
+    <rect x="14" y="9" width="1" height="1" fill="#fffdf9"/>
+    <rect x="15" y="9" width="1" height="1" fill="#dce7e2"/>
+    <rect x="16" y="9" width="1" height="1" fill="#233330"/>
+    <rect x="13" y="10" width="2" height="1" fill="#dce7e2"/>
+    <rect x="15" y="10" width="1" height="1" fill="#233330"/>
+  </g>
+
+  <!-- 稳固趴伏的下腹与小肉垫爪子（第 10 行铺底避免呼吸起伏时露出亚像素缝隙） -->
+  <g class="cat-base">
+    <rect x="1" y="10" width="1" height="1" fill="#233330"/>
+    <rect x="2" y="10" width="11" height="1" fill="#fffdf9"/>
+    <rect x="13" y="10" width="2" height="1" fill="#dce7e2"/>
+    <rect x="15" y="10" width="1" height="1" fill="#233330"/>
+
+    <rect x="1" y="11" width="1" height="1" fill="#233330"/>
+    <rect x="2" y="11" width="11" height="1" fill="#fffdf9"/>
+    <rect x="13" y="11" width="2" height="1" fill="#dce7e2"/>
+    <rect x="15" y="11" width="1" height="1" fill="#233330"/>
+
+    <rect x="2" y="12" width="1" height="1" fill="#233330"/>
+    <rect x="3" y="12" width="1" height="1" fill="#dce7e2"/>
+    <rect x="4" y="12" width="6" height="1" fill="#fffdf9"/>
+    <rect x="10" y="12" width="4" height="1" fill="#dce7e2"/>
+    <rect x="14" y="12" width="1" height="1" fill="#233330"/>
+
+    <rect x="3" y="13" width="1" height="1" fill="#233330"/>
+    <rect x="4" y="13" width="2" height="1" fill="#fffdf9"/>
+    <rect x="6" y="13" width="2" height="1" fill="#233330"/>
+    <rect x="8" y="13" width="2" height="1" fill="#fffdf9"/>
+    <rect x="10" y="13" width="4" height="1" fill="#233330"/>
+
+    <rect x="4" y="14" width="2" height="1" fill="#233330"/>
+    <rect x="8" y="14" width="2" height="1" fill="#233330"/>
+  </g>
+
+  <!-- 随呼吸微幅起伏的上半身与头部 -->
+  <g class="cat-upper">
+    <!-- 左耳 -->
+    <rect x="3" y="3" width="1" height="1" fill="#233330"/>
+    <rect x="2" y="4" width="1" height="1" fill="#233330"/>
+    <rect x="3" y="4" width="1" height="1" fill="#f6a58a"/>
+    <rect x="4" y="4" width="1" height="1" fill="#233330"/>
+    <rect x="2" y="5" width="1" height="1" fill="#233330"/>
+    <rect x="3" y="5" width="1" height="1" fill="#f6a58a"/>
+    <rect x="4" y="5" width="1" height="1" fill="#fffdf9"/>
+
+    <!-- 右耳（偶尔俏皮抖动） -->
+    <g class="cat-ear-right">
+      <rect x="9" y="3" width="1" height="1" fill="#233330"/>
+      <rect x="8" y="4" width="1" height="1" fill="#233330"/>
+      <rect x="9" y="4" width="1" height="1" fill="#f6a58a"/>
+      <rect x="10" y="4" width="1" height="1" fill="#233330"/>
+      <rect x="8" y="5" width="1" height="1" fill="#fffdf9"/>
+      <rect x="9" y="5" width="1" height="1" fill="#f6a58a"/>
+      <rect x="10" y="5" width="1" height="1" fill="#233330"/>
+    </g>
+
+    <!-- 额头轮廓与品牌青绿额纹 -->
+    <rect x="5" y="5" width="3" height="1" fill="#233330"/>
+    <rect x="2" y="6" width="1" height="1" fill="#233330"/>
+    <rect x="3" y="6" width="3" height="1" fill="#fffdf9"/>
+    <rect x="6" y="6" width="1" height="1" fill="#4a8a7f"/>
+    <rect x="7" y="6" width="3" height="1" fill="#fffdf9"/>
+    <rect x="10" y="6" width="1" height="1" fill="#233330"/>
+
+    <!-- 脸颊与圆润背脊 -->
+    <rect x="1" y="7" width="1" height="1" fill="#233330"/>
+    <rect x="2" y="7" width="9" height="1" fill="#fffdf9"/>
+    <rect x="11" y="7" width="2" height="1" fill="#233330"/>
+
+    <rect x="1" y="8" width="1" height="1" fill="#233330"/>
+    <rect x="2" y="8" width="11" height="1" fill="#fffdf9"/>
+    <rect x="13" y="8" width="1" height="1" fill="#233330"/>
+
+    <!-- 睁眼（带轻微高光质感） -->
+    <g class="eyes-open">
+      <rect x="4" y="8" width="1" height="1" fill="#1d2927"/>
+      <rect x="8" y="8" width="1" height="1" fill="#1d2927"/>
+    </g>
+    <!-- 眨眼瞬间的温柔弯眼 -->
+    <g class="eyes-closed">
+      <rect x="3" y="8" width="2" height="1" fill="#233330"/>
+      <rect x="8" y="8" width="2" height="1" fill="#233330"/>
+    </g>
+
+    <!-- 腮红、粉色小鼻尖与团成一团的身躯 -->
+    <rect x="1" y="9" width="1" height="1" fill="#233330"/>
+    <rect x="2" y="9" width="1" height="1" fill="#fffdf9"/>
+    <rect x="3" y="9" width="1" height="1" fill="#f4937a"/>
+    <rect x="4" y="9" width="2" height="1" fill="#fffdf9"/>
+    <rect x="6" y="9" width="1" height="1" fill="#f6a58a"/>
+    <rect x="7" y="9" width="2" height="1" fill="#fffdf9"/>
+    <rect x="9" y="9" width="1" height="1" fill="#f4937a"/>
+    <rect x="10" y="9" width="4" height="1" fill="#fffdf9"/>
+
+    <rect x="1" y="10" width="1" height="1" fill="#233330"/>
+    <rect x="2" y="10" width="11" height="1" fill="#fffdf9"/>
+    <rect x="13" y="10" width="1" height="1" fill="#dce7e2"/>
+  </g>
+</svg>
