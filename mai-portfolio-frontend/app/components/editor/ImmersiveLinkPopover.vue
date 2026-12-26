@@ -9,7 +9,7 @@ import {
 } from '../../utils/editor/interaction/immersiveLinks'
 import { IMMERSIVE_OVERLAY_HOST } from '../../utils/editor/session/immersiveContext'
 import { isEditorUrl } from '../../utils/editor/markdown/markdownExtensions'
-import { BLOG_RESOURCES, resolveBlogResource } from '../../utils/blog/resources'
+import { BLOG_RESOURCES, findBlogResource, resolveBlogResource } from '../../utils/blog/resources'
 const props = defineProps<{ editor: Editor }>()
 const emit = defineEmits<{ active: [active: boolean] }>()
 const host = inject(IMMERSIVE_OVERLAY_HOST)
@@ -22,9 +22,13 @@ const input = useTemplateRef<HTMLInputElement>('input')
 const style = ref({ left: '0px', top: '0px' })
 const resources = inject(BLOG_RESOURCES)
 const previewHref = computed(() => resolveBlogResource(range.value?.href, resources?.value ?? []))
-const failure = computed(() =>
-  resources?.value.find((r) => r.status !== 'READY' && 'resource://' + r.key === range.value?.href),
-)
+const attachment = computed(() => findBlogResource(range.value?.href, resources?.value ?? []))
+const failure = computed(() => attachment.value?.status !== 'READY' ? attachment.value : undefined)
+const filename = computed(() => attachment.value ? attachment.value.filename || '附件' : undefined)
+
+function editableHref(value: string) {
+  return /^(?:resource|asset):\/\//.test(value) ? '' : value
+}
 const toast = useToast()
 let frame = 0
 let leaveTimer: ReturnType<typeof setTimeout> | undefined
@@ -93,7 +97,7 @@ function show(position?: number, nextMode: 'preview' | 'edit' = 'edit') {
     return
   }
   range.value = selected
-  href.value = selected.href
+  href.value = editableHref(selected.href)
   error.value = ''
   mode.value = nextMode
   void nextTick(() => {
@@ -107,7 +111,7 @@ function edit() {
   if (!range.value) {
     return
   }
-  href.value = range.value.href
+  href.value = editableHref(range.value.href)
   error.value = ''
   mode.value = 'edit'
   void nextTick(() => {
@@ -321,12 +325,14 @@ onBeforeUnmount(() => {
         <a
           v-if="previewHref"
           :href="previewHref"
-          target="_blank"
+          :download="filename"
+          :title="filename"
+          :target="filename ? undefined : '_blank'"
           rel="noopener noreferrer"
-          aria-label="打开链接预览"
+          :aria-label="filename ? '下载附件 ' + filename : '打开链接预览'"
           class="link-preview text-primary truncate"
           @pointerdown.stop
-          >{{ previewHref }}</a
+          >{{ filename || previewHref }}</a
         >
         <span v-else class="link-preview text-muted truncate">附件或链接暂不可用</span>
         <UButton

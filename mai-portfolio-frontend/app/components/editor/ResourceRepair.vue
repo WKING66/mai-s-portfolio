@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { CANVAS_RESOURCE_NORMALIZATION } from '../../utils/editor/session/canvasResources'
 import type { Editor } from '@tiptap/core'
 import type { DocumentResource } from '../../api/blogs'
 import { REPAIR_UPLOAD, validRepairPath } from '../../utils/editor/session/resourceRecovery'
@@ -38,32 +37,7 @@ function commit(url?: string) {
   }
   editor.view.focus()
   const removed = props.image ? '已移除图片' : '已取消链接'
-  // 下一次正文编辑后撤掉过期入口，避免误撤新输入；保存归一化不改变历史。
-  function expire() {
-    editor.off('update', changed)
-    editor.off('destroy', expire)
-    toast.remove(notice.id)
-  }
-  function changed({ transaction }: import('@tiptap/core').EditorEvents['update']) {
-    if (!transaction.getMeta(CANVAS_RESOURCE_NORMALIZATION)) {
-      expire()
-    }
-  }
-  editor.on('update', changed)
-  editor.on('destroy', expire)
-  const notice = toast.add({
-    title: url ? '已更新资源' : removed,
-    actions: [
-      {
-        label: '撤销',
-        onClick: () => {
-          if (!editor.isDestroyed) {
-            editor.commands.undo()
-          }
-        },
-      },
-    ],
-  })
+  toast.add({ title: url ? '已更新资源' : removed })
 }
 function save() {
   const url = path.value.trim()
