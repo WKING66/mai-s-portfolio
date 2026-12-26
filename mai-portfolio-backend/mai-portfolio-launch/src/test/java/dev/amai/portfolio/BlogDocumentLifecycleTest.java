@@ -21,7 +21,6 @@ import dev.amai.portfolio.blog.enums.BlogAction;
 import dev.amai.portfolio.blog.service.BlogService;
 import dev.amai.portfolio.common.ContentListRequest;
 import dev.amai.portfolio.document.api.DocumentExportService;
-import dev.amai.portfolio.document.entity.domain.ResourceBinding;
 import dev.amai.portfolio.document.api.DocumentImportTaskService;
 import dev.amai.portfolio.document.api.DocumentKnowledgeSource;
 import dev.amai.portfolio.document.api.DocumentPublicationOptions;
@@ -1549,10 +1548,10 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
                                 .orElseThrow()
                                 .getValue(),
                         StandardCharsets.UTF_8);
-        assertThat(md).contains("assets/").doesNotContain("https://oss.example", "resource://");
+        assertThat(md).contains("resources/").doesNotContain("https://oss.example", "resource://");
         assertThat(
                         entries.entrySet().stream()
-                                .filter(e -> e.getKey().startsWith("assets/0002."))
+                                .filter(e -> e.getKey().endsWith("report.txt"))
                                 .findFirst()
                                 .orElseThrow()
                                 .getValue())
@@ -1567,19 +1566,9 @@ class BlogDocumentLifecycleTest extends AuthKeyTestSupport {
         var privateDraft = edit(published, "resource-snapshot", "Private draft", "# No resources", true);
         assertThat(privateDraft.resources()).isEmpty();
         var publicArticle = blogs.publicArticle("resource-snapshot");
-        assertThat(publicArticle.content()).contains("/api/v1/media/").doesNotContain("Signature=", "resource://");
-        assertThat(publicArticle.hasResources()).isTrue();
-        mvc.perform(get("/api/v1/blogs/by-slug/resource-snapshot"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.resources").doesNotExist())
-                .andExpect(jsonPath("$.data.hasResources").value(true));
-        var bindings = edited.resources().stream()
-                .map(r -> new ResourceBinding(r.key(), r.type(), r.assetId(), null)).toList();
-        var restored = blogs.saveContent(privateDraft.id(), new BlogContentRequest(
-                privateDraft.revision(), requestId(), edited.content(), false, bindings));
-        assertThat(restored.content()).isEqualTo(edited.content());
-        assertThat(objects).hasSize(2);
-        transition(restored, BlogAction.UNPUBLISH);
+        assertThat(publicArticle.content()).isEqualTo(edited.content()).doesNotContain("Signature=");
+        assertThat(publicArticle.resources()).hasSize(2);
+        transition(privateDraft, BlogAction.UNPUBLISH);
         mvc.perform(get("/api/v1/blogs/by-slug/resource-snapshot"))
                 .andExpect(status().isNotFound()).andExpect(header().doesNotExist("ETag"));
         clearInvocations(storage);

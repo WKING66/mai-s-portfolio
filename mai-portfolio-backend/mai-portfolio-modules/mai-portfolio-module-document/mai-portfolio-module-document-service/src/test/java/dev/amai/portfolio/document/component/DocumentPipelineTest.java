@@ -38,37 +38,11 @@ class DocumentPipelineTest {
     }
 
     @Test
-    void navigationChecksOnlyDestinationsAndKeepsOrdinaryQueries() {
-        String text = "/etc/hosts 和 `resource://demo` [目录](#中文) [搜索](https://example.org/?q=one)";
-        assertThat(resolver.prepare(text, Map.of(), Map.of(), false, 7).content()).isEqualTo(text);
-        var origin = java.net.URI.create("https://example.org");
-        String docs = "https://vuejs.org/api/reactivity-core.html";
-        String mailto = "mailto:owner@example.com?subject=Feedback&body=Hello%20world";
-        assertThat(DocumentNavigation.check(docs, origin)).isEqualTo(docs);
-        assertThat(DocumentNavigation.check(mailto, origin)).isEqualTo(mailto);
-        for (String uri : List.of("/./admin", "/./api", "/%2e/api", "https://example.org:443/./api/docs",
-                "https://example.org/admin", "javascript:alert(1)", "data:text/plain,x", "vbscript:x", "//host",
-                "http://127.0.0.1", "http://192.168.1.1", "https://user@example.org",
-                "https://example.org:80", "https://example.org/?Signature=x",
-                "https://example.org/\u0085",
-                "mailto:owner@example.com?subject=a\nb", "mailto:owner@example.com?subject=a b",
-                "mailto:owner@example.com?subject=Hello%0D%0ABcc:other@example.com",
-                "mailto:owner@example.com?subject=Hello%5CWorld",
-                "mailto:owner@example.com?subject=Hello%C2%85World",
-                "mailto:owner@example.com?subject=\u0085",
-                "mailto:owner@example.com?subject=Hello%GG",
-                "mailto:a%20b@example.com",
-                "mailto:?subject=Feedback", "tel:+86123?ext=1")) {
-            assertThatThrownBy(() -> DocumentNavigation.check(uri, origin)).isInstanceOf(ApiException.class);
-        }
-    }
-
-    @Test
     void referenceAndNestedResourceLinksChangeOnlyTheirOwnSourceRanges() {
         String body = "before\n\n[![图][image]](report.pdf)\n\n[image]: a.png \"图标题\"\n\n```md\n[code](report.pdf)\n```\n";
         String rewritten = MarkdownProcessor.rewriteDestinations(body, (uri, image) -> "resource://" + (image ? "image" : "file"));
         assertThat(rewritten).contains("[![图](resource://image \"图标题\")](resource://file)",
-                "```md\n[code](report.pdf)\n```\n").startsWith("before\n\n").doesNotContain("[image]:");
+                "[image]: a.png \"图标题\"", "```md\n[code](report.pdf)\n```\n").startsWith("before\n\n");
     }
 
     @Test
@@ -273,7 +247,8 @@ class DocumentPipelineTest {
                                 + "![image](resource://missing)",
                         List.of(),
                         List.of());
-        assertThatThrownBy(() -> renderer.markdown(doc, Map.of())).isInstanceOf(ApiException.class);
+        assertThat(renderer.markdown(doc, Map.of()))
+                .isEqualTo(doc.content().replace("resource://missing", "#resource-unavailable"));
     }
 
     @Test
@@ -292,7 +267,7 @@ class DocumentPipelineTest {
     }
 
     @Test
-    void historicalRemoteResourceIsNeverFetchedAndCredentialsAreNotStored() throws Exception {
+    void retryingFailedRemoteResourcePreservesItsKeyAndCredentialsAreNotStored() throws Exception {
         var failed =
                 new DocumentResource(
                         "retry",
@@ -301,12 +276,16 @@ class DocumentPipelineTest {
                         "https://example.com/a.png",
                         null,
                         ResourceStatus.FETCH_FAILED);
+        when(remote.fetch(anyString(), anyInt(), anyLong()))
+                .thenReturn(
+                        new DocumentInputResource(
+                                "a.png", "image/png", new byte[] {1}, ResourceSource.REMOTE));
+        when(files.upload(any(), anyLong(), anyString(), anyString(), any())).thenReturn(18L);
         var doc =
                 resolver.prepare(
                         "![a](resource://retry)", Map.of("retry", failed), Map.of(), true, 7);
         assertThat(doc.resources().getFirst().key()).isEqualTo("retry");
-        assertThat(doc.resources().getFirst().status()).isEqualTo(ResourceStatus.FETCH_FAILED);
-        verifyNoInteractions(remote);
+        assertThat(doc.resources().getFirst().status()).isEqualTo(ResourceStatus.READY);
         var credentialed =
                 resolver.prepare(
                         "![a](https://user:password@example.com/a.png?token=secret&id=7)",
@@ -315,7 +294,7 @@ class DocumentPipelineTest {
                         false,
                         7);
         assertThat(credentialed.resources().getFirst().originalUri())
-                .isEqualTo("example.com");
+                .isEqualTo("https://example.com/a.png?token=REDACTED&id=7");
     }
 
     @Test

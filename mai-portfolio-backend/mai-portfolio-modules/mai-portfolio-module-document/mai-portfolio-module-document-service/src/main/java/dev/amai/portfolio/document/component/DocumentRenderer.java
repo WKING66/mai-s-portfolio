@@ -9,9 +9,7 @@ import dev.amai.portfolio.document.entity.vo.DocumentResourceVo;
 import dev.amai.portfolio.document.enums.*;
 import dev.amai.portfolio.markdown.MarkdownProcessor;
 import dev.amai.portfolio.web.exception.*;
-import java.net.URI;
 import java.util.*;
-import org.springframework.beans.factory.annotation.Value;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Component;
 
@@ -22,9 +20,6 @@ public class DocumentRenderer implements DocumentResourceViewService {
     private static final String UNAVAILABLE_RESOURCE_DESTINATION = "#resource-unavailable";
 
     private final AssetQueryService assetQueryService;
-
-    @Value("${portfolio.site-origin}")
-    private URI siteOrigin;
 
     public DocumentRenderer(AssetQueryService assetQueryService) {
         this.assetQueryService = assetQueryService;
@@ -85,37 +80,13 @@ public class DocumentRenderer implements DocumentResourceViewService {
                 .toList();
     }
 
-    @Override
-    public void validateNavigation(Document document) {
-        markdown(document, Map.of());
-    }
-
-    @Override
-    public String publicMarkdown(Document document, List<DocumentResourceVo> resources) {
-        var paths = new HashMap<String, String>();
-        for (var resource : resources) {
-            if (resource.resourceUrl() != null) {
-                paths.put(resource.key(), resource.resourceUrl());
-            }
-        }
-        return markdown(document, paths);
-    }
-
     /** 展示 URL 和 ZIP 内路径都通过相同 AST 替换，不用字符串正则替换整篇 Markdown。 */
     public String markdown(Document document, Map<String, String> destinations) {
-        return markdown(document, destinations, "");
-    }
-
-    public String markdown(Document document, Map<String, String> destinations, String origin) {
         return MarkdownProcessor.rewriteDestinations(
                 document.content(),
                 (uri, image) -> {
                     if (!uri.startsWith(DocumentResource.REFERENCE_PREFIX)) {
-                        if (image) {
-                            throw new ApiException(ApiErrorCode.VALIDATION_FAILED, "图片尚未归档");
-                        }
-                        String link = DocumentNavigation.check(uri, siteOrigin);
-                        return link.startsWith("/") ? origin + link : link;
+                        return uri;
                     }
                     return Objects.requireNonNullElse(
                             destinations.get(

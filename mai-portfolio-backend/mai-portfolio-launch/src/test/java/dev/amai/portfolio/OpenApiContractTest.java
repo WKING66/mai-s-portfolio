@@ -370,13 +370,6 @@ class OpenApiContractTest extends AuthKeyTestSupport {
         assertThat(resolveParameter(spec, paths.path("/api/v1/blogs").path("post")
                         .path("parameters").get(0)).path("name").asText())
                 .isEqualTo(AuthConstants.CSRF_HEADER_NAME);
-        var schemas = spec.path("components").path("schemas");
-        var article = schemas.path("PublicBlogVo").path("properties");
-        assertThat(article.has("hasResources")).isTrue();
-        assertThat(article.has("resources")).isFalse();
-        for (String request : java.util.List.of("BlogRequest", "BlogContentRequest")) {
-            assertThat(schemas.path(request).path("properties").has("resourceBindings")).isTrue();
-        }
         assertThat(paths.has("/api/v1/blogs/{id}/images/{assetId}")).isFalse();
     }
 

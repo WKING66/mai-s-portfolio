@@ -7,13 +7,11 @@ import java.util.function.BiFunction;
 import org.commonmark.node.AbstractVisitor;
 import org.commonmark.node.Image;
 import org.commonmark.node.Link;
-import org.commonmark.node.LinkReferenceDefinition;
 import org.commonmark.node.Node;
 
 /** 一棵 Markdown AST 的地址改写与源码编辑收集；每次 rewrite 创建一个实例。 */
 final class MarkdownDestinationVisitor extends AbstractVisitor {
     private final BiFunction<String, Boolean, String> destination;
-    private boolean expandReferences;
     private final List<Edit> edits = new ArrayList<>();
 
     /** 节点保留 AST 引用，延后渲染时才能包含所有嵌套子节点的修改。 */
@@ -22,9 +20,7 @@ final class MarkdownDestinationVisitor extends AbstractVisitor {
 
             int end,
 
-            Node node,
-
-            boolean changed) {}
+            Node node) {}
 
     MarkdownDestinationVisitor(BiFunction<String, Boolean, String> destination) {
         this.destination = destination;
@@ -46,26 +42,20 @@ final class MarkdownDestinationVisitor extends AbstractVisitor {
         visitChildren(node);
     }
 
-    @Override
-    public void visit(LinkReferenceDefinition node) {
-        // 引用已由 CommonMark 解析到使用处，未使用和重复的定义也不再输出。
-        expandReferences = true;
-        changed(node, "", null);
-    }
-
     List<Edit> edits() {
-        return edits.stream()
-                .filter(edit -> expandReferences || edit.changed())
-                .toList();
+        return List.copyOf(edits);
     }
 
     private void changed(Node node, String before, String after) {
+        if (Objects.equals(before, after)) {
+            return;
+        }
         var spans = node.getSourceSpans();
         if (spans.isEmpty()) {
             throw new IllegalStateException("Missing Markdown source position");
         }
         var first = spans.getFirst();
         var last = spans.getLast();
-        edits.add(new Edit(first.getInputIndex(), last.getInputIndex() + last.getLength(), node, !Objects.equals(before, after)));
+        edits.add(new Edit(first.getInputIndex(), last.getInputIndex() + last.getLength(), node));
     }
 }

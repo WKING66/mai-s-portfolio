@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
 import { Editor } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
+import { Plugin } from '@tiptap/pm/state'
 import { useTestCanvasDocument, createTestResources } from '../../support/canvasSession'
 import {
   CANVAS_EDITOR_EXTENSIONS,
@@ -9,6 +10,7 @@ import {
   exportCanvasMarkdown,
 } from '../../../app/utils/editor/markdown/canvasMarkdown'
 import {
+  CANVAS_RESOURCE_NORMALIZATION,
   createCanvasResources,
   insertCanvasFiles,
 } from '../../../app/utils/editor/session/canvasResources'
@@ -77,33 +79,6 @@ function references(editor: Editor) {
 }
 
 describe('Showcase 本地资源准备与保存', () => {
-  it('授权后只给失败的远程图片分配新 UUID，原占位能独立撤销恢复', async () => {
-    const resources = createTestResources()
-    const remoteUrl = 'https://example.org/one.png'
-    const image = { type: 'image', attrs: { src: remoteUrl } }
-    const first = await resources.prepare(image)
-    const key = first.resourceBindings[0]!.key
-    resources.accept([
-      {
-        key,
-        type: 'IMAGE',
-        assetId: null,
-        resourceUrl: null,
-        originalUri: null,
-        status: 'INVALID',
-      },
-    ])
-    expect((await resources.prepare({ type: 'doc' })).resourceBindings).toEqual([])
-    expect((await resources.prepare(first.document)).resourceBindings).toEqual([
-      { key, type: 'IMAGE' },
-    ])
-    resources.authorizeRemoteImages()
-    const retry = await resources.prepare(image)
-    expect(retry.resourceBindings[0]?.key).not.toBe(key)
-    expect(retry.resourceBindings[0]?.remoteUrl).toBe(remoteUrl)
-    expect((await resources.prepare(image)).document).toEqual(retry.document)
-    resources.dispose()
-  })
   it('业务会话注入的资源不随画布局部重挂载销毁，由持有者最终释放', () => {
     const resources = createTestResources()
     const canvas = useTestCanvasDocument(
@@ -137,7 +112,10 @@ describe('Showcase 本地资源准备与保存', () => {
     }
   })
   it('正式上传端口失败保留文件，成功后重试正文保存不重复上传，不输出签名地址', async () => {
-    const upload = vi.fn().mockRejectedValueOnce(new Error('上传失败')).mockResolvedValue(73)
+    const upload = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('上传失败'))
+      .mockResolvedValue('asset://73')
     const resources = createCanvasResources(upload)
     try {
       const file = new File(['图片'], '图.png', { type: 'image/png' })
@@ -148,8 +126,8 @@ describe('Showcase 本地资源准备与保存', () => {
       expect(document).toEqual(before)
       expect(resources.preview(String(node.attrs?.src))).toMatch(/^blob:/)
       const prepared = await resources.prepare(document)
-      expect(exportCanvasMarkdown(prepared.document)).toContain(String(node.attrs?.src))
-      expect(prepared.resourceBindings).toMatchObject([{ assetId: 73 }])
+      expect(exportCanvasMarkdown(prepared.document)).toContain('asset://73')
+      expect(prepared.replacements.get(String(node.attrs?.src))).toBe('asset://73')
       expect(upload).toHaveBeenCalledTimes(2)
       await resources.prepare(document)
       expect(upload).toHaveBeenCalledTimes(2)
@@ -158,7 +136,28 @@ describe('Showcase 本地资源准备与保存', () => {
       resources.dispose()
     }
   })
-  it('资源失败保留文件与正文；重试成功才确认修订，且引用不变', async () => {
+  it('资源属性事务被插件拒绝时不能提示保存成功', async () => {
+    vi.useFakeTimers()
+    const { canvas, editor, dispose } = setup()
+    try {
+      insertCanvasFiles(editor, canvas.localResources, [new File(['a'], '附件.txt')])
+      const pending = references(editor)
+      editor.registerPlugin(
+        new Plugin({
+          filterTransaction: (transaction) => !transaction.getMeta(CANVAS_RESOURCE_NORMALIZATION),
+        }),
+      )
+      const saving = canvas.saved.save()
+      await vi.advanceTimersByTimeAsync(600)
+      expect(await saving).toBe(false)
+      expect(canvas.saved.dirty.value).toBe(true)
+      expect(canvas.saved.error.value).toContain('资源引用更新被编辑器拒绝')
+      expect(references(editor)).toEqual(pending)
+    } finally {
+      dispose()
+    }
+  })
+  it('资源失败保留文件与正文；重试成功才确认修订，并仅替换资源引用', async () => {
     vi.useFakeTimers()
     let failed = true
     const { canvas, editor, dispose } = setup(() => failed)
@@ -185,7 +184,7 @@ describe('Showcase 本地资源准备与保存', () => {
       await vi.advanceTimersByTimeAsync(600)
       expect(await retry).toBe(true)
       expect(references(editor)).toHaveLength(2)
-      expect(references(editor)).toEqual(pending)
+      expect(references(editor)).toEqual(['asset://100', 'asset://101'])
       expect(canvas.saved.revision.value).toBe(revision)
       expect(canvas.saved.dirty.value).toBe(false)
       expect(canvas.localResources.preview(references(editor)[0]!)).toBe(preview)
@@ -235,9 +234,20 @@ describe('Showcase 本地资源准备与保存', () => {
     expect(editor.state.doc.toJSON()).toEqual(before)
     dispose()
   })
-  it('代码文字不被当成资源处理', async () => {
+  it('未知临时引用明确拒绝；代码文字不被当成资源处理', async () => {
     const resources = createTestResources()
     try {
+      await expect(
+        resources.prepare({
+          type: 'doc',
+          content: [
+            {
+              type: 'paragraph',
+              content: [{ type: 'image', attrs: { src: 'resource://showcase-pending-lost' } }],
+            },
+          ],
+        }),
+      ).rejects.toThrow('不属于当前页面')
       const code = {
         type: 'doc',
         content: [
