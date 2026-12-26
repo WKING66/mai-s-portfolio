@@ -98,21 +98,46 @@ it('公开图片仅允许同源代理，外链确认使用同一次解析的目�
     '/admin',
     '/blog/../admin',
     '/%61dmin',
+    '/notes%2F..%2Fadmin',
+    '/notes%2f..%2fadmin',
+    '/notes%2F..%2Fblog',
+    '/%5cadmin',
+    '/%5Cadmin',
+    '/%5cblog',
+    '/notes/%252f..%252fadmin',
+    '/notes/%255cadmin',
+    '/notes/%252e%252e/admin',
+    '/notes/%2e%2e/blog',
+    '/blog/%00post',
+    '/blog/%0apost',
+    '/blog/%7fpost',
+    '/%2f/evil.example',
     '/api',
     '/api/v1/media/private/7',
     'vbscript:msgbox(1)',
     'data:text/html,hi',
   ]) {
-    expect(classifyTarget(href, origin)).toBeUndefined()
-    expect(classifyTarget(href, '')).toBeUndefined()
+    expect(classifyTarget(href, origin), href).toBeUndefined()
+    expect(classifyTarget(href, ''), href).toBeUndefined()
   }
   for (const href of [
     'https://site.example/admin',
     'https://site.example/api/v1/blogs',
+    'https://site.example/notes%2F..%2Fadmin',
+    'https://site.example/%5cadmin',
+    'https://site.example/notes/%252e%252e/api',
+    'https://site.example/blog/%00',
     'http://site.example/blog/post',
   ]) {
-    expect(classifyTarget(href, origin)).toBeUndefined()
+    expect(classifyTarget(href, origin), href).toBeUndefined()
   }
+  expect(classifyTarget('https://site.example/blog/post', 'http://site.example')).toBeUndefined()
+  expect(classifyTarget('https://other.example/api/docs', origin)).toEqual({
+    kind: 'external',
+    href: 'https://other.example/api/docs',
+    hostname: 'other.example',
+    origin: 'https://other.example',
+  })
   const href = 'https://other.example/path?q=普通'
   const target = classifyTarget(href, origin)
   expect(target).toEqual({
@@ -122,14 +147,24 @@ it('公开图片仅允许同源代理，外链确认使用同一次解析的目�
     origin: 'https://other.example',
   })
   expect(Object.isFrozen(target)).toBe(true)
-  expect(classifyTarget('/blog/post', origin)?.kind).toBe('internal')
+  for (const safeLocal of [
+    '/blog/post',
+    '/blog/100%25-done',
+    '/blog/%E6%80%BB%E7%BB%93',
+    '/blog/a..b',
+  ]) {
+    expect(classifyTarget(safeLocal, origin), safeLocal).toEqual({
+      kind: 'internal',
+      href: safeLocal,
+    })
+  }
   expect(classifyTarget('https://site.example/blog/post', origin)).toEqual({
     kind: 'internal',
     href: 'https://site.example/blog/post',
   })
 })
 
-it('未配置 origin 时，页内中文锚点与站内路径保持 internal，绝对外链保守走 external 确认', () => {
+it('未配置或不可信 origin 时，锚点/合法外链保持可用，受限绝对路径保守拦截', () => {
   const media = '/api/v1/media/public/7/' + 'a'.repeat(32)
   for (const href of ['#总结', '#%E6%80%BB%E7%BB%93', '/blog/post', '/blog/post#总结']) {
     expect(classifyTarget(href, '')).toEqual({ kind: 'internal', href })
@@ -140,6 +175,18 @@ it('未配置 origin 时，页内中文锚点与站内路径保持 internal，�
     kind: 'direct',
     href: 'mailto:a@example.com',
   })
+  for (const restrictedAbsolute of [
+    'https://site.example/admin',
+    'https://site.example/api/v1/blogs',
+    'https://site.example/notes%2F..%2Fadmin',
+    'https://site.example/%5cadmin',
+  ]) {
+    expect(classifyTarget(restrictedAbsolute, ''), restrictedAbsolute).toBeUndefined()
+    expect(
+      classifyTarget(restrictedAbsolute, 'http://127.0.0.1:3000', { trustedOrigin: false }),
+      restrictedAbsolute,
+    ).toBeUndefined()
+  }
   const href = 'https://other.example/path?q=普通'
   const fallbackExternal = classifyTarget(href, '')
   expect(fallbackExternal).toEqual({
@@ -149,4 +196,8 @@ it('未配置 origin 时，页内中文锚点与站内路径保持 internal，�
     origin: 'https://other.example',
   })
   expect(Object.isFrozen(fallbackExternal)).toBe(true)
+  expect(classifyTarget('https://en.wikipedia.org/wiki/AC%2FDC', '')).toMatchObject({
+    kind: 'external',
+    hostname: 'en.wikipedia.org',
+  })
 })

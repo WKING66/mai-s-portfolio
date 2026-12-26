@@ -694,8 +694,13 @@
 
 /* 外链离站确认弹窗：遵循全站编辑风设计 token 与原生顶层 dialog 行为，不触碰 html/body 滚动锁。 */
 .blog-external-dialog {
+  box-sizing: border-box;
   width: min(29rem, calc(100vw - 2rem));
+  width: min(29rem, calc(100dvw - 2rem));
   max-width: 29rem;
+  max-height: calc(100vh - 2rem);
+  max-height: calc(100svh - 2rem);
+  max-height: calc(100dvh - 2rem);
   margin: auto;
   padding: 0;
   border: 1px solid var(--site-line);
@@ -706,6 +711,10 @@
     0 20px 44px -16px rgb(15 23 21 / 22%),
     0 6px 16px -6px rgb(15 23 21 / 12%);
   overflow: hidden;
+}
+.blog-external-dialog[open] {
+  display: flex;
+  flex-direction: column;
 }
 :root[data-theme='dark'] .blog-external-dialog {
   box-shadow:
@@ -727,9 +736,15 @@
 .blog-external-dialog-shell {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: calc(100vh - 2rem - 2px);
+  max-height: calc(100svh - 2rem - 2px);
+  max-height: calc(100dvh - 2rem - 2px);
   margin: 0;
 }
 .blog-external-dialog-header {
+  flex: none;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -788,6 +803,10 @@
   color: var(--site-text);
 }
 .blog-external-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 0.875rem;
@@ -840,12 +859,14 @@
   color: var(--site-warning);
 }
 .blog-external-dialog-url-box {
+  flex: none;
   border: 1px solid var(--site-border-muted);
   border-radius: 0.5rem;
   background: var(--site-bg-muted);
   padding: 0.75rem 0.875rem;
   max-height: 7.5rem;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .blog-external-dialog-url {
   margin: 0;
@@ -870,6 +891,7 @@
   color: var(--site-error);
 }
 .blog-external-dialog-footer {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

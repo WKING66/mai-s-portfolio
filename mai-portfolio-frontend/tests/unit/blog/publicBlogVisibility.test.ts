@@ -10,6 +10,7 @@ import {
   type PublicBlog,
 } from '../../../app/api/blogs'
 import { hasUnresolvedPublicResource } from '../../../app/utils/blog/publicResourceGuard'
+import { parseBlogMarkdown } from '../../../app/utils/markdown/parser'
 
 const mocks = vi.hoisted(() => ({
   useFetch: vi.fn(),
@@ -91,9 +92,45 @@ describe('公开博客文章缓存与下架复核', () => {
         '$$',
         '![fake](resource://math-block)',
         '$$',
+        '',
+        '实体编码示例：`[附件](resource&#58;//demo)`、$[附件](asset&#x3a;//7)$ 与正文 resource&#58;//plain。',
+        '',
+        '```markdown',
+        '[附件](resource&#58;//code-block)',
+        '![封面](asset&#x3a;//code-block)',
+        '```',
+        '',
+        '$$',
+        '[附件](resource&#58;//math-block)',
+        '$$',
+        '',
+        '[^note]: resource://footnote-literal',
+        '',
+        '转义方括号行内代码：`\\[x\n\\]\n[示例](resource://demo)`。',
+        '',
+        '示例：`$$x\n$$\n[示例](resource://demo)`。',
       ].join('\n'),
     )
     expect(transform(technicalArticle)).toEqual(technicalArticle)
+  })
+
+  it('行内代码包含换行与 $$ 时与公开阅读器解析一致，不误截断段落也不抛 404', async () => {
+    const inlineCodeWithMathTokens = '示例：`$$x\n$$\n[示例](resource://demo)`。'
+    usePublicBlogArticle('inline-code-math-edge')
+    const transform = mocks.useFetch.mock.calls[0]![1].transform
+    const article = sampleBlogResponse(inlineCodeWithMathTokens)
+    expect(transform(article)).toEqual(article)
+    expect(hasUnresolvedPublicResource(inlineCodeWithMathTokens)).toBe(false)
+
+    const rendered = await parseBlogMarkdown(inlineCodeWithMathTokens)
+    expect(JSON.stringify(rendered.nodes)).not.toContain('"a"')
+
+    // 当 $$ 位于新行首且成对闭合时，阅读器会打断段落暴露链接，守卫也须同步拦截。
+    const interruptedByBlockMath = '示例：`code\n$$\na + b\n$$\n[示例](resource://demo)`。'
+    expect(hasUnresolvedPublicResource(interruptedByBlockMath)).toBe(true)
+    expect(() => transform(sampleBlogResponse(interruptedByBlockMath))).toThrow(
+      expect.objectContaining({ statusCode: 404 }),
+    )
   })
 
   it.each([
@@ -108,6 +145,19 @@ describe('公开博客文章缓存与下架复核', () => {
     ['表格单元格内的未解析链接', '| 项 |\n|---|\n| [附件](asset://7) |'],
     ['引用块内的未解析图片', '> ![封面](resource://hero)'],
     ['列表项内的未解析链接', '- [附件](asset://7)'],
+    ['HTML 十进制实体编码链接 resource&#58;//', '[附件](resource&#58;//demo)'],
+    ['HTML 十六进制实体编码链接 asset&#x3a;//', '[附件](asset&#x3a;//demo)'],
+    ['HTML 大写十六进制实体编码', '[附件](resource&#X3A;//demo)'],
+    ['HTML 前导零实体编码', '[附件](resource&#0000058;//demo)'],
+    ['HTML 命名实体编码 &colon;', '[附件](resource&colon;//demo)'],
+    ['HTML 实体编码协议首字母', '[附件](&#114;esource://demo)'],
+    ['HTML 实体编码斜杠', '[附件](resource:&#47;&#47;demo)'],
+    ['反斜杠转义协议冒号', '[附件](resource\\://demo)'],
+    ['HTML 实体编码图片 resource&#58;//', '![封面](resource&#58;//hero)'],
+    ['HTML 实体编码图片 asset&#x3a;//', '![封面](asset&#x3a;//7)'],
+    ['HTML 实体编码引用定义', '[附件][ref]\n\n[ref]: resource&#58;//doc-1'],
+    ['HTML 实体编码未使用引用定义', '[ref]: asset&#x3a;//unused'],
+    ['脚注样式行内含真实未解析链接', '[^note]: [附件](resource://demo)'],
   ])('拦截真正泄漏的内部资源目标：%s', (_label, markdown) => {
     usePublicBlogArticle('leaked-article')
     const transform = mocks.useFetch.mock.calls[0]![1].transform

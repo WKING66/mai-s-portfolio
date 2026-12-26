@@ -75,9 +75,90 @@ export function resolveBlogResource(
 const RELATIVE_BASE = 'https://local.invalid'
 const PUBLIC_MEDIA = /^\/api\/v1\/media\/public\/[1-9]\d*\/[a-f0-9]{32}$/
 const RESTRICTED_SITE_PATH = /^\/(?:api|admin)(?:\/|$)/i
+const ENCODED_PATH_SEPARATOR = /%(?:2f|5c)/i
+const TRAVERSAL_SEGMENT = /(?:^|\/)\.\.(?:\/|$)/
+const MAX_PATH_DECODE_ROUNDS = 3
 
-function isRestrictedSitePath(pathname: string): boolean {
-  return RESTRICTED_SITE_PATH.test(pathname) || RESTRICTED_SITE_PATH.test(decodeTarget(pathname))
+export interface ClassifyTargetOptions {
+  /** 是否来自显式配置的受信任公开域名（如 NUXT_PUBLIC_SITE_URL）；回退或缺失时对受限路径保守拦截。 */
+  trustedOrigin?: boolean
+}
+
+function decodePathOnce(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value.replace(/%([0-7][0-9a-f])/gi, (_, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    )
+  }
+}
+
+function collectDecodedPaths(pathname: string): string[] {
+  const variants = [pathname]
+  let current = pathname
+  for (let round = 0; round < MAX_PATH_DECODE_ROUNDS; round++) {
+    const next = decodePathOnce(current)
+    if (next === current) {
+      break
+    }
+    variants.push(next)
+    current = next
+  }
+  return variants
+}
+
+function extractRawPathname(raw: string): string {
+  if (raw.startsWith('/')) {
+    return raw.split(/[?#]/, 1)[0] ?? '/'
+  }
+  const schemeEnd = raw.indexOf('://')
+  if (schemeEnd < 0) {
+    return '/'
+  }
+  const pathStart = raw.indexOf('/', schemeEnd + 3)
+  if (pathStart < 0) {
+    return '/'
+  }
+  return raw.slice(pathStart).split(/[?#]/, 1)[0] ?? '/'
+}
+
+function normalizeRoutePath(candidate: string): string | undefined {
+  const normalized = candidate.replaceAll('\\', '/')
+  if (normalized.startsWith('//')) {
+    return undefined
+  }
+  const url = parseSafeUrl(normalized, RELATIVE_BASE)
+  return url && url.origin === RELATIVE_BASE ? url.pathname : undefined
+}
+
+function isRestrictedNormalizedPath(pathname: string): boolean {
+  return collectDecodedPaths(pathname).some((candidate) => {
+    if (RESTRICTED_SITE_PATH.test(candidate)) {
+      return true
+    }
+    const normalized = normalizeRoutePath(candidate)
+    return !normalized || RESTRICTED_SITE_PATH.test(normalized)
+  })
+}
+
+function isUnsafeSitePath(pathname: string): boolean {
+  return collectDecodedPaths(pathname).some((candidate) => {
+    if (
+      ENCODED_PATH_SEPARATOR.test(candidate) ||
+      hasUnsafeControlChar(candidate) ||
+      TRAVERSAL_SEGMENT.test(candidate) ||
+      RESTRICTED_SITE_PATH.test(candidate)
+    ) {
+      return true
+    }
+    const normalized = normalizeRoutePath(candidate)
+    return !normalized || RESTRICTED_SITE_PATH.test(normalized)
+  })
+}
+
+function hasUnsafeSiteRoute(raw: string, pathname: string): boolean {
+  return isUnsafeSitePath(extractRawPathname(raw)) || isUnsafeSitePath(pathname)
 }
 
 function hasSafeHttpOrigin(url: URL): boolean {
@@ -103,25 +184,32 @@ function classifyLocalTarget(raw: string) {
     return { kind: 'internal' as const, href: raw }
   }
   const url = parseSafeUrl(raw, RELATIVE_BASE)
-  if (!url || url.origin !== RELATIVE_BASE || isRestrictedSitePath(url.pathname)) {
+  if (!url || url.origin !== RELATIVE_BASE || hasUnsafeSiteRoute(raw, url.pathname)) {
     return
   }
   return { kind: 'internal' as const, href: raw }
 }
 
 function siteTarget(raw: string, url: URL, safeOrigin: string) {
-  if (url.origin === safeOrigin && !isRestrictedSitePath(url.pathname)) {
+  if (url.origin === safeOrigin && !hasUnsafeSiteRoute(raw, url.pathname)) {
     return { kind: 'internal' as const, href: raw }
   }
 }
 
-function classifyAbsoluteTarget(raw: string, safeOrigin: string) {
+function classifyAbsoluteTarget(raw: string, safeOrigin: string, trustedOrigin: boolean) {
   const url = parseSafeUrl(raw)
   if (!url) {
     return
   }
   if (safeOrigin && url.hostname === new URL(safeOrigin).hostname) {
     return siteTarget(raw, url, safeOrigin)
+  }
+  if (
+    !trustedOrigin &&
+    (isRestrictedNormalizedPath(extractRawPathname(raw)) ||
+      isRestrictedNormalizedPath(url.pathname))
+  ) {
+    return
   }
   return Object.freeze({
     kind: 'external' as const,
@@ -131,26 +219,44 @@ function classifyAbsoluteTarget(raw: string, safeOrigin: string) {
   })
 }
 
+function isDirectTarget(raw: string): boolean {
+  return PUBLIC_MEDIA.test(raw) || isMailLink(raw)
+}
+
+function isLocalHref(raw: string): boolean {
+  return raw.startsWith('#') || raw.startsWith('/')
+}
+
+function resolveTrustedOrigin(safeOrigin: string, options?: ClassifyTargetOptions): boolean {
+  return options?.trustedOrigin ?? Boolean(safeOrigin)
+}
+
 /**
  * 分类公开阅读中的导航目标：
  * - 页内锚点与站内相对路径与站点 origin 解耦，确保未配置站点域名时仍正常可点；
- * - 绝对 HTTP(S) 链接优先按安全归一化后的 origin 判定同站/受限路由，缺省 origin 时保守归为外链确认；
+ * - 相对路径与同源绝对路径统一拒绝编码分隔符、编码/解码后的反斜杠与控制字符、穿越片段及 /api、/admin；
+ * - 绝对 HTTP(S) 链接优先按安全归一化后的 origin 判定同站/受限路由；未配置受信任 origin 时保守拦截受限路径；
  * - 外链目标返回冻结对象，确认框与实际跳转消费同一次解析结果。
  */
-export function classifyTarget(raw: string | undefined, origin = '') {
+export function classifyTarget(
+  raw: string | undefined,
+  origin = '',
+  options?: ClassifyTargetOptions,
+) {
   if (!raw) {
     return
   }
-  if (PUBLIC_MEDIA.test(raw) || isMailLink(raw)) {
+  if (isDirectTarget(raw)) {
     return { kind: 'direct' as const, href: raw }
   }
   if (!isNavigableBlogHref(raw)) {
     return
   }
-  if (raw.startsWith('#') || raw.startsWith('/')) {
+  if (isLocalHref(raw)) {
     return classifyLocalTarget(raw)
   }
-  return classifyAbsoluteTarget(raw, getSafeSiteOrigin(origin))
+  const safeOrigin = getSafeSiteOrigin(origin)
+  return classifyAbsoluteTarget(raw, safeOrigin, resolveTrustedOrigin(safeOrigin, options))
 }
 
 export function publicImage(raw?: string) {

@@ -7,7 +7,7 @@ const preview = inject(PREVIEW_TARGET, null)
 const titleId = useId()
 const descriptionId = useId()
 
-function resolveFallbackOrigin(): string {
+function readRuntimeOrigin(): string {
   if (typeof window !== 'undefined' && window.location?.origin) {
     return window.location.origin
   }
@@ -18,16 +18,29 @@ function resolveFallbackOrigin(): string {
   }
 }
 
-// 4A 策略：优先采用 NUXT_PUBLIC_SITE_URL，未配置时回退至当前请求/页面 origin，保证 SSR/CSR 水合一致。
+// 4A 策略：优先采用 NUXT_PUBLIC_SITE_URL；未配置时通过 Nuxt useState 固化 SSR 解析 origin，
+// 确保首屏 SSR 与客户端水合消费同一来源且消除反代跨协议/改写主机分歧，同时兼顾纯客户端跳转与测试注入。
 const configuredOrigin = resolveSiteOrigin(useRuntimeConfig().public.siteUrl)
-const origin = configuredOrigin || resolveSiteOrigin(resolveFallbackOrigin())
+
+function resolveLinkOrigin(): { origin: string; trustedOrigin: boolean } {
+  if (configuredOrigin) {
+    return { origin: configuredOrigin, trustedOrigin: true }
+  }
+  if (typeof useState === 'function') {
+    const sharedOrigin = useState('blog-site-origin', () => resolveSiteOrigin(readRuntimeOrigin()))
+    return { origin: resolveSiteOrigin(sharedOrigin.value), trustedOrigin: false }
+  }
+  return { origin: resolveSiteOrigin(readRuntimeOrigin()), trustedOrigin: false }
+}
+
+const { origin, trustedOrigin } = resolveLinkOrigin()
 
 const target = computed(() => {
   const href = preview ? preview(props.href ?? '', false) : props.href
   if (preview && href?.startsWith('/api/v1/media/private/')) {
     return { kind: 'direct' as const, href }
   }
-  return classifyTarget(href, origin)
+  return classifyTarget(href, origin, { trustedOrigin })
 })
 
 const dialog = ref<HTMLDialogElement>()
@@ -41,6 +54,7 @@ const destinationScheme = computed(() =>
 )
 let trigger: HTMLAnchorElement | null = null
 let pressedOutside = false
+let copySession = 0
 
 function supportsClosedBy(): boolean {
   return typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype
@@ -79,13 +93,16 @@ async function activate(event: MouseEvent) {
     return
   }
   event.preventDefault()
+  const session = ++copySession
   trigger = event.currentTarget as HTMLAnchorElement
   selected.value = target.value
   copyFeedback.value = ''
   pressedOutside = false
   // 分章 SSR 不生成弹窗，激活后等待 Teleport 挂载再调用原生焦点管理。
   await nextTick()
-  dialog.value?.showModal()
+  if (session === copySession && selected.value) {
+    dialog.value?.showModal()
+  }
 }
 
 function closeDialog() {
@@ -93,6 +110,7 @@ function closeDialog() {
 }
 
 function closed() {
+  copySession++
   if (dialog.value) {
     dialog.value.returnValue = ''
   }
@@ -103,15 +121,23 @@ function closed() {
   trigger = null
 }
 
+function applyCopyFeedback(session: number, message: string) {
+  if (session === copySession && selected.value) {
+    copyFeedback.value = message
+  }
+}
+
 async function copy() {
-  if (!selected.value) {
+  const currentTarget = selected.value
+  if (!currentTarget) {
     return
   }
+  const session = ++copySession
   try {
-    await navigator.clipboard.writeText(selected.value.href)
-    copyFeedback.value = '已复制'
+    await navigator.clipboard.writeText(currentTarget.href)
+    applyCopyFeedback(session, '已复制')
   } catch {
-    copyFeedback.value = '复制失败，请手动复制地址'
+    applyCopyFeedback(session, '复制失败，请手动复制地址')
   }
 }
 </script>
