@@ -438,7 +438,7 @@ onBeforeUnmount(() => {
     <slot
       v-if="mobileBar"
       name="compact"
-      :links="visibleLinks"
+      :links="links"
       :selected="selected"
       :minimum-depth="minimumDepth"
       :navigate="click"
