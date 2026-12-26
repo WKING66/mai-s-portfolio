@@ -22,7 +22,9 @@ final class MarkdownDestinationVisitor extends AbstractVisitor {
 
             int end,
 
-            Node node, boolean changed) {}
+            Node node,
+
+            boolean changed) {}
 
     MarkdownDestinationVisitor(BiFunction<String, Boolean, String> destination) {
         this.destination = destination;
@@ -52,7 +54,9 @@ final class MarkdownDestinationVisitor extends AbstractVisitor {
     }
 
     List<Edit> edits() {
-        return edits.stream().filter(edit -> expandReferences || edit.changed()).toList();
+        return edits.stream()
+                .filter(edit -> expandReferences || edit.changed())
+                .toList();
     }
 
     private void changed(Node node, String before, String after) {

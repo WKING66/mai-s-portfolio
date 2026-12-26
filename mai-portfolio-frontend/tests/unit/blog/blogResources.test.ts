@@ -31,6 +31,11 @@ describe('blog resource display projection', () => {
     expect(safeBlogUrl(externalUrl, true)).toBe(externalUrl)
     expect(safeBlogUrl('/images/example.svg', true)).toBe('/images/example.svg')
     expect(safeBlogUrl('mailto:a@example.com')).toBe('mailto:a@example.com')
+    expect(safeBlogUrl('mailto:owner@example.com?subject=Feedback')).toBe(
+      'mailto:owner@example.com?subject=Feedback',
+    )
+    expect(safeBlogUrl('mailto:owner@example.com?subject=a\nb')).toBeUndefined()
+    expect(safeBlogUrl('mailto:owner@example.com?subject=a b')).toBeUndefined()
     expect(safeBlogUrl('mailto:a@example.com', true)).toBeUndefined()
   })
   it('resolves only authorized resources for the current document version', () => {
@@ -61,7 +66,7 @@ describe('blog resource display projection', () => {
 })
 
 it('站内路径与中文锚点不依赖配置，普通外链保留查询参数', () => {
-  for (const href of ['#章节', '/blog/文章', '/']) {
+  for (const href of ['#章节', '/blog/文章', '/', 'mailto:owner@example.com?subject=Feedback']) {
     expect(classifyBlogLink(href, '')).toEqual({ href })
   }
   expect(safeBlogUrl('#resource-unavailable')).toBeUndefined()
@@ -87,6 +92,10 @@ it('站内路径与中文锚点不依赖配置，普通外链保留查询参数'
     'https://a:b@example.org',
     'https://example.org:8080',
     'https://example.org/?X-Amz-Signature=x',
+    'mailto:owner@example.com?subject=a\nb',
+    'mailto:owner@example.com?subject=a b',
+    'mailto:?subject=Feedback',
+    'tel:+86123?ext=1',
   ]) {
     expect(classifyBlogLink(link, '')).toBeUndefined()
   }

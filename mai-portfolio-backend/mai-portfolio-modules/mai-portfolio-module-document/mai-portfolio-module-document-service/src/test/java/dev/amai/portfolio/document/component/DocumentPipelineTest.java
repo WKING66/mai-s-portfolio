@@ -43,11 +43,15 @@ class DocumentPipelineTest {
         assertThat(resolver.prepare(text, Map.of(), Map.of(), false, 7).content()).isEqualTo(text);
         var origin = java.net.URI.create("https://example.org");
         String docs = "https://vuejs.org/api/reactivity-core.html";
+        String mailto = "mailto:owner@example.com?subject=Feedback&body=Hello";
         assertThat(DocumentNavigation.check(docs, origin)).isEqualTo(docs);
+        assertThat(DocumentNavigation.check(mailto, origin)).isEqualTo(mailto);
         for (String uri : List.of("/./admin", "/./api", "/%2e/api", "https://example.org:443/./api/docs",
                 "https://example.org/admin", "javascript:alert(1)", "data:text/plain,x", "vbscript:x", "//host",
                 "http://127.0.0.1", "http://192.168.1.1", "https://user@example.org",
-                "https://example.org:80", "https://example.org/?Signature=x")) {
+                "https://example.org:80", "https://example.org/?Signature=x",
+                "mailto:owner@example.com?subject=a\nb", "mailto:owner@example.com?subject=a b",
+                "mailto:?subject=Feedback", "tel:+86123?ext=1")) {
             assertThatThrownBy(() -> DocumentNavigation.check(uri, origin)).isInstanceOf(ApiException.class);
         }
     }

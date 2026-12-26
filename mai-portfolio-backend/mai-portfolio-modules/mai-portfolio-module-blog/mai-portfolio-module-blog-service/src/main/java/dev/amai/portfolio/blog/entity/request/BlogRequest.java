@@ -33,7 +33,10 @@ public record BlogRequest(
 
         @NotNull
         @Size(max = MAX_TAGS)
-        List<@NotNull @Positive Long> tagIds,
+        List<
+                @NotNull
+                @Positive
+                Long> tagIds,
 
         boolean allowDownload,
 

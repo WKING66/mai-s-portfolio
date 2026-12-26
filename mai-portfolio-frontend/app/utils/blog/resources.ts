@@ -4,33 +4,50 @@ import type { InjectionKey, Ref } from 'vue'
 import type { DocumentResource } from '../../api/blogs'
 
 const UNAVAILABLE_RESOURCE = '#resource-unavailable'
+const DIRECT_CONTACT_SCHEME = /^(?:mailto:[^?\s]+(?:\?[^\s]+)?|tel:[^?\s]+)$/i
 
 export const BLOG_RESOURCES: InjectionKey<Ref<DocumentResource[]>> = Symbol('blog-resources')
 
-/** API 投影同样是不可信输入；只允许 Web 地址及站内地址，拒绝脚本、data 与协议相对地址。 */
-export function safeBlogUrl(rawUrl: string | null | undefined, image = false): string | undefined {
-  if (
-    !rawUrl ||
-    Array.from(rawUrl).some((character) => character === '\\' || character.charCodeAt(0) <= 0x1f)
-  ) {
-    return
+function hasUnsafeControlOrBackslash(value: string) {
+  return Array.from(value).some((character) => {
+    const code = character.charCodeAt(0)
+    return character === '\\' || code <= 0x1f || code === 0x7f
+  })
+}
+
+function isSafeDirectLink(rawUrl: string, decodedUrl: string) {
+  if (decodedUrl.startsWith('#')) {
+    return true
   }
-  let decodedUrl = rawUrl
+  return DIRECT_CONTACT_SCHEME.test(rawUrl) && DIRECT_CONTACT_SCHEME.test(decodedUrl.split('?')[0]!)
+}
+
+function decodeSafely(rawUrl: string) {
   try {
-    decodedUrl = decodeURIComponent(rawUrl)
+    return decodeURIComponent(rawUrl).trim()
   } catch {
     /* 保留原 URL 字面值，由浏览器处理可用地址。 */
+    return rawUrl.trim()
   }
-  decodedUrl = decodedUrl.trim()
+}
+
+function isAllowedHref(rawUrl: string, decodedUrl: string, image: boolean) {
+  if (/^(?:https?:\/\/|\/(?!\/))/i.test(decodedUrl)) {
+    return true
+  }
+  return !image && isSafeDirectLink(rawUrl, decodedUrl)
+}
+
+/** API 投影同样是不可信输入；只允许 Web 地址及站内地址，拒绝脚本、data 与协议相对地址。 */
+export function safeBlogUrl(rawUrl: string | null | undefined, image = false): string | undefined {
+  if (!rawUrl || hasUnsafeControlOrBackslash(rawUrl)) {
+    return
+  }
+  const decodedUrl = decodeSafely(rawUrl)
   if (decodedUrl === UNAVAILABLE_RESOURCE) {
     return
   }
-  if (
-    /^(?:https?:\/\/|\/(?!\/))/i.test(decodedUrl) ||
-    (!image && /^(?:#|mailto:|tel:)/i.test(decodedUrl))
-  ) {
-    return rawUrl
-  }
+  return isAllowedHref(rawUrl, decodedUrl, image) ? rawUrl : undefined
 }
 
 /** 仅解析本次文档版本已经授权的资源，不以任意 asset ID 调接口取地址。 */
@@ -82,24 +99,27 @@ function allowedWebUrl(url: URL) {
   )
 }
 
+function classifyHttpOrRelativeLink(href: string, origin: string) {
+  if (href.startsWith('/')) {
+    return allowedPath(href) ? { href } : undefined
+  }
+  if (/^https?:\/\//i.test(href)) {
+    return classifyWebUrl(href, origin)
+  }
+}
+
 export function classifyBlogLink(
   href: string | undefined,
   origin: string,
 ): { href: string; hostname?: string } | undefined {
-  if (!href || href === UNAVAILABLE_RESOURCE) {
+  if (!href || href === UNAVAILABLE_RESOURCE || hasUnsafeControlOrBackslash(href)) {
     return
   }
-  if (/^#|^(?:mailto|tel):[^?\s]+$/i.test(href)) {
+  if (href.startsWith('#') || DIRECT_CONTACT_SCHEME.test(href)) {
     return { href }
   }
   try {
-    if (href.startsWith('/')) {
-      return allowedPath(href) ? { href } : undefined
-    }
-    if (!/^https?:\/\//i.test(href)) {
-      return
-    }
-    return classifyWebUrl(href, origin)
+    return classifyHttpOrRelativeLink(href, origin)
   } catch {
     return
   }

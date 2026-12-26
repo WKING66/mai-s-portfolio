@@ -33,6 +33,17 @@ public class DocumentExportServiceImpl implements DocumentExportService {
     private static final String ZIP_CONTENT_TYPE = "application/zip";
     private static final String ZIP_EXTENSION = ".zip";
     private static final String DEFAULT_DOCUMENT_FILENAME = "article";
+    private static final Map<String, String> MIME_EXTENSIONS = Map.ofEntries(
+            Map.entry("image/png", "png"),
+            Map.entry("image/jpeg", "jpg"),
+            Map.entry("image/webp", "webp"),
+            Map.entry("image/gif", "gif"),
+            Map.entry("image/avif", "avif"),
+            Map.entry("image/bmp", "bmp"),
+            Map.entry("application/pdf", "pdf"),
+            Map.entry("text/plain", "txt"),
+            Map.entry("text/markdown", "md"),
+            Map.entry("application/zip", "zip"));
     private static final Logger LOG = LoggerFactory.getLogger(DocumentExportServiceImpl.class);
 
     /** 失败时释放压缩器但不写中央目录，禁止把部分资源包装成完整 ZIP。 */
@@ -156,19 +167,7 @@ public class DocumentExportServiceImpl implements DocumentExportService {
     }
 
     private static String extension(String mime) {
-        return switch (mime) {
-            case "image/png" -> "png";
-            case "image/jpeg" -> "jpg";
-            case "image/webp" -> "webp";
-            case "image/gif" -> "gif";
-            case "image/avif" -> "avif";
-            case "image/bmp" -> "bmp";
-            case "application/pdf" -> "pdf";
-            case "text/plain" -> "txt";
-            case "text/markdown" -> "md";
-            case "application/zip" -> "zip";
-            case null, default -> "bin";
-        };
+        return mime == null ? "bin" : MIME_EXTENSIONS.getOrDefault(mime, "bin");
     }
 
     /** 只保留安全叶子名与可读 Unicode；非法字符、目录穿越及 Windows 保留名在此统一处理。 */

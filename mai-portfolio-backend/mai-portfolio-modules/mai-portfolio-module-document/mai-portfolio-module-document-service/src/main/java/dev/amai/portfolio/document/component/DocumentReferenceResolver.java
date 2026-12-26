@@ -87,6 +87,10 @@ final class DocumentReferenceResolver {
         if (binding == null || binding.type() != type) {
             throw invalidBinding();
         }
+        return resolveBinding(binding, key, type);
+    }
+
+    private DocumentResource resolveBinding(ResourceBinding binding, String key, ResourceType type) {
         // 撤销恢复未就绪资源时只有身份和类型，不推测历史地址或发起抓取。
         if (binding.assetId() == null && binding.remoteUrl() == null) {
             return new DocumentResource(key, type, ResourceSource.LOCAL, null, null,
@@ -95,11 +99,17 @@ final class DocumentReferenceResolver {
         if (binding.assetId() != null && binding.remoteUrl() == null) {
             return documentResourceLoader.load(ASSET_REFERENCE_PREFIX + binding.assetId(), type, key, context);
         }
-        if (binding.assetId() == null && type == ResourceType.IMAGE && binding.remoteUrl() != null
-                && binding.remoteUrl().matches("(?i)https?://.+")) {
+        if (isRemoteImageBinding(binding, type)) {
             return documentResourceLoader.load(binding.remoteUrl(), type, key, context);
         }
         throw invalidBinding();
+    }
+
+    private static boolean isRemoteImageBinding(ResourceBinding binding, ResourceType type) {
+        return binding.assetId() == null
+                && type == ResourceType.IMAGE
+                && binding.remoteUrl() != null
+                && binding.remoteUrl().matches("(?i)https?://.+");
     }
 
     void verifyConsumed() {
