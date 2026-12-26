@@ -11,15 +11,31 @@ export const BLOG_RESOURCES: InjectionKey<Ref<DocumentResource[]>> = Symbol('blo
 function hasUnsafeControlOrBackslash(value: string) {
   return Array.from(value).some((character) => {
     const code = character.charCodeAt(0)
-    return character === '\\' || code <= 0x1f || code === 0x7f
+    return character === '\\' || code <= 0x1f || (code >= 0x7f && code <= 0x9f)
   })
 }
 
-function isSafeDirectLink(rawUrl: string, decodedUrl: string) {
-  if (decodedUrl.startsWith('#')) {
-    return true
+function decodeStrict(rawUrl: string): string | undefined {
+  try {
+    return decodeURIComponent(rawUrl)
+  } catch {
+    return
   }
-  return DIRECT_CONTACT_SCHEME.test(rawUrl) && DIRECT_CONTACT_SCHEME.test(decodedUrl.split('?')[0]!)
+}
+
+function isSafeContactLink(rawUrl: string): boolean {
+  if (!DIRECT_CONTACT_SCHEME.test(rawUrl)) {
+    return false
+  }
+  const decoded = decodeStrict(rawUrl)
+  if (!decoded || hasUnsafeControlOrBackslash(decoded)) {
+    return false
+  }
+  return DIRECT_CONTACT_SCHEME.test(decoded.split('?')[0]!)
+}
+
+function isSafeDirectLink(rawUrl: string, decodedUrl: string) {
+  return decodedUrl.startsWith('#') || isSafeContactLink(rawUrl)
 }
 
 function decodeSafely(rawUrl: string) {
@@ -115,7 +131,7 @@ export function classifyBlogLink(
   if (!href || href === UNAVAILABLE_RESOURCE || hasUnsafeControlOrBackslash(href)) {
     return
   }
-  if (href.startsWith('#') || DIRECT_CONTACT_SCHEME.test(href)) {
+  if (href.startsWith('#') || isSafeContactLink(href)) {
     return { href }
   }
   try {

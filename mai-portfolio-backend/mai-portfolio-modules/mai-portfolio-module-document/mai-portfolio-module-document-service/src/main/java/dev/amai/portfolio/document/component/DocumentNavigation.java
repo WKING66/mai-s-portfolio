@@ -2,9 +2,14 @@ package dev.amai.portfolio.document.component;
 
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
+import java.io.ByteArrayOutputStream;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Objects;
@@ -16,15 +21,17 @@ final class DocumentNavigation {
     private static final Pattern SIGNATURE = Pattern.compile(
             "(?i)(?:^|&)(?:signature|sig|ossaccesskeyid|x-(?:amz|oss|goog|cos)-[^=]+|q-signature)=");
     private static final Pattern DIRECT_SCHEME = Pattern.compile(
-            "(?i)(?:mailto:[^?\\s\\p{Cntrl}\\\\]+(?:\\?[^\\s\\p{Cntrl}\\\\]+)?|tel:[^?\\s\\p{Cntrl}\\\\]+)");
+            "(?i)(?:mailto:[^?\\s\\\\]+(?:\\?[^\\s\\\\]+)?|tel:[^?\\s\\\\]+)");
 
     private DocumentNavigation() {}
 
     static String check(String value, URI siteOrigin) {
         try {
-            URI uri = URI.create(value);
-            if (isDirectTarget(value) || isAllowedPath(value, uri, siteOrigin)) {
-                return value;
+            if (!hasUnsafeControlOrBackslash(value)) {
+                URI uri = URI.create(value);
+                if (isDirectTarget(value) || isAllowedPath(value, uri, siteOrigin)) {
+                    return value;
+                }
             }
         } catch (IllegalArgumentException | UnknownHostException ignored) {
             // 不回显可能含凭据的原地址。
@@ -33,7 +40,73 @@ final class DocumentNavigation {
     }
 
     private static boolean isDirectTarget(String value) {
-        return value.startsWith("#") || DIRECT_SCHEME.matcher(value).matches();
+        if (value.startsWith("#")) {
+            return true;
+        }
+        if (!DIRECT_SCHEME.matcher(value).matches()) {
+            return false;
+        }
+        String decoded = decodePercentStrict(value);
+        if (decoded == null || hasUnsafeControlOrBackslash(decoded)) {
+            return false;
+        }
+        return DIRECT_SCHEME.matcher(decoded.split("\\?", 2)[0]).matches();
+    }
+
+    private static boolean hasUnsafeControlOrBackslash(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch == '\\' || ch <= 0x1f || (ch >= 0x7f && ch <= 0x9f)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String decodePercentStrict(String value) {
+        if (value.indexOf('%') < 0) {
+            return value;
+        }
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(value.length());
+        for (int i = 0; i < value.length(); ) {
+            i = appendDecodedUnit(value, i, bytes);
+            if (i < 0) {
+                return null;
+            }
+        }
+        return decodeUtf8Strict(bytes.toByteArray());
+    }
+
+    private static int appendDecodedUnit(String value, int index, ByteArrayOutputStream bytes) {
+        char ch = value.charAt(index);
+        if (ch != '%') {
+            int codePoint = value.codePointAt(index);
+            bytes.writeBytes(new String(Character.toChars(codePoint)).getBytes(StandardCharsets.UTF_8));
+            return index + Character.charCount(codePoint);
+        }
+        if (index + 2 >= value.length()) {
+            return -1;
+        }
+        int high = Character.digit(value.charAt(index + 1), 16);
+        int low = Character.digit(value.charAt(index + 2), 16);
+        if (high < 0 || low < 0) {
+            return -1;
+        }
+        bytes.write((high << 4) | low);
+        return index + 3;
+    }
+
+    private static String decodeUtf8Strict(byte[] bytes) {
+        try {
+            return StandardCharsets.UTF_8
+                    .newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+        } catch (CharacterCodingException ignored) {
+            return null;
+        }
     }
 
     private static boolean isAllowedPath(String value, URI uri, URI siteOrigin)
