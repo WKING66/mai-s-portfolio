@@ -164,13 +164,11 @@ export function acceptCanvasResources(
   submitted?: string,
   saved?: string,
 ) {
-  const images = new Map<string, string>()
-  const links = new Map<string, string>()
+  const targets = { IMAGE: new Map<string, string>(), ATTACHMENT: new Map<string, string>() }
   for (const resource of resources) {
-    const target = resource.type === 'IMAGE' ? images : links
     const reference = 'resource://' + resource.key
     if (resource.assetId !== null) {
-      target.set('asset://' + resource.assetId, reference)
+      targets[resource.type].set('asset://' + resource.assetId, reference)
     }
   }
   // 来源字段可能已脱敏，只认同一次提交和响应中、且在对应类型清单内的稳定引用。
@@ -181,10 +179,10 @@ export function acceptCanvasResources(
       const valid = new Set(
         resources.filter((item) => item.type === type).map((item) => 'resource://' + item.key),
       )
-      pairReferences(type === 'IMAGE' ? images : links, before[type], after[type], valid)
+      pairReferences(targets[type], before[type], after[type], valid)
     }
   }
-  normalizeCanvasResources(editor, images, links)
+  normalizeCanvasResources(editor, targets.IMAGE, targets.ATTACHMENT)
 }
 
 /** 只更新仍然存在的资源属性，不拿旧快照替换用户继续编辑的正文，不进入撤销历史。 */
