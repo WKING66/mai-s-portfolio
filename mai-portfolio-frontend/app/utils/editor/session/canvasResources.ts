@@ -153,9 +153,6 @@ export function acceptCanvasResources(
     if (resource.assetId !== null) {
       target.set('asset://' + resource.assetId, reference)
     }
-    if (!submitted && resource.originalUri && !resource.originalUri.startsWith('resource://')) {
-      target.set(resource.originalUri, reference)
-    }
   }
   // 按同一次写入的两份正文配对，来源字段可能已脱敏。只更新当前仍匹配提交地址的图片。
   if (submitted && saved && resources.some((item) => item.type === 'IMAGE')) {
