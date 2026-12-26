@@ -405,3 +405,49 @@ it.each(['INVALID', 'FETCH_FAILED', 'READY'] as const)(
     }
   },
 )
+
+it('同址图片和附件按类型分别配对，失败附件保存后仍可定位，数量不一致时跳过图片', () => {
+  const { editor, dispose } = setup()
+  const resources = ['ATTACHMENT', 'IMAGE', 'IMAGE'].map((type, index) => ({
+    key: 'key' + index,
+    type: type as 'IMAGE' | 'ATTACHMENT',
+    status: 'INVALID' as const,
+    assetId: null,
+    resourceUrl: null,
+    originalUri: null,
+  }))
+  try {
+    editor.registerPlugin(recoveryPlugin(() => resources))
+    editor.commands.setContent({
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: '附件', marks: [{ type: 'link', attrs: { href: '/a' } }] },
+            { type: 'image', attrs: { src: '/a' } },
+            { type: 'image', attrs: { src: '/b' } },
+          ],
+        },
+      ],
+    })
+    const input = '[附件](/a) ![甲](/a) ![乙](/b)'
+    acceptCanvasResources(
+      editor,
+      resources,
+      input,
+      '[附件](resource://key0) ![乙](resource://key2)',
+    )
+    expect(references(editor)).toEqual(['resource://key0', '/a', '/b'])
+    expect(recoveryKey.getState(editor.state)?.rows[0]?.position).toBe(1)
+    acceptCanvasResources(
+      editor,
+      resources,
+      input,
+      '[附件](resource://key0) ![甲](resource://key1) ![乙](resource://key2)',
+    )
+    expect(references(editor)).toEqual(['resource://key0', 'resource://key1', 'resource://key2'])
+  } finally {
+    dispose()
+  }
+})

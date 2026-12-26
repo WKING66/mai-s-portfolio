@@ -128,15 +128,34 @@ export function createCanvasResources(upload: (file: File, image: boolean) => Pr
   }
 }
 
-// 网络图片无论转存成败都有稳定 key；同地址的普通超链接不参与图片归一化。
-function imageSources(markdown: string) {
-  const sources: string[] = []
+// 同一 URL 可同时作为图片和普通链接，两类引用分别按正文顺序配对。
+function submittedReferences(markdown: string) {
+  const refs = { IMAGE: [] as string[], ATTACHMENT: [] as string[] }
   marked.walkTokens(marked.lexer(markdown), (token) => {
     if (token.type === 'image') {
-      sources.push(token.href)
+      refs.IMAGE.push(token.href)
+    } else if (token.type === 'link') {
+      refs.ATTACHMENT.push(token.href)
     }
   })
-  return sources
+  return refs
+}
+
+function pairReferences(
+  target: Map<string, string>,
+  before: string[],
+  after: string[],
+  valid: Set<string>,
+) {
+  if (before.length !== after.length) {
+    return
+  }
+  before.forEach((src, index) => {
+    const reference = after[index]
+    if (reference && src !== reference && valid.has(reference)) {
+      target.set(src, reference)
+    }
+  })
 }
 
 export function acceptCanvasResources(
@@ -154,20 +173,15 @@ export function acceptCanvasResources(
       target.set('asset://' + resource.assetId, reference)
     }
   }
-  // 按同一次写入的两份正文配对，来源字段可能已脱敏。只更新当前仍匹配提交地址的图片。
-  if (submitted && saved && resources.some((item) => item.type === 'IMAGE')) {
-    const before = imageSources(submitted)
-    const after = imageSources(saved)
-    const valid = new Set(
-      resources.filter((item) => item.type === 'IMAGE').map((item) => 'resource://' + item.key),
-    )
-    if (before.length === after.length) {
-      before.forEach((src, index) => {
-        const reference = after[index]
-        if (reference && src !== reference && valid.has(reference)) {
-          images.set(src, reference)
-        }
-      })
+  // 来源字段可能已脱敏，只认同一次提交和响应中、且在对应类型清单内的稳定引用。
+  if (submitted && saved && resources.length) {
+    const before = submittedReferences(submitted)
+    const after = submittedReferences(saved)
+    for (const type of ['IMAGE', 'ATTACHMENT'] as const) {
+      const valid = new Set(
+        resources.filter((item) => item.type === type).map((item) => 'resource://' + item.key),
+      )
+      pairReferences(type === 'IMAGE' ? images : links, before[type], after[type], valid)
     }
   }
   normalizeCanvasResources(editor, images, links)

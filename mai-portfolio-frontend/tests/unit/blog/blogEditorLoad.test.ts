@@ -396,11 +396,12 @@ it('首建回包替换 URL 后沿用原画布，保留后续输入和 dirty', as
   expect(current.canvas.saved.dirty.value).toBe(true)
 })
 
-it('已保存草稿仍有未就绪资源且没有可定位行时保留重试入口', async () => {
+it('已保存草稿仍有未就绪资源且没有可定位行时说明发布限制，不提供隐式保存入口', async () => {
   const page = mountEditor(1)
   page.api.get.mockResolvedValueOnce({ ...post(1), resourcesReady: false })
   await page.start()
-  expect(page.text).not.toContain('重试资源处理')
+  expect(page.text.join('')).toContain('暂时无法发布')
+  expect(page.text.join('')).not.toContain('重试资源处理')
 })
 
 it('Windows 路径缺少文件名时标题仅显示末段', async () => {
