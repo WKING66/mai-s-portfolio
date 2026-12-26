@@ -47,6 +47,13 @@ tests/
 - **文章目录全宽高亮与行尾折叠**：`components/blog/BlogToc.vue` 与 `components/blog/BlogTocTree.vue` 配合 `utils/blog/chapters.ts`（`countTocDescendants`）实现整行渐变高亮贴合左侧导轨、行尾折叠箭头与折叠后子项数徽标、以及受 AI 侧边栏挤压时的容器查询自适应收起。
 - **Shiki 语言目录纯元数据清单**：`utils/markdown/code/codeLanguages.ts` 读取静态生成的 `utils/markdown/code/shikiLanguageMetadata.ts`（仅含 `id`、`name`、`aliases`，不含动态 `import()` 闭包），避免主线程与高亮 Worker 重复打包 Shiki 语法。升级 `shiki` 后在 `mai-portfolio-frontend/` 运行 `node scripts/generate-shiki-languages.mjs` 重新生成。
 
+## 管理端数字人配置中心
+
+- `components/admin/AgentSettingsEditor.vue` 组织 5-Tab 工作台：**供应商与模型**（`providers`）、**执行链**（`routes`）、**钱包**（`wallets`，`KeepAlive` 缓存）、**Prompt**（`prompts`）、**站点与保护**（`site`，同 Tab 挂载 `AgentSiteSettings.vue` 与 `AgentProtectionEditor.vue`，站点限额与保护规则各自保持独立保存）。
+- **受保护删除与状态同步**：`api/agentSettings.ts` 提供 `deleteProvider` / `deleteModel` 与 `shouldRefreshCatalog`。删除前弹出 `UModal` 二次确认（删除中禁用关闭与按钮）；后端受保护校验拒绝被执行链引用的模型或仍有模型的供应商，错误提示保留具体原因，返回 `409`、`404` 或相关错误码（`AI_SETTINGS_MODEL_IN_ROUTE`、`AI_SETTINGS_PROVIDER_HAS_MODELS`、`AI_SETTINGS_CONFLICT`、`AI_SETTINGS_NOT_FOUND`）时自动刷新目录。
+- **未保存离开保护**：汇总所有表单 `dirty` 与 `pending`（含删除中状态）；`UTabs` 采用 `activation-mode="manual"`，有未保存变更时切换 Tab 经 `AdminDiscardChanges` 确认放弃后才卸载原面板，取消则保留原表单与版本基线；路由离开由 `useAdminFormLeave` 统一保护。
+- **字段帮助提示**：`components/admin/AgentFormField.vue` 将说明放入 `UFormField` label 旁的 `#hint` 插槽，使用非受控 `UPopover`（`mode="hover"`、`:open-delay="150"`、`:enable-touch="true"`），保证同排控件起点对齐。
+
 演示路由、模拟保存与模拟上传不进入正式运行路径。固定测试数据和测试替身放在 `tests/`，手动性能采样保留在编辑工具栏，默认不开启。
 
 ## 公开数据、正文和媒体
