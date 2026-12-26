@@ -321,7 +321,7 @@ describe('5 Tab 收口、界面去内部术语与固定视口工作台结构', (
     expect(hintSource).toContain(':reference="wrapperRef ?? undefined"')
     expect(hintSource).toContain(':aria-expanded="open"')
     expect(hintSource).toContain('onEscapeKeyDown: dismiss')
-    expect(hintSource).toContain('onPointerDownOutside: dismiss')
+    expect(hintSource).toContain('onPointerDownOutside: handlePointerDownOutside')
     expect(hintSource).toContain('whitespace-normal break-words')
   })
 })
@@ -333,10 +333,20 @@ interface TestNode {
   props: Record<string, unknown>
   children: TestNode[]
   parent: TestNode | null
+  contains: (target: unknown) => boolean
 }
 
 function createTestNode(kind: TestNode['kind'], tag = '', text = ''): TestNode {
-  return { kind, tag, text, props: {}, children: [], parent: null }
+  const node: TestNode = {
+    kind,
+    tag,
+    text,
+    props: {},
+    children: [],
+    parent: null,
+    contains: (target) => node === target || node.children.some((child) => child.contains(target)),
+  }
+  return node
 }
 
 function removeChildNode(child: TestNode) {
@@ -417,9 +427,11 @@ function readEventHandler(node: TestNode, eventName: string): ((event?: unknown)
   return null
 }
 
-function createFakeEvent() {
+function createFakeEvent(target: TestNode | null = null) {
   let defaultPrevented = false
   return {
+    target,
+    detail: { originalEvent: { target } },
     preventDefault() {
       defaultPrevented = true
     },
@@ -531,7 +543,7 @@ function mountLabelHint(props: {
         const wrapperRef = Vue.shallowRef<TestNode | null>(null)
         const bindings = runInNewContext(
           script +
-            '\n;({ wrapperRef, hovered, focused, pinned, open, handlePointerDown, handleEnter, handleLeave, handleFocus, handleBlur, dismiss, handleToggle, handleOpenChange })',
+            '\n;({ wrapperRef, hovered, focused, pinned, open, handlePointerDown, handleEnter, handleLeave, handleFocus, handleBlur, dismiss, handlePointerDownOutside, handleToggle, handleOpenChange })',
           {
             ...Vue,
             defineProps: () => componentProps,
@@ -570,11 +582,18 @@ function mountLabelHint(props: {
     return event
   }
 
-  /** 模拟 Reka UI TooltipTrigger 点击顺序：未设 disableClosingTrigger 时先发 update:open(false)。 */
+  /** 模拟 Reka UI TooltipTrigger / TooltipContent 点击顺序：打开态下先触发 pointerDownOutside。 */
   async function activateButton(withPointer = false) {
     const button = getButton()
     if (withPointer) {
       await dispatch(button, 'pointerdown')
+      if (latestTooltipProps.open) {
+        const outsideEvent = createFakeEvent(button)
+        if (latestTooltipProps.disableClosingTrigger) {
+          outsideEvent.preventDefault()
+        }
+        await triggerContentCallback('onPointerDownOutside', outsideEvent)
+      }
       fakeDocument.emit('pointerup')
       await dispatch(button, 'focus')
     }
@@ -585,10 +604,17 @@ function mountLabelHint(props: {
     return dispatch(button, 'click')
   }
 
-  async function triggerContentCallback(name: 'onEscapeKeyDown' | 'onPointerDownOutside') {
-    const contentConfig = latestTooltipProps.content as Record<string, (() => void) | undefined>
-    contentConfig?.[name]?.()
+  async function triggerContentCallback(
+    name: 'onEscapeKeyDown' | 'onPointerDownOutside',
+    event = createFakeEvent(),
+  ) {
+    const contentConfig = latestTooltipProps.content as Record<
+      string,
+      ((payload?: ReturnType<typeof createFakeEvent>) => void) | undefined
+    >
+    contentConfig?.[name]?.(event)
     await Vue.nextTick()
+    return event
   }
 
   async function emitGraceExit() {
@@ -637,6 +663,11 @@ describe('AdminFieldLabelHint 真实渲染交互与无障碍行为', () => {
     expect(mounted.getButton().props['aria-expanded']).toBe(true)
     expect(readNodeText(mounted.getContentSpan()!)).toBe('同一计费平台使用相同标识。')
 
+    // 纯悬停下指针仍在标签容器内时，Reka 提前发出的 update:open(false) 不得误关浮层
+    await mounted.emitGraceExit()
+    expect(mounted.getButton().props['aria-expanded']).toBe(true)
+    expect(mounted.getContentSpan()).not.toBeNull()
+
     await mounted.dispatch(mounted.getHoverZone(), 'pointerleave')
     vi.advanceTimersByTime(160)
     await Vue.nextTick()
@@ -645,6 +676,10 @@ describe('AdminFieldLabelHint 真实渲染交互与无障碍行为', () => {
     await mounted.dispatch(mounted.getContentSpan()!, 'pointerenter')
     vi.advanceTimersByTime(300)
     await Vue.nextTick()
+    expect(mounted.getButton().props['aria-expanded']).toBe(true)
+
+    // 指针位于浮层内容内收到 Reka update:open(false) 也应保持打开
+    await mounted.emitGraceExit()
     expect(mounted.getButton().props['aria-expanded']).toBe(true)
 
     await mounted.dispatch(mounted.getContentSpan()!, 'pointerleave')
@@ -657,7 +692,11 @@ describe('AdminFieldLabelHint 真实渲染交互与无障碍行为', () => {
 
   it('聚焦打开后再次激活可关闭与重开，且点击帮助按钮不触发表单提交', async () => {
     vi.useFakeTimers()
-    const mounted = mountLabelHint({ label: 'API 地址', hint: '填写基础接口地址。' })
+    const mounted = mountLabelHint({
+      label: 'API 地址',
+      hint: '填写基础接口地址。',
+      forId: 'api-base-url',
+    })
 
     expect(mounted.getButton().props.type).toBe('button')
     expect(mounted.getTooltipProps().disableClosingTrigger).toBe(true)
@@ -673,6 +712,7 @@ describe('AdminFieldLabelHint 真实渲染交互与无障碍行为', () => {
     expect(reopenEvent.defaultPrevented).toBe(true)
     expect(mounted.getButton().props['aria-expanded']).toBe(true)
 
+    // 模拟启用 disableClosingTrigger 时点击已打开按钮：先触发 defaultPrevented=true 的 pointerDownOutside，再 click 稳定关闭
     const touchCloseEvent = await mounted.activateButton(true)
     expect(touchCloseEvent.defaultPrevented).toBe(true)
     expect(mounted.getButton().props['aria-expanded']).toBe(false)
@@ -680,6 +720,18 @@ describe('AdminFieldLabelHint 真实渲染交互与无障碍行为', () => {
     const touchOpenEvent = await mounted.activateButton(true)
     expect(touchOpenEvent.defaultPrevented).toBe(true)
     expect(mounted.getButton().props['aria-expanded']).toBe(true)
+
+    // 点击同一标签容器内的 label 文本（目标位于 wrapperRef 内）同样不得误清打开态
+    await mounted.triggerContentCallback(
+      'onPointerDownOutside',
+      createFakeEvent(mounted.getLabel()!),
+    )
+    expect(mounted.getButton().props['aria-expanded']).toBe(true)
+
+    // 点击组件外部（defaultPrevented: false）应立即关闭
+    const outsideNode = createTestNode('element', 'div')
+    await mounted.triggerContentCallback('onPointerDownOutside', createFakeEvent(outsideNode))
+    expect(mounted.getButton().props['aria-expanded']).toBe(false)
     mounted.unmount()
   })
 
@@ -699,7 +751,9 @@ describe('AdminFieldLabelHint 真实渲染交互与无障碍行为', () => {
 
     await mounted.activateButton(true)
     expect(mounted.getButton().props['aria-expanded']).toBe(true)
-    await mounted.triggerContentCallback('onPointerDownOutside')
+    const outsideEvent = createFakeEvent(createTestNode('element', 'div'))
+    expect(outsideEvent.defaultPrevented).toBe(false)
+    await mounted.triggerContentCallback('onPointerDownOutside', outsideEvent)
     expect(mounted.getButton().props['aria-expanded']).toBe(false)
 
     await mounted.dispatch(mounted.getButton(), 'focus')

@@ -14,6 +14,18 @@ defineProps<{
   required?: boolean
 }>()
 
+type HoverZone = 'wrapper' | 'content'
+
+type PointerOutsideEvent = {
+  defaultPrevented?: boolean
+  target?: EventTarget | null
+  detail?: {
+    originalEvent?: {
+      target?: EventTarget | null
+    }
+  }
+}
+
 const CLOSE_DELAY_MS = 240
 
 const wrapperRef = useTemplateRef<HTMLSpanElement>('wrapperRef')
@@ -25,6 +37,8 @@ const open = computed(() => hovered.value || focused.value || pinned.value)
 let closeTimer: ReturnType<typeof setTimeout> | undefined
 let pointerDownTimer: ReturnType<typeof setTimeout> | undefined
 let pointerDownOnTrigger = false
+let pointerInWrapper = false
+let pointerInContent = false
 
 function clearCloseTimer() {
   if (closeTimer) {
@@ -48,6 +62,27 @@ function resetPointerDownSoon() {
   }, 0)
 }
 
+function isPointerInsideHoverZone() {
+  return pointerInWrapper || pointerInContent
+}
+
+function setPointerInZone(zone: HoverZone, inside: boolean) {
+  if (zone === 'wrapper') {
+    pointerInWrapper = inside
+  } else {
+    pointerInContent = inside
+  }
+}
+
+function isTargetInsideWrapper(event: PointerOutsideEvent): boolean {
+  const wrapper = wrapperRef.value
+  const target = event.target ?? event.detail?.originalEvent?.target
+  if (!wrapper || !target) {
+    return false
+  }
+  return typeof wrapper.contains === 'function' && wrapper.contains(target as Node)
+}
+
 function handlePointerDown() {
   pointerDownOnTrigger = true
   clearPointerDownTimer()
@@ -56,13 +91,18 @@ function handlePointerDown() {
   }
 }
 
-function handleEnter() {
+function handleEnter(zone: HoverZone) {
+  setPointerInZone(zone, true)
   clearCloseTimer()
   hovered.value = true
 }
 
-function handleLeave() {
+function handleLeave(zone: HoverZone) {
+  setPointerInZone(zone, false)
   clearCloseTimer()
+  if (isPointerInsideHoverZone()) {
+    return
+  }
   closeTimer = setTimeout(() => {
     hovered.value = false
     closeTimer = undefined
@@ -84,9 +124,17 @@ function handleBlur() {
 
 function dismiss() {
   clearCloseTimer()
+  pointerInContent = false
   hovered.value = false
   focused.value = false
   pinned.value = false
+}
+
+function handlePointerDownOutside(event: PointerOutsideEvent) {
+  if (event.defaultPrevented || isTargetInsideWrapper(event)) {
+    return
+  }
+  dismiss()
 }
 
 function handleToggle() {
@@ -100,7 +148,7 @@ function handleToggle() {
 }
 
 function handleOpenChange(next: boolean) {
-  if (next || focused.value || pinned.value) {
+  if (next || focused.value || pinned.value || isPointerInsideHoverZone()) {
     return
   }
   clearCloseTimer()
@@ -123,8 +171,8 @@ onBeforeUnmount(cleanup)
     <span
       ref="wrapperRef"
       class="inline-flex items-center gap-1"
-      @pointerenter="handleEnter"
-      @pointerleave="handleLeave"
+      @pointerenter="handleEnter('wrapper')"
+      @pointerleave="handleLeave('wrapper')"
     >
       <label v-if="forId" :for="forId" class="font-medium text-default">
         {{ label }}<span v-if="required" class="ms-0.5 text-error" aria-hidden="true">*</span>
@@ -141,7 +189,7 @@ onBeforeUnmount(cleanup)
           side: 'top',
           sideOffset: 6,
           onEscapeKeyDown: dismiss,
-          onPointerDownOutside: dismiss,
+          onPointerDownOutside: handlePointerDownOutside,
         }"
         :ui="{ content: 'h-auto max-w-72 items-start p-0 leading-5' }"
         @update:open="handleOpenChange"
@@ -161,8 +209,8 @@ onBeforeUnmount(cleanup)
         <template #content>
           <span
             class="block whitespace-normal break-words px-2.5 py-1.5"
-            @pointerenter="handleEnter"
-            @pointerleave="handleLeave"
+            @pointerenter="handleEnter('content')"
+            @pointerleave="handleLeave('content')"
           >
             {{ hint }}
           </span>
