@@ -56,7 +56,7 @@ import { BLOG_RESOURCES } from '../../utils/blog/resources'
 import type { BlogTag, DocumentResource } from '../../api/blogs'
 import type { CanvasMetadata, CanvasPersistence } from '../../utils/editor/session/types'
 import {
-  normalizeCanvasResources,
+  acceptCanvasResources,
   CANVAS_RESOURCE_PREVIEW,
   insertCanvasFiles,
 } from '../../utils/editor/session/canvasResources'
@@ -997,14 +997,7 @@ async function exportMarkdown() {
 }
 function acceptResources(resources: DocumentResource[]) {
   if (editor.value) {
-    normalizeCanvasResources(
-      editor.value,
-      new Map(
-        resources
-          .filter((r) => r.assetId !== null)
-          .map((r) => ['asset://' + r.assetId, 'resource://' + r.key]),
-      ),
-    )
+    acceptCanvasResources(editor.value, resources)
   }
 }
 const documentSearch = createCanvasSearch({

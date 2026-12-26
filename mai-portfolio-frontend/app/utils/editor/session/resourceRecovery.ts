@@ -19,9 +19,6 @@ export function validRepairPath(path: string) {
   if (!safeBlogUrl(path, true)) {
     return false
   }
-  if (path.startsWith('/')) {
-    return true
-  }
   try {
     return /^https?:\/\//i.test(path) && Boolean(new URL(path).hostname)
   } catch {

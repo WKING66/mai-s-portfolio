@@ -70,7 +70,7 @@ function save() {
   if (validRepairPath(url)) {
     commit(url)
   } else {
-    error.value = '请输入有效的 HTTP(S) 地址或站内路径。'
+    error.value = '请输入完整的 HTTP(S) 地址，站内地址也需包含域名。'
   }
 }
 async function replace() {
@@ -79,6 +79,7 @@ async function replace() {
     return
   }
   picking.value!.value = ''
+  error.value = ''
   busy.value = true
   try {
     const url = await upload(file, props.image)
@@ -110,6 +111,7 @@ async function replace() {
         v-model="path"
         class="min-w-0 flex-1 rounded border border-default p-1"
         aria-label="资源路径"
+        placeholder="https://example.com/..."
         @keydown.enter.prevent.stop="save"
         @keydown.esc.prevent.stop="edit(false)"
       />

@@ -1,3 +1,4 @@
+import type { DocumentResource } from '../../../api/blogs'
 import type { InjectionKey } from 'vue'
 import type { Editor, JSONContent } from '@tiptap/core'
 
@@ -126,20 +127,41 @@ export function createCanvasResources(upload: (file: File, image: boolean) => Pr
   }
 }
 
+// 网络图片无论转存成败都有稳定 key；同地址的普通超链接不参与图片归一化。
+export function acceptCanvasResources(editor: Editor, resources: DocumentResource[]) {
+  const images = new Map<string, string>()
+  const links = new Map<string, string>()
+  for (const resource of resources) {
+    const target = resource.type === 'IMAGE' ? images : links
+    const reference = 'resource://' + resource.key
+    if (resource.assetId !== null) {
+      target.set('asset://' + resource.assetId, reference)
+    }
+    if (resource.originalUri && !resource.originalUri.startsWith('resource://')) {
+      target.set(resource.originalUri, reference)
+    }
+  }
+  normalizeCanvasResources(editor, images, links)
+}
+
 /** 只更新仍然存在的资源属性，不拿旧快照替换用户继续编辑的正文，不进入撤销历史。 */
-export function normalizeCanvasResources(editor: Editor, replacements: Map<string, string>) {
-  if (!replacements.size) {
+export function normalizeCanvasResources(
+  editor: Editor,
+  images: Map<string, string>,
+  links = images,
+) {
+  if (!images.size && !links.size) {
     return
   }
   const before = editor.state.doc
   const transaction = editor.state.tr
   transaction.doc.descendants((node, position) => {
-    const source = node.type.name === 'image' ? replacements.get(String(node.attrs.src)) : undefined
+    const source = node.type.name === 'image' ? images.get(String(node.attrs.src)) : undefined
     if (source) {
       transaction.setNodeAttribute(position, 'src', source)
     }
     for (const mark of node.marks) {
-      const href = mark.type.name === 'link' ? replacements.get(String(mark.attrs.href)) : undefined
+      const href = mark.type.name === 'link' ? links.get(String(mark.attrs.href)) : undefined
       if (href) {
         transaction.removeMark(position, position + node.nodeSize, mark)
         transaction.addMark(

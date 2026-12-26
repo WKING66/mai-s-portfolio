@@ -260,9 +260,13 @@ onBeforeUnmount(() => {
       <UButton @click="load">重新读取</UButton>
     </UCard>
     <div v-else class="flex min-h-0 flex-1 flex-col">
-      <section v-if="failures.length" class="shrink-0 rounded-lg bg-warning/10 p-2 text-sm">
+      <section
+        v-if="failures.length || (savedPost && !savedPost.resourcesReady && !hasPendingEdits())"
+        class="shrink-0 rounded-lg bg-warning/10 p-2 text-sm"
+      >
         <div class="flex items-center justify-between gap-2">
           <button
+            v-if="failures.length"
             type="button"
             class="text-left font-medium"
             :aria-expanded="expanded"
@@ -271,6 +275,7 @@ onBeforeUnmount(() => {
             <UIcon :name="expanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" />
             {{ failures.length }} 个资源加载失败 · 点击任意行直达正文修复
           </button>
+          <span v-else>已保存的草稿仍有资源未就绪，暂时无法发布。</span>
           <UButton
             color="warning"
             variant="soft"
@@ -281,7 +286,7 @@ onBeforeUnmount(() => {
             >重试资源处理</UButton
           >
         </div>
-        <div v-show="expanded" class="max-h-[20dvh] overflow-auto">
+        <div v-if="failures.length && expanded" class="max-h-[20dvh] overflow-auto">
           <button
             v-for="row in failures"
             :key="row.resource.key"
@@ -292,7 +297,7 @@ onBeforeUnmount(() => {
             <UIcon :name="row.image ? 'i-lucide-image' : 'i-lucide-paperclip'" />
             <strong class="max-w-48 truncate">{{
               row.resource.filename ||
-              row.resource.originalUri?.split('/').pop() ||
+              row.resource.originalUri?.split(/[\\/]/).pop() ||
               row.resource.key
             }}</strong>
             <code class="min-w-20 flex-1 truncate text-xs">{{ row.resource.originalUri }}</code>

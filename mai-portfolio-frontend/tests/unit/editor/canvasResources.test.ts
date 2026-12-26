@@ -22,6 +22,7 @@ import {
   createCanvasResources,
   insertCanvasFiles,
   normalizeCanvasResources,
+  acceptCanvasResources,
 } from '../../../app/utils/editor/session/canvasResources'
 import { ImmersiveMarkdownGuard } from '../../../app/utils/editor/interaction/immersiveCapabilities'
 
@@ -356,9 +357,51 @@ it('只定位仍有引用的失败项，图片和链接修复在保存归一化�
     dispose()
   }
 })
-it('修复路径仅接受站内路径和有效 HTTP(S) 地址', () => {
-  expect(['/img/a.png', 'https://example.com/a'].every(validRepairPath)).toBe(true)
-  expect(['//other', 'https://', 'javascript:void(0)', 'asset://1'].some(validRepairPath)).toBe(
-    false,
-  )
+it('修复路径仅接受完整 HTTP(S) 地址', () => {
+  expect(['http://example.com/a', 'https://example.com/a'].every(validRepairPath)).toBe(true)
+  expect(
+    ['/img/a.png', '//other', 'https://', 'javascript:void(0)', 'asset://1'].some(validRepairPath),
+  ).toBe(false)
 })
+
+it.each(['INVALID', 'FETCH_FAILED', 'READY'] as const)(
+  '保存外链图片后按回包定位 %s，保留同址超链接和后续编辑',
+  (status) => {
+    const { editor, dispose } = setup()
+    const url = 'https://example.com/new.png'
+    const resource = {
+      key: 'new',
+      type: 'IMAGE' as const,
+      originalUri: url,
+      status,
+      assetId: status === 'READY' ? 8 : null,
+      resourceUrl: null,
+    }
+    try {
+      editor.registerPlugin(recoveryPlugin(() => [resource]))
+      editor.commands.setContent({
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'image', attrs: { src: 'resource://old', alt: '图' } },
+              { type: 'text', text: '查看', marks: [{ type: 'link', attrs: { href: url } }] },
+              { type: 'image', attrs: { src: 'https://example.com/edited.png', alt: '新图' } },
+            ],
+          },
+        ],
+      })
+      expect(repairImage(editor, 1, url)).toBe(true)
+      acceptCanvasResources(editor, [resource])
+      expect(references(editor)).toEqual(['resource://new', url, 'https://example.com/edited.png'])
+      expect(recoveryKey.getState(editor.state)?.rows.map((row) => row.position)).toEqual(
+        status === 'READY' ? [] : [1],
+      )
+      editor.commands.undo()
+      expect(references(editor)[0]).toBe('resource://old')
+    } finally {
+      dispose()
+    }
+  },
+)
