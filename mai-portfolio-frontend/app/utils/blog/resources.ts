@@ -1,8 +1,14 @@
 import type { InjectionKey } from 'vue'
 import type { DocumentResource } from '../../api/blogs'
+import { getSafeSiteOrigin } from '../../../shared/utils/seo'
 
 export const PREVIEW_TARGET: InjectionKey<(uri: string, image: boolean) => string | undefined> =
   Symbol('preview-target')
+
+/** 站点 origin 解析（4A 策略）：优先使用配置域名，未配置时回退至当前请求/页面 origin，并经严格 HTTP(S) 归一化。 */
+export function resolveSiteOrigin(configured?: string | null, fallback?: string | null): string {
+  return getSafeSiteOrigin(configured ?? '') || getSafeSiteOrigin(fallback ?? '')
+}
 
 /** 邮件链接只允许单一收件人，不能通过参数预填正文或额外收件人。 */
 export function isMailLink(uri: string) {
@@ -25,12 +31,16 @@ function decodeTarget(raw: string) {
   }
 }
 
+function hasUnsafeControlChar(rawUrl: string): boolean {
+  return Array.from(rawUrl).some((character) => {
+    const code = character.charCodeAt(0)
+    return character === '\\' || code <= 0x1f || code === 0x7f
+  })
+}
+
 /** API 投影同样是不可信输入；只允许 Web 地址及站内地址，拒绝脚本、data 与协议相对地址。 */
 export function safeBlogUrl(rawUrl: string | null | undefined, image = false): string | undefined {
-  if (
-    !rawUrl ||
-    Array.from(rawUrl).some((character) => character === '\\' || character.charCodeAt(0) <= 0x1f)
-  ) {
+  if (!rawUrl || hasUnsafeControlChar(rawUrl)) {
     return
   }
   let decodedUrl = decodeTarget(rawUrl)
@@ -62,22 +72,56 @@ export function resolveBlogResource(
   return safeBlogUrl(resource.resourceUrl, image)
 }
 
+const RELATIVE_BASE = 'https://local.invalid'
 const PUBLIC_MEDIA = /^\/api\/v1\/media\/public\/[1-9]\d*\/[a-f0-9]{32}$/
+const RESTRICTED_SITE_PATH = /^\/(?:api|admin)(?:\/|$)/i
 
-/** SSR 和浏览器只使用配置来源，确认框消费同一次解析得到的不可变地址。 */
-export function classifyTarget(raw: string | undefined, origin: string) {
-  if (!raw || !origin) {
+function isRestrictedSitePath(pathname: string): boolean {
+  return RESTRICTED_SITE_PATH.test(pathname) || RESTRICTED_SITE_PATH.test(decodeTarget(pathname))
+}
+
+function hasSafeHttpOrigin(url: URL): boolean {
+  const http = url.protocol === 'http:' || url.protocol === 'https:'
+  return http && !url.username && !url.password
+}
+
+function parseSafeUrl(raw: string, base?: string) {
+  try {
+    const url = base ? new URL(raw, base) : new URL(raw)
+    return hasSafeHttpOrigin(url) ? url : undefined
+  } catch {
     return
   }
-  if (PUBLIC_MEDIA.test(raw) || isMailLink(raw)) {
-    return { kind: 'direct' as const, href: raw }
+}
+
+function isNavigableBlogHref(raw: string): boolean {
+  return Boolean(safeBlogUrl(raw)) && !/\s/.test(raw) && /^(?:https?:\/\/|\/(?!\/)|#)/i.test(raw)
+}
+
+function classifyLocalTarget(raw: string) {
+  if (raw.startsWith('#')) {
+    return { kind: 'internal' as const, href: raw }
   }
-  const url = parseNavigation(raw, origin)
+  const url = parseSafeUrl(raw, RELATIVE_BASE)
+  if (!url || url.origin !== RELATIVE_BASE || isRestrictedSitePath(url.pathname)) {
+    return
+  }
+  return { kind: 'internal' as const, href: raw }
+}
+
+function siteTarget(raw: string, url: URL, safeOrigin: string) {
+  if (url.origin === safeOrigin && !isRestrictedSitePath(url.pathname)) {
+    return { kind: 'internal' as const, href: raw }
+  }
+}
+
+function classifyAbsoluteTarget(raw: string, safeOrigin: string) {
+  const url = parseSafeUrl(raw)
   if (!url) {
     return
   }
-  if (url.hostname === new URL(origin).hostname) {
-    return siteTarget(raw, url, origin)
+  if (safeOrigin && url.hostname === new URL(safeOrigin).hostname) {
+    return siteTarget(raw, url, safeOrigin)
   }
   return Object.freeze({
     kind: 'external' as const,
@@ -87,24 +131,26 @@ export function classifyTarget(raw: string | undefined, origin: string) {
   })
 }
 
-function siteTarget(raw: string, url: URL, origin: string) {
-  if (url.origin === origin && !/^\/(?:api|admin)(?:\/|$)/i.test(url.pathname)) {
-    return { kind: 'internal' as const, href: raw }
-  }
-}
-
-function parseNavigation(raw: string, origin: string) {
-  if (!safeBlogUrl(raw) || /\s/.test(raw) || !/^(?:https?:\/\/|\/|#)/i.test(raw)) {
+/**
+ * 分类公开阅读中的导航目标：
+ * - 页内锚点与站内相对路径与站点 origin 解耦，确保未配置站点域名时仍正常可点；
+ * - 绝对 HTTP(S) 链接优先按安全归一化后的 origin 判定同站/受限路由，缺省 origin 时保守归为外链确认；
+ * - 外链目标返回冻结对象，确认框与实际跳转消费同一次解析结果。
+ */
+export function classifyTarget(raw: string | undefined, origin = '') {
+  if (!raw) {
     return
   }
-  try {
-    const url = new URL(raw, origin)
-    if (!url.username && !url.password) {
-      return url
-    }
-  } catch {
+  if (PUBLIC_MEDIA.test(raw) || isMailLink(raw)) {
+    return { kind: 'direct' as const, href: raw }
+  }
+  if (!isNavigableBlogHref(raw)) {
     return
   }
+  if (raw.startsWith('#') || raw.startsWith('/')) {
+    return classifyLocalTarget(raw)
+  }
+  return classifyAbsoluteTarget(raw, getSafeSiteOrigin(origin))
 }
 
 export function publicImage(raw?: string) {

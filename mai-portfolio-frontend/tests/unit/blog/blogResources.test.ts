@@ -3,6 +3,7 @@ import {
   classifyTarget,
   publicImage,
   resolveBlogResource,
+  resolveSiteOrigin,
   safeBlogUrl,
 } from '../../../app/utils/blog/resources'
 import type { DocumentResource } from '../../../app/api/blogs'
@@ -20,11 +21,13 @@ describe('blog resource display projection', () => {
     for (const url of [
       'javascript:alert(1)',
       'java%73cript:alert(1)',
+      'vbscript:msgbox(1)',
       'data:image/svg+xml,<svg/>',
       '//evil.example',
       '\\evil',
       'file:///secret',
       'https:\n//evil',
+      '/blog/post\u007f',
     ]) {
       expect(safeBlogUrl(url)).toBeUndefined()
     }
@@ -68,6 +71,18 @@ describe('blog resource display projection', () => {
     expect(resolveBlogResource('resource://image', [updated], true)).toBe(updated.resourceUrl)
     expect(source).toBe('![a](resource://image)\n\n`asset://7`')
   })
+  it('站点 origin 按 4A 策略配置优先并安全归一化动态回退', () => {
+    expect(resolveSiteOrigin('https://site.example/', 'http://localhost:3000')).toBe(
+      'https://site.example',
+    )
+    expect(resolveSiteOrigin('', 'http://localhost:3000/')).toBe('http://localhost:3000')
+    expect(resolveSiteOrigin('invalid-url', 'https://preview.example')).toBe(
+      'https://preview.example',
+    )
+    expect(resolveSiteOrigin('', 'null')).toBe('')
+    expect(resolveSiteOrigin('', 'https://user:pass@site.example')).toBe('')
+    expect(resolveSiteOrigin('', 'https://site.example/blog')).toBe('')
+  })
 })
 
 it('公开图片仅允许同源代理，外链确认使用同一次解析的目标', () => {
@@ -81,7 +96,20 @@ it('公开图片仅允许同源代理，外链确认使用同一次解析的目�
     '//other.example',
     'https://user@other.example',
     '/admin',
+    '/blog/../admin',
+    '/%61dmin',
+    '/api',
     '/api/v1/media/private/7',
+    'vbscript:msgbox(1)',
+    'data:text/html,hi',
+  ]) {
+    expect(classifyTarget(href, origin)).toBeUndefined()
+    expect(classifyTarget(href, '')).toBeUndefined()
+  }
+  for (const href of [
+    'https://site.example/admin',
+    'https://site.example/api/v1/blogs',
+    'http://site.example/blog/post',
   ]) {
     expect(classifyTarget(href, origin)).toBeUndefined()
   }
@@ -94,6 +122,31 @@ it('公开图片仅允许同源代理，外链确认使用同一次解析的目�
     origin: 'https://other.example',
   })
   expect(Object.isFrozen(target)).toBe(true)
-  expect(classifyTarget(href, '')).toBeUndefined()
   expect(classifyTarget('/blog/post', origin)?.kind).toBe('internal')
+  expect(classifyTarget('https://site.example/blog/post', origin)).toEqual({
+    kind: 'internal',
+    href: 'https://site.example/blog/post',
+  })
+})
+
+it('未配置 origin 时，页内中文锚点与站内路径保持 internal，绝对外链保守走 external 确认', () => {
+  const media = '/api/v1/media/public/7/' + 'a'.repeat(32)
+  for (const href of ['#总结', '#%E6%80%BB%E7%BB%93', '/blog/post', '/blog/post#总结']) {
+    expect(classifyTarget(href, '')).toEqual({ kind: 'internal', href })
+    expect(classifyTarget(href, 'not-an-origin')).toEqual({ kind: 'internal', href })
+  }
+  expect(classifyTarget(media, '')).toEqual({ kind: 'direct', href: media })
+  expect(classifyTarget('mailto:a@example.com', '')).toEqual({
+    kind: 'direct',
+    href: 'mailto:a@example.com',
+  })
+  const href = 'https://other.example/path?q=普通'
+  const fallbackExternal = classifyTarget(href, '')
+  expect(fallbackExternal).toEqual({
+    kind: 'external',
+    href: new URL(href).href,
+    hostname: 'other.example',
+    origin: 'https://other.example',
+  })
+  expect(Object.isFrozen(fallbackExternal)).toBe(true)
 })

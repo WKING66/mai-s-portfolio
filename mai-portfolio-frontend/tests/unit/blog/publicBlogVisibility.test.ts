@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
+import contract from '../../../../resources/contracts/markdown-math.json'
 import type { ApiResponse } from '../../../app/api/types'
 import {
   getPublicBlogCachedData,
@@ -8,6 +9,7 @@ import {
   usePublicBlogArticle,
   type PublicBlog,
 } from '../../../app/api/blogs'
+import { hasUnresolvedPublicResource } from '../../../app/utils/blog/publicResourceGuard'
 
 const mocks = vi.hoisted(() => ({
   useFetch: vi.fn(),
@@ -59,9 +61,67 @@ describe('公开博客文章缓存与下架复核', () => {
     const transform = mocks.useFetch.mock.calls[0]![1].transform
     const published = sampleBlogResponse()
     expect(transform(published)).toEqual(published)
-    expect(() =>
-      transform({ ...published, data: { ...published.data, stage: 'DRAFT' } }),
-    ).toThrow(expect.objectContaining({ statusCode: 404 }))
+    expect(() => transform({ ...published, data: { ...published.data, stage: 'DRAFT' } })).toThrow(
+      expect.objectContaining({ statusCode: 404 }),
+    )
+  })
+
+  it('允许技术文章在正文、代码块、行内代码与公式中讨论 resource:// 与 asset:// 字面量', () => {
+    usePublicBlogArticle('document-pipeline-notes')
+    const transform = mocks.useFetch.mock.calls[0]![1].transform
+    const technicalArticle = sampleBlogResponse(
+      [
+        '本文介绍文档资源管线中的 resource:// 与 asset:// 协议设计。',
+        '',
+        '行内示例：`![封面](resource://hero)` 与 `[附件](asset://7)`。',
+        '',
+        '```markdown',
+        '![示意图](resource://hero)',
+        '[下载](asset://7)',
+        '```',
+        '',
+        '~~~txt',
+        'resource://tilde-block',
+        '~~~',
+        '',
+        '    ![缩进代码块](asset://42)',
+        '',
+        '行内公式 $[fake](resource://math)$ 与块公式：',
+        '',
+        '$$',
+        '![fake](resource://math-block)',
+        '$$',
+      ].join('\n'),
+    )
+    expect(transform(technicalArticle)).toEqual(technicalArticle)
+  })
+
+  it.each([
+    ['未解析图片 resource://', '![封面](resource://hero)'],
+    ['未解析图片 asset://', '![封面](asset://7)'],
+    ['未解析链接 resource://', '[附件](resource://doc-1)'],
+    ['未解析链接 asset://', '[附件](asset://7)'],
+    ['自动链接 resource://', '<resource://hero>'],
+    ['自动链接 asset://', '<asset://7>'],
+    ['引用式链接定义', '[附件][ref]\n\n[ref]: resource://doc-1'],
+    ['嵌套在链接里的未解析图片', '[![封面](resource://hero)](https://example.com)'],
+    ['表格单元格内的未解析链接', '| 项 |\n|---|\n| [附件](asset://7) |'],
+    ['引用块内的未解析图片', '> ![封面](resource://hero)'],
+    ['列表项内的未解析链接', '- [附件](asset://7)'],
+  ])('拦截真正泄漏的内部资源目标：%s', (_label, markdown) => {
+    usePublicBlogArticle('leaked-article')
+    const transform = mocks.useFetch.mock.calls[0]![1].transform
+    expect(() => transform(sampleBlogResponse(markdown))).toThrow(
+      expect.objectContaining({ statusCode: 404 }),
+    )
+  })
+
+  it('与前后端数学与资源交换契约对齐，公式与代码隔离边界一致', () => {
+    for (const item of contract.cases) {
+      // reference-in-math 含顶层未清理引用定义，后端公开投影会拒绝任何残留 LinkReferenceDefinition。
+      const expectedBlocked = item.targets.length > 0 || item.id === 'reference-in-math'
+      expect(hasUnresolvedPublicResource(item.source), item.id).toBe(expectedBlocked)
+    }
   })
 
   it('首次 SSR 水合复用携带稳定媒体地址的公开 payload', () => {

@@ -12,6 +12,7 @@ import type { ApiResponse } from './types'
 import { AUTH_ACCESS } from '../constants/auth'
 import type { KnowledgeVisibilityCode } from './knowledgeAdmin'
 import { invalidateBlogPublicCache } from '../utils/blog/publicCache'
+import { hasUnresolvedPublicResource } from '../utils/blog/publicResourceGuard'
 import {
   BLOG_DOWNLOAD_URL_RELEASE_DELAY_MS,
   BLOG_PAGE_SIZE,
@@ -94,13 +95,14 @@ export function usePublicBlogArticle(articleSlug: MaybeRefOrGetter<string>) {
   return useFetch<ApiResponse<PublicBlog>>(() => publicArticlePath(toValue(articleSlug)), {
     key: () => publicBlogCacheKey(toValue(articleSlug)),
     transform(response) {
-      // 草稿或缺失正文在进入 SSR payload 前失败，避免错误投影落入公开渲染或缓存。
+      // 草稿、缺失正文或泄漏未解析内部资源目标在进入 SSR payload 前拦截，避免错误投影落入公开渲染或缓存；
+      // 仅按 Markdown AST 检查真实链接/图片/引用定义，不误杀正文、代码块、行内代码或公式中的协议字面量。
       if (
         response.data?.status !== 'PUBLISHED' ||
         response.data.stage !== 'PUBLISHED' ||
         'resources' in response.data ||
         typeof response.data.content !== 'string' ||
-        /(?:resource|asset):\/\//i.test(response.data.content)
+        hasUnresolvedPublicResource(response.data.content)
       ) {
         throw createError({ statusCode: BLOG_HTTP_STATUS.NOT_FOUND })
       }
