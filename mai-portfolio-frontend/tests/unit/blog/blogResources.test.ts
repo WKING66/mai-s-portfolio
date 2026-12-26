@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { resolveBlogResource, safeBlogUrl } from '../../../app/utils/blog/resources'
+import { findBlogResource, resolveBlogResource, safeBlogUrl } from '../../../app/utils/blog/resources'
 import type { DocumentResource } from '../../../app/api/blogs'
 const resource: DocumentResource = {
   key: 'image',
@@ -28,6 +28,15 @@ describe('blog resource display projection', () => {
     expect(safeBlogUrl('/images/example.svg', true)).toBe('/images/example.svg')
     expect(safeBlogUrl('mailto:a@example.com')).toBe('mailto:a@example.com')
     expect(safeBlogUrl('mailto:a@example.com', true)).toBeUndefined()
+  })
+  it('keeps attachment names across save and separates failed metadata from downloads', () => {
+    const file: DocumentResource = { ...resource, type: 'ATTACHMENT', filename: 'notes.txt' }
+    expect(findBlogResource('asset://7', [file])?.filename).toBe('notes.txt')
+    expect(findBlogResource('resource://image', [file])?.filename).toBe('notes.txt')
+    const failed: DocumentResource = { ...file, status: 'INVALID' }
+    expect(findBlogResource('asset://7', [failed])).toBe(failed)
+    expect(resolveBlogResource('asset://7', [failed])).toBeUndefined()
+    expect(findBlogResource('asset://null', [{ ...file, assetId: null }])).toBeUndefined()
   })
   it('resolves only authorized resources for the current document version', () => {
     expect(resolveBlogResource('resource://image', [resource], true)).toBe(resource.resourceUrl)
