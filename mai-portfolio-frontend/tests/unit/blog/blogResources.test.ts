@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { resolveBlogResource, safeBlogUrl } from '../../../app/utils/blog/resources'
+import {
+  classifyBlogLink,
+  resolveBlogResource,
+  safeBlogUrl,
+} from '../../../app/utils/blog/resources'
 import type { DocumentResource } from '../../../app/api/blogs'
 const resource: DocumentResource = {
   key: 'image',
@@ -54,4 +58,25 @@ describe('blog resource display projection', () => {
     expect(resolveBlogResource('resource://image', [updated], true)).toBe(updated.resourceUrl)
     expect(source).toBe('![a](resource://image)\n\n`asset://7`')
   })
+})
+
+it('站内路径与中文锚点不依赖配置，普通外链保留查询参数', () => {
+  for (const href of ['#章节', '/blog/文章', '/']) {
+    expect(classifyBlogLink(href, '')).toEqual({ href })
+  }
+  const href = 'https://example.org/search?q=普通查询'
+  expect(classifyBlogLink(href, 'https://example.org')).toEqual({ href })
+  expect(classifyBlogLink(href, '')?.hostname).toBe('example.org')
+  for (const link of [
+    '//example.org',
+    '/admin',
+    '/api/a',
+    '/a/%2e%2e/b',
+    'http://127.0.0.1',
+    'https://a:b@example.org',
+    'https://example.org:8080',
+    'https://example.org/?X-Amz-Signature=x',
+  ]) {
+    expect(classifyBlogLink(link, '')).toBeUndefined()
+  }
 })

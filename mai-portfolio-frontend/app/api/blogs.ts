@@ -50,11 +50,11 @@ export function publicBlogCacheKey(slug: string): string {
 export function getPublicBlogCachedData(
   cacheKey: string,
   nuxtApp: PublicBlogCacheContext,
-): ApiResponse<Blog> | undefined {
+): ApiResponse<PublicBlog> | undefined {
   if (!nuxtApp.isHydrating) {
     return undefined
   }
-  return nuxtApp.payload.data[cacheKey] as ApiResponse<Blog> | undefined
+  return nuxtApp.payload.data[cacheKey] as ApiResponse<PublicBlog> | undefined
 }
 
 /** 公开文章详情返回 404/403 时生成对应的致命路由错误配置。 */
@@ -85,7 +85,7 @@ export function toPublicBlogVisibilityError(error: { statusCode?: number } | nul
  * 保留首次 SSR 水合的数据复用；客户端再次访问时向公开接口重新校验可见性。
  */
 export function usePublicBlogArticle(articleSlug: MaybeRefOrGetter<string>) {
-  return useFetch<ApiResponse<Blog>>(() => publicArticlePath(toValue(articleSlug)), {
+  return useFetch<ApiResponse<PublicBlog>>(() => publicArticlePath(toValue(articleSlug)), {
     key: () => publicBlogCacheKey(toValue(articleSlug)),
     transform(response) {
       // 草稿或缺失正文在进入 SSR payload 前失败，避免错误投影落入公开渲染或缓存。
@@ -157,6 +157,17 @@ export interface Blog extends BlogCard {
   allowDownload: boolean
   updatedAt: string
 }
+export type PublicBlog = Omit<Blog, 'resources' | 'previewIssue' | 'resourcesReady'> & {
+  hasResources: boolean
+}
+
+export interface ResourceBinding {
+  key: string
+  type: DocumentResource['type']
+  assetId?: number
+  remoteUrl?: string
+}
+
 export interface BlogRevisionInput {
   revision: number
   requestId: string
@@ -185,12 +196,14 @@ export interface BlogInput {
   summary: string
   content: string
   allowDownload: boolean
+  resourceBindings?: ResourceBinding[]
   remoteRightsConfirmed: boolean
 }
 export interface BlogContentInput {
   revision: number
   requestId: string
   content: string
+  resourceBindings?: ResourceBinding[]
   remoteRightsConfirmed: boolean
 }
 export interface BlogPropertiesInput {
@@ -354,7 +367,7 @@ export function useBlogApi() {
           ...(status ? { status } : {}),
         },
       }),
-    get: (id: number) => request<Blog>(BLOG_PATH + '/' + id),
+    get: (id: number) => request<Blog>(BLOG_PATH + '/' + id, { query: { view: BLOG_VIEW.MANAGE } }),
     create,
     saveContent,
     saveProperties,

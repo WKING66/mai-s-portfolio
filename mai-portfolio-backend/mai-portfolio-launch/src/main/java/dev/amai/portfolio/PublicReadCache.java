@@ -86,7 +86,7 @@ public class PublicReadCache {
     @Around("execution(* dev.amai.portfolio.blog.service.BlogService.publicArticle(..))")
     public Object article(ProceedingJoinPoint call) throws Throwable {
         String slug = (String) call.getArgs()[0];
-        return slug.length() <= 128 ? read(call, "article:" + slug, WITH_VIEWS_TTL) : call.proceed();
+        return slug.length() <= 128 ? read(call, "article:v2:" + slug, WITH_VIEWS_TTL) : call.proceed();
     }
 
     private Object read(ProceedingJoinPoint call, String identity, Duration ttl) throws Throwable {

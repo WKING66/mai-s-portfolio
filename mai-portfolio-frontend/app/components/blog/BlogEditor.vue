@@ -27,7 +27,6 @@ const metadata = ref<CanvasMetadata>({
   remoteRightsConfirmed: false,
 })
 const resources = shallowRef<DocumentResource[]>([])
-const uploaded = shallowRef<DocumentResource[]>([])
 const tags = shallowRef<BlogTag[]>([])
 const initialContent = shallowRef<JSONContent>()
 const session = shallowRef<ReturnType<typeof createBlogPersistence>>()
@@ -40,7 +39,6 @@ const loading = ref(true)
 const loadError = ref('')
 const documentKey = ref(0)
 const savedPost = computed(() => session.value?.post.value)
-const previewResources = computed(() => [...resources.value, ...uploaded.value])
 const reloadOpen = ref(false)
 const publication = ref<'publish' | 'unpublish' | 'restore'>('publish')
 const publicationOpen = ref(false)
@@ -55,32 +53,48 @@ let disposed = false
 
 function received(post: Blog, scope: BlogSaveScope) {
   if (scope !== 'properties') {
-    resources.value = post.resources
-    workbench.value?.acceptResources(post.resources)
+    rememberResources(post.resources)
+    persistence.value?.resources.accept(post.resources)
   }
   if (scope === 'properties' || scope === 'create') {
     metadata.value = { ...metadata.value, ...editableBlogProperties(post) }
   }
+  reportPreviewIssue(post)
+  updateEditorRoute(post.id)
+}
+
+function reportPreviewIssue(post: Blog) {
   if (post.previewIssue || !post.resourcesReady) {
     feedback.info(post.previewIssue || '正文已保存，部分资源尚未就绪。')
   }
+}
+
+function updateEditorRoute(id: number) {
   // new 与 id 共用同一路由组件；只替换 URL，不卸载画布、不清空保存期间的新输入。
   if (props.id === null && !disposed) {
-    void navigateTo(`${ADMIN_PATHS.blogs}/${post.id}`, { replace: true })
+    void navigateTo(`${ADMIN_PATHS.blogs}/${id}`, { replace: true })
   }
 }
 
+// 保留本次会话删除过的资源，撤销时即可预览；服务端回执覆盖上传时的临时预览。
+function rememberResources(items: DocumentResource[]) {
+  const byKey = new Map(resources.value.map((item) => [item.key, item]))
+  for (const item of items) {
+    byKey.set(item.key, item)
+  }
+  resources.value = [...byKey.values()]
+}
+
 function createSessionResources(current: number) {
-  return createCanvasResources(async (file, image) => {
+  return createCanvasResources(async (file, image, key) => {
     const type = image ? 'IMAGE' : 'ATTACHMENT'
     const asset = await assets.upload(file, type)
     if (disposed || current !== generation) {
       throw new Error('编辑会话已经关闭。')
     }
-    uploaded.value = [
-      ...uploaded.value,
+    rememberResources([
       {
-        key: 'pending-asset-' + asset.id,
+        key,
         type,
         status: 'READY',
         assetId: asset.id,
@@ -89,16 +103,16 @@ function createSessionResources(current: number) {
         filename: file.name,
         contentType: asset.contentType,
       },
-    ]
-    return 'asset://' + asset.id
+    ])
+    return asset.id
   })
 }
 
 function installSession(post: Blog | null, document: JSONContent, current: number) {
   resources.value = post?.resources ?? []
-  uploaded.value = []
   persistence.value?.resources.dispose()
   const local = createSessionResources(current)
+  local.accept(resources.value)
   session.value = markRaw(createBlogPersistence(api, post, received))
   persistence.value = markRaw({
     adapter: session.value.adapter,
@@ -264,19 +278,7 @@ onBeforeUnmount(() => {
             .map((resource) => resource.errorMessage || resource.filename || resource.key)
             .join('；')
         "
-      >
-        <template #actions>
-          <UButton
-            color="warning"
-            variant="soft"
-            :disabled="
-              !workbench || session?.busy.value || session?.conflicted.value || workbench.isSaving()
-            "
-            @click="workbench?.retryResources()"
-            >重试资源处理</UButton
-          >
-        </template>
-      </UAlert>
+      />
       <UAlert
         v-if="session?.conflicted.value"
         color="warning"
@@ -290,7 +292,7 @@ onBeforeUnmount(() => {
           ref="workbench"
           v-model:metadata="metadata"
           :initial-content="initialContent"
-          :resources="previewResources"
+          :resources="resources"
           :published-at="savedPost?.publishedAt"
           :updated-at="savedPost?.updatedAt"
           :persistence="persistence"

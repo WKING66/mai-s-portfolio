@@ -38,11 +38,22 @@ class DocumentPipelineTest {
     }
 
     @Test
+    void navigationChecksOnlyDestinationsAndKeepsOrdinaryQueries() {
+        String text = "/etc/hosts 和 `resource://demo` [目录](#中文) [搜索](https://example.org/?q=one)";
+        assertThat(resolver.prepare(text, Map.of(), Map.of(), false, 7).content()).isEqualTo(text);
+        for (String uri : List.of("javascript:alert(1)", "data:text/plain,x", "vbscript:x", "//host",
+                "http://127.0.0.1", "http://192.168.1.1", "https://user@example.org",
+                "https://example.org:80", "https://example.org/?Signature=x")) {
+            assertThatThrownBy(() -> DocumentNavigation.check(uri)).isInstanceOf(ApiException.class);
+        }
+    }
+
+    @Test
     void referenceAndNestedResourceLinksChangeOnlyTheirOwnSourceRanges() {
         String body = "before\n\n[![图][image]](report.pdf)\n\n[image]: a.png \"图标题\"\n\n```md\n[code](report.pdf)\n```\n";
         String rewritten = MarkdownProcessor.rewriteDestinations(body, (uri, image) -> "resource://" + (image ? "image" : "file"));
         assertThat(rewritten).contains("[![图](resource://image \"图标题\")](resource://file)",
-                "[image]: a.png \"图标题\"", "```md\n[code](report.pdf)\n```\n").startsWith("before\n\n");
+                "```md\n[code](report.pdf)\n```\n").startsWith("before\n\n").doesNotContain("[image]:");
     }
 
     @Test
@@ -247,8 +258,7 @@ class DocumentPipelineTest {
                                 + "![image](resource://missing)",
                         List.of(),
                         List.of());
-        assertThat(renderer.markdown(doc, Map.of()))
-                .isEqualTo(doc.content().replace("resource://missing", "#resource-unavailable"));
+        assertThatThrownBy(() -> renderer.markdown(doc, Map.of())).isInstanceOf(ApiException.class);
     }
 
     @Test
@@ -267,7 +277,7 @@ class DocumentPipelineTest {
     }
 
     @Test
-    void retryingFailedRemoteResourcePreservesItsKeyAndCredentialsAreNotStored() throws Exception {
+    void historicalRemoteResourceIsNeverFetchedAndCredentialsAreNotStored() throws Exception {
         var failed =
                 new DocumentResource(
                         "retry",
@@ -276,16 +286,12 @@ class DocumentPipelineTest {
                         "https://example.com/a.png",
                         null,
                         ResourceStatus.FETCH_FAILED);
-        when(remote.fetch(anyString(), anyInt(), anyLong()))
-                .thenReturn(
-                        new DocumentInputResource(
-                                "a.png", "image/png", new byte[] {1}, ResourceSource.REMOTE));
-        when(files.upload(any(), anyLong(), anyString(), anyString(), any())).thenReturn(18L);
         var doc =
                 resolver.prepare(
                         "![a](resource://retry)", Map.of("retry", failed), Map.of(), true, 7);
         assertThat(doc.resources().getFirst().key()).isEqualTo("retry");
-        assertThat(doc.resources().getFirst().status()).isEqualTo(ResourceStatus.READY);
+        assertThat(doc.resources().getFirst().status()).isEqualTo(ResourceStatus.FETCH_FAILED);
+        verifyNoInteractions(remote);
         var credentialed =
                 resolver.prepare(
                         "![a](https://user:password@example.com/a.png?token=secret&id=7)",
@@ -294,7 +300,7 @@ class DocumentPipelineTest {
                         false,
                         7);
         assertThat(credentialed.resources().getFirst().originalUri())
-                .isEqualTo("https://example.com/a.png?token=REDACTED&id=7");
+                .isEqualTo("example.com");
     }
 
     @Test

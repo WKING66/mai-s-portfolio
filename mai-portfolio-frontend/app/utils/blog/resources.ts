@@ -1,3 +1,5 @@
+import { DOCUMENT_RESOURCE_REFERENCE_PREFIX } from '../../constants/blogs'
+import { ASSET_REFERENCE_PREFIX } from '../../constants/assets'
 import type { InjectionKey, Ref } from 'vue'
 import type { DocumentResource } from '../../api/blogs'
 
@@ -18,7 +20,10 @@ export function safeBlogUrl(rawUrl: string | null | undefined, image = false): s
     /* 保留原 URL 字面值，由浏览器处理可用地址。 */
   }
   decodedUrl = decodedUrl.trim()
-  if (/^(?:https?:\/\/|\/(?!\/)|#)/i.test(decodedUrl) || (!image && /^mailto:/i.test(decodedUrl))) {
+  if (
+    /^(?:https?:\/\/|\/(?!\/)|#)/i.test(decodedUrl) ||
+    (!image && /^(?:mailto|tel):/i.test(decodedUrl))
+  ) {
     return rawUrl
   }
 }
@@ -36,12 +41,74 @@ export function resolveBlogResource(
     return safeBlogUrl(uri, image)
   }
   const resource = resources.find((item) =>
-    uri.startsWith('resource://')
-      ? item.key === uri.slice(11)
-      : String(item.assetId) === uri.slice(8),
+    uri.startsWith(DOCUMENT_RESOURCE_REFERENCE_PREFIX)
+      ? item.key === uri.slice(DOCUMENT_RESOURCE_REFERENCE_PREFIX.length)
+      : String(item.assetId) === uri.slice(ASSET_REFERENCE_PREFIX.length),
   )
   if (!resource || resource.status !== 'READY' || (image && resource.type !== 'IMAGE')) {
     return
   }
   return safeBlogUrl(resource.resourceUrl, image)
+}
+
+function allowedPath(path: string) {
+  const decoded = decodeURIComponent(path.split(/[?#]/)[0]!)
+  return (
+    !/^\/(?:\/|api(?:\/|$)|admin(?:\/|$))/i.test(decoded) &&
+    !decoded.includes('\\') &&
+    !decoded.split('/').includes('..')
+  )
+}
+
+function allowedWebUrl(url: URL) {
+  const host = url.hostname
+  if (url.username || url.password || url.port || (!host.includes('.') && !host.startsWith('['))) {
+    return false
+  }
+  if (
+    /^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|\[(?:::|f[cd]|fe[89ab]))|\.local$|\.internal$|\.localhost$/i.test(
+      host,
+    )
+  ) {
+    return false
+  }
+  return !Array.from(url.searchParams.keys()).some((key) =>
+    /^(?:signature|sig|ossaccesskeyid|x-(?:amz|goog|oss|cos)-.*|q-signature)$/i.test(key),
+  )
+}
+
+export function classifyBlogLink(
+  href: string | undefined,
+  origin: string,
+): { href: string; hostname?: string } | undefined {
+  if (!href) {
+    return
+  }
+  if (href.startsWith('#')) {
+    return { href }
+  }
+  if (/^(?:mailto|tel):[^?\s]+$/i.test(href)) {
+    return { href }
+  }
+  try {
+    if (href.startsWith('/')) {
+      return allowedPath(href) ? { href } : undefined
+    }
+    if (!/^https?:\/\//i.test(href)) {
+      return
+    }
+    return classifyWebUrl(href, origin)
+  } catch {
+    return
+  }
+}
+
+function classifyWebUrl(href: string, origin: string) {
+  const url = new URL(href)
+  if (url.origin === origin && !url.username && !url.password) {
+    return allowedPath(url.pathname) ? { href } : undefined
+  }
+  if (allowedWebUrl(url)) {
+    return { href, hostname: url.hostname }
+  }
 }

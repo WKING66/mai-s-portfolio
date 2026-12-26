@@ -80,13 +80,37 @@ public class DocumentRenderer implements DocumentResourceViewService {
                 .toList();
     }
 
+    @Override
+    public void validateNavigation(Document document) {
+        markdown(document, Map.of());
+    }
+
+    @Override
+    public String publicMarkdown(Document document, List<DocumentResourceVo> resources) {
+        var paths = new HashMap<String, String>();
+        for (var resource : resources) {
+            if (resource.resourceUrl() != null) {
+                paths.put(resource.key(), resource.resourceUrl());
+            }
+        }
+        return markdown(document, paths);
+    }
+
     /** 展示 URL 和 ZIP 内路径都通过相同 AST 替换，不用字符串正则替换整篇 Markdown。 */
     public String markdown(Document document, Map<String, String> destinations) {
+        return markdown(document, destinations, "");
+    }
+
+    public String markdown(Document document, Map<String, String> destinations, String origin) {
         return MarkdownProcessor.rewriteDestinations(
                 document.content(),
                 (uri, image) -> {
                     if (!uri.startsWith(DocumentResource.REFERENCE_PREFIX)) {
-                        return uri;
+                        if (image) {
+                            throw new ApiException(ApiErrorCode.VALIDATION_FAILED, "图片尚未归档");
+                        }
+                        String link = DocumentNavigation.check(uri);
+                        return link.startsWith("/") ? origin + link : link;
                     }
                     return Objects.requireNonNullElse(
                             destinations.get(

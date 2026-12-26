@@ -15,7 +15,7 @@ public interface BlogService {
 
     BlogVo get(long id);
 
-    BlogVo publicArticle(String slug);
+    PublicBlogVo publicArticle(String slug);
 
     /**
      * 按文章和访客记录公开文章浏览量，8 小时内去重，Redis 或数据库故障时按 Fail-Open 降级。

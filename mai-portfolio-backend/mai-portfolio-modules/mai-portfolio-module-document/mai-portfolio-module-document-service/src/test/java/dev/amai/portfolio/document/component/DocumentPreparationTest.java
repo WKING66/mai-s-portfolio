@@ -77,24 +77,22 @@ class DocumentPreparationTest {
     }
 
     @Test
-    void duplicateFailedRemoteReferencesRetryOnceAndKeepTheirStableKey() throws Exception {
-        var failed = new DocumentResource(
-                "retry", ResourceType.IMAGE, ResourceSource.REMOTE,
-                "https://example.test/a.png", null, ResourceStatus.FETCH_FAILED);
+    void editorUsesExplicitBindingOnceAndRejectsUnknownKeys() throws Exception {
+        String key = java.util.UUID.randomUUID().toString();
+        String body = "![one](resource://" + key + ") ![two](resource://" + key + ")";
+        String url = "https://example.test/a.png";
         when(remoteResourceFetcher.fetch(anyString(), anyInt(), anyLong())).thenReturn(
                 new DocumentInputResource("a.png", "image/png", new byte[] {1}, ResourceSource.REMOTE));
         when(assetFileService.upload(any(), anyLong(), anyString(), anyString(), any())).thenReturn(31L);
-
-        var prepared = resolver.prepare(
-                "![one](resource://retry) ![two](resource://retry)",
-                Map.of("retry", failed), Map.of(), true, 7);
+        var binding = new dev.amai.portfolio.document.entity.domain.ResourceBinding(key, ResourceType.IMAGE, null, url);
+        var prepared = resolver.prepareEditor(body, Map.of(), java.util.List.of(binding), true, 7);
         assertThat(prepared.resources()).singleElement().satisfies(resource -> {
-            assertThat(resource.key()).isEqualTo("retry");
-            assertThat(resource.status()).isEqualTo(ResourceStatus.READY);
+            assertThat(resource.key()).isEqualTo(key);
             assertThat(resource.assetId()).isEqualTo(31L);
         });
-        verify(remoteResourceFetcher, times(1)).fetch(anyString(), anyInt(), anyLong());
-        verify(assetFileService, times(1)).upload(any(), anyLong(), anyString(), anyString(), any());
+        verify(remoteResourceFetcher).fetch(org.mockito.ArgumentMatchers.eq(url), anyInt(), anyLong());
+        assertThatThrownBy(() -> resolver.prepareEditor(body, Map.of(), java.util.List.of(), true, 7))
+                .isInstanceOf(ApiException.class);
     }
 
     @Test

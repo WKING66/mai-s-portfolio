@@ -7,10 +7,12 @@ import dev.amai.portfolio.document.config.DocumentProperties;
 import dev.amai.portfolio.document.entity.domain.DocumentInputResource;
 import dev.amai.portfolio.document.entity.domain.DocumentResource;
 import dev.amai.portfolio.document.entity.domain.PreparedDocument;
+import dev.amai.portfolio.document.entity.domain.ResourceBinding;
 import dev.amai.portfolio.markdown.MarkdownProcessor;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.springframework.stereotype.Component;
@@ -44,6 +46,18 @@ public class DocumentResourceResolver implements DocumentResourcePreparationServ
             Map<String, DocumentInputResource> local,
             boolean remoteRightsConfirmed,
             long uploader) {
+        return prepare(content, previous, local, remoteRightsConfirmed, uploader, null);
+    }
+
+    @Override
+    public PreparedDocument prepareEditor(String content, Map<String, DocumentResource> previous,
+            List<ResourceBinding> bindings, boolean remoteRightsConfirmed, long uploader) {
+        return prepare(content, previous, Map.of(), remoteRightsConfirmed, uploader, bindings);
+    }
+
+    private PreparedDocument prepare(String content, Map<String, DocumentResource> previous,
+            Map<String, DocumentInputResource> local, boolean remoteRightsConfirmed, long uploader,
+            List<ResourceBinding> bindings) {
         // 1. 验证正文，创建仅属于本次调用的引用状态与共享抓取预算。
         validateContent(content);
         var context = new DocumentPreparationContext(
@@ -53,8 +67,9 @@ public class DocumentResourceResolver implements DocumentResourcePreparationServ
         try {
             // 2. 只处理真正的 AST 资源节点，不重排整篇正文或代码中的示例。
             var referenceResolver = new DocumentReferenceResolver(
-                    context, documentResourceLoader, documentProperties);
+                    context, documentResourceLoader, documentProperties, bindings);
             String normalized = MarkdownProcessor.rewriteDestinations(content, referenceResolver::resolve);
+            referenceResolver.verifyConsumed();
             validateNormalizedContent(normalized);
             // 3. 返回稳定引用与新增资产快照，已知的单项失败继续留在资源状态中。
             return new PreparedDocument(normalized, context.resources(), context.newlyCreatedAssets());

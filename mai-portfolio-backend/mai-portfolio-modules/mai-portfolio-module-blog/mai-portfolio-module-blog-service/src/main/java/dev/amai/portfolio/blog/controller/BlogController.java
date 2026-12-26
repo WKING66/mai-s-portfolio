@@ -84,7 +84,7 @@ public class BlogController {
 
     @GetMapping("/by-slug/{slug}")
     @Operation(summary = "读取公开文章", description = "下架文章返回 404；普通图片直接返回 同源媒体路径。")
-    public ResponseEntity<R<BlogVo>> article(@PathVariable String slug) {
+    public ResponseEntity<R<PublicBlogVo>> article(@PathVariable String slug) {
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
                 .body(R.success(blogService.publicArticle(slug)));
@@ -106,8 +106,8 @@ public class BlogController {
 
     @SaCheckRole(AuthConstants.OWNER_ROLE)
     @SecurityRequirement(name = AuthConstants.OPENAPI_SESSION_SCHEME)
-    @GetMapping("/{id}")
-    @Operation(summary = "读取当前编辑内容")
+    @GetMapping(value = "/{id}", params = "view=MANAGE")
+    @Operation(summary = "读取当前编辑内容", description = "必须指定 view=MANAGE，仅 OWNER 可读。")
     public R<BlogVo> get(@PathVariable long id) {
         return R.success(blogService.get(id));
     }
@@ -117,6 +117,7 @@ public class BlogController {
     @PostMapping
     @Operation(
             summary = "新建博客草稿",
+            description = "正文使用 resource://UUID，resourceBindings 为新增引用提供 assetId 或网络图片 remoteUrl。",
             parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> create(@Valid @RequestBody BlogRequest input) {
         return R.success(blogService.create(input));
@@ -127,7 +128,7 @@ public class BlogController {
     @PatchMapping("/{id}")
     @Operation(
             summary = "保存草稿正文",
-            description = "仅接收 revision/requestId/content/remoteRightsConfirmed；只更新正文及资源，属性与公开正文不变。旧混合请求已收窄，客户端需同步更新。",
+            description = "仅接收 revision/requestId/content/resourceBindings/remoteRightsConfirmed；只更新正文及资源，属性与公开正文不变。旧混合请求已收窄，客户端需同步更新。",
             parameters = @Parameter(ref = AuthConstants.OPENAPI_CSRF_PARAMETER_REF))
     public R<BlogVo> save(
             @PathVariable long id,

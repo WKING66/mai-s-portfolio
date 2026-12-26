@@ -160,15 +160,16 @@ final class DocumentResourceLoader {
         }
     }
 
-    /** 来源是溯源信息，不是凭据存储；保留普通查询参数，隐藏常见鉴权参数。 */
+    /** 网络来源只保留主机提示，路径和查询参数可能含有访问凭据。 */
     private static String sourceReference(String uri) {
         if (!uri.matches("(?i)^https?://.*")) {
             return uri;
         }
-        return uri.replaceFirst("(?i)(https?://)[^/?#]*@", "$1")
-                .replaceAll(
-                        "(?i)([?&](?:token|access_token|auth|authorization|password|secret|api[-_]?key|signature|credential|x-amz-[^=&]*|ossaccesskeyid)=)[^&#]*",
-                        "$1REDACTED");
+        try {
+            return java.net.URI.create(uri).getHost();
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
     }
 
     private static ApiException invalid(String message) {

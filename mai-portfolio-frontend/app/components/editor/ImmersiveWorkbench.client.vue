@@ -56,7 +56,6 @@ import { BLOG_RESOURCES } from '../../utils/blog/resources'
 import type { BlogTag, DocumentResource } from '../../api/blogs'
 import type { CanvasMetadata, CanvasPersistence } from '../../utils/editor/session/types'
 import {
-  normalizeCanvasResources,
   CANVAS_RESOURCE_PREVIEW,
   insertCanvasFiles,
 } from '../../utils/editor/session/canvasResources'
@@ -327,13 +326,6 @@ async function saveDraft() {
     color: success ? 'success' : 'error',
   })
   return success
-}
-async function retryResources() {
-  if (!ready.value || waitForPaste()) {
-    return false
-  }
-  canvas.saved.changed(false)
-  return saveDraft()
 }
 function workbenchKeydown(event: KeyboardEvent) {
   if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || event.altKey) {
@@ -971,18 +963,6 @@ async function exportMarkdown() {
     })
   }
 }
-function acceptResources(resources: DocumentResource[]) {
-  if (editor.value) {
-    normalizeCanvasResources(
-      editor.value,
-      new Map(
-        resources
-          .filter((r) => r.assetId !== null)
-          .map((r) => ['asset://' + r.assetId, 'resource://' + r.key]),
-      ),
-    )
-  }
-}
 const documentSearch = createCanvasSearch({
   editor: () => editor.value,
   scrollRoot: () => canvasPane.value,
@@ -993,12 +973,10 @@ const documentSearch = createCanvasSearch({
 })
 defineExpose({
   requestLeave,
-  retryResources,
   getRevision: () => canvas.saved.revision.value,
   isDirty: () => dirty.value || propertiesDirty.value || pastePending.value,
   isSaving: () => saving.value || propertiesSaving.value || pastePending.value,
   save: saveDraft,
-  acceptResources,
 })
 </script>
 <template>
