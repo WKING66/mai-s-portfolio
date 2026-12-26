@@ -77,6 +77,33 @@ function references(editor: Editor) {
 }
 
 describe('Showcase 本地资源准备与保存', () => {
+  it('授权后只给失败的远程图片分配新 UUID，原占位能独立撤销恢复', async () => {
+    const resources = createTestResources()
+    const remoteUrl = 'https://example.org/one.png'
+    const image = { type: 'image', attrs: { src: remoteUrl } }
+    const first = await resources.prepare(image)
+    const key = first.resourceBindings[0]!.key
+    resources.accept([
+      {
+        key,
+        type: 'IMAGE',
+        assetId: null,
+        resourceUrl: null,
+        originalUri: null,
+        status: 'INVALID',
+      },
+    ])
+    expect((await resources.prepare({ type: 'doc' })).resourceBindings).toEqual([])
+    expect((await resources.prepare(first.document)).resourceBindings).toEqual([
+      { key, type: 'IMAGE' },
+    ])
+    resources.authorizeRemoteImages()
+    const retry = await resources.prepare(image)
+    expect(retry.resourceBindings[0]?.key).not.toBe(key)
+    expect(retry.resourceBindings[0]?.remoteUrl).toBe(remoteUrl)
+    expect((await resources.prepare(image)).document).toEqual(retry.document)
+    resources.dispose()
+  })
   it('业务会话注入的资源不随画布局部重挂载销毁，由持有者最终释放', () => {
     const resources = createTestResources()
     const canvas = useTestCanvasDocument(

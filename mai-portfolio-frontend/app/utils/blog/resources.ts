@@ -3,6 +3,8 @@ import { ASSET_REFERENCE_PREFIX } from '../../constants/assets'
 import type { InjectionKey, Ref } from 'vue'
 import type { DocumentResource } from '../../api/blogs'
 
+const UNAVAILABLE_RESOURCE = '#resource-unavailable'
+
 export const BLOG_RESOURCES: InjectionKey<Ref<DocumentResource[]>> = Symbol('blog-resources')
 
 /** API 投影同样是不可信输入；只允许 Web 地址及站内地址，拒绝脚本、data 与协议相对地址。 */
@@ -20,9 +22,12 @@ export function safeBlogUrl(rawUrl: string | null | undefined, image = false): s
     /* 保留原 URL 字面值，由浏览器处理可用地址。 */
   }
   decodedUrl = decodedUrl.trim()
+  if (decodedUrl === UNAVAILABLE_RESOURCE) {
+    return
+  }
   if (
-    /^(?:https?:\/\/|\/(?!\/)|#)/i.test(decodedUrl) ||
-    (!image && /^(?:mailto|tel):/i.test(decodedUrl))
+    /^(?:https?:\/\/|\/(?!\/))/i.test(decodedUrl) ||
+    (!image && /^(?:#|mailto:|tel:)/i.test(decodedUrl))
   ) {
     return rawUrl
   }
@@ -52,7 +57,7 @@ export function resolveBlogResource(
 }
 
 function allowedPath(path: string) {
-  const decoded = decodeURIComponent(path.split(/[?#]/)[0]!)
+  const decoded = decodeURIComponent(path.split(/[?#]/)[0]!).replace(/\/(?:\.\/)+/g, '/')
   return (
     !/^\/(?:\/|api(?:\/|$)|admin(?:\/|$))/i.test(decoded) &&
     !decoded.includes('\\') &&
@@ -81,13 +86,10 @@ export function classifyBlogLink(
   href: string | undefined,
   origin: string,
 ): { href: string; hostname?: string } | undefined {
-  if (!href) {
+  if (!href || href === UNAVAILABLE_RESOURCE) {
     return
   }
-  if (href.startsWith('#')) {
-    return { href }
-  }
-  if (/^(?:mailto|tel):[^?\s]+$/i.test(href)) {
+  if (/^#|^(?:mailto|tel):[^?\s]+$/i.test(href)) {
     return { href }
   }
   try {

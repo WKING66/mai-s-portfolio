@@ -264,6 +264,10 @@ const remoteRights = computed({
   get: () => metadata.value.remoteRightsConfirmed,
   set: (value: boolean) => {
     metadata.value = { ...metadata.value, remoteRightsConfirmed: value }
+    if (value) {
+      canvas.localResources.authorizeRemoteImages()
+      canvas.saved.changed(false)
+    }
   },
 })
 function cancelSettings() {

@@ -46,6 +46,7 @@ async function copyLink() {
 <template>
   <a
     v-if="destination"
+    class="text-primary border-b border-transparent font-medium outline-primary/25 transition-colors hover:border-primary focus-visible:rounded-xs focus-visible:outline-3"
     :href="destination.href"
     :title="title"
     rel="noopener noreferrer"

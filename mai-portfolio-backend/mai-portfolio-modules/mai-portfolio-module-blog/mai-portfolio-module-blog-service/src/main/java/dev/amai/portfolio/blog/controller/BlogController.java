@@ -19,6 +19,8 @@ import dev.amai.portfolio.document.api.DocumentImportTaskService;
 import dev.amai.portfolio.document.entity.vo.DocumentImportTaskVo;
 import dev.amai.portfolio.system.api.AuthConstants;
 import dev.amai.portfolio.system.api.OwnerView;
+import dev.amai.portfolio.web.exception.ApiErrorCode;
+import dev.amai.portfolio.web.exception.ApiException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -106,9 +108,12 @@ public class BlogController {
 
     @SaCheckRole(AuthConstants.OWNER_ROLE)
     @SecurityRequirement(name = AuthConstants.OPENAPI_SESSION_SCHEME)
-    @GetMapping(value = "/{id}", params = "view=MANAGE")
+    @GetMapping("/{id}")
     @Operation(summary = "读取当前编辑内容", description = "必须指定 view=MANAGE，仅 OWNER 可读。")
-    public R<BlogVo> get(@PathVariable long id) {
+    public R<BlogVo> get(@PathVariable long id, @RequestParam(required = false) String view) {
+        if (!MANAGE_VIEW.equals(view)) {
+            throw new ApiException(ApiErrorCode.INVALID_REQUEST, "读取编辑内容必须指定 view=MANAGE");
+        }
         return R.success(blogService.get(id));
     }
 

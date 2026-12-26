@@ -64,12 +64,23 @@ it('站内路径与中文锚点不依赖配置，普通外链保留查询参数'
   for (const href of ['#章节', '/blog/文章', '/']) {
     expect(classifyBlogLink(href, '')).toEqual({ href })
   }
+  expect(safeBlogUrl('#resource-unavailable')).toBeUndefined()
+  expect(safeBlogUrl('#resource-unavailable', true)).toBeUndefined()
+  expect(safeBlogUrl('#章节', true)).toBeUndefined()
+  expect(classifyBlogLink('https://vuejs.org/api/', 'https://example.org')?.hostname).toBe(
+    'vuejs.org',
+  )
+  expect(classifyBlogLink('https://example.org/./api', 'https://example.org')).toBeUndefined()
   const href = 'https://example.org/search?q=普通查询'
   expect(classifyBlogLink(href, 'https://example.org')).toEqual({ href })
   expect(classifyBlogLink(href, '')?.hostname).toBe('example.org')
   for (const link of [
     '//example.org',
     '/admin',
+    '/./admin',
+    '/./api',
+    '/%2e/api',
+    '#resource-unavailable',
     '/api/a',
     '/a/%2e%2e/b',
     'http://127.0.0.1',

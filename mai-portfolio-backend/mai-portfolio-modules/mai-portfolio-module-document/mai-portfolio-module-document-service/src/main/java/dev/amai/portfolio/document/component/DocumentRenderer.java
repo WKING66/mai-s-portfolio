@@ -9,7 +9,9 @@ import dev.amai.portfolio.document.entity.vo.DocumentResourceVo;
 import dev.amai.portfolio.document.enums.*;
 import dev.amai.portfolio.markdown.MarkdownProcessor;
 import dev.amai.portfolio.web.exception.*;
+import java.net.URI;
 import java.util.*;
+import org.springframework.beans.factory.annotation.Value;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Component;
 
@@ -20,6 +22,9 @@ public class DocumentRenderer implements DocumentResourceViewService {
     private static final String UNAVAILABLE_RESOURCE_DESTINATION = "#resource-unavailable";
 
     private final AssetQueryService assetQueryService;
+
+    @Value("${portfolio.site-origin}")
+    private URI siteOrigin;
 
     public DocumentRenderer(AssetQueryService assetQueryService) {
         this.assetQueryService = assetQueryService;
@@ -109,7 +114,7 @@ public class DocumentRenderer implements DocumentResourceViewService {
                         if (image) {
                             throw new ApiException(ApiErrorCode.VALIDATION_FAILED, "图片尚未归档");
                         }
-                        String link = DocumentNavigation.check(uri);
+                        String link = DocumentNavigation.check(uri, siteOrigin);
                         return link.startsWith("/") ? origin + link : link;
                     }
                     return Objects.requireNonNullElse(

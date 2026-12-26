@@ -41,10 +41,14 @@ class DocumentPipelineTest {
     void navigationChecksOnlyDestinationsAndKeepsOrdinaryQueries() {
         String text = "/etc/hosts 和 `resource://demo` [目录](#中文) [搜索](https://example.org/?q=one)";
         assertThat(resolver.prepare(text, Map.of(), Map.of(), false, 7).content()).isEqualTo(text);
-        for (String uri : List.of("javascript:alert(1)", "data:text/plain,x", "vbscript:x", "//host",
+        var origin = java.net.URI.create("https://example.org");
+        String docs = "https://vuejs.org/api/reactivity-core.html";
+        assertThat(DocumentNavigation.check(docs, origin)).isEqualTo(docs);
+        for (String uri : List.of("/./admin", "/./api", "/%2e/api", "https://example.org:443/./api/docs",
+                "https://example.org/admin", "javascript:alert(1)", "data:text/plain,x", "vbscript:x", "//host",
                 "http://127.0.0.1", "http://192.168.1.1", "https://user@example.org",
                 "https://example.org:80", "https://example.org/?Signature=x")) {
-            assertThatThrownBy(() -> DocumentNavigation.check(uri)).isInstanceOf(ApiException.class);
+            assertThatThrownBy(() -> DocumentNavigation.check(uri, origin)).isInstanceOf(ApiException.class);
         }
     }
 

@@ -44,9 +44,8 @@ export function createCanvasResources(
 
   function accept(resources: DocumentResource[]) {
     for (const { key, assetId, type } of resources) {
-      if (assetId) {
-        bindings.set(PREFIX + key, { key, assetId, type })
-      }
+      // 失败回执只保留占位身份，撤销时不能自动重抓。
+      bindings.set(PREFIX + key, assetId ? { key, assetId, type } : { key, type })
     }
   }
 
@@ -85,6 +84,16 @@ export function createCanvasResources(
       type: image ? 'IMAGE' : 'ATTACHMENT',
       assetId,
     })
+  }
+
+  // 只有本次会话仍有原始地址的失败图片，才能在重新授权后换新 UUID。
+  function authorizeRemoteImages() {
+    for (const [url, uri] of remote) {
+      const binding = bindings.get(uri)
+      if (binding && !binding.assetId && !binding.remoteUrl) {
+        remote.delete(url)
+      }
+    }
   }
 
   function remoteImage(url: string) {
@@ -130,6 +139,7 @@ export function createCanvasResources(
   return {
     add,
     accept,
+    authorizeRemoteImages,
     release,
     prepare,
     preview: (uri: string) => files.get(uri)?.preview,

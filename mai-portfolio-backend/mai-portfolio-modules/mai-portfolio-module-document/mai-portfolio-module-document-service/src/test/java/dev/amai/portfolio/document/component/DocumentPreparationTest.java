@@ -96,6 +96,18 @@ class DocumentPreparationTest {
     }
 
     @Test
+    void undoRestoresUnresolvedResourceWithoutFetching() {
+        String key = java.util.UUID.randomUUID().toString();
+        var binding = new dev.amai.portfolio.document.entity.domain.ResourceBinding(key, ResourceType.IMAGE, null, null);
+        var prepared = resolver.prepareEditor("![image](resource://" + key + ")", Map.of(),
+                java.util.List.of(binding), true, 7);
+        var restored = prepared.resources().getFirst();
+        assertThat(restored.key()).isEqualTo(key);
+        assertThat(restored.status()).isEqualTo(ResourceStatus.INVALID);
+        verifyNoInteractions(remoteResourceFetcher, assetFileService);
+    }
+
+    @Test
     void failedHistoryWithoutRightsIsReusedWithoutStartingNetworkOrUpload() {
         var failed = new DocumentResource(
                 "retry", ResourceType.IMAGE, ResourceSource.REMOTE,

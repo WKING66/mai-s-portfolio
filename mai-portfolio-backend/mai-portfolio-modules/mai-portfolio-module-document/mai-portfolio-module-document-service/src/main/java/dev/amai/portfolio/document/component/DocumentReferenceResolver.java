@@ -5,6 +5,8 @@ import static dev.amai.portfolio.document.constant.DocumentPolicy.ASSET_REFERENC
 import dev.amai.portfolio.document.config.DocumentProperties;
 import dev.amai.portfolio.document.entity.domain.DocumentResource;
 import dev.amai.portfolio.document.entity.domain.ResourceBinding;
+import dev.amai.portfolio.document.enums.ResourceSource;
+import dev.amai.portfolio.document.enums.ResourceStatus;
 import dev.amai.portfolio.document.enums.ResourceType;
 import dev.amai.portfolio.web.exception.ApiErrorCode;
 import dev.amai.portfolio.web.exception.ApiException;
@@ -84,6 +86,11 @@ final class DocumentReferenceResolver {
         var binding = bindings.remove(key);
         if (binding == null || binding.type() != type) {
             throw invalidBinding();
+        }
+        // 撤销恢复未就绪资源时只有身份和类型，不推测历史地址或发起抓取。
+        if (binding.assetId() == null && binding.remoteUrl() == null) {
+            return new DocumentResource(key, type, ResourceSource.LOCAL, null, null,
+                    ResourceStatus.INVALID, "资源尚未就绪，请重新提供文件或地址");
         }
         if (binding.assetId() != null && binding.remoteUrl() == null) {
             return documentResourceLoader.load(ASSET_REFERENCE_PREFIX + binding.assetId(), type, key, context);
