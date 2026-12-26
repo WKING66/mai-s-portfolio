@@ -61,7 +61,6 @@ class BlogPublicReadTest {
         when(blogPostMapper.selectPublishedArticle("article", 1, 1)).thenReturn(article);
         when(documentService.readPublished(article.getDocument())).thenReturn(document);
         when(renderer.resources(document, false)).thenReturn(List.of());
-        when(renderer.publicMarkdown(document, List.of())).thenReturn(document.content());
 
         var result = service.publicArticle("article");
 

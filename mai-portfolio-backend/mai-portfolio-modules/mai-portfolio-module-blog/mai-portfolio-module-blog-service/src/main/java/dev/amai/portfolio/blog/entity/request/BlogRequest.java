@@ -1,9 +1,9 @@
 package dev.amai.portfolio.blog.entity.request;
 
-import static dev.amai.portfolio.blog.constant.BlogPolicy.*;
 import static dev.amai.portfolio.document.constant.DocumentPolicy.REQUEST_ID_PATTERN;
 
-import dev.amai.portfolio.document.entity.domain.ResourceBinding;
+import static dev.amai.portfolio.blog.constant.BlogPolicy.*;
+
 import dev.amai.portfolio.validation.ValidationGroups;
 import jakarta.validation.constraints.*;
 import java.util.List;
@@ -40,15 +40,4 @@ public record BlogRequest(
 
         boolean allowDownload,
 
-        boolean remoteRightsConfirmed,
-
-        List<ResourceBinding> resourceBindings) {
-    public BlogRequest {
-        resourceBindings = resourceBindings == null ? List.of() : List.copyOf(resourceBindings);
-    }
-
-    public BlogRequest(Long revision, String requestId, String slug, String title, String summary, String content,
-            List<Long> tagIds, boolean allowDownload, boolean remoteRightsConfirmed) {
-        this(revision, requestId, slug, title, summary, content, tagIds, allowDownload, remoteRightsConfirmed, List.of());
-    }
-}
+        boolean remoteRightsConfirmed) {}

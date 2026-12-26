@@ -92,7 +92,7 @@ class BlogPartialSaveTest {
     @Test
     void changedBodyOnlyWritesContentAndKeepsLegacySlugOutOfValidation() {
         var prepared = new PreparedDocument("changed", List.of(), Set.of());
-        when(resolver.prepareEditor(eq("changed"), anyMap(), anyList(), eq(false), eq(7L))).thenReturn(prepared);
+        when(resolver.prepare(eq("changed"), anyMap(), anyMap(), eq(false), eq(7L))).thenReturn(prepared);
         try (var ignored = owner()) {
             service.saveContent(11, body("changed"));
         }
@@ -182,7 +182,7 @@ class BlogPartialSaveTest {
     @Test
     void revisionChangeDuringPreparationCompensatesOnlyNewAssets() {
         var prepared = new PreparedDocument("changed", List.of(), Set.of(99L));
-        when(resolver.prepareEditor(eq("changed"), anyMap(), anyList(), eq(false), eq(7L))).thenReturn(prepared);
+        when(resolver.prepare(eq("changed"), anyMap(), anyMap(), eq(false), eq(7L))).thenReturn(prepared);
         when(documentService.beginWrite(eq(9L), eq(5L), anyString(), anyString()))
                 .thenThrow(new ApiException(ApiErrorCode.DOCUMENT_REVISION_CONFLICT, "stale"));
         try (var ignored = owner()) {
@@ -193,14 +193,16 @@ class BlogPartialSaveTest {
     }
 
     @Test
-    void unchangedBodyNeverRefetchesHistoricalRemoteUrl() {
+    void explicitRetryOfFailedRemoteResourceIsNotSkippedAsUnchangedBody() {
         var failed = new DocumentResource("remote", ResourceType.IMAGE, ResourceSource.REMOTE,
                 "https://example.test/image.png", null, ResourceStatus.FETCH_FAILED, "timeout");
         current = document("![image](resource://remote)", List.of(failed), true, false);
+        var prepared = new PreparedDocument(current.content(), current.resources(), Set.of());
+        when(resolver.prepare(eq(current.content()), anyMap(), anyMap(), eq(true), eq(7L))).thenReturn(prepared);
         try (var ignored = owner()) {
             service.saveContent(11, new BlogContentRequest(5L, "request", current.content(), true));
         }
-        verifyNoInteractions(resolver);
+        verify(resolver).prepare(eq(current.content()), anyMap(), anyMap(), eq(true), eq(7L));
     }
 
     @Test

@@ -1,4 +1,3 @@
-import { DOCUMENT_RESOURCE_REFERENCE_PREFIX } from '../../../constants/blogs'
 import { getSchema, Node, type Mark, type JSONContent } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit'
 import { OrderedList } from '@tiptap/extension-list'
@@ -214,7 +213,7 @@ export function importCanvasMarkdown(
         (item) => item.originalUri === uri || item.originalUri === safelyDecode(uri),
       )
       if (resource) {
-        node.attrs = { ...node.attrs, src: DOCUMENT_RESOURCE_REFERENCE_PREFIX + resource.key }
+        node.attrs = { ...node.attrs, src: 'resource://' + resource.key }
       }
     }
     node.content?.forEach(visit)

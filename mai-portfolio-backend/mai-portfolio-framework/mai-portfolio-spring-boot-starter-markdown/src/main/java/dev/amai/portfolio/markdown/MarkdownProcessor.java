@@ -103,8 +103,7 @@ public final class MarkdownProcessor {
                 .build();
         // 3. 从尾向前应用变更，避免源码偏移失效；非资源内容保持原样。
         for (var edit : outerEdits.reversed()) {
-            rewrittenMarkdown.replace(edit.start(), edit.end(), edit.node() instanceof org.commonmark.node.LinkReferenceDefinition
-                    ? "" : markdownRenderer.render(edit.node()));
+            rewrittenMarkdown.replace(edit.start(), edit.end(), markdownRenderer.render(edit.node()));
         }
         return rewrittenMarkdown.toString();
     }

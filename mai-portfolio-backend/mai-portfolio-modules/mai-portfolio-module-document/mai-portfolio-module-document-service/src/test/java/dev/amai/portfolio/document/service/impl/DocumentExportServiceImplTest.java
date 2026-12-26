@@ -26,6 +26,7 @@ import dev.amai.portfolio.document.enums.ResourceType;
 import dev.amai.portfolio.web.exception.ApiException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -79,15 +80,15 @@ class DocumentExportServiceImplTest {
         assertThat(plan.filename()).isEqualTo("数据结构与算法.zip");
         assertThat(plan.contentType()).isEqualTo("application/zip");
         assertThat(entries.keySet()).containsExactly("数据结构与算法.md",
-                "assets/0001.bin", "assets/0002.bin");
+                "resources/示意 图+1.png", "resources/项目问题记录.md");
         String markdown = new String(entries.get("数据结构与算法.md"), StandardCharsets.UTF_8);
-        assertThat(markdown).contains("assets/0001.bin")
-                .contains("assets/0002.bin")
+        assertThat(markdown).contains("resources/" + encode("示意 图+1.png"))
+                .contains("resources/" + encode("项目问题记录.md"))
                 .contains("~~~md\n![示例](resource://image)\n~~~")
                 .doesNotContain("https://oss.example", "Signature=", "response-content-disposition");
-        assertThat(entries.get("assets/0001.bin"))
+        assertThat(entries.get("resources/示意 图+1.png"))
                 .isEqualTo("image-bytes".getBytes(StandardCharsets.UTF_8));
-        assertThat(entries.get("assets/0002.bin"))
+        assertThat(entries.get("resources/项目问题记录.md"))
                 .isEqualTo("attachment-bytes".getBytes(StandardCharsets.UTF_8));
         assertThat(doc.content()).contains("resource://file");
     }
@@ -99,13 +100,13 @@ class DocumentExportServiceImplTest {
         var third = resource(23, "c", ResourceType.ATTACHMENT, "REPORT.TXT", "third");
         var entries = archive(exporter.prepare(document("文章",
                 "[一](resource://a) [二](resource://b) [三](resource://c)", List.of(first, second, third)), true, true));
-        assertThat(entries.keySet()).containsExactly("文章.md", "assets/0001.bin",
-                "assets/0002.bin", "assets/0003.bin");
+        assertThat(entries.keySet()).containsExactly("文章.md", "resources/report.txt",
+                "resources/report (2).txt", "resources/REPORT (3).TXT");
         assertThat(entries.keySet().stream().map(name -> name.toLowerCase(Locale.ROOT)).distinct().count())
                 .isEqualTo(entries.size());
         assertThat(new String(entries.get("文章.md"), StandardCharsets.UTF_8))
-                .contains("assets/0002.bin");
-        assertThat(entries.get("assets/0002.bin"))
+                .contains("resources/" + encode("report (2).txt"));
+        assertThat(entries.get("resources/report (2).txt"))
                 .isEqualTo("second".getBytes(StandardCharsets.UTF_8));
     }
 
@@ -113,9 +114,9 @@ class DocumentExportServiceImplTest {
     void unsafeNamesCannotEscapeTheArchiveAndLiteralPercentIsEncoded() throws Exception {
         var attachment = resource(31, "file", ResourceType.ATTACHMENT, "..\\..\\a#%20?.txt", "safe");
         var entries = archive(exporter.prepare(document("../CON", "[附件](resource://file)", List.of(attachment)), true, true));
-        assertThat(entries.keySet()).containsExactly("file-CON.md", "assets/0001.bin");
+        assertThat(entries.keySet()).containsExactly("file-CON.md", "resources/a#%20_.txt");
         assertThat(new String(entries.get("file-CON.md"), StandardCharsets.UTF_8))
-                .contains("assets/0001.bin");
+                .contains("resources/" + encode("a#%20_.txt"));
     }
 
     @Test
@@ -153,6 +154,10 @@ class DocumentExportServiceImplTest {
             }
         }
         return entries;
+    }
+
+    private String encode(String filename) {
+        return URLEncoder.encode(filename, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     @Test

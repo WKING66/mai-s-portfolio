@@ -24,7 +24,7 @@ POST /blogs 创建：
   "slug": "my-article",
   "title": "文章标题",
   "summary": "摘要",
-  "content": "Markdown，资源引用为 resource://UUID",
+  "content": "Markdown，已保存资源为 resource://key，新增上传可用 asset://id",
   "tagIds": [1, 2],
   "allowDownload": true,
   "remoteRightsConfirmed": false
@@ -48,12 +48,12 @@ PATCH /blogs/{id}：
 {
   "revision": 12,
   "requestId": "ed98059b-1ebe-4471-82f7-d68ba6030982",
-  "content": "仅正文；所有资源使用 resource://UUID",
+  "content": "仅正文；新增上传仍使用 asset://id，已有引用仍为 resource://key",
   "remoteRightsConfirmed": false
 }
 ```
 
-revision/requestId/content 必传，content 可为空；remoteRightsConfirmed 默认 false。不校验或修改 slug、标题、摘要、标签与下载设置。正文不变且无新绑定时不重新解析，不从历史地址重抓。创建和正文保存均可提交 `resourceBindings` 数组，每项为 `{key, type, assetId}` 或 `{key, type: "IMAGE", remoteUrl}`。key 为小写 UUID，type 为 IMAGE 或 ATTACHMENT。只提交当前版本缺失的绑定，网络抓取需显式授权。
+revision/requestId/content 必传，content 可为空；remoteRightsConfirmed 默认 false。不校验或修改 slug、标题、摘要、标签与下载设置。正文不变时不重新解析；只有明确授权重试失败网络资源时仍执行资源重试。
 
 PATCH /blogs/{id}/properties：
 
@@ -100,7 +100,7 @@ PATCH /blogs/{id}/properties：
 | GET /blogs?view=PUBLIC | 公开 | 列表只选正式正文且文章已上架 |
 | GET /blogs?view=MANAGE | OWNER | 有草稿选草稿，否则选正式正文 |
 | GET /blogs/by-slug/{slug} | 公开 | 下架/不存在返回 404 |
-| GET /blogs/{id}?view=MANAGE | OWNER | 管理编辑投影 |
+| GET /blogs/{id} | OWNER | 管理编辑投影 |
 | POST /blogs | OWNER | 创建文档与唯一草稿，不发布 |
 | PATCH /blogs/{id} | OWNER | 仅保存正文与资源，属性和正式正文不变 |
 | PATCH /blogs/{id}/properties | OWNER | 保存草稿属性及下载设置，不解析正文或重新上传资源 |
@@ -149,7 +149,7 @@ PATCH /blogs/{id}/properties：
 - 导入仍不发布；编辑从正式正文初始化时，实际保存才创建草稿。
 - 409 后重新读取管理状态并保留本地编辑，不静默覆盖。仅最近一次已提交的编辑/状态动作可用相同 ID/输入安全重试；如果中间已发生其他写操作，旧请求返回 409，应重新读取并保留本地编辑，不能盲目换 ID 重放旧内容。创建按创建请求标识找回已有文章，导入按导入记录去重；不承诺重放任意历史请求的首次响应，也不新增请求日志表。
 - 资源文件名来自 Asset.filename；普通资源使用[同源媒体路径](media-delivery.md)。
-- 未勾选资源或文章无资源时导出“标题.md”，其中资源是站点绝对链接，管理视图需登录；勾选且有资源时“标题.zip”，包含“标题.md”和按顺序命名的 `assets/0001.ext` 等文件。现有选择逻辑不改变。
+- 未勾选资源或文章无资源时导出“标题.md”，其中资源是站点绝对链接，管理视图需登录；勾选且有资源时“标题.zip”，包含“标题.md”和平铺的 resources/。现有选择逻辑不改变。
 
 ## 标签目录
 
@@ -173,5 +173,3 @@ usage：0=AVATAR、1=IMAGE、2=ATTACHMENT。升级时由 V9 转换已有记录�
 ## 查询装配
 
 公开详情缓存未命中时先 JOIN blog_post、document、document_content 读取唯一正式正文，再分别读取这份 contentId 的资源和标签，最后一次读取图片与附件 Asset 并生成 URL。含两类资源时最多 4 次查询，与资源数量无关；不是把正文和全部一对多关系拼成一条大 JOIN。正文及关系仍处于同一只读事务视图，未发布草稿不参与公开读取；只缓存公开投影，发布状态变化后旧缓存失效。
-
-公开文章 `PublicBlogVo` 仅返回已投影的 Markdown 和 `hasResources`，不返回 `resources` 清单。单文件导出用 `portfolio.site-origin` 补全站内路径。
