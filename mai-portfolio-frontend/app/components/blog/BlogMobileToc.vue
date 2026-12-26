@@ -102,6 +102,7 @@ function focusChapter(event: Event) {
       </span>
       <UPopover
         v-model:open="open"
+        :ui="{ content: 'z-[36]' }"
         :content="{ align: 'start', sideOffset: 6, onOpenAutoFocus: focusChapter }"
       >
         <button
