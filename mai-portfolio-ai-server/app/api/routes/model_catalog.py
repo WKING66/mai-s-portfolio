@@ -53,10 +53,13 @@ async def catalog(sessions: DatabaseSessions) -> CatalogView:
 async def wallets(settings: BootstrapSettings, sessions: DatabaseSessions) -> WalletsView:
     """查询各已配置供应商的余额与钱包状态。"""
     deadline = asyncio.get_running_loop().time() + WALLET_READ_TIMEOUT
+    generation = wallet_reader.begin_snapshot()
     async with read_session(sessions, "wallet_config", seconds=WALLET_READ_TIMEOUT) as session:
         providers = await load_wallet_providers(session)
     # DB 归还连接后才开始供应商请求，两阶段共享总预算以便 Spring 及时收到响应。
-    return await wallet_reader.read_providers(providers, settings.config_encryption_key, deadline=deadline)
+    return await wallet_reader.read_providers(
+        providers, settings.config_encryption_key, deadline=deadline, snapshot_generation=generation,
+    )
 
 
 @router.post("/providers", status_code=201)
@@ -82,6 +85,7 @@ async def remove_provider(provider_id: CatalogId, sessions: DatabaseSessions) ->
     """删除空供应商；仍有模型配置返回 409，不存在返回 404。"""
     async with short_transaction(sessions, "delete_provider") as session:
         await delete_provider(session, provider_id)
+    wallet_reader.invalidate_provider(provider_id)
     return CatalogDeletion(id=provider_id)
 
 

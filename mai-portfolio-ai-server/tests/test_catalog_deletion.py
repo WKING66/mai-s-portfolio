@@ -9,11 +9,11 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from pydantic import PostgresDsn, SecretStr
-from sqlmodel import col, select
+from sqlmodel import col, delete, select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.config import Settings
-from app.gateway.public import ModelRoute
+from app.gateway.public import ModelConfig, ModelProvider, ModelRoute, RouteType
 from app.main import create_app
 from app.storage.database import Sessions, create_database
 
@@ -123,52 +123,78 @@ def test_catalog_deletion_preserves_references_and_cleans_removed_members(route_
     asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None)
 
 
+async def remove_fixture_provider(
+    session: AsyncSession, provider_id: int, original_members: list[int] | None = None,
+) -> None:
+    models = select(ModelConfig.id).where(col(ModelConfig.model_provider_id) == provider_id)
+    fixture_routes = await session.exec(delete(ModelRoute).where(col(ModelRoute.model_config_id).in_(models)))
+    if fixture_routes.rowcount and original_members:
+        # 替换只软移除原成员，顺位仍在。先删除临时成员释放顺位，再还原原记录。
+        await session.exec(update(ModelRoute).where(col(ModelRoute.id).in_(original_members)).values(is_removed=False))
+    # 直接按供应商清理，覆盖请求提交成功但用例未收到回执的情况。
+    await session.exec(delete(ModelConfig).where(col(ModelConfig.model_provider_id) == provider_id))
+    await session.exec(delete(ModelProvider).where(col(ModelProvider.id) == provider_id))
+
+
 def test_provider_deletion_serializes_with_child_creation() -> None:
     async def check() -> None:
-        async with catalog_client() as (client, _):
+        async with catalog_client() as (client, sessions):
             provider_id = await add_provider(client)
-            provider_path = f"providers/{provider_id}"
-            deleted, added = await asyncio.gather(
-                client.delete(provider_path), client.post("models", json=model_body(provider_id)),
-            )
-            if added.status_code == 201:
-                assert deleted.status_code == 409
-                assert deleted.json()["code"] == "PROVIDER_HAS_MODELS"
-                assert deleted.json()["modelCount"] == 1
-                assert (await client.delete(f"models/{added.json()['id']}")).status_code == 200
-                assert (await client.delete(provider_path)).status_code == 200
-            else:
-                assert deleted.status_code == 200
-                assert added.status_code == 404
-                assert added.json()["code"] == "PROVIDER_NOT_FOUND"
+            try:
+                # 任一请求异常时也等任务结束，避免清理后仍有后台写入。
+                async with asyncio.TaskGroup() as tasks:
+                    deletion = tasks.create_task(client.delete(f"providers/{provider_id}"))
+                    creation = tasks.create_task(client.post("models", json=model_body(provider_id)))
+                deleted, added = deletion.result(), creation.result()
+                if added.status_code == 201:
+                    assert deleted.status_code == 409
+                    assert deleted.json()["code"] == "PROVIDER_HAS_MODELS"
+                    assert deleted.json()["modelCount"] == 1
+                else:
+                    assert deleted.status_code == 200
+                    assert added.status_code == 404
+                    assert added.json()["code"] == "PROVIDER_NOT_FOUND"
+            finally:
+                async with sessions.begin() as session:
+                    await remove_fixture_provider(session, provider_id)
 
     asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None)
 
 
 def test_model_deletion_serializes_with_route_replacement() -> None:
     async def check() -> None:
-        async with catalog_client() as (client, _):
+        async with catalog_client() as (client, sessions):
             provider_id = await add_provider(client)
-            model_id = await add_model(client, provider_id)
-            model_path = f"models/{model_id}"
-            catalog = await client.get("http://test/internal/v1/settings/catalog")
-            assert catalog.status_code == 200
-            original = next(route["modelIds"] for route in catalog.json()["routes"] if route["type"] == 1)
-            # 临时只选新模型，避免测试库原有候选的密钥影响路由校验。
-            deleted, replaced = await asyncio.gather(
-                client.delete(model_path),
-                client.put("routes/1", json={"expectedModelIds": original, "modelIds": [model_id]}),
-            )
-            if replaced.status_code == 200:
-                restored = await client.put("routes/1", json={"expectedModelIds": [model_id], "modelIds": original})
-                assert restored.status_code == 200, restored.text
-                assert deleted.status_code == 409
-                assert deleted.json()["routeTypes"] == [1]
-                assert (await client.delete(model_path)).status_code == 200
-            else:
-                assert deleted.status_code == 200
-                assert replaced.status_code == 422
-                assert replaced.json()["code"] == "MODEL_NOT_FOUND"
-            assert (await client.delete(f"providers/{provider_id}")).status_code == 200
+            original_members: list[int] = []
+            try:
+                model_id = await add_model(client, provider_id)
+                async with sessions() as session:
+                    result = await session.exec(
+                        select(ModelRoute)
+                        .where(col(ModelRoute.type) == RouteType.CHAT_REPLY, col(ModelRoute.is_removed).is_(False))
+                        .order_by(col(ModelRoute.position))
+                    )
+                    members = result.all()
+                    original_members = [member.id for member in members if member.id is not None]
+                    original_models = [member.model_config_id for member in members]
+
+                # 原候选可能缺密钥，只把临时模型提交给路由校验。
+                async with asyncio.TaskGroup() as tasks:
+                    deletion = tasks.create_task(client.delete(f"models/{model_id}"))
+                    replacement = tasks.create_task(client.put(
+                        "routes/1", json={"expectedModelIds": original_models, "modelIds": [model_id]},
+                    ))
+                deleted, replaced = deletion.result(), replacement.result()
+                if replaced.status_code == 200:
+                    assert deleted.status_code == 409
+                    assert deleted.json()["code"] == "MODEL_IN_ROUTE"
+                    assert deleted.json()["routeTypes"] == [1]
+                else:
+                    assert deleted.status_code == 200
+                    assert replaced.status_code == 422
+                    assert replaced.json()["code"] == "MODEL_NOT_FOUND"
+            finally:
+                async with sessions.begin() as session:
+                    await remove_fixture_provider(session, provider_id, original_members)
 
     asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None)

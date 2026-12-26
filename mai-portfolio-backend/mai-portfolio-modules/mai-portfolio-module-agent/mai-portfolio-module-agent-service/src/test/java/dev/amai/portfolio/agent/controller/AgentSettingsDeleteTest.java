@@ -30,11 +30,13 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.context.request.RequestContextHolder;
@@ -134,6 +136,8 @@ class AgentSettingsDeleteTest {
             "models | MODEL_IN_ROUTE | ,\"routeTypes\":[1,2] | AI_SETTINGS_MODEL_IN_ROUTE | 该模型正在被执行链引用（对话回答、向量检索），请先从执行链移出后再删除。 | [\"CHAT_REPLY\",\"EMBEDDING\"]",
             "providers | PROVIDER_HAS_MODELS | ,\"modelCount\":3 | AI_SETTINGS_PROVIDER_HAS_MODELS | 该供应商下仍有 3 个模型配置，请先删除其下全部模型后再删除供应商。 | []",
             "providers | PROVIDER_HAS_MODELS | ,\"modelCount\":\"private-value\" | AI_SETTINGS_PROVIDER_HAS_MODELS | 该供应商下仍有模型配置，请先删除其下全部模型后再删除供应商。 | []",
+            "providers | MODEL_IN_ROUTE | ,\"routeTypes\":[1] | AI_SETTINGS_CONFLICT | 配置冲突，请重新读取并核对后再试。 | []",
+            "models | PROVIDER_HAS_MODELS | ,\"modelCount\":3 | AI_SETTINGS_CONFLICT | 配置冲突，请重新读取并核对后再试。 | []",
             "models | OTHER | ,\"routeTypes\":[1] | AI_SETTINGS_CONFLICT | 配置冲突，请重新读取并核对后再试。 | []"
     })
     void conflictsUseOnlyKnownCodesAndMetadata(String resource, String code, String metadata,
@@ -158,6 +162,40 @@ class AgentSettingsDeleteTest {
                 .andExpect(status().is(statusCode)).andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.code").value(code))
                 .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("private-value"))));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1, true", "0, false"})
+    void invalidDeletionReceiptIsUnavailable(long idOffset, boolean deleted) throws Exception {
+        upstream.set(new UpstreamResponse(200, "application/json",
+                "{\"id\":" + (ID + idOffset) + ",\"deleted\":" + deleted + ",\"debug\":\"private-value\"}"));
+        mvc.perform(delete(ADMIN + "models/" + ID).header(TOKEN_HEADER, login("1")))
+                .andExpect(status().isServiceUnavailable()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.code").value("AI_SETTINGS_UNAVAILABLE"))
+                .andExpect(jsonPath("$.data").isEmpty())
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("private-value"))));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"providers", "models"})
+    void invalidDeletionUsesDeletionMessage(String resource) throws Exception {
+        upstream.set(new UpstreamResponse(422, "application/json", "{\"detail\":\"private-value\"}"));
+        mvc.perform(delete(ADMIN + resource + "/0").header(TOKEN_HEADER, login("1")))
+                .andExpect(status().isUnprocessableEntity()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json("""
+                        {"code":"AI_SETTINGS_INVALID","message":"无法删除，请检查要删除的配置编号。","data":null,"details":[]}
+                        """, JsonCompareMode.STRICT));
+    }
+
+    @Test
+    void nonJsonConflictIsSanitized() throws Exception {
+        upstream.set(new UpstreamResponse(409, "text/html",
+                "<p>MODEL_IN_ROUTE private-value</p>"));
+        mvc.perform(delete(ADMIN + "models/" + ID).header(TOKEN_HEADER, login("1")))
+                .andExpect(status().isConflict()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().json("""
+                        {"code":"AI_SETTINGS_CONFLICT","message":"配置冲突，请重新读取并核对后再试。","data":null,"details":[]}
+                        """, JsonCompareMode.STRICT));
     }
 
     private String login(String id) {

@@ -90,7 +90,7 @@ public class AgentSettingsController {
             description = "仅允许删除不含模型配置的供应商，仍有模型返回 409，目标不存在返回 404。")
     @DeleteMapping("/catalog/providers/{id}")
     public ResponseEntity<R<?>> deleteProvider(@PathVariable long id) {
-        return relay(() -> agentAiClient.deleteCatalog("/providers/{id}", id), true);
+        return relay(() -> agentAiClient.deleteCatalog("/providers/{id}", id), CatalogDeletion.PROVIDER);
     }
 
     @Operation(summary = "新增模型目录项",
@@ -112,7 +112,7 @@ public class AgentSettingsController {
             description = "仅允许删除未被执行链引用的模型，仍被引用返回 409 并列出执行链，目标不存在返回 404。")
     @DeleteMapping("/catalog/models/{id}")
     public ResponseEntity<R<?>> deleteModel(@PathVariable long id) {
-        return relay(() -> agentAiClient.deleteCatalog("/models/{id}", id), true);
+        return relay(() -> agentAiClient.deleteCatalog("/models/{id}", id), CatalogDeletion.MODEL);
     }
 
     @Operation(summary = "测试单个模型连通性",
@@ -161,10 +161,10 @@ public class AgentSettingsController {
     }
 
     private ResponseEntity<R<?>> relay(Supplier<Map<String, Object>> loadSettings) {
-        return relay(loadSettings, false);
+        return relay(loadSettings, CatalogDeletion.NONE);
     }
 
-    private ResponseEntity<R<?>> relay(Supplier<Map<String, Object>> loadSettings, boolean catalogDeletion) {
+    private ResponseEntity<R<?>> relay(Supplier<Map<String, Object>> loadSettings, CatalogDeletion deletion) {
         // 浏览器只接收脱敏结果。上游异常正文可能包含内部配置，不直接透传。
         if (!agentAiClient.isConfigured()) {
             return failure(503, "AI_SETTINGS_UNAVAILABLE", "数字人配置中心尚未连接。");
@@ -179,31 +179,37 @@ public class AgentSettingsController {
             settings.put("featureEnabled", agentSiteSettingsService.read().agentEnabled());
             return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(R.success(settings));
         } catch (RestClientResponseException error) {
-            return switch (error.getStatusCode().value()) {
-                case 404 -> failure(404, "AI_SETTINGS_NOT_FOUND", "配置已不存在，请刷新后再试。");
-                case 409 -> conflict(error, catalogDeletion);
-                case 422 -> failure(422, "AI_SETTINGS_INVALID", "无法保存，请检查模型、链顺序及供应商接入参数。");
-                default -> failure(503, "AI_SETTINGS_UNAVAILABLE", "数字人配置中心暂不可用。");
-            };
+            return upstreamFailure(error, deletion);
         } catch (RestClientException error) {
             return failure(503, "AI_SETTINGS_UNAVAILABLE", "数字人配置中心暂不可用。");
         }
     }
 
-    private ResponseEntity<R<?>> conflict(RestClientResponseException error, boolean catalogDeletion) {
-        // 仅目录删除使用引用元数据生成提示，其他写入继续沿用通用冲突契约。
-        if (catalogDeletion) {
-            JsonNode body = conflictBody(error);
-            if (body != null) {
-                switch (body.path("code").asText()) {
-                    case "MODEL_IN_ROUTE" -> {
-                        return modelInRoute(body.path("routeTypes"));
-                    }
-                    case "PROVIDER_HAS_MODELS" -> {
-                        return providerHasModels(body.path("modelCount"));
-                    }
-                    default -> { }
-                }
+    private ResponseEntity<R<?>> upstreamFailure(RestClientResponseException error, CatalogDeletion deletion) {
+        return switch (error.getStatusCode().value()) {
+            case 404 -> failure(404, "AI_SETTINGS_NOT_FOUND", "配置已不存在，请刷新后再试。");
+            case 409 -> conflict(error, deletion);
+            case 422 -> failure(422, "AI_SETTINGS_INVALID", deletion == CatalogDeletion.NONE
+                    ? "无法保存，请检查模型、链顺序及供应商接入参数。"
+                    : "无法删除，请检查要删除的配置编号。");
+            default -> failure(503, "AI_SETTINGS_UNAVAILABLE", "数字人配置中心暂不可用。");
+        };
+    }
+
+    private enum CatalogDeletion {
+        NONE, PROVIDER, MODEL
+    }
+
+    private ResponseEntity<R<?>> conflict(RestClientResponseException error, CatalogDeletion deletion) {
+        // 只解释当前删除资源对应的冲突码，避免把上游异常元数据展示给用户。
+        JsonNode body = deletion == CatalogDeletion.NONE ? null : conflictBody(error);
+        if (body != null) {
+            String code = body.path("code").asText();
+            if (deletion == CatalogDeletion.MODEL && "MODEL_IN_ROUTE".equals(code)) {
+                return modelInRoute(body.path("routeTypes"));
+            }
+            if (deletion == CatalogDeletion.PROVIDER && "PROVIDER_HAS_MODELS".equals(code)) {
+                return providerHasModels(body.path("modelCount"));
             }
         }
         return failure(409, "AI_SETTINGS_CONFLICT", "配置冲突，请重新读取并核对后再试。");
