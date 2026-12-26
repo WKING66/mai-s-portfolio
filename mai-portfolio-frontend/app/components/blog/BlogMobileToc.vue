@@ -109,7 +109,7 @@ function focusChapter(event: Event) {
         v-model:open="open"
         :ui="{
           content:
-            'z-[36] rounded-t-none rounded-b-2xl ring-0 border-b border-accented shadow-[0_18px_38px_rgb(16_24_23/18%)]',
+            'z-[36] overflow-hidden rounded-t-none rounded-b-2xl ring-0 border-b [@media(width>26rem)]:border-r border-accented shadow-[0_18px_38px_rgb(16_24_23/18%)]',
         }"
         :content="{
           align: 'start',
@@ -155,6 +155,7 @@ function focusChapter(event: Event) {
               stroke-linecap="round"
               stroke-linejoin="round"
             />
+            <!-- prettier-ignore -->
             <text
               v-else
               x="16"
@@ -164,8 +165,7 @@ function focusChapter(event: Event) {
               fill="currentColor"
               class="text-[8.6px] font-bold tracking-[-0.04em] tabular-nums"
             >
-              {{ percent }}
-              <tspan fill="var(--ui-text-muted)" class="text-[6.2px] font-semibold">%</tspan>
+              {{ percent }}<tspan fill="var(--ui-text-muted)" class="text-[6.2px] font-semibold">%</tspan>
             </text>
           </svg>
           <span class="flex-1 truncate">{{ current?.text || '本篇目录' }}</span>
@@ -205,7 +205,7 @@ function focusChapter(event: Event) {
           </nav>
         </template>
       </UPopover>
-      <span class="h-4 w-px bg-accented" aria-hidden="true" />
+      <span class="h-4 w-px shrink-0 bg-(--ui-border-accented)" aria-hidden="true" />
       <UButton
         icon="i-lucide-search"
         aria-label="查找正文"
