@@ -16,6 +16,9 @@ const reading = ref(false)
 const pending = ref(false)
 const discardOpen = ref(false)
 const error = ref('')
+const agentEnabledId = useId()
+const agentEnabledDescId = useId()
+const agentEnabledHint = '关闭后前台向导入口将返回离线提示文案，不消耗上游模型额度。'
 const fields = [
   { key: 'globalWindowHours', label: '全站滚动窗口（小时）' },
   { key: 'globalRequestLimit', label: '全站窗口内最多受理轮次' },
@@ -187,16 +190,19 @@ onMounted(read)
     <form v-if="draft" class="space-y-5" @submit.prevent="void save()">
       <fieldset class="space-y-5" :disabled="reading || pending">
         <div
-          class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-default bg-muted/25 px-4 py-3.5"
+          class="flex flex-wrap items-center gap-2 rounded-xl border border-default bg-muted/25 px-4 py-3.5"
         >
-          <USwitch v-model="draft.agentEnabled">
-            <template #label>
-              <AdminFieldLabelHint
-                label="开放站点 AI 向导"
-                hint="关闭后前台向导入口将返回离线提示文案，不消耗上游模型额度。"
-              />
-            </template>
-          </USwitch>
+          <USwitch
+            :id="agentEnabledId"
+            v-model="draft.agentEnabled"
+            :aria-describedby="agentEnabledDescId"
+          />
+          <AdminFieldLabelHint
+            :for-id="agentEnabledId"
+            :description-id="agentEnabledDescId"
+            label="开放站点 AI 向导"
+            :hint="agentEnabledHint"
+          />
         </div>
 
         <div class="grid items-end gap-4 sm:grid-cols-2 xl:grid-cols-4">

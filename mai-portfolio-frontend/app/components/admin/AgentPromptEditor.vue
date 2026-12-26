@@ -25,6 +25,11 @@ const preview = computed(() => versions.value.find((version) => version.id === v
 const active = computed(() =>
   versions.value.find((version) => version.id === current.value?.activeVersionId),
 )
+const contentId = useId()
+const contentHint = computed(
+  () =>
+    `基于当前生效版本 ${active.value ? `v${active.value.versionNo}` : '初始草稿'} 修改并发布新版本`,
+)
 const dirty = computed(() => content.value !== (active.value?.content ?? ''))
 const busy = computed(() => pending.value || reading.value)
 
@@ -403,22 +408,25 @@ onBeforeUnmount(() => {
               class="space-y-5"
               @submit.prevent="void change(true)"
             >
-              <UFormField>
-                <template #label>
-                  <AdminFieldLabelHint
-                    label="提示词正文"
-                    :hint="`基于当前生效版本 ${active ? `v${active.versionNo}` : '初始草稿'} 修改并发布新版本`"
+              <div>
+                <div class="mb-1 flex items-center justify-between gap-2">
+                  <AdminFieldLabelHint :for-id="contentId" label="提示词正文" :hint="contentHint" />
+                </div>
+                <UFormField
+                  :description="contentHint"
+                  :ui="{ description: 'sr-only', container: 'mt-0' }"
+                >
+                  <UTextarea
+                    :id="contentId"
+                    v-model="content"
+                    :rows="15"
+                    :maxlength="2000"
+                    required
+                    :disabled="pending"
+                    class="w-full"
                   />
-                </template>
-                <UTextarea
-                  v-model="content"
-                  :rows="15"
-                  :maxlength="2000"
-                  required
-                  :disabled="pending"
-                  class="w-full"
-                />
-              </UFormField>
+                </UFormField>
+              </div>
 
               <div
                 class="flex flex-wrap items-center justify-between gap-3 border-t border-default pt-4"

@@ -27,6 +27,17 @@ const thinkingMode = ref(readThinkingMode(props.model?.config.enableThink))
 const isActive = ref(props.model?.isActive ?? false)
 const pending = ref(false)
 const error = ref('')
+const modelKeyId = useId()
+const thinkingModeId = useId()
+const dimensionsId = useId()
+const isActiveId = useId()
+const isActiveDescId = useId()
+const fieldHints = {
+  modelKey: '填写供应商接口使用的上游模型标识。',
+  thinkingMode: '仅在供应商和模型支持时生效。',
+  dimensions: '加入执行链前需明确有效输出维度。',
+  isActive: '加入执行链后才会实际参与站点请求。',
+} as const
 const signature = () =>
   JSON.stringify([
     nickname.value,
@@ -101,12 +112,29 @@ function payload(): Parameters<typeof api.saveModel>[0] {
         </UFormField>
       </div>
 
-      <UFormField required :ui="{ label: 'after:hidden' }">
-        <template #label>
-          <AdminFieldLabelHint label="模型 ID" hint="填写供应商接口使用的上游模型标识。" required />
-        </template>
-        <UInput v-model="modelKey" required :maxlength="200" class="w-full font-mono" />
-      </UFormField>
+      <div>
+        <div class="mb-1 flex items-center justify-between gap-2">
+          <AdminFieldLabelHint
+            :for-id="modelKeyId"
+            label="模型 ID"
+            :hint="fieldHints.modelKey"
+            required
+          />
+        </div>
+        <UFormField
+          required
+          :description="fieldHints.modelKey"
+          :ui="{ description: 'sr-only', container: 'mt-0' }"
+        >
+          <UInput
+            :id="modelKeyId"
+            v-model="modelKey"
+            required
+            :maxlength="200"
+            class="w-full font-mono"
+          />
+        </UFormField>
+      </div>
 
       <div v-if="type === 1" class="grid items-start gap-4 sm:grid-cols-2">
         <UFormField label="最大输出 Token">
@@ -119,27 +147,52 @@ function payload(): Parameters<typeof api.saveModel>[0] {
             class="w-full"
           />
         </UFormField>
-        <UFormField>
-          <template #label>
-            <AdminFieldLabelHint label="思考模式" hint="仅在供应商和模型支持时生效。" />
-          </template>
-          <USelect v-model="thinkingMode" :items="thinkingOptions" class="w-full" />
+        <div>
+          <div class="mb-1 flex items-center justify-between gap-2">
+            <AdminFieldLabelHint
+              :for-id="thinkingModeId"
+              label="思考模式"
+              :hint="fieldHints.thinkingMode"
+            />
+          </div>
+          <UFormField
+            :description="fieldHints.thinkingMode"
+            :ui="{ description: 'sr-only', container: 'mt-0' }"
+          >
+            <USelect
+              :id="thinkingModeId"
+              v-model="thinkingMode"
+              :items="thinkingOptions"
+              class="w-full"
+            />
+          </UFormField>
+        </div>
+      </div>
+
+      <div v-else>
+        <div class="mb-1 flex items-center justify-between gap-2">
+          <AdminFieldLabelHint
+            :for-id="dimensionsId"
+            label="输出维度"
+            :hint="fieldHints.dimensions"
+          />
+        </div>
+        <UFormField
+          :description="fieldHints.dimensions"
+          :ui="{ description: 'sr-only', container: 'mt-0' }"
+        >
+          <UInput :id="dimensionsId" v-model="dimensions" type="number" :min="1" class="w-full" />
         </UFormField>
       </div>
 
-      <UFormField v-else>
-        <template #label>
-          <AdminFieldLabelHint label="输出维度" hint="加入执行链前需明确有效输出维度。" />
-        </template>
-        <UInput v-model="dimensions" type="number" :min="1" class="w-full" />
-      </UFormField>
-
-      <div class="rounded-lg border border-default bg-muted/20 px-4 py-3">
-        <USwitch v-model="isActive">
-          <template #label>
-            <AdminFieldLabelHint label="启用此模型" hint="加入执行链后才会实际参与站点请求。" />
-          </template>
-        </USwitch>
+      <div class="flex items-center gap-2 rounded-lg border border-default bg-muted/20 px-4 py-3">
+        <USwitch :id="isActiveId" v-model="isActive" :aria-describedby="isActiveDescId" />
+        <AdminFieldLabelHint
+          :for-id="isActiveId"
+          :description-id="isActiveDescId"
+          label="启用此模型"
+          :hint="fieldHints.isActive"
+        />
       </div>
     </fieldset>
 

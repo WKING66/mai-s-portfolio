@@ -18,6 +18,15 @@ const apiKeyHint = computed(() =>
     ? '已配置密钥。留空保留现有密钥，填写后将替换为新密钥。'
     : '填写供应商接口访问密钥，保存后加密存储。',
 )
+const providerCodeId = useId()
+const baseUrlId = useId()
+const apiKeyId = useId()
+const walletKeyId = useId()
+const fieldHints = {
+  providerCode: '同一计费平台使用相同标识，如 bailian、deepseek。',
+  baseUrl: '填写 OpenAI 兼容协议的基础接口地址。',
+  walletKey: '共用计费账户的供应商填写相同别名，可选。',
+} as const
 const original = JSON.stringify([title.value, providerCode.value, baseUrl.value, walletKey.value])
 const dirty = computed(
   () =>
@@ -77,48 +86,62 @@ onBeforeUnmount(() => {
             class="w-full"
           />
         </UFormField>
-        <UFormField required :ui="{ label: 'after:hidden' }">
-          <template #label>
+        <div>
+          <div class="mb-1 flex items-center justify-between gap-2">
             <AdminFieldLabelHint
+              :for-id="providerCodeId"
               label="供应商标识"
-              hint="同一计费平台使用相同标识，如 bailian、deepseek。"
+              :hint="fieldHints.providerCode"
               required
             />
-          </template>
-          <UInput
-            v-model="providerCode"
+          </div>
+          <UFormField
             required
-            pattern="[a-z][a-z0-9_-]*"
-            :maxlength="64"
-            class="w-full"
+            :description="fieldHints.providerCode"
+            :ui="{ description: 'sr-only', container: 'mt-0' }"
+          >
+            <UInput
+              :id="providerCodeId"
+              v-model="providerCode"
+              required
+              pattern="[a-z][a-z0-9_-]*"
+              :maxlength="64"
+              class="w-full"
+            />
+          </UFormField>
+        </div>
+      </div>
+
+      <div>
+        <div class="mb-1 flex items-center justify-between gap-2">
+          <AdminFieldLabelHint
+            :for-id="baseUrlId"
+            label="API 地址"
+            :hint="fieldHints.baseUrl"
+            required
+          />
+        </div>
+        <UFormField
+          required
+          :description="fieldHints.baseUrl"
+          :ui="{ description: 'sr-only', container: 'mt-0' }"
+        >
+          <UInput
+            :id="baseUrlId"
+            v-model="baseUrl"
+            type="url"
+            required
+            placeholder="https://api.example.com/v1"
+            :maxlength="2048"
+            class="w-full font-mono"
           />
         </UFormField>
       </div>
 
-      <UFormField required :ui="{ label: 'after:hidden' }">
-        <template #label>
-          <AdminFieldLabelHint
-            label="API 地址"
-            hint="填写 OpenAI 兼容协议的基础接口地址。"
-            required
-          />
-        </template>
-        <UInput
-          v-model="baseUrl"
-          type="url"
-          required
-          placeholder="https://api.example.com/v1"
-          :maxlength="2048"
-          class="w-full font-mono"
-        />
-      </UFormField>
-
       <div class="grid items-start gap-4 sm:grid-cols-2">
-        <UFormField>
-          <template #label>
-            <AdminFieldLabelHint label="API 密钥" :hint="apiKeyHint" />
-          </template>
-          <template #hint>
+        <div>
+          <div class="mb-1 flex items-center justify-between gap-2">
+            <AdminFieldLabelHint :for-id="apiKeyId" label="API 密钥" :hint="apiKeyHint" />
             <UBadge
               :color="provider?.keyConfigured ? 'success' : 'neutral'"
               variant="subtle"
@@ -127,22 +150,34 @@ onBeforeUnmount(() => {
             >
               {{ provider?.keyConfigured ? '已配置' : '未配置' }}
             </UBadge>
-          </template>
-          <UInput
-            v-model="apiKey"
-            type="password"
-            autocomplete="new-password"
-            :placeholder="provider?.keyConfigured ? '留空保留现有密钥' : '输入 API 密钥'"
-            :maxlength="2048"
-            class="w-full"
-          />
-        </UFormField>
-        <UFormField>
-          <template #label>
-            <AdminFieldLabelHint label="钱包别名" hint="共用计费账户的供应商填写相同别名，可选。" />
-          </template>
-          <UInput v-model="walletKey" :maxlength="80" class="w-full" />
-        </UFormField>
+          </div>
+          <UFormField :description="apiKeyHint" :ui="{ description: 'sr-only', container: 'mt-0' }">
+            <UInput
+              :id="apiKeyId"
+              v-model="apiKey"
+              type="password"
+              autocomplete="new-password"
+              :placeholder="provider?.keyConfigured ? '留空保留现有密钥' : '输入 API 密钥'"
+              :maxlength="2048"
+              class="w-full"
+            />
+          </UFormField>
+        </div>
+        <div>
+          <div class="mb-1 flex items-center justify-between gap-2">
+            <AdminFieldLabelHint
+              :for-id="walletKeyId"
+              label="钱包别名"
+              :hint="fieldHints.walletKey"
+            />
+          </div>
+          <UFormField
+            :description="fieldHints.walletKey"
+            :ui="{ description: 'sr-only', container: 'mt-0' }"
+          >
+            <UInput :id="walletKeyId" v-model="walletKey" :maxlength="80" class="w-full" />
+          </UFormField>
+        </div>
       </div>
 
       <UFormField label="接口协议">
