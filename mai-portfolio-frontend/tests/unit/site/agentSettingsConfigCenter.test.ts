@@ -262,6 +262,34 @@ describe('5 Tab 收口、界面去内部术语与固定视口工作台结构', (
     expect(editorSource).toContain('AgentUnsavedSwitchModal')
     expect(editorSource).toContain('AgentSiteProtectionPanel')
   })
+
+  it('表单提示统一收口到 Label 悬浮浮层，不占用网格行内 description 高度', () => {
+    const formFiles = [
+      'app/components/admin/AgentProviderEditor.vue',
+      'app/components/admin/AgentModelEditor.vue',
+      'app/components/admin/AgentSiteSettings.vue',
+      'app/components/admin/AgentPromptEditor.vue',
+    ]
+
+    for (const file of formFiles) {
+      const content = readFrontendSource(file)
+      expect(content).toContain('AdminFieldLabelHint')
+      expect(content).not.toMatch(/<UFormField[^>]*:?\bdescription=/)
+      expect(content).not.toMatch(/<USwitch[^>]*:?\bdescription=/)
+    }
+
+    const providerSource = readFrontendSource('app/components/admin/AgentProviderEditor.vue')
+    expect(providerSource).toContain('<template #hint>')
+    expect(providerSource).toContain("provider?.keyConfigured ? '已配置' : '未配置'")
+    expect(providerSource).toContain(
+      ":placeholder=\"provider?.keyConfigured ? '留空保留现有密钥' : '输入 API 密钥'\"",
+    )
+
+    const hintSource = readFrontendSource('app/components/admin/AdminFieldLabelHint.vue')
+    expect(hintSource).toContain('UTooltip')
+    expect(hintSource).toContain(':aria-expanded="open"')
+    expect(hintSource).toContain('whitespace-normal break-words')
+  })
 })
 
 describe('Master-Detail 筛选、执行链辅助与受保护删除纯规则', () => {
@@ -336,8 +364,12 @@ describe('Master-Detail 筛选、执行链辅助与受保护删除纯规则', ()
       'async function saveChanges(): Promise<boolean>',
     )
     expect(saveChangesBody).toContain('let shouldRefresh = false')
-    expect(saveChangesBody).toContain('if (result.shouldRefresh) {\n        shouldRefresh = true\n      }')
-    expect(saveChangesBody).toContain("finally {\n    pending.value = false\n    if (shouldRefresh) {\n      emit('saved')\n    }\n  }")
+    expect(saveChangesBody).toContain(
+      'if (result.shouldRefresh) {\n        shouldRefresh = true\n      }',
+    )
+    expect(saveChangesBody).toContain(
+      "finally {\n    pending.value = false\n    if (shouldRefresh) {\n      emit('saved')\n    }\n  }",
+    )
     expect(saveChangesBody.indexOf('if (!result.ok)')).toBeGreaterThan(
       saveChangesBody.indexOf('if (result.shouldRefresh)'),
     )
@@ -352,12 +384,12 @@ describe('Master-Detail 筛选、执行链辅助与受保护删除纯规则', ()
       saveActiveBody.indexOf('await saveScene(targetType)'),
     )
     expect(saveActiveBody).toContain('feedback.success(`${targetMeta.sceneName}执行链已保存。`)')
-    expect(saveActiveBody).toContain("finally {\n    pending.value = false\n    if (shouldRefresh) {\n      emit('saved')\n    }\n  }")
+    expect(saveActiveBody).toContain(
+      "finally {\n    pending.value = false\n    if (shouldRefresh) {\n      emit('saved')\n    }\n  }",
+    )
 
     // Medium #3: 场景切换按钮组在 320px 下可换行且不裁切
-    const sceneSwitcherMatch = routeSource.match(
-      /<div[\s\S]*?aria-label="执行链场景切换"[\s\S]*?>/,
-    )
+    const sceneSwitcherMatch = routeSource.match(/<div[\s\S]*?aria-label="执行链场景切换"[\s\S]*?>/)
     expect(sceneSwitcherMatch?.[0]).toContain('flex w-full max-w-full flex-wrap items-center gap-1')
 
     const promptSource = readFrontendSource('app/components/admin/AgentPromptEditor.vue')
@@ -399,7 +431,9 @@ describe('Master-Detail 筛选、执行链辅助与受保护删除纯规则', ()
 
     const deleteModalSource = readFrontendSource('app/components/admin/AgentCatalogDeleteModal.vue')
     // Medium #1: 409 冲突锁定态禁止重复点击确认删除，pending 期间禁止误关弹窗
-    expect(deleteModalSource).toContain('<UModal v-model:open="open" :title="title" :dismissible="!pending">')
+    expect(deleteModalSource).toContain(
+      '<UModal v-model:open="open" :title="title" :dismissible="!pending">',
+    )
     expect(deleteModalSource).toContain('isConflictLocked')
     expect(deleteModalSource).toMatch(
       /<UButton[\s\S]*?v-if="!isConflictLocked"[\s\S]*?确认删除[\s\S]*?<\/UButton>/,

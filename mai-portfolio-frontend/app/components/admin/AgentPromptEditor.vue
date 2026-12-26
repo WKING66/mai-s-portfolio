@@ -2,6 +2,7 @@
 import { useAgentSettingsApi } from '../../api/agentSettings'
 import type { AgentPrompt, AgentPromptVersion } from '../../api/agentSettings'
 import { useFeedback } from '../../composables/useFeedback'
+import AdminFieldLabelHint from './AdminFieldLabelHint.vue'
 
 const api = useAgentSettingsApi()
 const feedback = useFeedback()
@@ -155,19 +156,26 @@ async function change(publish: boolean): Promise<boolean> {
   if (!prompt || !canSubmitChange(publish)) {
     return publish && !dirty.value
   }
-  const targetVersion = publish ? undefined : preview.value
-  if (!publish && !targetVersion) {
-    return false
+  return runPromptMutation(prompt, publish)
+}
+
+function runPromptMutation(prompt: AgentPrompt, publish: boolean): Promise<boolean> {
+  if (publish) {
+    return runPendingPromptAction(() => publishVersion(prompt))
   }
+  const targetVersion = preview.value
+  if (!targetVersion) {
+    return Promise.resolve(false)
+  }
+  return runPendingPromptAction(() => activateVersion(prompt, targetVersion))
+}
+
+async function runPendingPromptAction(action: () => Promise<void>): Promise<boolean> {
   pending.value = true
   error.value = ''
   notice.value = ''
   try {
-    if (publish) {
-      await publishVersion(prompt)
-    } else if (targetVersion) {
-      await activateVersion(prompt, targetVersion)
-    }
+    await action()
     return true
   } catch (failure) {
     error.value = failure instanceof Error ? failure.message : '保存失败，当前输入已保留。'
@@ -395,10 +403,13 @@ onBeforeUnmount(() => {
               class="space-y-5"
               @submit.prevent="void change(true)"
             >
-              <UFormField
-                label="提示词正文"
-                :description="`基于当前生效版本 ${active ? `v${active.versionNo}` : '初始草稿'} 修改并发布新版本`"
-              >
+              <UFormField>
+                <template #label>
+                  <AdminFieldLabelHint
+                    label="提示词正文"
+                    :hint="`基于当前生效版本 ${active ? `v${active.versionNo}` : '初始草稿'} 修改并发布新版本`"
+                  />
+                </template>
                 <UTextarea
                   v-model="content"
                   :rows="15"

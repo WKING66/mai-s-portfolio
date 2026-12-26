@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { AgentModel, AgentProvider } from '../../api/agentSettings'
 import { useAgentSettingsApi } from '../../api/agentSettings'
+import AdminFieldLabelHint from './AdminFieldLabelHint.vue'
 
 const props = defineProps<{ model?: AgentModel; provider: AgentProvider }>()
 const emit = defineEmits<{ saved: []; cancel: [] }>()
@@ -91,7 +92,7 @@ function payload(): Parameters<typeof api.saveModel>[0] {
     </div>
     <UAlert v-if="error" color="error" variant="subtle" :description="error" />
     <fieldset :disabled="pending" class="space-y-4">
-      <div class="grid gap-4 sm:grid-cols-2">
+      <div class="grid items-start gap-4 sm:grid-cols-2">
         <UFormField label="显示名称" required>
           <UInput v-model="nickname" required :maxlength="100" class="w-full" />
         </UFormField>
@@ -100,11 +101,14 @@ function payload(): Parameters<typeof api.saveModel>[0] {
         </UFormField>
       </div>
 
-      <UFormField label="模型 ID" required description="填写供应商接口使用的上游模型标识。">
+      <UFormField required :ui="{ label: 'after:hidden' }">
+        <template #label>
+          <AdminFieldLabelHint label="模型 ID" hint="填写供应商接口使用的上游模型标识。" required />
+        </template>
         <UInput v-model="modelKey" required :maxlength="200" class="w-full font-mono" />
       </UFormField>
 
-      <div v-if="type === 1" class="grid gap-4 sm:grid-cols-2">
+      <div v-if="type === 1" class="grid items-start gap-4 sm:grid-cols-2">
         <UFormField label="最大输出 Token">
           <UInput
             v-model="maxOutputTokens"
@@ -115,21 +119,27 @@ function payload(): Parameters<typeof api.saveModel>[0] {
             class="w-full"
           />
         </UFormField>
-        <UFormField label="思考模式" description="仅在供应商和模型支持时生效。">
+        <UFormField>
+          <template #label>
+            <AdminFieldLabelHint label="思考模式" hint="仅在供应商和模型支持时生效。" />
+          </template>
           <USelect v-model="thinkingMode" :items="thinkingOptions" class="w-full" />
         </UFormField>
       </div>
 
-      <UFormField v-else label="输出维度" description="加入执行链前需明确有效输出维度。">
+      <UFormField v-else>
+        <template #label>
+          <AdminFieldLabelHint label="输出维度" hint="加入执行链前需明确有效输出维度。" />
+        </template>
         <UInput v-model="dimensions" type="number" :min="1" class="w-full" />
       </UFormField>
 
       <div class="rounded-lg border border-default bg-muted/20 px-4 py-3">
-        <USwitch
-          v-model="isActive"
-          label="启用此模型"
-          description="加入执行链后才会实际参与站点请求。"
-        />
+        <USwitch v-model="isActive">
+          <template #label>
+            <AdminFieldLabelHint label="启用此模型" hint="加入执行链后才会实际参与站点请求。" />
+          </template>
+        </USwitch>
       </div>
     </fieldset>
 

@@ -236,17 +236,14 @@ async function saveChanges(): Promise<boolean> {
   if (pending.value) {
     return false
   }
-  if (!dirty.value) {
+  const dirtyTypes = ([1, 2] as const).filter(isSceneDirty)
+  if (!dirtyTypes.length) {
     return true
   }
   pending.value = true
-  let savedAny = false
   let shouldRefresh = false
   try {
-    for (const type of [1, 2] as const) {
-      if (!isSceneDirty(type)) {
-        continue
-      }
+    for (const type of dirtyTypes) {
       const result = await saveScene(type)
       if (result.shouldRefresh) {
         shouldRefresh = true
@@ -255,11 +252,8 @@ async function saveChanges(): Promise<boolean> {
         activeType.value = type
         return false
       }
-      savedAny = true
     }
-    if (savedAny) {
-      feedback.success('执行链变更已保存并同步生效。')
-    }
+    feedback.success('执行链变更已保存并同步生效。')
     return true
   } finally {
     pending.value = false

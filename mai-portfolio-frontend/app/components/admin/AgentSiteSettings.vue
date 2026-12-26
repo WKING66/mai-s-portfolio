@@ -6,6 +6,7 @@ import {
 } from '../../api/agentSettings'
 import { ApiRequestError } from '../../api/request'
 import { useFeedback } from '../../composables/useFeedback'
+import AdminFieldLabelHint from './AdminFieldLabelHint.vue'
 
 const api = useAgentSettingsApi()
 const feedback = useFeedback()
@@ -188,14 +189,17 @@ onMounted(read)
         <div
           class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-default bg-muted/25 px-4 py-3.5"
         >
-          <USwitch
-            v-model="draft.agentEnabled"
-            label="开放站点 AI 向导"
-            description="关闭后前台向导入口将返回离线提示文案，不消耗上游模型额度。"
-          />
+          <USwitch v-model="draft.agentEnabled">
+            <template #label>
+              <AdminFieldLabelHint
+                label="开放站点 AI 向导"
+                hint="关闭后前台向导入口将返回离线提示文案，不消耗上游模型额度。"
+              />
+            </template>
+          </USwitch>
         </div>
 
-        <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div class="grid items-end gap-4 sm:grid-cols-2 xl:grid-cols-4">
           <UFormField v-for="field in fields" :key="field.key" :label="field.label" required>
             <UInput
               v-model.number="draft[field.key]"
