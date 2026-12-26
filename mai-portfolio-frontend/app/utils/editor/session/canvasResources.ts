@@ -132,7 +132,9 @@ export function createCanvasResources(upload: (file: File, image: boolean) => Pr
 function imageSources(markdown: string) {
   const sources: string[] = []
   marked.walkTokens(marked.lexer(markdown), (token) => {
-    if (token.type === 'image') sources.push(token.href)
+    if (token.type === 'image') {
+      sources.push(token.href)
+    }
   })
   return sources
 }
@@ -165,7 +167,9 @@ export function acceptCanvasResources(
     if (before.length === after.length) {
       before.forEach((src, index) => {
         const reference = after[index]
-        if (reference && src !== reference && valid.has(reference)) images.set(src, reference)
+        if (reference && src !== reference && valid.has(reference)) {
+          images.set(src, reference)
+        }
       })
     }
   }
