@@ -264,6 +264,7 @@ describe('HomeAssistant 并排推挤模式、来源点击与划词放开回归',
         defineAsyncComponent: vi.fn(),
         defineProps: () => ({ name: '阿霾' }),
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
+        useState: () => ref(false),
         useNuxtApp: () => ({ payload: {}, static: {} }),
         useFeedback: () => ({ error: vi.fn(), info: vi.fn(), success: vi.fn() }),
         useTemplateRef: (name: string) => {

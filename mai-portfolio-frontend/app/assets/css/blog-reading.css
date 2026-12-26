@@ -437,6 +437,17 @@
   min-height: 0;
   max-height: none;
 }
+/* 仅公开文章将工具传送到 body，编辑器预览仍在独立画布内滚动。 */
+@media (width < 1200px) {
+  .blog-editorial-canvas:has(.blog-reading-layout) .blog-reading-meter,
+  .blog-editorial-canvas .blog-reading-layout > .blog-reading-toc,
+  .blog-editorial-canvas .blog-reading-layout > .blog-renderer > .blog-reading-find {
+    display: none;
+  }
+  .blog-editorial-canvas .blog-reading-layout .blog-renderer :where(h1, h2, h3, h4, h5, h6) {
+    scroll-margin-top: calc(var(--site-header-height) + 60px);
+  }
+}
 @media (max-width: 1199px) {
   .blog-toc-desktop {
     display: none;

@@ -359,6 +359,7 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('resize', fitPanel)
   close(false)
 })
+defineExpose({ open, close, opened })
 </script>
 
 <template>

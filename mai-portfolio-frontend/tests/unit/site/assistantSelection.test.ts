@@ -80,16 +80,13 @@ class TestDomNode {
     } = {},
   ) {
     this.tag = tag.toLowerCase()
-    this.classes = new Set(options.classes ?? [])
-    this.attrs = { ...(options.attrs ?? {}) }
+    this.classes = new Set(options.classes)
+    this.attrs = { ...options.attrs }
     this.hidden = Boolean(options.hidden || 'hidden' in this.attrs)
     if (this.hidden && !('hidden' in this.attrs)) {
       this.attrs.hidden = ''
     }
-    this.style = {
-      display: options.style?.display ?? 'block',
-      visibility: options.style?.visibility ?? 'visible',
-    }
+    this.style = { display: 'block', visibility: 'visible', ...options.style }
     for (const child of options.children ?? []) {
       child.parentElement = this
       this.children.push(child)
@@ -143,17 +140,10 @@ function matchesSimpleSelector(node: TestDomNode, rawSelector: string): boolean 
       return false
     }
   }
-  for (const attrMatch of selector.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)) {
-    const attrName = attrMatch[1]!.trim()
-    const attrValue = attrMatch[2]
-    if (!(attrName in node.attrs)) {
-      return false
-    }
-    if (attrValue !== undefined && node.attrs[attrName] !== attrValue) {
-      return false
-    }
-  }
-  return true
+  return Array.from(selector.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)).every((match) => {
+    const name = match[1]!.trim()
+    return name in node.attrs && (match[2] === undefined || node.attrs[name] === match[2])
+  })
 }
 
 function matchesSelectorList(node: TestDomNode, selectorList: string): boolean {
@@ -1004,6 +994,7 @@ describe('HomeAssistant 选区手柄刷新与独立 quote/source 提交', () => 
         defineAsyncComponent: vi.fn(),
         defineProps: () => ({ name: '站长' }),
         withDefaults: (props: object, defaults: object) => ({ ...defaults, ...props }),
+        useState: () => vueRuntime.ref(false),
         useNuxtApp: () => ({ payload: {}, static: {} }),
         useFeedback: () => ({ error: vi.fn(), info: vi.fn(), success: vi.fn() }),
         useTemplateRef: (name: string) => ({ value: resolveTemplateRef(name) }),

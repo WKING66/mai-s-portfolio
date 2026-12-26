@@ -128,7 +128,7 @@ onMounted(() => {
           :modal="false"
           :items="mobileItems"
           :content="{ align: 'end', sideOffset: 12 }"
-          :ui="{ content: 'w-48 rounded-lg p-1' }"
+          :ui="{ content: 'z-50 w-48 rounded-lg p-1' }"
           class="site-mobile-nav-menu md:hidden"
         >
           <UButton
