@@ -240,7 +240,11 @@ export const BLOG_EDITOR_EXTENSIONS = [
       if (isStableReference(uri)) {
         return [
           'span',
-          { class: 'editor-resource', 'data-editor-resource-link': uri, title: uri },
+          {
+            class: 'editor-resource text-primary underline cursor-pointer',
+            'data-editor-resource-link': uri,
+            title: '查看附件',
+          },
           0,
         ]
       }

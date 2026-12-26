@@ -56,7 +56,7 @@ import { BLOG_RESOURCES } from '../../utils/blog/resources'
 import type { BlogTag, DocumentResource } from '../../api/blogs'
 import type { CanvasMetadata, CanvasPersistence } from '../../utils/editor/session/types'
 import {
-  normalizeCanvasResources,
+  acceptCanvasResources,
   CANVAS_RESOURCE_PREVIEW,
   insertCanvasFiles,
 } from '../../utils/editor/session/canvasResources'
@@ -80,6 +80,12 @@ import { CANVAS_CODE_INPUT, canvasCodeInputRenderer } from '../../utils/editor/c
 import { CanvasCodeSelection } from '../../utils/editor/code/canvasCodeSelection'
 import { mountCanvasCodeMirror } from '../../utils/editor/code/canvasCodeMirror'
 
+import {
+  recoveryKey,
+  recoveryPlugin,
+  REPAIR_UPLOAD,
+  type Failure,
+} from '../../utils/editor/session/resourceRecovery'
 const props = defineProps<{
   initialContent: string | JSONContent
   resources?: DocumentResource[]
@@ -112,6 +118,7 @@ const canvas = useCanvasDocument(
   props.resources ?? [],
   props.persistence,
 )
+provide(REPAIR_UPLOAD, canvas.localResources.upload)
 provide(CANVAS_RESOURCE_PREVIEW, canvas.localResources.preview)
 const {
   editorDocument,
@@ -123,6 +130,13 @@ const {
   loadedBlocks,
   totalBlocks,
 } = canvas
+const failures = shallowRef<Failure[]>([])
+watch([ready, () => props.resources], () => {
+  const current = editor.value
+  if (current && ready.value) {
+    current.view.dispatch(current.state.tr.setMeta(recoveryKey, true))
+  }
+})
 const { dirty, saving } = canvas.saved
 const pastePending = ref(false)
 function waitForPaste() {
@@ -328,13 +342,6 @@ async function saveDraft() {
   })
   return success
 }
-async function retryResources() {
-  if (!ready.value || waitForPaste()) {
-    return false
-  }
-  canvas.saved.changed(false)
-  return saveDraft()
-}
 function workbenchKeydown(event: KeyboardEvent) {
   if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's' || event.altKey) {
     return
@@ -503,7 +510,8 @@ const extensions = CANVAS_EDITOR_EXTENSIONS.map((extension) => {
   }
   if (extension.name === 'image') {
     return (extension as TiptapNode).extend({
-      addNodeView: () => canvasNodeViewRenderer(ImmersiveImage),
+      addNodeView: () =>
+        canvasNodeViewRenderer(ImmersiveImage, { stopEvent: stopImmersiveControlEvent }),
     })
   }
   if (extension.name === 'preservedMathBlock' || extension.name === 'preservedMathInline') {
@@ -571,7 +579,10 @@ const editorExtensions = [
   }),
   Extension.create({
     name: 'canvasInitialization',
-    addProseMirrorPlugins: () => [canvasInitializationGuard(() => !ready.value)],
+    addProseMirrorPlugins: () => [
+      canvasInitializationGuard(() => !ready.value),
+      recoveryPlugin(() => (ready.value ? (props.resources ?? []) : [])),
+    ],
   }),
   Markdown.configure(markdownOptions),
   ...extensions,
@@ -716,10 +727,16 @@ watch(
         clearRejection()
       }
     }
+    function syncFailures() {
+      failures.value = recoveryKey.getState(current.state)?.rows ?? []
+    }
+    syncFailures()
+    current.on('transaction', syncFailures)
     current.on('transaction', recoverRejection)
     current.on('transaction', updateHeadings)
     current.on('selectionUpdate', selectHeading)
     cleanup(() => {
+      current.off('transaction', syncFailures)
       current.off('transaction', recoverRejection)
       current.off('transaction', updateHeadings)
       current.off('selectionUpdate', selectHeading)
@@ -971,16 +988,9 @@ async function exportMarkdown() {
     })
   }
 }
-function acceptResources(resources: DocumentResource[]) {
+function acceptResources(resources: DocumentResource[], submitted?: string, saved?: string) {
   if (editor.value) {
-    normalizeCanvasResources(
-      editor.value,
-      new Map(
-        resources
-          .filter((r) => r.assetId !== null)
-          .map((r) => ['asset://' + r.assetId, 'resource://' + r.key]),
-      ),
-    )
+    acceptCanvasResources(editor.value, resources, submitted, saved)
   }
 }
 const documentSearch = createCanvasSearch({
@@ -991,9 +1001,39 @@ const documentSearch = createCanvasSearch({
     await nextTick()
   },
 })
+function failureTarget(node: Node | null, image: boolean) {
+  return image ? node : node?.parentElement?.closest('[data-editor-resource-link]')
+}
+async function locateFailure({ position, image }: Failure) {
+  const current = editor.value
+  if (!current || !ready.value) {
+    return
+  }
+  if (!isEditing.value) {
+    await resumeEditing()
+  }
+  current.commands.command(revealImmersivePosition(position))
+  current.commands.setTextSelection(position)
+  await nextTick()
+  const target = failureTarget(current.view.nodeDOM(position), image)
+  if (!(target instanceof HTMLElement)) {
+    return
+  }
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  target.animate(
+    [{ backgroundColor: 'var(--ui-warning)' }, { backgroundColor: 'transparent' }],
+    1100,
+  )
+  if (image) {
+    target.querySelector('button')?.focus({ preventScroll: true })
+  } else {
+    openImmersiveLink(current)
+  }
+}
 defineExpose({
+  failures,
+  locateFailure,
   requestLeave,
-  retryResources,
   getRevision: () => canvas.saved.revision.value,
   isDirty: () => dirty.value || propertiesDirty.value || pastePending.value,
   isSaving: () => saving.value || propertiesSaving.value || pastePending.value,
@@ -1699,5 +1739,13 @@ defineExpose({
 .canvas-pane::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--ui-text-muted) 35%, transparent);
   border-radius: 1rem;
+}
+.workbench-body :deep(.failed-resource) {
+  background: color-mix(in srgb, var(--ui-warning) 14%, transparent);
+  color: var(--ui-warning);
+}
+.workbench-body :deep(.failed-resource)::before {
+  content: '● ';
+  font-size: 0.7em;
 }
 </style>

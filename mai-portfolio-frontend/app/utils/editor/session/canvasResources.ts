@@ -1,3 +1,5 @@
+import { marked } from 'marked'
+import type { DocumentResource } from '../../../api/blogs'
 import type { InjectionKey } from 'vue'
 import type { Editor, JSONContent } from '@tiptap/core'
 
@@ -114,6 +116,7 @@ export function createCanvasResources(upload: (file: File, image: boolean) => Pr
     return { document: output, replacements }
   }
   return {
+    upload,
     add,
     release,
     prepare,
@@ -125,20 +128,81 @@ export function createCanvasResources(upload: (file: File, image: boolean) => Pr
   }
 }
 
+// 同一 URL 可同时作为图片和普通链接，两类引用分别按正文顺序配对。
+function submittedReferences(markdown: string) {
+  const refs = { IMAGE: [] as string[], ATTACHMENT: [] as string[] }
+  marked.walkTokens(marked.lexer(markdown), (token) => {
+    if (token.type === 'image') {
+      refs.IMAGE.push(token.href)
+    } else if (token.type === 'link') {
+      refs.ATTACHMENT.push(token.href)
+    }
+  })
+  return refs
+}
+
+function pairReferences(
+  target: Map<string, string>,
+  before: string[],
+  after: string[],
+  valid: Set<string>,
+) {
+  if (before.length !== after.length) {
+    return
+  }
+  before.forEach((src, index) => {
+    const reference = after[index]
+    if (reference && src !== reference && valid.has(reference)) {
+      target.set(src, reference)
+    }
+  })
+}
+
+export function acceptCanvasResources(
+  editor: Editor,
+  resources: DocumentResource[],
+  submitted?: string,
+  saved?: string,
+) {
+  const targets = { IMAGE: new Map<string, string>(), ATTACHMENT: new Map<string, string>() }
+  for (const resource of resources) {
+    const reference = 'resource://' + resource.key
+    if (resource.assetId !== null) {
+      targets[resource.type].set('asset://' + resource.assetId, reference)
+    }
+  }
+  // 来源字段可能已脱敏，只认同一次提交和响应中、且在对应类型清单内的稳定引用。
+  if (submitted && saved && resources.length) {
+    const before = submittedReferences(submitted)
+    const after = submittedReferences(saved)
+    for (const type of ['IMAGE', 'ATTACHMENT'] as const) {
+      const valid = new Set(
+        resources.filter((item) => item.type === type).map((item) => 'resource://' + item.key),
+      )
+      pairReferences(targets[type], before[type], after[type], valid)
+    }
+  }
+  normalizeCanvasResources(editor, targets.IMAGE, targets.ATTACHMENT)
+}
+
 /** 只更新仍然存在的资源属性，不拿旧快照替换用户继续编辑的正文，不进入撤销历史。 */
-export function normalizeCanvasResources(editor: Editor, replacements: Map<string, string>) {
-  if (!replacements.size) {
+export function normalizeCanvasResources(
+  editor: Editor,
+  images: Map<string, string>,
+  links = images,
+) {
+  if (!images.size && !links.size) {
     return
   }
   const before = editor.state.doc
   const transaction = editor.state.tr
   transaction.doc.descendants((node, position) => {
-    const source = node.type.name === 'image' ? replacements.get(String(node.attrs.src)) : undefined
+    const source = node.type.name === 'image' ? images.get(String(node.attrs.src)) : undefined
     if (source) {
-      transaction.setNodeMarkup(position, undefined, { ...node.attrs, src: source }, node.marks)
+      transaction.setNodeAttribute(position, 'src', source)
     }
     for (const mark of node.marks) {
-      const href = mark.type.name === 'link' ? replacements.get(String(mark.attrs.href)) : undefined
+      const href = mark.type.name === 'link' ? links.get(String(mark.attrs.href)) : undefined
       if (href) {
         transaction.removeMark(position, position + node.nodeSize, mark)
         transaction.addMark(

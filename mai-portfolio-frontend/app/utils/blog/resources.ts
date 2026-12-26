@@ -26,6 +26,16 @@ export function safeBlogUrl(rawUrl: string | null | undefined, image = false): s
   }
 }
 
+// 保存前按资产编号、保存后按版本内的资源键查找同一条附件元数据。
+export function findBlogResource(uri: string | undefined, resources: DocumentResource[]) {
+  if (uri?.startsWith('resource://')) {
+    return resources.find((item) => item.key === uri.slice(11))
+  }
+  if (uri?.startsWith('asset://')) {
+    return resources.find((item) => item.assetId != null && String(item.assetId) === uri.slice(8))
+  }
+}
+
 /** 仅解析本次文档版本已经授权的资源，不以任意 asset ID 调接口取地址。 */
 export function resolveBlogResource(
   uri: string | undefined,
@@ -38,11 +48,7 @@ export function resolveBlogResource(
   if (!/^(?:resource|asset):\/\//.test(uri)) {
     return safeBlogUrl(uri, image)
   }
-  const resource = resources.find((item) =>
-    uri.startsWith('resource://')
-      ? item.key === uri.slice(11)
-      : String(item.assetId) === uri.slice(8),
-  )
+  const resource = findBlogResource(uri, resources)
   if (!resource || resource.status !== 'READY' || (image && resource.type !== 'IMAGE')) {
     return
   }

@@ -33,6 +33,16 @@ describe('blog resource display projection', () => {
     expect(safeBlogUrl('mailto:a@example.com')).toBe('mailto:a@example.com')
     expect(safeBlogUrl('mailto:a@example.com', true)).toBeUndefined()
   })
+  it('keeps attachment names across save and separates failed metadata from downloads', async () => {
+    const { findBlogResource } = await import('../../../app/utils/blog/resources')
+    const file: DocumentResource = { ...resource, type: 'ATTACHMENT', filename: 'notes.txt' }
+    expect(findBlogResource('asset://7', [file])?.filename).toBe('notes.txt')
+    expect(findBlogResource('resource://image', [file])?.filename).toBe('notes.txt')
+    const failed: DocumentResource = { ...file, status: 'INVALID' }
+    expect(findBlogResource('asset://7', [failed])).toBe(failed)
+    expect(resolveBlogResource('asset://7', [failed])).toBeUndefined()
+    expect(findBlogResource('asset://null', [{ ...file, assetId: null }])).toBeUndefined()
+  })
   it('resolves only authorized resources for the current document version', () => {
     expect(resolveBlogResource('resource://image', [resource], true)).toBe(resource.resourceUrl)
     expect(resolveBlogResource('asset://7', [resource], true)).toBe(resource.resourceUrl)

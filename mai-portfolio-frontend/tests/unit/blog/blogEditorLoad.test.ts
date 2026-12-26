@@ -62,7 +62,7 @@ function post(id: number, revision: number | null = 1) {
 }
 
 // 挂载完整 SFC。无 DOM 的工作台只接收组件下发的会话，用真实 PM 事务和画布保存控制器编辑。
-function mountEditor(initial: number | null) {
+function mountEditor(initial: number | null, failures: { resource: DocumentResource }[] = []) {
   const id = Vue.ref(initial)
   const loading = Vue.shallowRef<CanvasLoadingProgress | null>(null)
   const api = {
@@ -108,7 +108,10 @@ function mountEditor(initial: number | null) {
   const node = (): Host => ({ parent: null, children: [] })
   const renderer = Vue.createRenderer<Host, Host>({
     createElement: node,
-    createText: node,
+    createText(value) {
+      text.push(value)
+      return node()
+    },
     createComment: node,
     parentNode: (child) => child.parent,
     nextSibling(child) {
@@ -147,7 +150,7 @@ function mountEditor(initial: number | null) {
       }),
     )
   }
-  for (const name of ['UModal', 'UAlert', 'USwitch', 'EditorCanvasLoading']) {
+  for (const name of ['UIcon', 'UModal', 'UAlert', 'USwitch', 'EditorCanvasLoading']) {
     app.component(name, Vue.defineComponent({ inheritAttrs: false, render: () => null }))
   }
   let retryTags!: () => Promise<void>
@@ -207,7 +210,7 @@ function mountEditor(initial: number | null) {
             return props.resources
           },
         }
-        expose({ acceptResources: vi.fn() })
+        expose({ failures, acceptResources: vi.fn(), isDirty: () => false, isSaving: () => false })
         Vue.onBeforeUnmount(() => {
           active = undefined
           canvas.dispose()
@@ -391,4 +394,31 @@ it('首建回包替换 URL 后沿用原画布，保留后续输入和 dirty', as
   expect(page.active).toBe(current)
   expect(current.editor.getText()).toBe('第一版继续输入')
   expect(current.canvas.saved.dirty.value).toBe(true)
+})
+
+it('已保存草稿仍有未就绪资源且没有可定位行时说明发布限制，不提供隐式保存入口', async () => {
+  const page = mountEditor(1)
+  page.api.get.mockResolvedValueOnce({ ...post(1), resourcesReady: false })
+  await page.start()
+  expect(page.text.join('')).toContain('暂时无法发布')
+  expect(page.text.join('')).not.toContain('重试资源处理')
+})
+
+it('Windows 路径缺少文件名时标题仅显示末段', async () => {
+  const originalUri = String.raw`D:\desktop\arch-diagram.png`
+  const page = mountEditor(1, [
+    {
+      resource: {
+        key: 'pic',
+        originalUri,
+        type: 'IMAGE',
+        status: 'INVALID',
+        assetId: null,
+        resourceUrl: null,
+      },
+    },
+  ])
+  await page.start()
+  expect(page.text).toContain('arch-diagram.png')
+  expect(page.text.filter((value) => value === originalUri)).toHaveLength(1)
 })
