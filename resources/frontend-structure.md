@@ -48,6 +48,13 @@ tests/
 - **窄屏移动端吸顶目录条（`BlogMobileToc.vue`）**：在 `< 1200px`（`useMediaQuery('(width < 1200px)')`）公开阅读页中，`components/blog/BlogToc.vue` 经 `#compact` 插槽渲染 `components/blog/BlogMobileToc.vue` 并 `<Teleport to="body">`；页面初始（`y === 0`）隐藏，滚入正文（`y > 0`）后固定吸顶于顶栏下方（`height: 48px`、`z-25`），`BlogToc` 高亮边界与标题 `scroll-margin-top` 同步为 `headerHeight + 60`。采用策略 3A 单一进度指示：隐藏 `.blog-reading-meter`，仅保留吸顶条左侧圆形进度环（`role="progressbar"`，100% 时显示 `✓`）。桌面 `>= 1200px` 与传入 `scrollRoot` 的编辑器预览均保持隔离，编辑器继续在独立画布内滚动并沿用 `<USlideover>` 抽屉。浮层层级为吸顶条 `z-25`、目录 `UPopover` `z-[36]`、`SiteHeader` 移动端菜单 `z-50`；目录弹窗与 `DocumentSearch` 双向互斥，`BlogRenderer.vue` 与 `HomeAssistant.vue` 共享 `useState('site-assistant-open', () => false)`（助手卸载时复位），窄屏助手抽屉展开时隐藏吸顶目录并关闭/禁用篇内查找。点击章节使用 VueUse `useTimeoutFn` 延迟约 `350ms` 跳转（连点重置计时、收起/卸载清 timer 并复位目标），当 `prefers-reduced-motion: reduce`、未配置或图标加载失败时改为直跳。装饰图标由 `runtimeConfig.public.tocPetUrl`（`NUXT_PUBLIC_TOC_PET_URL`，默认 `/images/toc-pet.svg`，支持 `petSrc` 覆盖）提供，加载失败静默隐藏。
 - **Shiki 语言目录纯元数据清单**：`utils/markdown/code/codeLanguages.ts` 读取静态生成的 `utils/markdown/code/shikiLanguageMetadata.ts`（仅含 `id`、`name`、`aliases`，不含动态 `import()` 闭包），避免主线程与高亮 Worker 重复打包 Shiki 语法。升级 `shiki` 后在 `mai-portfolio-frontend/` 运行 `node scripts/generate-shiki-languages.mjs` 重新生成。
 
+## 管理端数字人配置中心
+
+- `components/admin/AgentSettingsEditor.vue` 组织 5-Tab 工作台：**供应商与模型**（`providers`）、**执行链**（`routes`）、**钱包**（`wallets`，`KeepAlive` 缓存）、**Prompt**（`prompts`）、**站点与保护**（`site`，同 Tab 挂载 `AgentSiteSettings.vue` 与 `AgentProtectionEditor.vue`，站点限额与保护规则各自保持独立保存）。
+- **受保护删除与状态同步**：`api/agentSettings.ts` 提供 `deleteProvider` / `deleteModel` 与 `shouldRefreshCatalog`。删除前弹出 `UModal` 二次确认（删除中禁用关闭与按钮）；后端受保护校验拒绝被执行链引用的模型或仍有模型的供应商，错误提示保留具体原因，返回 `409`、`404` 或相关错误码（`AI_SETTINGS_MODEL_IN_ROUTE`、`AI_SETTINGS_PROVIDER_HAS_MODELS`、`AI_SETTINGS_CONFLICT`、`AI_SETTINGS_NOT_FOUND`）时自动刷新目录。
+- **未保存离开保护**：汇总所有表单 `dirty` 与 `pending`（含删除中状态）；`UTabs` 采用 `activation-mode="manual"`，有未保存变更时切换 Tab 经 `AdminDiscardChanges` 确认放弃后才卸载原面板，取消则保留原表单与版本基线；路由离开由 `useAdminFormLeave` 统一保护。
+- **字段帮助提示**：`components/admin/AgentFormField.vue` 将说明放入 `UFormField` label 旁的 `#hint` 插槽，使用非受控 `UPopover`（`mode="hover"`、`:open-delay="150"`、`:enable-touch="true"`），保证同排控件起点对齐。
+
 演示路由、模拟保存与模拟上传不进入正式运行路径。固定测试数据和测试替身放在 `tests/`，手动性能采样保留在编辑工具栏，默认不开启。
 
 ## 公开数据、正文和媒体

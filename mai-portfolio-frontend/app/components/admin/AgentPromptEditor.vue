@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AgentFormField from './AgentFormField.vue'
 import { useAgentSettingsApi } from '../../api/agentSettings'
 import type { AgentPrompt, AgentPromptVersion } from '../../api/agentSettings'
 const api = useAgentSettingsApi()
@@ -186,23 +187,23 @@ onBeforeUnmount(() => {
     </div>
     <UAlert v-if="error" color="error" variant="subtle" :description="error" />
     <UAlert v-if="notice" color="success" variant="subtle" :description="notice" />
-    <UFormField v-if="prompts.length" label="用途"
+    <AgentFormField v-if="prompts.length" label="用途"
       ><USelect
         :model-value="selectedId"
         :items="promptOptions"
         :disabled="busy"
         class="w-full sm:w-80"
         @update:model-value="selectPrompt"
-    /></UFormField>
+    /></AgentFormField>
     <p v-if="!reading && !prompts.length && !error" class="py-8 text-center text-muted">
       暂无可配置的 Prompt。
     </p>
     <USkeleton v-if="reading" class="h-64 rounded-lg" />
     <div v-else-if="current" class="grid gap-6 xl:grid-cols-2">
       <form class="space-y-4" @submit.prevent="change(true)">
-        <UFormField
+        <AgentFormField
           label="新版本内容"
-          :description="`当前生效版本 ${active ? `v${active.versionNo}` : '暂无'}`"
+          :help="`当前生效版本 ${active ? `v${active.versionNo}` : '暂无'}`"
           ><UTextarea
             v-model="content"
             :rows="12"
@@ -210,7 +211,7 @@ onBeforeUnmount(() => {
             required
             :disabled="pending"
             class="w-full"
-        /></UFormField>
+        /></AgentFormField>
         <div class="flex items-center justify-between gap-3">
           <span class="text-xs text-muted">{{ content.length }} / 2000</span
           ><UButton
@@ -223,14 +224,14 @@ onBeforeUnmount(() => {
         </div>
       </form>
       <div class="space-y-4">
-        <UFormField label="历史版本"
+        <AgentFormField label="历史版本"
           ><USelect
             v-model="versionId"
             :items="versionOptions"
             :disabled="pending"
             placeholder="暂无历史版本"
             class="w-full"
-        /></UFormField>
+        /></AgentFormField>
         <pre
           class="max-h-80 min-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted p-4 font-sans text-sm leading-7"
           >{{ preview?.content ?? '暂无内容' }}</pre>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AgentFormField from './AgentFormField.vue'
 import type { AgentProvider } from '../../api/agentSettings'
 import { useAgentSettingsApi } from '../../api/agentSettings'
 const props = defineProps<{ provider?: AgentProvider }>()
@@ -57,30 +58,30 @@ onBeforeUnmount(() => {
 <template>
   <form class="space-y-5" @submit.prevent="save">
     <UAlert v-if="error" color="error" variant="subtle" :description="error" />
-    <fieldset :disabled="pending" class="space-y-4">
-      <UFormField label="卡片标题" required
+    <fieldset :disabled="pending" class="grid min-w-0 gap-4 sm:grid-cols-2">
+      <AgentFormField label="卡片标题" required
         ><UInput
           v-model="title"
           required
           :maxlength="100"
           placeholder="例如百炼 · 个人账户"
           class="w-full"
-      /></UFormField>
-      <UFormField
+      /></AgentFormField>
+      <AgentFormField
         label="供应商标识"
         required
-        description="同一计费平台使用相同标识，例如 bailian、deepseek。"
+        help="同一计费平台使用相同标识，例如 bailian、deepseek。"
         ><UInput
           v-model="providerCode"
           required
           pattern="[a-z][a-z0-9_-]*"
           :maxlength="64"
           class="w-full"
-      /></UFormField>
-      <UFormField label="接口协议"
+      /></AgentFormField>
+      <AgentFormField label="接口协议"
         ><UInput model-value="OpenAI 兼容协议" disabled class="w-full"
-      /></UFormField>
-      <UFormField label="API 地址" required
+      /></AgentFormField>
+      <AgentFormField label="API 地址" required
         ><UInput
           v-model="baseUrl"
           type="url"
@@ -88,22 +89,23 @@ onBeforeUnmount(() => {
           placeholder="https://api.example.com/v1"
           :maxlength="2048"
           class="w-full"
-      /></UFormField>
-      <UFormField
+      /></AgentFormField>
+      <AgentFormField
         label="API 密钥"
-        :description="
+        :help="
           provider?.keyConfigured ? '已配置。留空保留现有密钥，填写后替换。' : '尚未配置密钥。'
         "
         ><UInput
           v-model="apiKey"
           type="password"
+          :placeholder="provider?.keyConfigured ? '已配置，留空保持不变' : '请输入 API 密钥'"
           autocomplete="new-password"
           :maxlength="2048"
           class="w-full"
-      /></UFormField>
-      <UFormField label="钱包别名" description="共用计费账户的卡片填写相同别名，可选。"
+      /></AgentFormField>
+      <AgentFormField label="钱包别名" help="共用计费账户的卡片填写相同别名，可选。"
         ><UInput v-model="walletKey" :maxlength="80" class="w-full"
-      /></UFormField>
+      /></AgentFormField>
     </fieldset>
     <div class="flex justify-end gap-2">
       <UButton variant="ghost" color="neutral" :disabled="pending" @click="emit('cancel')"

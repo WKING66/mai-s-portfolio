@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useAgentSettingsApi } from '../../api/agentSettings'
+import { shouldRefreshCatalog, useAgentSettingsApi } from '../../api/agentSettings'
 import type { AgentModel, AgentModelCatalog, AgentProvider } from '../../api/agentSettings'
 import AgentProviderEditor from './AgentProviderEditor.vue'
 import AgentModelEditor from './AgentModelEditor.vue'
@@ -27,7 +27,8 @@ const forms = computed(() => [
   protectionEditor.value,
 ])
 const dirty = computed(() => forms.value.some((form) => form?.dirty))
-const saving = computed(() => forms.value.some((form) => form?.pending))
+const deleting = ref(false)
+const saving = computed(() => deleting.value || forms.value.some((form) => form?.pending))
 const { leaveOpen, decideLeave } = useAdminFormLeave(dirty, saving)
 const api = useAgentSettingsApi()
 const catalog = shallowRef<AgentModelCatalog | null>(null)
@@ -36,27 +37,32 @@ const error = ref('')
 let reloadRequested = false
 let disposed = false
 const tab = ref('providers')
-const walletOpened = ref(false)
-const siteOpened = ref(false)
-const protectionOpened = ref(false)
-watch(tab, (value) => {
-  if (value === 'site') {
-    siteOpened.value = true
+const nextTab = ref('')
+function switchTab(value: string | number) {
+  if (saving.value || value === tab.value) {
+    return
   }
-  if (value === 'wallets') {
-    walletOpened.value = true
+  if (dirty.value) {
+    nextTab.value = String(value)
+  } else {
+    tab.value = String(value)
   }
-  if (value === 'protection') {
-    protectionOpened.value = true
+}
+
+// 只有确认放弃后才卸载当前面板，取消时原表单及版本基线不变。
+function decideTab(discard: boolean) {
+  if (discard && nextTab.value) {
+    tab.value = nextTab.value
   }
-})
+  nextTab.value = ''
+}
+
 const tabs = [
   { label: '供应商与模型', value: 'providers', icon: 'i-lucide-boxes' },
   { label: '执行链', value: 'routes', icon: 'i-lucide-workflow' },
-  { label: 'Prompt', value: 'prompts', icon: 'i-lucide-text-cursor-input' },
   { label: '钱包', value: 'wallets', icon: 'i-lucide-wallet' },
-  { label: '站点与限额', value: 'site', icon: 'i-lucide-sliders-horizontal' },
-  { label: '保护规则', value: 'protection', icon: 'i-lucide-shield-check' },
+  { label: 'Prompt', value: 'prompts', icon: 'i-lucide-text-cursor-input' },
+  { label: '站点与保护', value: 'site', icon: 'i-lucide-sliders-horizontal' },
 ]
 const providerOpen = ref(false)
 const providerToEdit = shallowRef<AgentProvider>()
@@ -119,18 +125,62 @@ async function modelSaved() {
   modelToEdit.value = undefined
   await read()
 }
+const toast = useToast()
+const removal = shallowRef<{ kind: '供应商' | '模型'; id: number; name: string }>()
+function deleteErrorMessage(failure: unknown) {
+  return failure instanceof Error ? failure.message : '请稍后再试。'
+}
+
+async function confirmDelete() {
+  const target = removal.value
+  if (!target || deleting.value) {
+    return
+  }
+  deleting.value = true
+  try {
+    const result =
+      target.kind === '模型'
+        ? await api.deleteModel(target.id)
+        : await api.deleteProvider(target.id)
+    if (!result?.deleted) {
+      throw new Error('未能确认删除结果，请刷新目录。')
+    }
+    toast.add({ title: target.kind + '已删除', color: 'success' })
+  } catch (failure) {
+    // 后端消息包含引用链或剩余模型数，刷新目录时仍保留具体原因。
+    toast.add({
+      title: '删除未完成',
+      description: deleteErrorMessage(failure),
+      color: 'error',
+    })
+    if (!shouldRefreshCatalog(failure)) {
+      return
+    }
+  } finally {
+    deleting.value = false
+    removal.value = undefined
+  }
+  await read()
+}
 onMounted(read)
 onBeforeUnmount(() => {
   disposed = true
 })
 </script>
 <template>
-  <div class="space-y-6">
+  <div class="min-w-0 space-y-6">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="max-w-full min-w-0 overflow-x-auto">
-        <UTabs v-model="tab" :items="tabs" :content="false" class="w-max" />
+        <UTabs
+          :model-value="tab"
+          activation-mode="manual"
+          :items="tabs"
+          :content="false"
+          class="w-max"
+          @update:model-value="switchTab"
+        />
       </div>
-      <div class="flex gap-2">
+      <div class="flex flex-wrap gap-2">
         <UButton
           v-if="tab === 'providers' || tab === 'routes'"
           color="neutral"
@@ -145,7 +195,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <UAlert
-      v-if="error && tab !== 'site' && tab !== 'protection'"
+      v-if="error && tab !== 'site'"
       color="error"
       variant="subtle"
       title="读取配置失败"
@@ -153,7 +203,7 @@ onBeforeUnmount(() => {
       :actions="[{ label: '重试', onClick: read }]"
     />
     <div
-      v-if="!catalog && pending && tab !== 'site' && tab !== 'protection'"
+      v-if="!catalog && pending && tab !== 'site'"
       class="grid gap-5 xl:grid-cols-2"
       role="status"
       aria-label="正在读取模型目录"
@@ -161,7 +211,7 @@ onBeforeUnmount(() => {
       <USkeleton v-for="index in 2" :key="index" class="h-64 rounded-xl" />
     </div>
     <template v-if="catalog">
-      <section v-show="tab === 'providers'" class="space-y-5">
+      <section v-if="tab === 'providers'" class="space-y-5">
         <div
           v-if="!catalog.providers.length"
           class="rounded-xl border border-dashed border-default bg-default p-12 text-center"
@@ -194,6 +244,13 @@ onBeforeUnmount(() => {
                 :aria-label="`编辑 ${provider.title} 接入信息`"
                 @click="editProvider(provider)"
               />
+              <UButton
+                icon="i-lucide-trash-2"
+                color="error"
+                variant="ghost"
+                :aria-label="'删除供应商 ' + provider.title"
+                @click="removal = { kind: '供应商', id: provider.id, name: provider.title }"
+              />
             </header>
             <div class="space-y-3 border-b border-default bg-muted/30 px-5 py-4">
               <p class="truncate font-mono text-xs text-muted" :title="provider.baseUrl">
@@ -217,13 +274,13 @@ onBeforeUnmount(() => {
               <li
                 v-for="model in modelsFor(provider.id)"
                 :key="model.id"
-                class="flex items-center gap-3 py-4"
+                class="flex flex-wrap items-center gap-1 py-4"
               >
                 <span
                   class="size-2 shrink-0 rounded-full"
                   :class="model.isActive ? 'bg-success' : 'bg-muted'"
                 />
-                <div class="min-w-0 flex-1">
+                <div class="min-w-0 flex-1 basis-32">
                   <p class="truncate text-sm font-medium">{{ model.modelNickname }}</p>
                   <p class="mt-1 truncate font-mono text-xs text-muted">{{ model.modelKey }}</p>
                   <AgentModelTest
@@ -242,6 +299,13 @@ onBeforeUnmount(() => {
                   :aria-label="`编辑模型 ${model.modelNickname}`"
                   @click="modelToEdit = { provider, model }"
                 />
+                <UButton
+                  icon="i-lucide-trash-2"
+                  color="error"
+                  variant="ghost"
+                  :aria-label="'删除模型 ' + model.modelNickname"
+                  @click="removal = { kind: '模型', id: model.id, name: model.modelNickname }"
+                />
               </li>
             </ul>
             <p v-if="!modelsFor(provider.id).length" class="px-5 py-6 text-sm text-muted">
@@ -259,7 +323,7 @@ onBeforeUnmount(() => {
           </article>
         </div>
       </section>
-      <section v-show="tab === 'routes'" class="space-y-5">
+      <section v-if="tab === 'routes'" class="space-y-5">
         <AgentExecutionChain
           ref="chatChain"
           :type="1"
@@ -267,18 +331,44 @@ onBeforeUnmount(() => {
           @saved="read"
         /><AgentExecutionChain ref="embeddingChain" :type="2" :catalog="catalog" @saved="read" />
       </section>
-      <AgentPromptEditor v-show="tab === 'prompts'" ref="promptEditor" />
-      <AgentWallets v-if="walletOpened" v-show="tab === 'wallets'" :providers="catalog.providers" />
+      <AgentPromptEditor v-if="tab === 'prompts'" ref="promptEditor" />
+      <KeepAlive
+        ><AgentWallets v-if="tab === 'wallets'" :providers="catalog.providers"
+      /></KeepAlive>
     </template>
-    <AgentSiteSettings v-if="siteOpened" v-show="tab === 'site'" ref="siteSettings" />
-    <AgentProtectionEditor
-      v-if="protectionOpened"
-      v-show="tab === 'protection'"
-      ref="protectionEditor"
-    />
+    <template v-if="tab === 'site'">
+      <AgentSiteSettings ref="siteSettings" />
+      <AgentProtectionEditor ref="protectionEditor" />
+    </template>
+    <AdminDiscardChanges :open="!!nextTab" @decision="decideTab" />
+    <UModal
+      v-if="removal"
+      open
+      :dismissible="!deleting"
+      :close="false"
+      :title="'删除' + removal.kind + '？'"
+      :description="'将永久删除「' + removal.name + '」，此操作无法撤销。'"
+      @update:open="!$event && !deleting && (removal = undefined)"
+    >
+      <template #footer>
+        <div class="flex w-full justify-end gap-2">
+          <UButton
+            color="neutral"
+            variant="outline"
+            :disabled="deleting"
+            @click="removal = undefined"
+            >取消</UButton
+          >
+          <UButton color="error" :disabled="deleting" :loading="deleting" @click="confirmDelete"
+            >确认删除</UButton
+          >
+        </div>
+      </template>
+    </UModal>
     <UModal
       v-model:open="providerOpen"
       :title="providerToEdit ? '编辑供应商' : '添加供应商'"
+      :ui="{ content: 'sm:max-w-2xl' }"
       :dismissible="false"
       :close="false"
       ><template #body
@@ -292,6 +382,7 @@ onBeforeUnmount(() => {
     <UModal
       v-model:open="modelOpen"
       :title="modelToEdit?.model ? '编辑模型' : '添加模型'"
+      :ui="{ content: 'sm:max-w-2xl' }"
       :dismissible="false"
       :close="false"
       ><template #body

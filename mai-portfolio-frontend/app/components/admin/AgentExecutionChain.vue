@@ -85,22 +85,29 @@ async function save() {
 }
 </script>
 <template>
-  <section class="rounded-xl border border-default bg-default p-5 sm:p-6">
-    <div class="mb-6 flex items-start gap-3">
+  <UCard as="section" class="min-w-0">
+    <div class="mb-6 flex flex-wrap items-start gap-3">
       <span class="rounded-lg bg-primary/10 p-2 text-primary"
         ><UIcon
           :name="type === 1 ? 'i-lucide-messages-square' : 'i-lucide-workflow'"
           class="size-5"
       /></span>
-      <div>
-        <h2 class="font-semibold">{{ type === 1 ? 'Chat 回复' : 'Embedding 向量化' }}</h2>
+      <div class="min-w-0 flex-1 basis-56">
+        <h2 class="font-semibold">{{ type === 1 ? 'CHAT 对话' : 'EMBEDDING 向量化' }}</h2>
         <p class="mt-1 text-sm text-muted">
           第一项为主模型，后续模型按顺序尝试；供应商连通测试成功不等于已启用，保存非空执行链后才会实际生效。
         </p>
       </div>
+      <div class="ml-auto flex flex-wrap justify-end gap-2">
+        <UButton variant="ghost" color="neutral" :disabled="pending || !differs" @click="reset"
+          >撤销更改</UButton
+        ><UButton :loading="pending" :disabled="!differs" @click="save">{{
+          selected.length ? '保存' : '保存并暂停此能力'
+        }}</UButton>
+      </div>
     </div>
     <UAlert v-if="error" color="error" variant="subtle" :description="error" class="mb-4" />
-    <fieldset :disabled="pending" class="grid gap-6 lg:grid-cols-2">
+    <fieldset :disabled="pending" class="grid min-w-0 gap-6 lg:grid-cols-2">
       <div class="min-w-0 space-y-3">
         <h3 class="text-sm font-medium">选择模型</h3>
         <UInput
@@ -138,18 +145,20 @@ async function save() {
           <li
             v-for="(model, index) in ordered"
             :key="selected[index]"
-            class="flex items-center gap-3 rounded-lg border border-default p-3"
+            class="flex flex-wrap items-center gap-1 rounded-lg border border-default p-3"
           >
             <span class="text-sm font-medium tabular-nums text-primary">{{
               String(index + 1).padStart(2, '0')
             }}</span>
-            <div class="min-w-0 flex-1">
+            <div class="min-w-0 flex-1 basis-32">
               <p class="truncate text-sm font-medium">
                 {{ model?.modelNickname ?? '模型已不存在' }}
               </p>
               <p class="truncate text-xs text-muted">{{ model?.label }}</p>
             </div>
-            <UBadge v-if="index === 0" variant="subtle" size="sm">主模型</UBadge
+            <UBadge variant="subtle" size="sm">{{
+              index === 0 ? '主模型' : '备用 ' + index
+            }}</UBadge
             ><UButton
               icon="i-lucide-arrow-up"
               aria-label="上移候选模型"
@@ -184,12 +193,5 @@ async function save() {
     <p v-if="type === 2" class="mt-5 text-xs text-muted">
       链中模型的标识与有效输出维度须一致，保存时整条校验。
     </p>
-    <div class="mt-6 flex flex-wrap justify-end gap-2">
-      <UButton variant="ghost" color="neutral" :disabled="pending || !differs" @click="reset"
-        >撤销未保存修改</UButton
-      ><UButton :loading="pending" :disabled="!differs" @click="save">{{
-        selected.length ? '启用所选模型并保存链' : '保存并暂停此能力'
-      }}</UButton>
-    </div>
-  </section>
+  </UCard>
 </template>
