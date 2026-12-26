@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { BLOG_RESOURCES, classifyBlogLink } from '../../utils/blog/resources'
+import { BLOG_RESOURCES, classifyBlogLink, parseBlogUrl } from '../../utils/blog/resources'
 
 defineOptions({ inheritAttrs: false })
 const props = defineProps<{ href?: string; title?: string }>()
@@ -9,7 +9,7 @@ const config = useRuntimeConfig()
 const origin = useState(
   'blog-link-origin',
   () =>
-    URL.parse(config.public.siteUrl)?.origin ??
+    parseBlogUrl(config.public.siteUrl)?.origin ??
     (typeof window === 'undefined' ? useRequestURL().origin : window.location.origin),
 )
 const link = computed(() => classifyBlogLink(props.href, resources.value, origin.value))
@@ -39,7 +39,7 @@ function proceed(href: string) {
       class="font-medium text-primary hover:underline"
       rel="noopener noreferrer"
       @click.prevent="open = true"
-      ><slot /><UIcon name="i-lucide-external-link" class="ml-1 size-3 align-baseline"
+      ><slot /><UIcon name="i-lucide-external-link" class="ml-1 inline-block size-3 align-baseline"
     /></a>
     <UModal
       v-if="open"

@@ -49,6 +49,14 @@ export function resolveBlogResource(
   return safeBlogUrl(resource.resourceUrl, image)
 }
 
+export function parseBlogUrl(value: string): URL | null {
+  try {
+    return new URL(value)
+  } catch {
+    return null
+  }
+}
+
 // URL 构造器会折叠上级目录，需先检查原始路径。
 function allowedSitePath(href: string) {
   try {
@@ -83,7 +91,7 @@ function classifyAbsoluteLink(href: string, origin: string) {
   if (!/^https?:\/\//i.test(href)) {
     return
   }
-  const url = URL.parse(href)
+  const url = parseBlogUrl(href)
   if (!url) {
     return
   }

@@ -11,6 +11,22 @@ it('preserves telephone links through Markdown sanitization', async () => {
   expect(JSON.stringify(tree.nodes)).toContain('"href":"tel:123"')
 })
 
+it('parses destinations without the static URL.parse API', () => {
+  class LegacyURL extends URL {}
+  Object.defineProperty(LegacyURL, 'parse', { value: undefined })
+  vi.stubGlobal('URL', LegacyURL)
+  try {
+    expect(resources.parseBlogUrl('')).toBeNull()
+    expect(resources.parseBlogUrl('https://blog.test/')?.origin).toBe('https://blog.test')
+    expect(
+      resources.classifyBlogLink('https://other.test/', [], 'https://blog.test')?.hostname,
+    ).toBe('other.test')
+    expect(resources.classifyBlogLink('https://', [], 'https://blog.test')).toBeUndefined()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 it('copies without navigating and opens an isolated tab only on confirmation', async () => {
   const href = 'https://other.test/article?q=1'
   const source = readFileSync(
