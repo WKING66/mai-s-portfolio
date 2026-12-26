@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { resolveBlogResource, safeBlogUrl } from '../../../app/utils/blog/resources'
+import {
+  classifyBlogLink,
+  resolveBlogResource,
+  safeBlogUrl,
+} from '../../../app/utils/blog/resources'
 import type { DocumentResource } from '../../../app/api/blogs'
 const resource: DocumentResource = {
   key: 'image',
@@ -53,5 +57,36 @@ describe('blog resource display projection', () => {
     const updated = { ...resource, resourceUrl: '/api/v1/media/public/7/' + 'a'.repeat(32) }
     expect(resolveBlogResource('resource://image', [updated], true)).toBe(updated.resourceUrl)
     expect(source).toBe('![a](resource://image)\n\n`asset://7`')
+  })
+})
+
+describe('blog link destinations', () => {
+  const classify = (href: string) => classifyBlogLink(href, [resource], 'https://blog.test')
+  it('keeps native links, local routes and authorized downloads direct', () => {
+    for (const href of [
+      '#中文',
+      'tel:123',
+      'mailto:a@example.com',
+      '/blog/a',
+      'https://blog.test/post',
+    ]) {
+      expect(classify(href)).toEqual({ href })
+    }
+    expect(classify('asset://7')).toEqual({ href: resource.resourceUrl })
+    expect(classify('resource://missing')).toBeUndefined()
+  })
+  it('blocks reserved routes and traversal while preserving the entire external URL', () => {
+    for (const href of [
+      '//other.test',
+      '/admin',
+      '/api/a',
+      '/x/../a',
+      '/%2e%2e/a',
+      'https://blog.test/admin/a',
+    ]) {
+      expect(classify(href)).toBeUndefined()
+    }
+    const href = 'https://other.test/api/a?q=%2B#中文'
+    expect(classify(href)).toEqual({ href, hostname: 'other.test' })
   })
 })

@@ -18,7 +18,10 @@ export function safeBlogUrl(rawUrl: string | null | undefined, image = false): s
     /* 保留原 URL 字面值，由浏览器处理可用地址。 */
   }
   decodedUrl = decodedUrl.trim()
-  if (/^(?:https?:\/\/|\/(?!\/)|#)/i.test(decodedUrl) || (!image && /^mailto:/i.test(decodedUrl))) {
+  if (
+    /^(?:https?:\/\/|\/(?!\/)|#)/i.test(decodedUrl) ||
+    (!image && /^(?:mailto|tel):/i.test(decodedUrl))
+  ) {
     return rawUrl
   }
 }
@@ -44,4 +47,48 @@ export function resolveBlogResource(
     return
   }
   return safeBlogUrl(resource.resourceUrl, image)
+}
+
+// URL 构造器会折叠上级目录，需先检查原始路径。
+function allowedSitePath(href: string) {
+  try {
+    const path = decodeURIComponent(href.split(/[?#]/, 1)[0]!).replace(/^https?:\/\/[^/]*/i, '')
+    const parts = path.split('/').filter((part) => part && part !== '.')
+    return !parts.includes('..') && !/^(?:api|admin)$/i.test(parts[0] ?? '')
+  } catch {
+    return false
+  }
+}
+
+export function classifyBlogLink(
+  uri: string | undefined,
+  resources: DocumentResource[],
+  origin: string,
+): { href: string; hostname?: string } | undefined {
+  const href = resolveBlogResource(uri, resources)?.trim()
+  if (!href) {
+    return
+  }
+  // 已授权资源可能使用 API 下载地址，不套用正文路由限制。
+  if (/^(?:resource|asset):\/\//.test(uri!) || /^(?:#|mailto:|tel:)/i.test(href)) {
+    return { href }
+  }
+  if (/^\/(?!\/)/.test(href)) {
+    return allowedSitePath(href) ? { href } : undefined
+  }
+  return classifyAbsoluteLink(href, origin)
+}
+
+function classifyAbsoluteLink(href: string, origin: string) {
+  if (!/^https?:\/\//i.test(href)) {
+    return
+  }
+  const url = URL.parse(href)
+  if (!url) {
+    return
+  }
+  if (url.origin !== origin) {
+    return { href, hostname: url.hostname }
+  }
+  return allowedSitePath(href) ? { href } : undefined
 }
